@@ -4,8 +4,8 @@ CREATE TABLE [dbo].[SessionPeers]
     [SessionId]     BIGINT NOT NULL,
     [PeerId]        BIGINT NOT NULL,
     [Configuration] NVARCHAR (MAX) NOT NULL CONSTRAINT [DF_SessionPeers_Configuration] DEFAULT N'{}',
-    -- JoinedAt/LeftAt are the roster: LeftAt IS NULL is an active member. They are kept as earlier builds wrote them, as a
-    -- compatibility projection, and are never an authorization input once the session is fenced (Sessions.MembershipFenceSeq).
+    -- JoinedAt/LeftAt do not set Seq boundaries, but LeftAt IS NULL gates open-window visibility. Closed windows and
+    -- frozen below-fence visibility are unchanged; these timestamps remain the compatibility input for legacy reads.
     [JoinedAt]      DATETIMEOFFSET (7) NOT NULL, -- application clock; no DB default
     [LeftAt]        DATETIMEOFFSET (7) NULL,
     -- Immutable copy of JoinedAt/LeftAt taken when the session was fenced: the timestamp membership that still decides

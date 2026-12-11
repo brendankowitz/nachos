@@ -101,10 +101,32 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
 
     /// <summary>What a build without window history does when a former member rejoins: rewrites the row, writes no window.</summary>
     private static Task OldStyleRejoinAsync(SqlTestDatabase database, string workspace, string session, string peer, DateTimeOffset joinedAt) =>
+        RosterAsync(database, workspace, session, peer, joinedAt, leftAt: null);
+
+    /// <summary>What a build without window history does when a member leaves: stamps <c>LeftAt</c>, closes no window.</summary>
+    private static Task OldStyleLeaveAsync(SqlTestDatabase database, string workspace, string session, string peer, DateTimeOffset leftAt) =>
         ExecuteAsync(
             database,
             """
-            UPDATE sp SET JoinedAt = @joinedAt, LeftAt = NULL
+            UPDATE sp SET LeftAt = @leftAt
+            FROM dbo.SessionPeers AS sp
+            JOIN dbo.Workspaces AS w ON w.Id = sp.WorkspaceId
+            JOIN dbo.Sessions AS s ON s.Id = sp.SessionId
+            JOIN dbo.Peers AS p ON p.Id = sp.PeerId
+            WHERE w.Name = @workspace AND s.Name = @session AND p.Name = @peer AND sp.LeftAt IS NULL
+            """,
+            ("@leftAt", leftAt),
+            ("@workspace", workspace),
+            ("@session", session),
+            ("@peer", peer));
+
+    /// <summary>Overwrites the roster row of <paramref name="peer"/>, as only a build without window history writes it.</summary>
+    private static Task RosterAsync(
+        SqlTestDatabase database, string workspace, string session, string peer, DateTimeOffset joinedAt, DateTimeOffset? leftAt) =>
+        ExecuteAsync(
+            database,
+            """
+            UPDATE sp SET JoinedAt = @joinedAt, LeftAt = @leftAt
             FROM dbo.SessionPeers AS sp
             JOIN dbo.Workspaces AS w ON w.Id = sp.WorkspaceId
             JOIN dbo.Sessions AS s ON s.Id = sp.SessionId
@@ -112,9 +134,122 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
             WHERE w.Name = @workspace AND s.Name = @session AND p.Name = @peer
             """,
             ("@joinedAt", joinedAt),
+            ("@leftAt", (object?)leftAt ?? DBNull.Value),
             ("@workspace", workspace),
             ("@session", session),
             ("@peer", peer));
+
+    /// <summary>
+    /// Turns a session this build wrote into one an earlier build left: unfenced, with no window and no frozen copy, and
+    /// <paramref name="roster"/> as its timestamp membership. Its messages keep their <c>Seq</c> and <c>CreatedAt</c>.
+    /// </summary>
+    private static async Task AsAnEarlierBuildLeftItAsync(
+        SqlTestDatabase database,
+        string workspace,
+        string session,
+        params (string Peer, DateTimeOffset JoinedAt, DateTimeOffset? LeftAt)[] roster)
+    {
+        await ExecuteAsync(
+            database,
+            """
+            DECLARE @s BIGINT = (
+                SELECT s.Id FROM dbo.Sessions AS s JOIN dbo.Workspaces AS w ON w.Id = s.WorkspaceId
+                WHERE w.Name = @workspace AND s.Name = @session);
+            DELETE dbo.SessionPeerWindows WHERE SessionId = @s;
+            UPDATE dbo.SessionPeers SET LegacyJoinedAt = NULL, LegacyLeftAt = NULL WHERE SessionId = @s;
+            UPDATE dbo.Sessions SET MembershipFenceSeq = NULL WHERE Id = @s;
+            """,
+            ("@workspace", workspace),
+            ("@session", session));
+        foreach (var (peer, joinedAt, leftAt) in roster)
+        {
+            await RosterAsync(database, workspace, session, peer, joinedAt, leftAt);
+        }
+    }
+
+    /// <summary>The windows of <paramref name="peer"/> in <paramref name="session"/>, by <c>FromSeq</c>.</summary>
+    private static async Task<List<(long FromSeq, long? ToSeq)>> WindowsAsync(
+        SqlTestDatabase database, string workspace, string session, string peer)
+    {
+        await using var connection = new SqlConnection(database.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new SqlCommand(
+            """
+            SELECT r.FromSeq, r.ToSeq
+            FROM dbo.SessionPeerWindows AS r
+            JOIN dbo.Workspaces AS w ON w.Id = r.WorkspaceId
+            JOIN dbo.Sessions AS s ON s.Id = r.SessionId
+            JOIN dbo.Peers AS p ON p.Id = r.PeerId
+            WHERE w.Name = @workspace AND s.Name = @session AND p.Name = @peer
+            ORDER BY r.FromSeq
+            """,
+            connection);
+        command.Parameters.AddWithValue("@workspace", workspace);
+        command.Parameters.AddWithValue("@session", session);
+        command.Parameters.AddWithValue("@peer", peer);
+        var windows = new List<(long, long?)>();
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        while (await reader.ReadAsync(Ct))
+        {
+            windows.Add((reader.GetInt64(0), reader.IsDBNull(1) ? null : reader.GetInt64(1)));
+        }
+
+        return windows;
+    }
+
+    /// <summary>The frozen timestamp membership of <paramref name="peer"/>, as (LegacyJoinedAt, LegacyLeftAt).</summary>
+    private static async Task<(DateTimeOffset? JoinedAt, DateTimeOffset? LeftAt)> FrozenAsync(
+        SqlTestDatabase database, string workspace, string session, string peer)
+    {
+        await using var connection = new SqlConnection(database.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new SqlCommand(
+            """
+            SELECT sp.LegacyJoinedAt, sp.LegacyLeftAt
+            FROM dbo.SessionPeers AS sp
+            JOIN dbo.Workspaces AS w ON w.Id = sp.WorkspaceId
+            JOIN dbo.Sessions AS s ON s.Id = sp.SessionId
+            JOIN dbo.Peers AS p ON p.Id = sp.PeerId
+            WHERE w.Name = @workspace AND s.Name = @session AND p.Name = @peer
+            """,
+            connection);
+        command.Parameters.AddWithValue("@workspace", workspace);
+        command.Parameters.AddWithValue("@session", session);
+        command.Parameters.AddWithValue("@peer", peer);
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        (await reader.ReadAsync(Ct)).ShouldBeTrue();
+        return (reader.IsDBNull(0) ? null : reader.GetDateTimeOffset(0), reader.IsDBNull(1) ? null : reader.GetDateTimeOffset(1));
+    }
+
+    /// <summary>Claims and completes every due representation item, returning each message's snapshotted observers.</summary>
+    private static async Task<Dictionary<string, IReadOnlyList<string>>> DrainObserversAsync(IMemoryStore store)
+    {
+        var observers = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        while (await store.WorkQueue.TryAcquireAsync(
+                   "w",
+                   new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Representation] = WorkBatchPolicy.Immediate },
+                   Lease,
+                   Ct) is { } lease)
+        {
+            foreach (var item in lease.Items)
+            {
+                observers.Add(item.MessageId.ShouldNotBeNull(), RepresentationPayload.Read(item.Payload).Observers);
+            }
+
+            await store.WorkQueue.CompleteAsync(lease, Ct);
+        }
+
+        return observers;
+    }
+
+    private static async Task<string> SayAsync(
+        IMemoryStore store, string workspace, string session, string peer, string content, DateTimeOffset? createdAt = null) =>
+        (await store.Messages.AppendAsync(
+            workspace, session, new MessageAppend([Msg(peer, content, createdAt)], Derive: [DeriveIntent.Derive]), Ct))
+        .Single().PublicId;
+
+    private static async Task<List<string>> ActiveMembersAsync(IMemoryStore store, string workspace, string session) =>
+        [.. (await store.Sessions.ListPeersAsync(workspace, session, new PageRequest(), Ct)).Items.Select(peer => peer.Name).Order(StringComparer.Ordinal)];
 
     private static Task<object?> WindowCountAsync(SqlTestDatabase database, string workspace, string? session = null) =>
         ScalarAsync(
@@ -157,6 +292,260 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
         var item = lease.Items.ShouldHaveSingleItem();
         item.MessageId.ShouldBe(after.Single().PublicId);
         RepresentationPayload.Read(item.Payload).Observers.ShouldBe(["bob"]);
+    }
+
+    [Fact]
+    public async Task FormerMemberOfAnEarlierBuild_KeepsOnlyItsFrozenInterval_WhenAnAppendFences()
+    {
+        var (database, store, clock) = await NewStoreAsync();
+        await database.ResetQueueAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, Members("carol", observeOthers: true), Ct);
+        await store.Messages.AppendAsync(
+            workspace,
+            session,
+            new MessageAppend([Msg("bob", "heron dated inside carol's interval", At(15)), Msg("bob", "heron dated after carol left", At(25))]),
+            Ct);
+        await AsAnEarlierBuildLeftItAsync(database, workspace, session, ("carol", At(10), At(20)), ("bob", T0, null));
+
+        // bob's append fences the session; carol, a former member, gets no window, whatever the new messages' dates.
+        clock.SetUtcNow(At(30));
+        var appended = await store.Messages.AppendAsync(
+            workspace,
+            session,
+            new MessageAppend(
+                [Msg("bob", "heron after the upgrade"), Msg("bob", "heron backdated into carol's interval", At(15))],
+                Derive: [DeriveIntent.Derive, DeriveIntent.Derive]),
+            Ct);
+
+        (await SeenByAsync(store, workspace, "carol", "heron")).ShouldBe(["heron dated inside carol's interval"]);
+        var observers = await DrainObserversAsync(store);
+        observers.Count.ShouldBe(2);
+        foreach (var message in appended)
+        {
+            observers[message.PublicId].ShouldBe(["bob"]);
+        }
+
+        (await WindowsAsync(database, workspace, session, "carol")).ShouldBeEmpty();
+        (await FrozenAsync(database, workspace, session, "carol")).ShouldBe(((DateTimeOffset?)At(10), (DateTimeOffset?)At(20)));
+        (await ProjectionAsync(database, workspace, session, "carol")).ShouldBe((At(10), (DateTimeOffset?)At(20)));
+        (await ActiveMembersAsync(store, workspace, session)).ShouldBe(["bob"]);
+    }
+
+    [Fact]
+    public async Task MixedBatchFence_OpensEachSendersWindowAtItsFirstMessage_AndKeepsTheFormerMembersFrozenInterval()
+    {
+        var (database, store, clock) = await NewStoreAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, Members("carol", observeOthers: true), Ct);
+        await store.Messages.AppendAsync(
+            workspace,
+            session,
+            new MessageAppend([Msg("bob", "ibis inside carol's interval", At(15)), Msg("bob", "ibis after carol left", At(25))]),
+            Ct);
+        await AsAnEarlierBuildLeftItAsync(database, workspace, session, ("carol", At(10), At(20)), ("bob", T0, null));
+
+        // Seq 3..7: carol, a former member, rejoins at 4 and dave, a new one, joins at 6; every date is in carol's old interval or before.
+        clock.SetUtcNow(At(40));
+        await store.Messages.AppendAsync(
+            workspace,
+            session,
+            new MessageAppend(
+            [
+                Msg("bob", "ibis before carol returns", At(12)),
+                Msg("carol", "ibis carol returns", At(11)),
+                Msg("bob", "ibis between them", At(5)),
+                Msg("dave", "ibis dave arrives", At(13)),
+                Msg("bob", "ibis after both", At(14)),
+            ]),
+            Ct);
+
+        (await SeenByAsync(store, workspace, "carol", "ibis")).ShouldBe(
+            ["ibis after both", "ibis between them", "ibis carol returns", "ibis dave arrives", "ibis inside carol's interval"]);
+        (await SeenByAsync(store, workspace, "dave", "ibis")).ShouldBe(["ibis after both", "ibis dave arrives"]);
+        (await WindowsAsync(database, workspace, session, "carol")).ShouldBe(new (long, long?)[] { (4, null) });
+        (await WindowsAsync(database, workspace, session, "dave")).ShouldBe(new (long, long?)[] { (6, null) });
+        (await FrozenAsync(database, workspace, session, "carol")).ShouldBe(((DateTimeOffset?)At(10), (DateTimeOffset?)At(20)));
+        (await FrozenAsync(database, workspace, session, "dave")).ShouldBe(((DateTimeOffset?)null, (DateTimeOffset?)null));
+        (await ProjectionAsync(database, workspace, session, "carol")).ShouldBe((At(11), (DateTimeOffset?)null));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MembershipWriteFence_KeepsTheRemovedMembersOldHistory_AndExcludesLaterAppends(bool viaSet)
+    {
+        var (database, store, clock) = await NewStoreAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, Members("alice"), Ct);
+        await store.Messages.AppendAsync(
+            workspace,
+            session,
+            new MessageAppend([Msg("bob", "kite while alice is a member", At(15)), Msg("bob", "kite before alice joined", At(5))]),
+            Ct);
+        await AsAnEarlierBuildLeftItAsync(database, workspace, session, ("alice", At(10), null), ("bob", T0, null));
+
+        clock.SetUtcNow(At(30));
+        if (viaSet)
+        {
+            await store.Sessions.SetPeersAsync(workspace, session, Members("bob"), Ct);
+        }
+        else
+        {
+            await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+        }
+
+        await store.Messages.AppendAsync(
+            workspace,
+            session,
+            new MessageAppend([Msg("bob", "kite after alice left"), Msg("bob", "kite backdated into her interval", At(15))]),
+            Ct);
+
+        (await SeenByAsync(store, workspace, "alice", "kite")).ShouldBe(["kite while alice is a member"]);
+        (await ScalarAsync(
+                database,
+                "SELECT s.MembershipFenceSeq FROM dbo.Sessions AS s JOIN dbo.Workspaces AS w ON w.Id = s.WorkspaceId WHERE w.Name = @workspace AND s.Name = @session",
+                ("@workspace", workspace),
+                ("@session", session)))
+            .ShouldBe(3L);
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBeEmpty();
+        (await FrozenAsync(database, workspace, session, "alice")).ShouldBe(((DateTimeOffset?)At(10), (DateTimeOffset?)null));
+        (await ProjectionAsync(database, workspace, session, "alice")).ShouldBe((At(10), (DateTimeOffset?)At(30)));
+    }
+
+    /// <summary>
+    /// An earlier build's leave in a fenced session stamps <c>LeftAt</c> but leaves the window open, with no <c>Seq</c>
+    /// to close it at. Readers trust that open window only while the roster says the peer is a member, and a native rejoin
+    /// discards it rather than turn it into history, so the peer keeps its closed and frozen history and gains only the
+    /// fresh window. <paramref name="rejoin"/> is the native way back: <c>add</c>, <c>set</c> or <c>append</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("add")]
+    [InlineData("set")]
+    [InlineData("append")]
+    public async Task OldStyleLeave_OpensNothingToLaterAppends_AndANativeRejoinGrantsOnlyItsFreshWindow(string rejoin)
+    {
+        var (database, store, clock) = await NewStoreAsync();
+        await database.ResetQueueAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, Members("alice", observeOthers: true), Ct);
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "plover legacy inside", At(15))]), Ct);
+        await AsAnEarlierBuildLeftItAsync(database, workspace, session, ("alice", At(10), null), ("bob", T0, null));
+
+        // Fenced at 2: a closed window [2, 3), then an open one from 4.
+        clock.SetUtcNow(At(20));
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "plover first window")]), Ct);
+        clock.SetUtcNow(At(25));
+        await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "plover gap")]), Ct);
+        clock.SetUtcNow(At(30));
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice", observeOthers: true), Ct);
+        var inOpenWindow = await SayAsync(store, workspace, session, "bob", "plover second window");
+
+        // (a) An earlier build's leave: later appends, dated or not, reach alice neither by search nor by observation.
+        await OldStyleLeaveAsync(database, workspace, session, "alice", At(35));
+        clock.SetUtcNow(At(36));
+        var afterOldLeave = await SayAsync(store, workspace, session, "bob", "plover after the old-style leave");
+        var backdated = await SayAsync(store, workspace, session, "bob", "plover backdated into the open window", At(31));
+        string[] history = ["plover first window", "plover legacy inside"];
+        (await SeenByAsync(store, workspace, "alice", "plover")).ShouldBe(history);
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (2, 3), (4, null) });
+
+        // (b) A native rejoin at Seq 7 drops the stale window and opens a fresh one; closed and frozen history stay.
+        clock.SetUtcNow(At(40));
+        string[] own = [];
+        switch (rejoin)
+        {
+            case "add":
+                await store.Sessions.AddPeersAsync(workspace, session, Members("alice", observeOthers: true), Ct);
+                break;
+            case "set":
+                await store.Sessions.SetPeersAsync(
+                    workspace,
+                    session,
+                    new Dictionary<string, SessionPeerConfig> { ["alice"] = new(ObserveOthers: true), ["bob"] = new() },
+                    Ct);
+                break;
+            default:
+                await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("alice", "plover alice is back")]), Ct);
+                own = ["plover alice is back"];
+                break;
+        }
+
+        var afterRejoin = await SayAsync(store, workspace, session, "bob", "plover after the native rejoin");
+
+        (await SeenByAsync(store, workspace, "alice", "plover")).ShouldBe(
+            [.. own.Concat(["plover after the native rejoin", .. history]).Order(StringComparer.Ordinal)]);
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (2, 3), (7, null) });
+        (await FrozenAsync(database, workspace, session, "alice")).ShouldBe(((DateTimeOffset?)At(10), (DateTimeOffset?)null));
+        var observers = await DrainObserversAsync(store);
+        observers.Count.ShouldBe(4);
+        observers[inOpenWindow].ShouldBe(["alice", "bob"]);
+        observers[afterOldLeave].ShouldBe(["bob"]);
+        observers[backdated].ShouldBe(["bob"]);
+        observers[afterRejoin].ShouldBe(["alice", "bob"]);
+    }
+
+    [Fact]
+    public async Task NativeLeave_AfterAnOldStyleLeave_DoesNotTurnTheStaleWindowIntoHistory()
+    {
+        var (database, store, clock) = await NewStoreAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, Members("alice"), Ct);
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "snipe while alice is a member")]), Ct);
+        clock.SetUtcNow(At(20));
+        await OldStyleLeaveAsync(database, workspace, session, "alice", At(20));
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "snipe after the old-style leave")]), Ct);
+
+        clock.SetUtcNow(At(30));
+        await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "snipe after the native leave")]), Ct);
+
+        (await SeenByAsync(store, workspace, "alice", "snipe")).ShouldBeEmpty();
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (1, null) });
+        (await ProjectionAsync(database, workspace, session, "alice")).ShouldBe((T0, (DateTimeOffset?)At(20)));
+    }
+
+    [Fact]
+    public async Task WindowTable_RejectsASecondOpenWindow_AnEmptyClosedWindow_AndANonPositiveSeq()
+    {
+        var (database, store, _) = await NewStoreAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, Members("alice"), Ct);
+
+        // Each statement rewrites alice's one open window [1, open) into a shape the table must refuse.
+        const string Alice =
+            """
+            FROM dbo.SessionPeerWindows AS w
+            JOIN dbo.Workspaces AS ws ON ws.Id = w.WorkspaceId
+            JOIN dbo.Sessions AS s ON s.WorkspaceId = w.WorkspaceId AND s.Id = w.SessionId
+            JOIN dbo.Peers AS p ON p.WorkspaceId = w.WorkspaceId AND p.Id = w.PeerId
+            WHERE ws.Name = @workspace AND s.Name = @session AND p.Name = N'alice' AND w.ToSeq IS NULL
+            """;
+        async Task<SqlException> RefusedAsync(string statement) =>
+            await Should.ThrowAsync<SqlException>(
+                () => ExecuteAsync(database, statement + Alice, ("@workspace", workspace), ("@session", session)));
+
+        (await RefusedAsync(
+                "INSERT dbo.SessionPeerWindows (WorkspaceId, SessionId, PeerId, FromSeq) SELECT w.WorkspaceId, w.SessionId, w.PeerId, w.FromSeq + 1 "))
+            .Message.ShouldContain("UX_SessionPeerWindows_Open");
+        (await RefusedAsync("UPDATE w SET ToSeq = w.FromSeq ")).Message.ShouldContain("CK_SessionPeerWindows_Range");
+        (await RefusedAsync(
+                "INSERT dbo.SessionPeerWindows (WorkspaceId, SessionId, PeerId, FromSeq, ToSeq) SELECT w.WorkspaceId, w.SessionId, w.PeerId, 0, 1 "))
+            .Message.ShouldContain("CK_SessionPeerWindows_FromSeq");
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (1, null) });
     }
 
     [Fact]

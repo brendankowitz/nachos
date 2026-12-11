@@ -6,8 +6,10 @@ namespace Nachos.DataLayer.SqlServer.Storage;
 /// <summary>
 /// The membership windows of <c>dbo.SessionPeerWindows</c> (spec entry 18): every window of message <c>Seq</c> a peer
 /// has been a member of a session for. They, not <c>SessionPeers.JoinedAt</c>/<c>LeftAt</c>, decide a fenced session's
-/// visibility and observers. Every step runs under the caller's session lock (see <see cref="Upserts"/>), in its
-/// transaction, so the fence, the roster, the windows and the messages commit or roll back together.
+/// visibility and observers, except that an open window counts only while its membership is active: an earlier build's
+/// leave can leave one open behind an inactive row (see <see cref="DiscardStaleAsync"/>). Every step runs under the
+/// caller's session lock (see <see cref="Upserts"/>), in its transaction, so the fence, the roster, the windows and the
+/// messages commit or roll back together.
 /// </summary>
 internal static class MembershipWindows
 {
@@ -65,9 +67,11 @@ internal static class MembershipWindows
             ct);
 
     /// <summary>
-    /// Closes the open windows before the session's next <c>Seq</c>: of the members named in <paramref name="namesJson"/>
-    /// (a JSON array), or, when <paramref name="exceptNamed"/>, of every member not named. A window that would close at
-    /// its own <c>FromSeq</c> holds no message and is deleted instead.
+    /// Closes the open windows before the session's next <c>Seq</c>: of the active members named in
+    /// <paramref name="namesJson"/> (a JSON array), or, when <paramref name="exceptNamed"/>, of every active member not
+    /// named. A window that would close at its own <c>FromSeq</c> holds no message and is deleted instead. A stale window
+    /// (see <see cref="DiscardStaleAsync"/>) is left as it is: closing it here would date its end to this write, not to
+    /// the earlier build's leave, and turn messages the peer never saw as a member into its history.
     /// </summary>
     public static Task CloseAsync(
         NachosDbContext db, SessionKey session, string namesJson, bool exceptNamed, CancellationToken ct) =>
@@ -78,8 +82,9 @@ internal static class MembershipWindows
             INSERT @closing (PeerId)
             SELECT w.PeerId
             FROM dbo.SessionPeerWindows AS w
+            JOIN dbo.SessionPeers AS sp ON sp.WorkspaceId = w.WorkspaceId AND sp.SessionId = w.SessionId AND sp.PeerId = w.PeerId
             JOIN dbo.Peers AS p ON p.WorkspaceId = w.WorkspaceId AND p.Id = w.PeerId
-            WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND w.ToSeq IS NULL
+            WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND w.ToSeq IS NULL AND sp.LeftAt IS NULL
               AND @named = CASE WHEN EXISTS (
                     SELECT 1 FROM OPENJSON(@names) AS n
                     WHERE n.[value] COLLATE Latin1_General_100_BIN2 = p.Name AND DATALENGTH(n.[value]) = DATALENGTH(p.Name))
@@ -96,6 +101,29 @@ internal static class MembershipWindows
                 SqlParameters.Long("@session", session.SessionId),
                 SqlParameters.LongText("@names", namesJson),
                 SqlParameters.Bit("@named", !exceptNamed),
+            ],
+            ct);
+
+    /// <summary>
+    /// Deletes the peer's stale window: an open window whose membership is inactive, which only an earlier build's leave
+    /// leaves behind (it stamps <c>LeftAt</c> and knows nothing of windows). Readers already ignore it; a native rejoin
+    /// calls this before reactivating the membership, so the stale window can neither come back into force nor block the
+    /// fresh one. Its true end is unknown, so its messages are given up rather than guessed at; the peer's closed windows
+    /// and frozen legacy interval are kept. Call it before the membership is reactivated.
+    /// </summary>
+    public static Task DiscardStaleAsync(NachosDbContext db, SessionKey session, long peerId, CancellationToken ct) =>
+        db.Database.ExecuteSqlRawAsync(
+            """
+            DELETE w
+            FROM dbo.SessionPeerWindows AS w
+            JOIN dbo.SessionPeers AS sp ON sp.WorkspaceId = w.WorkspaceId AND sp.SessionId = w.SessionId AND sp.PeerId = w.PeerId
+            WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND w.PeerId = @peer
+              AND w.ToSeq IS NULL AND sp.LeftAt IS NOT NULL;
+            """,
+            [
+                SqlParameters.Long("@workspace", session.WorkspaceId),
+                SqlParameters.Long("@session", session.SessionId),
+                SqlParameters.Long("@peer", peerId),
             ],
             ct);
 }

@@ -15,7 +15,8 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// <para>
 /// <b>Candidates</b> (alias <c>m</c>): the workspace's messages, narrowed by the scope (one session, or the sessions of
 /// the peer's <c>SessionPeers</c> rows, keeping the peer's own messages and others' inside one of its membership windows:
-/// by <c>Seq</c> in <c>SessionPeerWindows</c>, below a session's membership fence by the frozen
+/// by <c>Seq</c> in <c>SessionPeerWindows</c> (an open window only while the membership is active), below a session's
+/// membership fence by the frozen
 /// <c>LegacyJoinedAt &lt;= CreatedAt &lt; LegacyLeftAt</c>, and in an unfenced session from an earlier build by
 /// <c>JoinedAt &lt;= CreatedAt &lt; LeftAt</c>; spec entry 18), then by the message filter
 /// (<see cref="SqlFilterCompiler"/>). A workspace or session being deleted (<c>LifecycleState = 2</c>) has none.
@@ -264,7 +265,7 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
                     OR EXISTS (
                       SELECT 1 FROM dbo.SessionPeerWindows AS w
                       WHERE w.WorkspaceId = sp.WorkspaceId AND w.SessionId = sp.SessionId AND w.PeerId = sp.PeerId
-                        AND w.FromSeq <= m.Seq AND (w.ToSeq IS NULL OR m.Seq < w.ToSeq))))
+                        AND w.FromSeq <= m.Seq AND (m.Seq < w.ToSeq OR (w.ToSeq IS NULL AND sp.LeftAt IS NULL)))))
             """,
             [SqlParameters.Text("@scopePeer", name)]),
         null => throw new ArgumentNullException(nameof(scope)),

@@ -344,14 +344,17 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
             .ToListAsync(ct);
         var configs = memberships.ToDictionary(m => m.Name, m => Records.DeserializePeerConfig(m.Configuration), StringComparer.Ordinal);
 
-        // Only windows that reach the batch can hold one of its messages.
+        // Only windows that reach the batch can hold one of its messages; an open window counts only while its
+        // membership is active (MembershipWindows.DiscardStaleAsync).
         var windows = (await db.Database
                 .SqlQueryRaw<WindowRow>(
                     """
                     SELECT p.Name AS PeerName, w.FromSeq, w.ToSeq
                     FROM dbo.SessionPeerWindows AS w
+                    JOIN dbo.SessionPeers AS sp ON sp.WorkspaceId = w.WorkspaceId AND sp.SessionId = w.SessionId AND sp.PeerId = w.PeerId
                     JOIN dbo.Peers AS p ON p.WorkspaceId = w.WorkspaceId AND p.Id = w.PeerId
-                    WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND (w.ToSeq IS NULL OR w.ToSeq > @firstSeq)
+                    WHERE w.WorkspaceId = @workspace AND w.SessionId = @session
+                      AND (w.ToSeq > @firstSeq OR (w.ToSeq IS NULL AND sp.LeftAt IS NULL))
                     """,
                     SqlParameters.Long("@workspace", session.WorkspaceId),
                     SqlParameters.Long("@session", session.SessionId),
@@ -453,11 +456,13 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
     /// Makes the sender an active member: a new member joins with the default config, a former member is reactivated in
     /// place keeping its config, an active member is untouched. <c>JoinedAt</c> becomes <paramref name="joinedAt"/>, the
     /// compatibility projection earlier builds wrote; the membership's window opens at <paramref name="joinSeq"/>, its
-    /// first message of the batch, unless one is open. The append holds the session row lock.
+    /// first message of the batch, unless one is open, a former member's stale window discarded first
+    /// (<see cref="MembershipWindows.DiscardStaleAsync"/>). The append holds the session row lock.
     /// </summary>
     private static async Task JoinAsSenderAsync(
         NachosDbContext db, SessionKey session, long peerId, DateTimeOffset joinedAt, long joinSeq, CancellationToken ct)
     {
+        await MembershipWindows.DiscardStaleAsync(db, session, peerId, ct);
         await db.Database.ExecuteSqlRawAsync(
             """
             UPDATE dbo.SessionPeers SET JoinedAt = @joinedAt, LeftAt = NULL
