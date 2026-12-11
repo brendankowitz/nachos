@@ -229,7 +229,7 @@ public abstract class WorkQueueContractTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Append_ResolvesObserversAtMessageTime_AndSnapshotsThem()
+    public async Task Append_ResolvesObserversAtMessageSeq_AndSnapshotsThem()
     {
         var (store, clock) = await NewStoreAsync();
         var (workspace, session) = await ArrangeAsync(store, new() { ["alice"] = Observing(), ["carol"] = Observing() });
@@ -237,7 +237,7 @@ public abstract class WorkQueueContractTests : IAsyncLifetime
         await store.Sessions.RemovePeersAsync(workspace, session, ["carol"], Ct);
         clock.Advance(TimeSpan.FromHours(1));
 
-        // Sent now, after carol left; then backdated to while she was still a member.
+        // Both arrive after carol left; the second is backdated to while she was still a member.
         await AppendAsync(store, workspace, session, "bob");
         await AppendAsync(store, workspace, session, "bob", createdAt: Start.AddMinutes(30));
 
@@ -246,7 +246,55 @@ public abstract class WorkQueueContractTests : IAsyncLifetime
 
         var lease = (await store.WorkQueue.TryAcquireAsync("w", Policy(0, TimeSpan.Zero, 1000), Lease, Ct)).ShouldNotBeNull();
         lease.Items.Select(item => RepresentationPayload.Read(item.Payload).Observers).ShouldBe(
-            [["alice", "bob"], ["alice", "bob", "carol"]]);
+            [["alice", "bob"], ["alice", "bob"]]);
+    }
+
+    [Fact]
+    public async Task Append_ObserversFollowMembershipWindowsInArrivalOrder_NotMessageDates()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store, new() { ["alice"] = Observing() });
+        var whileAliceIsAMember = (await AppendAsync(store, workspace, session, "bob")).Single().PublicId;
+        clock.Advance(TimeSpan.FromHours(1));
+        await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+        var backdatedIntoAlicesWindow = (await AppendAsync(store, workspace, session, "bob", createdAt: Start.AddMinutes(30))).Single().PublicId;
+
+        clock.Advance(TimeSpan.FromHours(1));
+        await store.Sessions.AddPeersAsync(workspace, session, new Dictionary<string, SessionPeerConfig> { ["dave"] = Observing() }, Ct);
+        var backdatedBeforeDaveJoined = (await AppendAsync(store, workspace, session, "bob", createdAt: Start.AddDays(-1))).Single().PublicId;
+
+        // alice rejoins by appending and keeps her observe_others; her window opens at her own first message.
+        clock.Advance(TimeSpan.FromHours(1));
+        var batch = await store.Messages.AppendAsync(
+            workspace,
+            session,
+            [
+                new NewMessage("bob", "before alice", 1, null, null),
+                new NewMessage("alice", "alice is back", 1, null, null),
+                new NewMessage("bob", "after alice", 1, null, null),
+            ],
+            null,
+            [DeriveIntent.Derive, DeriveIntent.Derive, DeriveIntent.Derive],
+            Ct);
+
+        var observers = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        while (await store.WorkQueue.TryAcquireAsync("w", Policy(0, TimeSpan.Zero, 1000), Lease, Ct) is { } lease)
+        {
+            foreach (var item in lease.Items)
+            {
+                observers.Add(item.MessageId.ShouldNotBeNull(), RepresentationPayload.Read(item.Payload).Observers);
+            }
+
+            await store.WorkQueue.CompleteAsync(lease, Ct);
+        }
+
+        observers.Count.ShouldBe(6);
+        observers[whileAliceIsAMember].ShouldBe(["alice", "bob"]);
+        observers[backdatedIntoAlicesWindow].ShouldBe(["bob"]);
+        observers[backdatedBeforeDaveJoined].ShouldBe(["bob", "dave"]);
+        observers[batch[0].PublicId].ShouldBe(["bob", "dave"]);
+        observers[batch[1].PublicId].ShouldBe(["alice", "dave"]);
+        observers[batch[2].PublicId].ShouldBe(["alice", "bob", "dave"]);
     }
 
     [Fact]

@@ -52,15 +52,18 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
     /// deleted is refused under it; (2) the idempotency key: an expired record is
     /// deleted, and the key's range is then read under <c>UPDLOCK, HOLDLOCK</c>, so of concurrent appends with one key
     /// (in any session of the workspace) exactly one proceeds and the rest throw
-    /// <see cref="IdempotencyDuplicateException"/>; (3) sender peers and memberships; (4) the messages; (5) their chunks,
+    /// <see cref="IdempotencyDuplicateException"/>; (3) the membership fence of a session from an earlier build
+    /// (<see cref="MembershipWindows.FenceAsync"/>, at the batch's first <c>Seq</c>), then sender peers and memberships
+    /// with their windows; (4) the messages; (5) their chunks,
     /// pending in <c>dbo.MessageEmbeddings</c>; (6) the work items (below), representation items before summary items;
     /// (7) <see cref="IdempotencyWrite.SerializeResponse"/>; (8) the idempotency record; commit. Any exception, the
     /// serializer's included, rolls everything back, so there is no <c>Seq</c> gap and no chunk or work without its message.
     /// </para>
     /// <para>
     /// <b>Enqueue</b> (spec §10.2): for each message whose <see cref="DeriveIntent.ShouldDerive"/> is set, the
-    /// observers are resolved with <see cref="ObserverRule"/> at the message's <c>CreatedAt</c>, over the session's
-    /// memberships as this transaction leaves them (the <c>Seq</c> allocation's session lock keeps them stable), and one
+    /// observers are resolved with <see cref="ObserverRule"/> at the message's <c>Seq</c>, over the session's
+    /// membership windows (<see cref="MembershipWindows"/>) as this transaction leaves them (the <c>Seq</c> allocation's
+    /// session lock keeps them stable), and one
     /// <see cref="WorkTaskType.Representation"/> item is inserted when there is at least one. Its payload snapshots the
     /// observers and the message's own reasoning settings. A null <see cref="MessageAppend.Derive"/> enqueues nothing.
     /// For each summary kind whose <see cref="SummaryIntent.DueThrough"/> falls in the batch's <c>Seq</c> range, one
@@ -102,7 +105,8 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
             .SqlQueryRaw<SeqAllocation>(
                 """
                 UPDATE dbo.Sessions SET NextMessageSeq = NextMessageSeq + @count
-                OUTPUT deleted.Id AS SessionId, deleted.NextMessageSeq AS FirstSeq, deleted.LifecycleState, deleted.CreatedAt
+                OUTPUT deleted.Id AS SessionId, deleted.NextMessageSeq AS FirstSeq, deleted.LifecycleState, deleted.CreatedAt,
+                       deleted.MembershipFenceSeq
                 WHERE WorkspaceId = @workspace AND Name = @sessionName AND DATALENGTH(Name) = DATALENGTH(@sessionName)
                 """,
                 SqlParameters.Long("@count", messages.Count),
@@ -130,12 +134,24 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
             await ClaimIdempotencyKeyAsync(db, session.WorkspaceId, idempotency.Key, keyHash, now, ct);
         }
 
+        // A session from an earlier build is fenced at this batch, before its senders' joins change the roster.
+        if (allocation.MembershipFenceSeq is null)
+        {
+            await MembershipWindows.FenceAsync(db, session, allocation.FirstSeq, ct);
+        }
+
         var senderPeers = new Dictionary<string, PeerEntity>(StringComparer.Ordinal);
         foreach (var name in messages.Select(message => message.PeerName).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
         {
             var peer = await Upserts.EnsurePeerAsync(db, session.WorkspaceId, name, "{}", "{}", isInternal: false, now, ct);
             senderPeers.Add(name, peer);
-            await JoinAsSenderAsync(db, session, peer.Id, SenderJoin.JoinedAt(messages, name, now), ct);
+            await JoinAsSenderAsync(
+                db,
+                session,
+                peer.Id,
+                SenderJoin.JoinedAt(messages, name, now),
+                SenderJoin.JoinSeq(messages, name, allocation.FirstSeq),
+                ct);
         }
 
         var senders = senderPeers.ToDictionary(pair => pair.Key, pair => pair.Value.Id, StringComparer.Ordinal);
@@ -324,11 +340,24 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
                 from member in db.SessionPeers.AsNoTracking()
                 where member.WorkspaceId == session.WorkspaceId && member.SessionId == session.SessionId
                 join peer in db.Peers on member.PeerId equals peer.Id
-                select new { peer.Name, member.Configuration, member.JoinedAt, member.LeftAt })
+                select new { peer.Name, member.Configuration })
             .ToListAsync(ct);
         var configs = memberships.ToDictionary(m => m.Name, m => Records.DeserializePeerConfig(m.Configuration), StringComparer.Ordinal);
-        var members = memberships
-            .Select(m => new MemberObservation(m.Name, configs[m.Name].ObserveOthers, m.JoinedAt, m.LeftAt))
+
+        // Only windows that reach the batch can hold one of its messages.
+        var windows = (await db.Database
+                .SqlQueryRaw<WindowRow>(
+                    """
+                    SELECT p.Name AS PeerName, w.FromSeq, w.ToSeq
+                    FROM dbo.SessionPeerWindows AS w
+                    JOIN dbo.Peers AS p ON p.WorkspaceId = w.WorkspaceId AND p.Id = w.PeerId
+                    WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND (w.ToSeq IS NULL OR w.ToSeq > @firstSeq)
+                    """,
+                    SqlParameters.Long("@workspace", session.WorkspaceId),
+                    SqlParameters.Long("@session", session.SessionId),
+                    SqlParameters.Long("@firstSeq", staged[0].Seq))
+                .ToListAsync(ct))
+            .Select(w => new MemberWindow(w.PeerName, configs[w.PeerName].ObserveOthers, w.FromSeq, w.ToSeq))
             .ToList();
 
         var work = new List<PendingWork>();
@@ -342,7 +371,7 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
 
             var sender = PeerObservation.From(
                 message.PeerName, SqlJson.FromStorage(senderPeers[message.PeerName].Configuration), configs[message.PeerName]);
-            var observers = ObserverRule.Resolve(sender, members, message.CreatedAt);
+            var observers = ObserverRule.Resolve(sender, windows, message.Seq);
             if (observers.Count > 0)
             {
                 work.Add(new PendingWork(
@@ -421,12 +450,14 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
     }
 
     /// <summary>
-    /// Makes the sender an active member from <paramref name="joinedAt"/>: a new member joins with the default config, a
-    /// former member is reactivated in place keeping its config, an active member is untouched. The append holds the
-    /// session row lock.
+    /// Makes the sender an active member: a new member joins with the default config, a former member is reactivated in
+    /// place keeping its config, an active member is untouched. <c>JoinedAt</c> becomes <paramref name="joinedAt"/>, the
+    /// compatibility projection earlier builds wrote; the membership's window opens at <paramref name="joinSeq"/>, its
+    /// first message of the batch, unless one is open. The append holds the session row lock.
     /// </summary>
     private static async Task JoinAsSenderAsync(
-        NachosDbContext db, SessionKey session, long peerId, DateTimeOffset joinedAt, CancellationToken ct) =>
+        NachosDbContext db, SessionKey session, long peerId, DateTimeOffset joinedAt, long joinSeq, CancellationToken ct)
+    {
         await db.Database.ExecuteSqlRawAsync(
             """
             UPDATE dbo.SessionPeers SET JoinedAt = @joinedAt, LeftAt = NULL
@@ -443,6 +474,8 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
                 SqlParameters.LongText("@config", Records.DefaultPeerConfig),
             ],
             ct);
+        await MembershipWindows.OpenAsync(db, session, peerId, joinSeq, ct);
+    }
 
     /// <summary>Inserts the messages with <c>Seq</c> from <paramref name="firstSeq"/> and returns the stored rows in message order.</summary>
     private static async Task<List<MessageEntity>> InsertMessagesAsync(
@@ -535,7 +568,11 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
     }
 
     /// <summary>The row the <c>Seq</c> allocation outputs: the session's key, the first allocated value, its state and incarnation.</summary>
-    private sealed record SeqAllocation(long SessionId, long FirstSeq, byte LifecycleState, DateTimeOffset CreatedAt);
+    private sealed record SeqAllocation(
+        long SessionId, long FirstSeq, byte LifecycleState, DateTimeOffset CreatedAt, long? MembershipFenceSeq);
+
+    /// <summary>A membership window of <c>dbo.SessionPeerWindows</c>, by peer name.</summary>
+    private sealed record WindowRow(string PeerName, long FromSeq, long? ToSeq);
 
     /// <summary>A work item to insert for the message row <paramref name="MessageId"/>.</summary>
     private sealed record PendingWork(WorkTaskType TaskType, string WorkUnitKey, string Payload, int TokenCount, long MessageId);

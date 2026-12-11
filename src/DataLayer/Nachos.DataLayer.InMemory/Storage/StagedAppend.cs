@@ -53,17 +53,14 @@ internal sealed class StagedAppend
                 _newPeers.Add(sender, PeerEntry.CreateDefault(workspace.Name, sender, now, nextOrder()));
             }
 
-            // A former member is reactivated in place, keeping its config.
+            // A former member is reactivated in place, keeping its config and earlier windows. Its new window opens at its
+            // first message: the batch's earlier messages arrived before it joined, whatever their CreatedAt.
             var membership = session.Members.GetValueOrDefault(sender);
             _baseMemberships.Add(sender, membership);
             if (membership is not { IsActive: true })
             {
-                var joinedAt = SenderJoin.JoinedAt(messages, sender, now);
-                _memberships.Add(
-                    sender,
-                    membership is null
-                        ? new Membership(new SessionPeerConfig(), joinedAt, LeftAt: null)
-                        : membership with { JoinedAt = joinedAt, LeftAt = null });
+                var joinSeq = SenderJoin.JoinSeq(messages, sender, _baseSeq + 1);
+                _memberships.Add(sender, membership?.Join(joinSeq) ?? Membership.From(new SessionPeerConfig(), joinSeq));
             }
         }
 
@@ -87,8 +84,8 @@ internal sealed class StagedAppend
     public IReadOnlyList<MessageRecord> Messages => _messages;
 
     /// <summary>
-    /// The observers of one staged message (<see cref="ObserverRule"/>), over the peers and memberships as the commit
-    /// will leave them. Reads stored state, so the caller holds the workspace gate.
+    /// The observers of one staged message (<see cref="ObserverRule"/>) at its <c>Seq</c>, over the peers and membership
+    /// windows as the commit will leave them. Reads stored state, so the caller holds the workspace gate.
     /// </summary>
     public IReadOnlyList<string> ObserversOf(MessageRecord message)
     {
@@ -101,10 +98,8 @@ internal sealed class StagedAppend
         var sender = message.PeerName;
         var senderPeer = _newPeers.GetValueOrDefault(sender) ?? _workspace.Peers[sender];
         var observation = PeerObservation.From(sender, senderPeer.Record.Configuration, memberships[sender].Config);
-        var members = memberships
-            .Select(pair => new MemberObservation(pair.Key, pair.Value.Config.ObserveOthers, pair.Value.JoinedAt, pair.Value.LeftAt))
-            .ToList();
-        return ObserverRule.Resolve(observation, members, message.CreatedAt);
+        var windows = memberships.SelectMany(pair => pair.Value.Windows(pair.Key)).ToList();
+        return ObserverRule.Resolve(observation, windows, message.Seq);
     }
 
     /// <summary>

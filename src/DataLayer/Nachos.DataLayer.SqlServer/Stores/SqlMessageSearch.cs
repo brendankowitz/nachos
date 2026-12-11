@@ -14,8 +14,10 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// <remarks>
 /// <para>
 /// <b>Candidates</b> (alias <c>m</c>): the workspace's messages, narrowed by the scope (one session, or the sessions of
-/// the peer's <c>SessionPeers</c> rows, keeping the peer's own messages and others' inside its
-/// <c>JoinedAt &lt;= CreatedAt &lt; LeftAt</c> window), then by the message filter
+/// the peer's <c>SessionPeers</c> rows, keeping the peer's own messages and others' inside one of its membership windows:
+/// by <c>Seq</c> in <c>SessionPeerWindows</c>, below a session's membership fence by the frozen
+/// <c>LegacyJoinedAt &lt;= CreatedAt &lt; LegacyLeftAt</c>, and in an unfenced session from an earlier build by
+/// <c>JoinedAt &lt;= CreatedAt &lt; LeftAt</c>; spec entry 18), then by the message filter
 /// (<see cref="SqlFilterCompiler"/>). A workspace or session being deleted (<c>LifecycleState = 2</c>) has none.
 /// </para>
 /// <para>
@@ -255,7 +257,14 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
                   AND member.WorkspaceId = m.WorkspaceId
                   AND member.Name = @scopePeer AND DATALENGTH(member.Name) = DATALENGTH(@scopePeer)
                   AND (m.PeerId = sp.PeerId
-                    OR (sp.JoinedAt <= m.CreatedAt AND (sp.LeftAt IS NULL OR m.CreatedAt < sp.LeftAt))))
+                    OR (s.MembershipFenceSeq IS NULL
+                      AND sp.JoinedAt <= m.CreatedAt AND (sp.LeftAt IS NULL OR m.CreatedAt < sp.LeftAt))
+                    OR (m.Seq < s.MembershipFenceSeq
+                      AND sp.LegacyJoinedAt <= m.CreatedAt AND (sp.LegacyLeftAt IS NULL OR m.CreatedAt < sp.LegacyLeftAt))
+                    OR EXISTS (
+                      SELECT 1 FROM dbo.SessionPeerWindows AS w
+                      WHERE w.WorkspaceId = sp.WorkspaceId AND w.SessionId = sp.SessionId AND w.PeerId = sp.PeerId
+                        AND w.FromSeq <= m.Seq AND (w.ToSeq IS NULL OR m.Seq < w.ToSeq))))
             """,
             [SqlParameters.Text("@scopePeer", name)]),
         null => throw new ArgumentNullException(nameof(scope)),
