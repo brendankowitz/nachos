@@ -397,13 +397,15 @@ public sealed partial class SchemaDeployerTests(SqlServerFixture fixture)
     public async Task AddNullableColumn_IsAutoSafe_AndApplied()
     {
         var connectionString = await DeployedDatabaseAsync();
-        await ExecuteAsync(connectionString, "ALTER TABLE dbo.SessionPeers DROP COLUMN LeftAt");
+        // LegacyLeftAt is the table's last column: restoring a nullable column that sits before others (LeftAt) makes
+        // DacFx rebuild the table with data motion, whereas a trailing one is a plain ADD.
+        await ExecuteAsync(connectionString, "ALTER TABLE dbo.SessionPeers DROP COLUMN LegacyLeftAt");
         await SetVersionAsync(connectionString, 0);
         (await Deployer(connectionString).ReportAsync(default)).Classification.ShouldBe(DeployClassification.AutoSafe);
 
         await Gate(connectionString, automatic: true).EnsureAsync(default);
 
-        (await ColumnCountAsync(connectionString, "dbo.SessionPeers", "LeftAt")).ShouldBe(1);
+        (await ColumnCountAsync(connectionString, "dbo.SessionPeers", "LegacyLeftAt")).ShouldBe(1);
         (await Deployer(connectionString).GetStatusAsync(default)).State.ShouldBe(SchemaState.Current);
         (await Deployer(connectionString).ReportAsync(default)).HasPendingChanges.ShouldBeFalse();
     }

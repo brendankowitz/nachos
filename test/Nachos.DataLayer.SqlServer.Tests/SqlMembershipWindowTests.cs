@@ -699,6 +699,11 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
             ALTER TABLE [dbo].[SessionPeers] DROP COLUMN [LegacyJoinedAt], [LegacyLeftAt];
             ALTER TABLE [dbo].[Sessions] DROP COLUMN [MembershipFenceSeq];
             INSERT [dbo].[Sessions] ([WorkspaceId], [Name], [LifecycleState], [CreatedAt]) SELECT [Id], N'old', 0, SYSDATETIMEOFFSET() FROM [dbo].[Workspaces];
+            INSERT [dbo].[Peers] ([WorkspaceId], [Name], [CreatedAt]) SELECT [Id], N'former', SYSDATETIMEOFFSET() FROM [dbo].[Workspaces];
+            -- A membership of the earlier shape: a timestamp interval, no Legacy* columns, no window rows.
+            INSERT [dbo].[SessionPeers] ([WorkspaceId], [SessionId], [PeerId], [JoinedAt], [LeftAt])
+                SELECT s.[WorkspaceId], s.[Id], p.[Id], '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00'
+                FROM [dbo].[Sessions] AS s JOIN [dbo].[Peers] AS p ON p.[WorkspaceId] = s.[WorkspaceId];
             """);
         var deployer = Deployer(connectionString);
 
@@ -709,6 +714,20 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
 
         (await SchemaTestSql.ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM [dbo].[Workspaces] WHERE [Name] = N'kept'")).ShouldBe(1);
         (await SchemaTestSql.ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM [dbo].[Sessions] WHERE [Name] = N'old' AND [MembershipFenceSeq] IS NULL")).ShouldBe(1);
+        // The legacy membership survives with its interval intact; the added Legacy* columns are nullable and unset.
+        (await SchemaTestSql.ScalarAsync<int>(
+            connectionString,
+            """
+            SELECT COUNT(*) FROM [dbo].[SessionPeers]
+            WHERE [JoinedAt] = '2026-01-01T00:00:00+00:00' AND [LeftAt] = '2026-01-02T00:00:00+00:00'
+              AND [LegacyJoinedAt] IS NULL AND [LegacyLeftAt] IS NULL
+            """)).ShouldBe(1);
+        (await SchemaTestSql.ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM [dbo].[SessionPeers]")).ShouldBe(1);
+        (await SchemaTestSql.ScalarAsync<int>(
+            connectionString,
+            "SELECT COUNT(*) FROM sys.columns WHERE [object_id] = OBJECT_ID(N'dbo.SessionPeers') AND [name] IN (N'LegacyJoinedAt', N'LegacyLeftAt') AND [is_nullable] = 1"))
+            .ShouldBe(2);
+        (await SchemaTestSql.ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM [dbo].[SessionPeerWindows]")).ShouldBe(0);
         (await deployer.ReportAsync(Ct)).HasPendingChanges.ShouldBeFalse();
         await Gate(connectionString).EnsureAsync(Ct);
     }
