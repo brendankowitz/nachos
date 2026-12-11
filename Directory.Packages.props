@@ -5,8 +5,9 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Transitive security pins: Microsoft.Identity.Web, SqlClient and Aspire resolve versions affected by
-         GHSA-r955-8q5j-3h83, GHSA-c399-9853-6jmj, GHSA-7hqp-7c5m-4vq6, GHSA-846f-f764-76mx, GHSA-2fmv-rv2c-59x7 and GHSA-qhrr-8q5h-9q3h. -->
+         GHSA-r955-8q5j-3h83, GHSA-c399-9853-6jmj, GHSA-7hqp-7c5m-4vq6, GHSA-846f-f764-76mx, GHSA-2fmv-rv2c-59x7, GHSA-qhrr-8q5h-9q3h and GHSA-jhxf-6qff-p2jg. -->
     <PackageVersion Include="MessagePack" Version="2.5.307" />
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
     <PackageVersion Include="System.Security.Cryptography.Xml" Version="10.0.14" />
     <!-- Observability / resilience (Nachos.ServiceDefaults) -->
@@ -41,7 +42,7 @@
     <PackageVersion Include="Microsoft.Extensions.Options.ConfigurationExtensions" Version="10.0.12" />
     <PackageVersion Include="Microsoft.Extensions.Http" Version="10.0.12" />
     <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.12" />
-    <PackageVersion Include="Microsoft.Identity.Web" Version="4.16.0" />
+    <PackageVersion Include="Microsoft.Identity.Web" Version="4.16.1" />
     <PackageVersion Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.23.0" />
     <PackageVersion Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
     <!-- Local embeddings (Nachos.Hosting UseLocalEmbeddings): in-process CPU inference. MIT; see THIRD-PARTY-NOTICES.md. -->
@@ -60,8 +61,8 @@
     <PackageVersion Include="Microsoft.SqlServer.DacFx" Version="170.4.83" />
     <PackageVersion Include="Testcontainers.MsSql" Version="4.15.0" />
     <!-- Local orchestration (Nachos.AppHost) and its tests. Aspire.AppHost.Sdk is pinned in the AppHost project's Sdk attribute. -->
-    <PackageVersion Include="Aspire.Hosting.SqlServer" Version="13.6.1" />
-    <PackageVersion Include="Aspire.Hosting.Testing" Version="13.6.1" />
+    <PackageVersion Include="Aspire.Hosting.SqlServer" Version="13.6.5" />
+    <PackageVersion Include="Aspire.Hosting.Testing" Version="13.6.5" />
     <!-- Bootstrap CLI (Nachos.Cli) -->
     <PackageVersion Include="System.CommandLine" Version="2.0.12" />
     <!-- CI tooling only (eng/ci/WorkflowYaml); never a product dependency -->
