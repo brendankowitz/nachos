@@ -192,6 +192,52 @@ public sealed class EmbeddingSpaceCheckTests
     }
 
     [Fact]
+    public void StopRacingDispose_NeverThrows()
+    {
+        // A host may dispose its services while it stops them (WebApplicationFactory does). Each iteration releases a StopAsync
+        // and a Dispose of a fresh instance together; many iterations are needed to hit the narrow window between the
+        // disposed check and the cancel.
+        const int Iterations = 20_000;
+        var checks = Enumerable.Range(0, Iterations).Select(_ => Check(new DeterministicEmbeddingGenerator())).ToArray();
+        var failures = new List<Exception>();
+        using var barrier = new Barrier(2);
+
+        var stopper = new Thread(() =>
+        {
+            foreach (var check in checks)
+            {
+                barrier.SignalAndWait();
+                try
+                {
+                    check.StopAsync(default).GetAwaiter().GetResult();
+                }
+                catch (Exception exception)
+                {
+                    lock (failures)
+                    {
+                        failures.Add(exception);
+                    }
+                }
+            }
+        });
+        var disposer = new Thread(() =>
+        {
+            foreach (var check in checks)
+            {
+                barrier.SignalAndWait();
+                check.Dispose();
+            }
+        });
+
+        stopper.Start();
+        disposer.Start();
+        stopper.Join();
+        disposer.Join();
+
+        failures.Count.ShouldBe(0, string.Join(Environment.NewLine, failures.Take(3)));
+    }
+
+    [Fact]
     public async Task StoreFailureThatIsNotAvailability_FailsStartup()
     {
         var missingTable = new InvalidOperationException("Schema is stamped current but table EmbeddingSpace is missing.");

@@ -69,13 +69,23 @@ public sealed partial class EmbeddingSpaceCheck(
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        // A host may dispose its services before stopping them (WebApplicationFactory does); the recheck is cancelled by then.
+        // A host may dispose its services before or while stopping them (WebApplicationFactory does); Dispose cancels the
+        // recheck before disposing the source, so a disposed source means it is already cancelled. The check above only skips
+        // the common case; Dispose can still win the race after it, so the cancel itself tolerates it.
         if (Volatile.Read(ref _disposed))
         {
             return;
         }
 
-        await _stopping.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            await _stopping.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
         await _recheck.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
