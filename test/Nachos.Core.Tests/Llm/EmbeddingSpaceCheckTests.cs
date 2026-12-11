@@ -192,6 +192,32 @@ public sealed class EmbeddingSpaceCheckTests
     }
 
     [Fact]
+    public async Task StopThenDisposeWithAQueuedRecheck_NeverFaultsStop()
+    {
+        // StartAsync queues the recheck on the thread pool; Stop cancels it and Dispose follows before the queued delegate
+        // has run. The delegate must not read the (now disposed) cancellation source, or the recheck faults and so does Stop.
+        var store = FlakyStore(failures: int.MaxValue, new EmbeddingSpace(Fake, VectorSpace.Dimensions));
+        for (var i = 0; i < 500; i++)
+        {
+            var check = Check(new DeterministicEmbeddingGenerator(), store: store);
+            try
+            {
+                await check.StartAsync(default);
+                var stop = check.StopAsync(default);
+                check.Dispose();
+
+                await stop.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                check.Dispose();
+            }
+        }
+
+        _lifetime.Stopped.Task.IsCompleted.ShouldBeFalse();
+    }
+
+    [Fact]
     public void StopRacingDispose_NeverThrows()
     {
         // A host may dispose its services while it stops them (WebApplicationFactory does). Each iteration releases a StopAsync
@@ -202,82 +228,65 @@ public sealed class EmbeddingSpaceCheckTests
         var failures = new List<Exception>();
         using var barrier = new Barrier(2);
 
-        var stopper = new Thread(() =>
+        void Record(Exception exception)
         {
-            foreach (var check in checks)
+            lock (failures)
             {
-                if (!barrier.SignalAndWait(TimeSpan.FromSeconds(30)))
+                failures.Add(exception);
+            }
+        }
+
+        // Every exception, including the barrier's, is recorded rather than escaping a raw thread; a worker that fails to
+        // rendezvous leaves the barrier so its partner is not stranded. Background threads cannot keep the test host alive.
+        Thread Worker(Action<EmbeddingSpaceCheck> act) => new(() =>
+        {
+            try
+            {
+                foreach (var check in checks)
                 {
-                    lock (failures)
+                    if (!barrier.SignalAndWait(TimeSpan.FromSeconds(30)))
                     {
-                        failures.Add(new TimeoutException("barrier"));
+                        throw new TimeoutException("barrier");
                     }
 
                     try
                     {
-                        barrier.RemoveParticipant();
+                        act(check);
                     }
-                    catch (InvalidOperationException)
+                    catch (Exception exception)
                     {
-                    }
-
-                    break;
-                }
-
-                try
-                {
-                    check.StopAsync(default).GetAwaiter().GetResult();
-                }
-                catch (Exception exception)
-                {
-                    lock (failures)
-                    {
-                        failures.Add(exception);
+                        Record(exception);
                     }
                 }
             }
-        });
-        var disposer = new Thread(() =>
-        {
-            foreach (var check in checks)
+            catch (Exception exception)
             {
-                if (!barrier.SignalAndWait(TimeSpan.FromSeconds(30)))
-                {
-                    lock (failures)
-                    {
-                        failures.Add(new TimeoutException("barrier"));
-                    }
-
-                    try
-                    {
-                        barrier.RemoveParticipant();
-                    }
-                    catch (InvalidOperationException)
-                    {
-                    }
-
-                    break;
-                }
-
+                Record(exception);
                 try
                 {
-                    check.Dispose();
+                    barrier.RemoveParticipant();
                 }
-                catch (Exception exception)
+                catch (Exception)
                 {
-                    lock (failures)
-                    {
-                        failures.Add(exception);
-                    }
+                    // Already removed or disposed: nothing left to release.
                 }
             }
-        });
+        })
+        {
+            IsBackground = true,
+        };
+
+        var stopper = Worker(check => check.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult());
+        var disposer = Worker(check => check.Dispose());
 
         stopper.Start();
         disposer.Start();
-        stopper.Join();
-        disposer.Join();
+        var joinTimeout = TimeSpan.FromSeconds(60);
+        var stopperDone = stopper.Join(joinTimeout);
+        var disposerDone = disposer.Join(joinTimeout);
 
+        stopperDone.ShouldBeTrue("the stopping thread did not finish");
+        disposerDone.ShouldBeTrue("the disposing thread did not finish");
         failures.Count.ShouldBe(0, string.Join(Environment.NewLine, failures.Take(3)));
     }
 

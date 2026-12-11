@@ -57,7 +57,9 @@ public sealed partial class EmbeddingSpaceCheck(
         {
             gate.Close();
             LogStoreUnavailable(logger, unavailable);
-            _recheck = Task.Run(() => RecheckAsync(configured, _stopping.Token), CancellationToken.None);
+            // The token is read here, not in the queued delegate: Dispose may have disposed the source by the time it runs.
+            var stopping = _stopping.Token;
+            _recheck = Task.Run(() => RecheckAsync(configured, stopping), CancellationToken.None);
             return;
         }
 
