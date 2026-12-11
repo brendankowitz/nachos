@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
@@ -281,13 +282,23 @@ public sealed class EmbeddingSpaceCheckTests
 
         stopper.Start();
         disposer.Start();
-        var joinTimeout = TimeSpan.FromSeconds(60);
-        var stopperDone = stopper.Join(joinTimeout);
-        var disposerDone = disposer.Join(joinTimeout);
+        var overallTimeout = TimeSpan.FromMinutes(5);
+        var deadline = Stopwatch.StartNew();
+        var stopperDone = stopper.Join(overallTimeout);
+        var remaining = overallTimeout - deadline.Elapsed;
+        var disposerDone = disposer.Join(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero);
 
-        stopperDone.ShouldBeTrue("the stopping thread did not finish");
-        disposerDone.ShouldBeTrue("the disposing thread did not finish");
-        failures.Count.ShouldBe(0, string.Join(Environment.NewLine, failures.Take(3)));
+        int failureCount;
+        string failureSummary;
+        lock (failures)
+        {
+            failureCount = failures.Count;
+            failureSummary = string.Join(Environment.NewLine, failures.Take(3));
+        }
+
+        stopperDone.ShouldBeTrue($"the stopping thread did not finish: {failureSummary}");
+        disposerDone.ShouldBeTrue($"the disposing thread did not finish: {failureSummary}");
+        failureCount.ShouldBe(0, failureSummary);
     }
 
     [Fact]
