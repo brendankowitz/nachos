@@ -21,7 +21,9 @@ CREATE TABLE [dbo].[SessionPeerWindows]
 );
 GO
 
--- At most one open window per membership.
+-- At most one open window per membership, and no two windows closing at the same ToSeq. A unique index admits a
+-- single NULL per member tuple, so this unfiltered index on (membership, ToSeq) bounds the open window to one. It is
+-- deliberately not filtered (WHERE [ToSeq] IS NULL): both SQL projects default ANSI_NULLS OFF, which a filtered
+-- index cannot be created under (SQL1935), as the other tables document; the ANSI options are left unchanged.
 CREATE UNIQUE NONCLUSTERED INDEX [UX_SessionPeerWindows_Open]
-    ON [dbo].[SessionPeerWindows] ([WorkspaceId], [SessionId], [PeerId])
-    WHERE ([ToSeq] IS NULL);
+    ON [dbo].[SessionPeerWindows] ([WorkspaceId], [SessionId], [PeerId], [ToSeq]);
