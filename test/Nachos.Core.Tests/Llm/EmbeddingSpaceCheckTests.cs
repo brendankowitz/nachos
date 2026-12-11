@@ -206,7 +206,24 @@ public sealed class EmbeddingSpaceCheckTests
         {
             foreach (var check in checks)
             {
-                barrier.SignalAndWait();
+                if (!barrier.SignalAndWait(TimeSpan.FromSeconds(30)))
+                {
+                    lock (failures)
+                    {
+                        failures.Add(new TimeoutException("barrier"));
+                    }
+
+                    try
+                    {
+                        barrier.RemoveParticipant();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+
+                    break;
+                }
+
                 try
                 {
                     check.StopAsync(default).GetAwaiter().GetResult();
@@ -224,8 +241,35 @@ public sealed class EmbeddingSpaceCheckTests
         {
             foreach (var check in checks)
             {
-                barrier.SignalAndWait();
-                check.Dispose();
+                if (!barrier.SignalAndWait(TimeSpan.FromSeconds(30)))
+                {
+                    lock (failures)
+                    {
+                        failures.Add(new TimeoutException("barrier"));
+                    }
+
+                    try
+                    {
+                        barrier.RemoveParticipant();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+
+                    break;
+                }
+
+                try
+                {
+                    check.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    lock (failures)
+                    {
+                        failures.Add(exception);
+                    }
+                }
             }
         });
 
