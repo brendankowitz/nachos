@@ -453,22 +453,26 @@ public sealed class DialecticBudgetTests
         // this counter weighs double, exceeds the share until the last-admitted rows are removed.
         var rows = new[] { oldest, middle, newest }.Sum(row => DialecticPrompts.RowTokens(counter, row));
         var emptyDocument = DialecticPrompts.Document(DialecticFixture.Query, "low", null);
-        var fixedTokens = prompts.Fixed(counter, emptyDocument, [], PadFixedPart(f));
+        var trimmedDocument = DocumentWith(emptyDocument, newest);
+        // After the recount the tools keep what remains past the fixed part and the trimmed document's rendered share.
+        var balance = 2 * rows - (counter.Count(trimmedDocument) - counter.Count(emptyDocument));
+        var (tool, message) = ToolRoundSpending(counter, balance);
+        f.Tools.Add(tool);
+        var fixedTokens = prompts.Fixed(counter, emptyDocument, f.Tools, PadFixedPart(f));
         f.Nachos.Dialectic.MaxInputTokens = fixedTokens + 2 * rows;
-        f.Chat.EnqueueText("answer");
+        f.Chat.EnqueueToolCall(DialecticToolNames.SearchMessages, Tea).EnqueueText("answer");
 
         var answer = await f.AnswerAsync();
 
-        var request = f.Chat.Requests.ShouldHaveSingleItem();
+        var requests = f.Chat.Requests;
         var limit = f.Nachos.Dialectic.MaxInputTokens;
-        DialecticPrompts.Measure(counter, request).ShouldBeLessThanOrEqualTo(limit);
         var share = (limit - fixedTokens) / 2;
         share.ShouldBe(rows);
-        DialecticPrompts.RenderedShare(counter, request, emptyDocument).ShouldBeLessThanOrEqualTo(share);
-        // The request is the synthesis (no tools are registered), so what it leaves is the room history and tools keep.
-        (limit - DialecticPrompts.Measure(counter, request)).ShouldBeGreaterThanOrEqualTo(limit - fixedTokens - share);
-        DialecticFixture.Ids(DialecticFixture.Document(request)["explicit_conclusions"]).ShouldBe([newest.PublicId]);
+        DialecticPrompts.RenderedShare(counter, requests[0], emptyDocument).ShouldBeLessThanOrEqualTo(share);
+        requests[0].Messages.First(m => m.Role == ChatRole.User).Text.ShouldBe(trimmedDocument);
+        DialecticFixture.Ids(DialecticFixture.Document(requests[0])["explicit_conclusions"]).ShouldBe([newest.PublicId]);
         answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([newest.PublicId]);
+        ShouldAdmitRoundSpendingBalance(counter, limit, requests, answer, tool, message, balance);
     }
 
     [Fact]
@@ -489,24 +493,95 @@ public sealed class DialecticBudgetTests
                       + DialecticPrompts.RowTokens(counter, older) + DialecticPrompts.RowTokens(counter, newer)
                       + DialecticPrompts.RowTokens(counter, deduced, includeSourceIds: true);
         var emptyDocument = DialecticPrompts.Document(DialecticFixture.Query, "low", null);
-        var fixedTokens = prompts.Fixed(counter, emptyDocument, [], PadFixedPart(f));
+        var trimmedDocument = DocumentWith(emptyDocument, newer, card);
+        var balance = 2 * entries - (counter.Count(trimmedDocument) - counter.Count(emptyDocument));
+        var (tool, message) = ToolRoundSpending(counter, balance);
+        f.Tools.Add(tool);
+        var fixedTokens = prompts.Fixed(counter, emptyDocument, f.Tools, PadFixedPart(f));
         f.Nachos.Dialectic.MaxInputTokens = fixedTokens + 2 * entries;
-        f.Chat.EnqueueText("answer");
+        f.Chat.EnqueueToolCall(DialecticToolNames.SearchMessages, Tea).EnqueueText("answer");
 
         var answer = await f.AnswerAsync();
 
         answer.Content.ShouldBe("answer");
-        var request = f.Chat.Requests.ShouldHaveSingleItem();
+        var requests = f.Chat.Requests;
         var limit = f.Nachos.Dialectic.MaxInputTokens;
         var share = (limit - fixedTokens) / 2;
-        DialecticPrompts.RenderedShare(counter, request, emptyDocument).ShouldBeLessThanOrEqualTo(share);
-        (limit - DialecticPrompts.Measure(counter, request)).ShouldBeGreaterThanOrEqualTo(limit - fixedTokens - share);
-        var document = DialecticFixture.Document(request);
+        DialecticPrompts.RenderedShare(counter, requests[0], emptyDocument).ShouldBeLessThanOrEqualTo(share);
+        requests[0].Messages.First(m => m.Role == ChatRole.User).Text.ShouldBe(trimmedDocument);
+        var document = DialecticFixture.Document(requests[0]);
         document["peer_card"]!.AsArray().Select(e => e!.GetValue<string>()).ShouldBe([card]);
         DialecticFixture.Ids(document["explicit_conclusions"]).ShouldBe([newer.PublicId]);
         document["higher_level_conclusions"]!.AsArray().ShouldBeEmpty();
         answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([newer.PublicId]);
+        ShouldAdmitRoundSpendingBalance(counter, limit, requests, answer, tool, message, balance);
     }
+
+    /// <summary>
+    /// <paramref name="emptyDocument"/> as the service renders it holding <paramref name="explicitRow"/> (without premises)
+    /// and, when given, the one-entry <paramref name="card"/>.
+    /// </summary>
+    private static string DocumentWith(string emptyDocument, ConclusionRecord explicitRow, string? card = null)
+    {
+        var document = JsonNode.Parse(emptyDocument)!.AsObject();
+        document["explicit_conclusions"] =
+            new JsonArray(ToolProjection.Conclusion(new ProjectedConclusion(explicitRow, []), includeSourceIds: false));
+        if (card is not null)
+        {
+            document["peer_card"] = new JsonArray(JsonValue.Create(card));
+        }
+
+        return document.ToJsonString(DialecticPrompts.ModelText);
+    }
+
+    /// <summary>
+    /// A <c>search_messages</c> double returning one row, padded so that the round a fresh scripted client sends for one
+    /// call with <see cref="Tea"/>, answered with that row, counts exactly <paramref name="balance"/> tokens.
+    /// </summary>
+    private static (StubTool Tool, MessageRecord Row) ToolRoundSpending(ITokenCounter counter, int balance)
+    {
+        static MessageRecord Row(int length) => ToolKit.Message("m0", new string('m', length));
+        int RoundTokens(MessageRecord row) => DialecticPrompts.Measure(counter,
+            DialecticPrompts.Round([(DialecticToolNames.SearchMessages, Tea)], ResultText(row)));
+        var padding = balance - RoundTokens(Row(0));
+        padding.ShouldBeGreaterThan(0);
+        var row = Row(padding);
+        RoundTokens(row).ShouldBe(balance);
+        return (new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult([], [row])), row);
+    }
+
+    /// <summary>
+    /// The one round, sized to the balance the recount left, was admitted whole with its row; it spent that balance to
+    /// zero, so the loop ended and the next call was the synthesis, carrying the round.
+    /// </summary>
+    private static void ShouldAdmitRoundSpendingBalance(
+        ITokenCounter counter,
+        int limit,
+        IReadOnlyList<ChatRequest> requests,
+        DialecticAnswer answer,
+        StubTool tool,
+        MessageRecord row,
+        int balance)
+    {
+        requests.Count.ShouldBe(2);
+        requests.ShouldAllBe(request => DialecticPrompts.Measure(counter, request) <= limit);
+        DialecticFixture.ToolNames(requests[0]).ShouldBe([DialecticToolNames.SearchMessages]);
+        tool.Received.ShouldHaveSingleItem();
+        var synthesis = requests[^1];
+        synthesis.Options!.Tools.ShouldBeNull();
+        DialecticFixture.PromptOf(synthesis).ShouldBe("dialectic-synthesis@1");
+        var reply = synthesis.Messages.Single(m => m.Role == ChatRole.Assistant);
+        var toolMessage = synthesis.Messages.Single(m => m.Role == ChatRole.Tool);
+        DialecticPrompts.Measure(counter, [reply, toolMessage]).ShouldBe(balance);
+        toolMessage.Contents.OfType<FunctionResultContent>().ShouldHaveSingleItem().Result.ShouldBe(ResultText(row));
+        answer.Evidence.Messages.Select(m => m.Id).ShouldBe([row.PublicId]);
+    }
+
+    private static string ResultText(MessageRecord row) => new JsonObject
+    {
+        ["conclusions"] = new JsonArray(),
+        ["messages"] = new JsonArray(ToolProjection.Message(row)),
+    }.ToJsonString(DialecticPrompts.ModelText);
 
     /// <summary>
     /// Pads the fixed part with a 6,000-token deployment instruction, so a budget only a few hundred tokens above the
