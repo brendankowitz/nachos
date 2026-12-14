@@ -17,7 +17,6 @@ using Nachos.Core.Dialectic.StructuredOutput;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
-using Nachos.Core.Search;
 using Nachos.Core.Tokens;
 
 namespace Nachos.Core.Dialectic;
@@ -89,8 +88,6 @@ public sealed partial class DialecticService
     /// <summary>
     /// Without <paramref name="chatClients"/> every chat is a 503; without <paramref name="embeddings"/> the prefetch is
     /// newest first rather than ranked by the query, which <paramref name="chunker"/> cuts to its first embeddable chunk.
-    /// Without <paramref name="sessionHistory"/> the service reads the history through a reader over the same
-    /// <paramref name="store"/> and settings, exactly as the host registers one.
     /// </summary>
     public DialecticService(
         IMemoryStore store,
@@ -101,11 +98,11 @@ public sealed partial class DialecticService
         DialecticToolset toolset,
         IConfigurationResolver configurationResolver,
         IOptions<NachosOptions> options,
+        SessionHistoryReader sessionHistory,
         ILogger<DialecticService>? logger = null,
         NachosChatClients? chatClients = null,
         IEmbeddingGenerator<string, Embedding<float>>? embeddings = null,
-        MessageChunker? chunker = null,
-        SessionHistoryReader? sessionHistory = null)
+        MessageChunker? chunker = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(tokenCounter);
@@ -115,6 +112,7 @@ public sealed partial class DialecticService
         ArgumentNullException.ThrowIfNull(toolset);
         ArgumentNullException.ThrowIfNull(configurationResolver);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(sessionHistory);
         _store = store;
         _tokenCounter = tokenCounter;
         _representations = representations;
@@ -128,8 +126,7 @@ public sealed partial class DialecticService
         _chatClients = chatClients;
         _embeddings = embeddings;
         _chunker = chunker;
-        _sessionHistory = sessionHistory
-            ?? new SessionHistoryReader(store, new HybridSearchService(store, options, embeddings, chunker), options, tokenCounter);
+        _sessionHistory = sessionHistory;
     }
 
     /// <summary>Answers <paramref name="request"/>; <paramref name="format"/> is its parsed <c>response_format</c>, if any.</summary>

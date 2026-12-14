@@ -14,6 +14,7 @@ using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Keys;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
+using Nachos.Core.Search;
 using Nachos.Core.Tests.Memory;
 using Nachos.Core.Tests.Worker;
 using Nachos.Core.Tokens;
@@ -382,8 +383,9 @@ internal sealed class DialecticFixture : IDisposable
 
         return new DialecticService(store, Counter, representations, new PeerContextService(store, representations),
             new ConclusionService(store, null, embeddings), new DialecticToolset(Tools, Counter, embeddings),
-            new ConfigurationResolver(options, Counter), options, new RecordingLogger<DialecticService>(Memory.Logs),
-            _chatClients, embeddings);
+            new ConfigurationResolver(options, Counter), options,
+            new SessionHistoryReader(store, new HybridSearchService(store, options, embeddings), options, Counter),
+            new RecordingLogger<DialecticService>(Memory.Logs), _chatClients, embeddings);
     }
 
     public NachosService CreateNachosService() => NachosServiceFactory.Create(Memory.Store, Counter,
