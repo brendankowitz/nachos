@@ -40,6 +40,7 @@ public static class NachosServiceCollectionExtensions
         services.TryAddScoped<SessionContextService>();
         services.TryAddScoped<JobService>();
         services.TryAddScoped<NachosService>();
+        services.AddNachosDialecticTools();
         services.TryAddScoped<INachosClient>(provider => provider.GetRequiredService<NachosService>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<Microsoft.Extensions.Hosting.IHostedService, MissingEmbeddingGeneratorWarning>());
         configure(new NachosBuilder(services));
