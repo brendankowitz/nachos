@@ -494,30 +494,88 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
         observers[afterRejoin].ShouldBe(["alice", "bob"]);
     }
 
+    /// <summary>
+    /// An earlier build's leave stamps <c>LeftAt</c> and leaves the window open. A native leave that follows discards that
+    /// stale window: its true end is unknown, and closing it at this write would turn messages the peer never saw as a
+    /// member into its history. An earlier build's rejoin after that only clears <c>LeftAt</c>; with the window gone, it
+    /// can neither resurrect the stale visibility nor make the peer an observer.
+    /// </summary>
     [Fact]
-    public async Task NativeLeave_AfterAnOldStyleLeave_DoesNotTurnTheStaleWindowIntoHistory()
+    public async Task NativeLeave_AfterAnOldStyleLeave_DiscardsTheStaleWindow_AndALaterOldStyleRejoinResurrectsNothing()
     {
         var (database, store, clock) = await NewStoreAsync();
+        await database.ResetQueueAsync();
         var workspace = Unique("ws");
         var session = Unique("sess");
         await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
-        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, Members("alice"), Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, Members("alice", observeOthers: true), Ct);
         await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "snipe while alice is a member")]), Ct);
         clock.SetUtcNow(At(20));
         await OldStyleLeaveAsync(database, workspace, session, "alice", At(20));
         await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "snipe after the old-style leave")]), Ct);
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (1, null) });
 
         clock.SetUtcNow(At(30));
         await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
         await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "snipe after the native leave")]), Ct);
 
         (await SeenByAsync(store, workspace, "alice", "snipe")).ShouldBeEmpty();
-        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (1, null) });
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBeEmpty();
+        // The native leave finds her already left: LeftAt keeps the earlier build's stamp.
         (await ProjectionAsync(database, workspace, session, "alice")).ShouldBe((T0, (DateTimeOffset?)At(20)));
+
+        // The earlier build brings her back: no window to resurrect, so the gap and later messages stay out of reach.
+        await OldStyleRejoinAsync(database, workspace, session, "alice", At(40));
+        clock.SetUtcNow(At(41));
+        var later = await SayAsync(store, workspace, session, "bob", "snipe after the old-style rejoin");
+
+        (await SeenByAsync(store, workspace, "alice", "snipe")).ShouldBeEmpty();
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBeEmpty();
+        (await ProjectionAsync(database, workspace, session, "alice")).ShouldBe((At(40), (DateTimeOffset?)null));
+        var observers = await DrainObserversAsync(store);
+        observers.Count.ShouldBe(1);
+        observers[later].ShouldBe(["bob"]);
     }
 
     [Fact]
-    public async Task WindowTable_RejectsASecondOpenWindow_AnEmptyClosedWindow_AndANonPositiveSeq()
+    public async Task AddPeers_AsTheFirstFencingWrite_FreezesTheTimestampMembership_AndGrantsTheNewPeerOnlyItsFreshWindow()
+    {
+        var (database, store, clock) = await NewStoreAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(
+            workspace,
+            session,
+            null,
+            null,
+            new Dictionary<string, SessionPeerConfig> { ["alice"] = new(), ["carol"] = new() },
+            Ct);
+        await store.Messages.AppendAsync(
+            workspace,
+            session,
+            new MessageAppend([Msg("bob", "kite one", At(15)), Msg("bob", "kite two", At(25))]),
+            Ct);
+        await AsAnEarlierBuildLeftItAsync(database, workspace, session, ("alice", At(10), null), ("carol", At(10), At(20)), ("bob", T0, null));
+
+        // No append has fenced the session: the membership write is the first write that does.
+        clock.SetUtcNow(At(30));
+        await store.Sessions.AddPeersAsync(workspace, session, Members("dave"), Ct);
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "kite after")]), Ct);
+
+        (await SeenByAsync(store, workspace, "alice", "kite")).ShouldBe(["kite after", "kite one", "kite two"]);
+        (await SeenByAsync(store, workspace, "carol", "kite")).ShouldBe(["kite one"]);
+        (await SeenByAsync(store, workspace, "dave", "kite")).ShouldBe(["kite after"]);
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (3, null) });
+        (await WindowsAsync(database, workspace, session, "carol")).ShouldBeEmpty();
+        (await WindowsAsync(database, workspace, session, "dave")).ShouldBe(new (long, long?)[] { (3, null) });
+        (await FrozenAsync(database, workspace, session, "alice")).ShouldBe(((DateTimeOffset?)At(10), (DateTimeOffset?)null));
+        (await FrozenAsync(database, workspace, session, "carol")).ShouldBe(((DateTimeOffset?)At(10), (DateTimeOffset?)At(20)));
+        (await FrozenAsync(database, workspace, session, "dave")).ShouldBe(((DateTimeOffset?)null, (DateTimeOffset?)null));
+    }
+
+    [Fact]
+    public async Task WindowTable_RejectsASecondOpenWindow_AnEmptyClosedWindow_ANonPositiveSeq_AndADuplicateClosedToSeq()
     {
         var (database, store, _) = await NewStoreAsync();
         var workspace = Unique("ws");

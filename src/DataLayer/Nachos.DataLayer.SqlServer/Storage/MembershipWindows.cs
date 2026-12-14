@@ -67,33 +67,35 @@ internal static class MembershipWindows
             ct);
 
     /// <summary>
-    /// Closes the open windows before the session's next <c>Seq</c>: of the active members named in
-    /// <paramref name="namesJson"/> (a JSON array), or, when <paramref name="exceptNamed"/>, of every active member not
-    /// named. A window that would close at its own <c>FromSeq</c> holds no message and is deleted instead. A stale window
-    /// (see <see cref="DiscardStaleAsync"/>) is left as it is: closing it here would date its end to this write, not to
-    /// the earlier build's leave, and turn messages the peer never saw as a member into its history.
+    /// Closes the open windows before the session's next <c>Seq</c>: of the members named in
+    /// <paramref name="namesJson"/> (a JSON array), or, when <paramref name="exceptNamed"/>, of every member not named.
+    /// A window that would close at its own <c>FromSeq</c> holds no message and is deleted instead. So is a stale window
+    /// (see <see cref="DiscardStaleAsync"/>): closing it here would date its end to this write, not to the earlier
+    /// build's leave, and turn messages the peer never saw as a member into its history. Call it before the memberships'
+    /// <c>LeftAt</c> is stamped: it tells an active member (to be closed) from an inactive one (stale) by that column.
     /// </summary>
     public static Task CloseAsync(
         NachosDbContext db, SessionKey session, string namesJson, bool exceptNamed, CancellationToken ct) =>
         db.Database.ExecuteSqlRawAsync(
             """
             DECLARE @next BIGINT = (SELECT NextMessageSeq FROM dbo.Sessions WHERE WorkspaceId = @workspace AND Id = @session);
-            DECLARE @closing TABLE (PeerId BIGINT NOT NULL PRIMARY KEY);
-            INSERT @closing (PeerId)
-            SELECT w.PeerId
+            DECLARE @targeted TABLE (PeerId BIGINT NOT NULL PRIMARY KEY, IsStale BIT NOT NULL);
+            INSERT @targeted (PeerId, IsStale)
+            SELECT w.PeerId, CASE WHEN sp.LeftAt IS NULL THEN 0 ELSE 1 END
             FROM dbo.SessionPeerWindows AS w
             JOIN dbo.SessionPeers AS sp ON sp.WorkspaceId = w.WorkspaceId AND sp.SessionId = w.SessionId AND sp.PeerId = w.PeerId
             JOIN dbo.Peers AS p ON p.WorkspaceId = w.WorkspaceId AND p.Id = w.PeerId
-            WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND w.ToSeq IS NULL AND sp.LeftAt IS NULL
+            WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND w.ToSeq IS NULL
               AND @named = CASE WHEN EXISTS (
                     SELECT 1 FROM OPENJSON(@names) AS n
                     WHERE n.[value] COLLATE Latin1_General_100_BIN2 = p.Name AND DATALENGTH(n.[value]) = DATALENGTH(p.Name))
                   THEN 1 ELSE 0 END;
             UPDATE w SET ToSeq = @next
-            FROM dbo.SessionPeerWindows AS w JOIN @closing AS c ON c.PeerId = w.PeerId
-            WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND w.ToSeq IS NULL AND w.FromSeq < @next;
+            FROM dbo.SessionPeerWindows AS w JOIN @targeted AS t ON t.PeerId = w.PeerId
+            WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND w.ToSeq IS NULL
+              AND t.IsStale = 0 AND w.FromSeq < @next;
             DELETE w
-            FROM dbo.SessionPeerWindows AS w JOIN @closing AS c ON c.PeerId = w.PeerId
+            FROM dbo.SessionPeerWindows AS w JOIN @targeted AS t ON t.PeerId = w.PeerId
             WHERE w.WorkspaceId = @workspace AND w.SessionId = @session AND w.ToSeq IS NULL;
             """,
             [
@@ -108,8 +110,9 @@ internal static class MembershipWindows
     /// Deletes the peer's stale window: an open window whose membership is inactive, which only an earlier build's leave
     /// leaves behind (it stamps <c>LeftAt</c> and knows nothing of windows). Readers already ignore it; a native rejoin
     /// calls this before reactivating the membership, so the stale window can neither come back into force nor block the
-    /// fresh one. Its true end is unknown, so its messages are given up rather than guessed at; the peer's closed windows
-    /// and frozen legacy interval are kept. Call it before the membership is reactivated.
+    /// fresh one, and a native leave discards it (see <see cref="CloseAsync"/>). Its true end is unknown, so its messages
+    /// are given up rather than guessed at; the peer's closed windows and frozen legacy interval are kept. Call it before
+    /// the membership is reactivated.
     /// </summary>
     public static Task DiscardStaleAsync(NachosDbContext db, SessionKey session, long peerId, CancellationToken ct) =>
         db.Database.ExecuteSqlRawAsync(

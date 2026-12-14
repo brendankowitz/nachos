@@ -12,10 +12,13 @@ namespace Nachos.DataLayer.SqlServer.Storage;
 /// <b>Lock order.</b> Every transaction that writes memberships takes, in this order: the workspace row's shared lock;
 /// the session row, an update lock via <see cref="WriteAdmission.LockSessionAsync"/> or the exclusive lock of the
 /// append's <c>Seq</c> allocation (the deletion write barrier of <see cref="WriteAdmission"/>); the idempotency key
-/// range (appends only); the fence (<see cref="MembershipWindows.FenceAsync"/>: its <c>UPDATE dbo.Sessions</c> turns the
-/// session's update lock exclusive, then it writes the session's roster and windows); then, peer by peer in ordinal name
+/// range (appends only); the fence (<see cref="MembershipWindows.FenceAsync"/>: only when it actually fences an unfenced
+/// session does its <c>UPDATE dbo.Sessions</c> turn the session's update lock exclusive, after which it writes the
+/// session's roster and windows); then, peer by peer in ordinal name
 /// order, the peer and its membership with its windows (stale discard, roster row, open; <see cref="MembershipWindows"/>);
-/// then the closes of a removal or replacement. Membership writers are therefore serialized per session, which rules
+/// then the closes of a removal or replacement (<see cref="MembershipWindows.CloseAsync"/>), which come before the
+/// <c>LeftAt</c> stamp, since a close tells active members from stale windows by <c>LeftAt</c>. Membership writers are
+/// therefore serialized per session, which rules
 /// out lock cycles between them (row scans in id order against appends in name order would otherwise deadlock), and
 /// makes the read-then-insert of a membership race-free.
 /// </para>
