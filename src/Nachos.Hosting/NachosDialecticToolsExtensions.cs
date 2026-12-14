@@ -14,6 +14,11 @@ internal static class NachosDialecticToolsExtensions
         services.TryAddScoped<DialecticToolset>();
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IDialecticTool, SearchConclusionsTool>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IDialecticTool, GetReasoningChainTool>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IDialecticTool, SearchMessagesTool>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IDialecticTool, GrepMessagesTool>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IDialecticTool, GetMessagesByDateRangeTool>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IDialecticTool, SearchMessagesTemporalTool>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IDialecticTool, GetConclusionContextTool>());
         return services;
     }
 }

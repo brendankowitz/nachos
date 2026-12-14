@@ -28,13 +28,15 @@ internal static class NachosServiceFactory
         var conclusions = new ConclusionService(store, NullLogger<ConclusionService>.Instance);
         var options = Options.Create(new NachosOptions());
         var resolver = new ConfigurationResolver(options, counter);
+        var search = new HybridSearchService(store, options);
         dialectic ??= new DialecticService(store, counter, representations, peerContext, conclusions,
-            new DialecticToolset([], counter), resolver, options, NullLogger<DialecticService>.Instance);
+            new DialecticToolset([], counter), resolver, options, NullLogger<DialecticService>.Instance,
+            sessionHistory: new SessionHistoryReader(store, search, options, counter));
         return new(store, counter, validator, issuer,
             conclusions,
             peerContext,
             resolver,
-            new HybridSearchService(store, options),
+            search,
             new SessionContextService(store, peerContext, representations, counter),
             new JobService(store),
             dialectic);

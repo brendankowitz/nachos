@@ -17,6 +17,7 @@ using Nachos.Core.Dialectic.StructuredOutput;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
+using Nachos.Core.Search;
 using Nachos.Core.Tokens;
 
 namespace Nachos.Core.Dialectic;
@@ -30,7 +31,8 @@ namespace Nachos.Core.Dialectic;
 /// <para>
 /// Every model call of a request is bounded by one <see cref="InputBudget"/> of <see cref="DialecticSettings.MaxInputTokens"/>
 /// (D22), spent in order: the fixed part (prompt, instructions, the document's envelopes, the offered declarations and
-/// the synthesis instruction), then the card and prefetched rows within half of what remains, then each tool round,
+/// the synthesis instruction), then the card and prefetched rows within half of what remains, then the session history
+/// (D9) within <see cref="DialecticSettings.SessionHistoryTokens"/> and what remains after them, then each tool round,
 /// admitted whole or dropped. A request that reads nothing answers <c>content: null</c> without a synthesis (D7).
 /// </para>
 /// <para>
@@ -82,10 +84,13 @@ public sealed partial class DialecticService
     private readonly NachosChatClients? _chatClients;
     private readonly IEmbeddingGenerator<string, Embedding<float>>? _embeddings;
     private readonly MessageChunker? _chunker;
+    private readonly SessionHistoryReader _sessionHistory;
 
     /// <summary>
     /// Without <paramref name="chatClients"/> every chat is a 503; without <paramref name="embeddings"/> the prefetch is
     /// newest first rather than ranked by the query, which <paramref name="chunker"/> cuts to its first embeddable chunk.
+    /// Without <paramref name="sessionHistory"/> the service reads the history through a reader over the same
+    /// <paramref name="store"/> and settings, exactly as the host registers one.
     /// </summary>
     public DialecticService(
         IMemoryStore store,
@@ -99,7 +104,8 @@ public sealed partial class DialecticService
         ILogger<DialecticService>? logger = null,
         NachosChatClients? chatClients = null,
         IEmbeddingGenerator<string, Embedding<float>>? embeddings = null,
-        MessageChunker? chunker = null)
+        MessageChunker? chunker = null,
+        SessionHistoryReader? sessionHistory = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(tokenCounter);
@@ -122,6 +128,8 @@ public sealed partial class DialecticService
         _chatClients = chatClients;
         _embeddings = embeddings;
         _chunker = chunker;
+        _sessionHistory = sessionHistory
+            ?? new SessionHistoryReader(store, new HybridSearchService(store, options, embeddings, chunker), options, tokenCounter);
     }
 
     /// <summary>Answers <paramref name="request"/>; <paramref name="format"/> is its parsed <c>response_format</c>, if any.</summary>
@@ -286,8 +294,10 @@ public sealed partial class DialecticService
         var documentTokens = ChargeFixedPart(budget, system, document, synthesisInstruction, tools, instructions, format);
 
         var entryTokens = await PrefetchAsync(request, context, document, documentTokens, ct).ConfigureAwait(false);
-        List<ChatMessage> transcript = [system, CountWhole(budget, document, documentTokens + entryTokens)];
+        var historyTokens = await AddSessionHistoryAsync(request, budget, document, ct).ConfigureAwait(false);
+        List<ChatMessage> transcript = [system, CountWhole(budget, document, documentTokens + entryTokens + historyTokens)];
         evidence.RecordConclusions([.. document.Explicit, .. document.HigherLevel]);
+        evidence.RecordMessages(document.History);
         if (document.Card is not null)
         {
             evidence.RecordPeerCard();
@@ -439,10 +449,23 @@ public sealed partial class DialecticService
     }
 
     /// <summary>
+    /// Budget item 3 (D9): the session history, read after the card and prefetch so it spends only what they left, within
+    /// <see cref="DialecticSettings.SessionHistoryTokens"/>. The reader charges each message it keeps; nothing is recorded
+    /// until the whole document is counted, which may remove the oldest of them.
+    /// </summary>
+    /// <returns>The tokens the reader charged.</returns>
+    private async Task<int> AddSessionHistoryAsync(DialecticRequest request, InputBudget budget, InputDocument document, CancellationToken ct)
+    {
+        var before = budget.Remaining;
+        document.SetHistory(await _sessionHistory.ReadAsync(request, budget, ct).ConfigureAwait(false));
+        return before - budget.Remaining;
+    }
+
+    /// <summary>
     /// Budget item 3: the entries were charged one by one, and <paramref name="charged"/> is what the document holds of
     /// the budget (its empty form and each admitted entry). The document is one text part, so it is counted whole and the
-    /// budget corrected to that count, removing the last-admitted entry while it does not fit. With every entry removed it
-    /// is the fixed part's document, which fits.
+    /// budget corrected to that count, removing the last-admitted entry (the oldest history message, then the worst-ranked
+    /// row, then the card) while it does not fit. With every entry removed it is the fixed part's document, which fits.
     /// </summary>
     private ChatMessage CountWhole(InputBudget budget, InputDocument document, int charged)
     {
@@ -776,6 +799,7 @@ public sealed partial class DialecticService
     {
         private readonly List<ProjectedConclusion> _explicit = [];
         private readonly List<ProjectedConclusion> _higherLevel = [];
+        private readonly List<MessageRecord> _history = [];
         private readonly Stack<Action> _admitted = new();
 
         public IReadOnlyList<string>? Card { get; private set; }
@@ -783,6 +807,9 @@ public sealed partial class DialecticService
         public IReadOnlyList<ProjectedConclusion> Explicit => _explicit;
 
         public IReadOnlyList<ProjectedConclusion> HigherLevel => _higherLevel;
+
+        /// <summary>The session history messages, oldest first.</summary>
+        public IReadOnlyList<MessageRecord> History => _history;
 
         public static string RowJson(ProjectedConclusion row, bool includeSourceIds) =>
             ToolProjection.Conclusion(row, includeSourceIds).ToJsonString(ModelText);
@@ -807,6 +834,19 @@ public sealed partial class DialecticService
             _admitted.Push(() => _higherLevel.RemoveAt(_higherLevel.Count - 1));
         }
 
+        /// <summary>
+        /// Sets the history, oldest first. Its messages were admitted newest first, so the oldest is the last admitted and
+        /// the first removed.
+        /// </summary>
+        public void SetHistory(IReadOnlyList<MessageRecord> chronological)
+        {
+            _history.AddRange(chronological);
+            foreach (var _ in chronological)
+            {
+                _admitted.Push(() => _history.RemoveAt(0));
+            }
+        }
+
         /// <summary>Removes the entry admitted last.</summary>
         /// <exception cref="InvalidOperationException">No entry is left.</exception>
         public void RemoveLast() => _admitted.Pop()();
@@ -821,7 +861,13 @@ public sealed partial class DialecticService
                 ["explicit_conclusions"] = new JsonArray([.. _explicit.Select(row => ToolProjection.Conclusion(row, false))]),
                 ["higher_level_conclusions"] = new JsonArray([.. _higherLevel.Select(row => ToolProjection.Conclusion(row, true))]),
                 ["peer_card"] = Card is null ? null : CardNode(Card),
-                ["session"] = sessionName is null ? null : new JsonObject { ["id"] = sessionName, ["messages"] = new JsonArray() },
+                ["session"] = sessionName is null
+                    ? null
+                    : new JsonObject
+                    {
+                        ["id"] = sessionName,
+                        ["messages"] = new JsonArray([.. _history.Select(ToolProjection.Message)]),
+                    },
             }.ToJsonString(ModelText);
 
         private static JsonArray CardNode(IReadOnlyList<string> card) => new([.. card.Select(entry => JsonValue.Create(entry))]);

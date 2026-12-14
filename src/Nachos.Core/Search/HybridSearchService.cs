@@ -10,8 +10,8 @@ namespace Nachos.Core.Search;
 
 /// <summary>
 /// Message search (spec §11.5): vector and lexical candidates retrieved concurrently and fused with
-/// <see cref="ReciprocalRankFusion"/>. Every search takes the request's <see cref="VisibilityPolicy"/>; inputs are
-/// trusted (the caller validated them).
+/// <see cref="ReciprocalRankFusion"/>, and range reads of the same candidates (<see cref="ListAsync"/>). Every read takes
+/// the request's <see cref="VisibilityPolicy"/>; inputs are trusted (the caller validated them).
 /// </summary>
 /// <remarks>
 /// The embedding generator is optional: without one, search is lexical only rather than unavailable, because the lexical
@@ -76,5 +76,24 @@ public sealed class HybridSearchService(
             return await store.Search.VectorAsync(visible, embedded, take, vectorCap, ct)
                 .ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// The first <paramref name="take"/> visible messages of <paramref name="request"/> inside <paramref name="window"/>,
+    /// in the window's order. The store reads them narrowed to what <paramref name="policy"/> shows, and every returned
+    /// message passes <see cref="VisibilityPolicy.Allows(MessageRecord)"/> again, so a page can hold fewer than
+    /// <paramref name="take"/> messages only when the store returned a row the policy hides.
+    /// </summary>
+    /// <exception cref="NotFoundException">The workspace does not exist.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="take"/> is less than 1 or more than 100.</exception>
+    public async Task<IReadOnlyList<MessageRecord>> ListAsync(
+        MessageSearchRequest request, MessageWindow window, int take, VisibilityPolicy policy, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(window);
+        ArgumentNullException.ThrowIfNull(policy);
+        var visible = request with { Filter = policy.RestrictMessages(request.Filter) };
+        var listed = await store.Search.ListAsync(visible, window, take, ct).ConfigureAwait(false);
+        return [.. listed.Where(policy.Allows)];
     }
 }
