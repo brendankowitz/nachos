@@ -11,7 +11,10 @@ CREATE TABLE [dbo].[Sessions]
     [InternalMetadata] NVARCHAR (MAX) NOT NULL CONSTRAINT [DF_Sessions_InternalMetadata] DEFAULT N'{}',
     [Configuration]    NVARCHAR (MAX) NOT NULL CONSTRAINT [DF_Sessions_Configuration] DEFAULT N'{}',
     [CreatedAt]        DATETIMEOFFSET (7) NOT NULL, -- application clock; no DB default
-
+    -- Membership fence F (spec entry 18): messages with Seq < F keep the frozen timestamp membership of
+    -- SessionPeers.LegacyJoinedAt/LegacyLeftAt, Seq >= F use SessionPeerWindows. NULL = a session written only by a
+    -- build before Seq windows, read by its old timestamp rule until its first locked membership or append write.
+    [MembershipFenceSeq] BIGINT       NULL,
     CONSTRAINT [PK_Sessions] PRIMARY KEY CLUSTERED ([Id]),
     -- JSON columns hold a JSON object; each CHECK is written in the form SQL Server stores
     -- (sys.check_constraints.definition), so DacFx sees no drift.

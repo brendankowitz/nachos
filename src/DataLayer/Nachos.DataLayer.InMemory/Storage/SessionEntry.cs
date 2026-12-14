@@ -65,20 +65,20 @@ internal sealed class SessionEntry(SessionRecord record, long order)
     public bool IsActiveMember(string peerName) => Members.GetValueOrDefault(peerName)?.IsActive == true;
 
     /// <summary>
-    /// Makes the peer an active member with <paramref name="config"/>: an active member keeps its <c>JoinedAt</c>,
-    /// anyone else (new or former member) joins now. Reactivation reuses the existing row.
+    /// Makes the peer an active member with <paramref name="config"/>: an active member keeps its open window, anyone
+    /// else (new or former member) opens one at the next message's <c>Seq</c>. A former member keeps its earlier windows.
     /// </summary>
-    public void Activate(string peerName, SessionPeerConfig config, DateTimeOffset now) =>
-        Members[peerName] = Members.TryGetValue(peerName, out var existing) && existing.IsActive
-            ? existing with { Config = config }
-            : new Membership(config, now, LeftAt: null);
+    public void Activate(string peerName, SessionPeerConfig config) =>
+        Members[peerName] = Members.TryGetValue(peerName, out var existing)
+            ? existing.Join(LastSeq + 1) with { Config = config }
+            : Membership.From(config, LastSeq + 1);
 
-    /// <summary>Marks an active member as left; anyone else is a no-op.</summary>
-    public void Leave(string peerName, DateTimeOffset now)
+    /// <summary>Closes an active member's window before the next message's <c>Seq</c>; anyone else is a no-op.</summary>
+    public void Leave(string peerName)
     {
         if (Members.TryGetValue(peerName, out var existing) && existing.IsActive)
         {
-            Members[peerName] = existing with { LeftAt = now };
+            Members[peerName] = existing.Leave(LastSeq + 1);
         }
     }
 

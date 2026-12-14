@@ -308,7 +308,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
 
     /// <summary>
     /// A session's purge order: message chunks, summaries, its explicit conclusions (each batch's removed ones then
-    /// tombstone their dependents, D7), its work items other than the job's own, memberships, messages.
+    /// tombstone their dependents, D7), its work items other than the job's own, membership windows, memberships, messages.
     /// </summary>
     private static readonly PurgeStep[] SessionSteps =
     [
@@ -316,14 +316,16 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         PurgeStep.Rows("dbo.SessionSummaries", "r.SessionId = @session"),
         PurgeStep.Conclusions("r.WorkspaceId = @workspace AND r.SessionId = @session", TombstoneDependents),
         PurgeStep.Rows("dbo.WorkItems", "r.WorkspaceId = @workspace AND r.SessionId = @session AND " + NotOwnUnit, " WITH (FORCESEEK)"),
+        PurgeStep.Rows("dbo.SessionPeerWindows", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
         PurgeStep.Rows("dbo.SessionPeers", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
         PurgeStep.Rows("dbo.Messages", "r.SessionId = @session"),
     ];
 
     /// <summary>
     /// A workspace's purge order: the rows of all its sessions table by table (chunks, summaries, then every conclusion of
-    /// the workspace with its source rows, work items other than the job's own, memberships, messages, the sessions), then
-    /// collections, peer cards, idempotency records, its grants and its peers. No conclusion is tombstoned: all of them go.
+    /// the workspace with its source rows, work items other than the job's own, membership windows, memberships, messages,
+    /// the sessions), then collections, peer cards, idempotency records, its grants and its peers. No conclusion is
+    /// tombstoned: all of them go.
     /// </summary>
     private static readonly PurgeStep[] WorkspaceSteps =
     [
@@ -331,6 +333,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         PurgeStep.Rows("dbo.SessionSummaries", "r.WorkspaceId = @workspace"),
         PurgeStep.Conclusions("r.WorkspaceId = @workspace", afterDelete: ""),
         PurgeStep.Rows("dbo.WorkItems", "r.WorkspaceId = @workspace AND " + NotOwnUnit, " WITH (FORCESEEK)"),
+        PurgeStep.Rows("dbo.SessionPeerWindows", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.SessionPeers", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.Messages", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.Sessions", "r.WorkspaceId = @workspace"),
