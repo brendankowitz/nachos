@@ -145,7 +145,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
         var to = _profileNames[failedAttempt + 1];
         var status = ProviderFailure.StatusOf(exception);
         LogFallback(_logger, exception, from, exception.GetType().Name, status, to);
-        Activity.Current?.AddEvent(new ActivityEvent("nachos.llm.fallback", tags: new ActivityTagsCollection
+        AgentCallTags.ChatActivity()?.AddEvent(new ActivityEvent("nachos.llm.fallback", tags: new ActivityTagsCollection
         {
             ["nachos.llm.from_profile"] = from,
             ["nachos.llm.to_profile"] = to,

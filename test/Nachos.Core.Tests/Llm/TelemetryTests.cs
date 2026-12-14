@@ -8,7 +8,9 @@ using Nachos.Testing;
 
 namespace Nachos.Core.Tests.Llm;
 
-// Shares the process-wide Nachos.Llm activity source with FallbackChatClientTests; see NoChatSpan_LeavesTheEnclosingSpanUntagged.
+// This class registers name-based Nachos.Llm listeners, which would make OpenTelemetry start a chat span and defeat the
+// no-listener case in NoChatSpan_LeavesTheEnclosingSpanUntagged. Serialising the classes keeps them from overlapping;
+// that test's HasListeners() precondition guards against any other name-based listener.
 [Collection("Nachos.Llm activity source")]
 public sealed class TelemetryTests
 {
@@ -137,9 +139,10 @@ public sealed class TelemetryTests
                 },
             }
             : new LlmOptions { Profiles = { ["first"] = new ModelProfile() } };
-        using var clients = new NachosChatClients(options, _ =>         new ScriptedChatClient().EnqueueStream("o", "k"), NullLogger.Instance);
+        using var clients = new NachosChatClients(options, _ => new ScriptedChatClient().EnqueueStream("o", "k"), NullLogger.Instance);
 
         // Nothing listens to the Nachos.Llm source, so OpenTelemetry starts no chat span and the parent stays current.
+        clients.ForProfile("first").GetService<ActivitySource>().ShouldNotBeNull().HasListeners().ShouldBeFalse();
         using var parentSource = new ActivitySource($"parent-{Guid.NewGuid():N}");
         using var parentListener = new ActivityListener
         {

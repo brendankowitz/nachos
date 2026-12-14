@@ -11,7 +11,9 @@ using Nachos.Testing;
 
 namespace Nachos.Core.Tests.Llm;
 
-// Shares the process-wide Nachos.Llm activity source with TelemetryTests, whose no-listener case needs it unobserved.
+// Serialised with TelemetryTests, whose name-based Nachos.Llm listeners must not run alongside its no-listener case
+// (NoChatSpan_LeavesTheEnclosingSpanUntagged asserts that precondition). This class listens by source instance, so it
+// cannot interfere itself.
 [Collection("Nachos.Llm activity source")]
 public sealed class FallbackChatClientTests
 {
@@ -112,14 +114,8 @@ public sealed class FallbackChatClientTests
         var primary = new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
         var secondary = new ScriptedChatClient().EnqueueText("from fallback");
         using var client = new NachosFallbackChatClient(primary, [secondary], ["fast", "big"], logger);
-        using var source = new ActivitySource("fallback-test");
-        using var listener = new ActivityListener
-        {
-            ShouldListenTo = s => s.Name == "fallback-test",
-            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
-        };
-        ActivitySource.AddActivityListener(listener);
-        using var activity = source.StartActivity("call");
+        using var spans = new SpanScope(NachosChatClients.TelemetrySourceName, ChatOperation);
+        using var activity = spans.Start("call");
 
         await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
 
@@ -330,6 +326,21 @@ public sealed class FallbackChatClientTests
         await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
 
         span.GetTagItem(AgentCallTags.ProfileTag).ShouldBeNull();
+    }
+
+    [Theory]
+    [MemberData(nameof(NonChatSpans))]
+    public async Task Fallback_EventNotAddedToANonChatSpan(string sourceName, string? operation)
+    {
+        var primary = new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
+        var secondary = new ScriptedChatClient().EnqueueText("from fallback");
+        using var client = Create(primary, secondary);
+        using var spans = new SpanScope(sourceName, operation);
+        using var span = spans.Start("call");
+
+        await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
+
+        span.Events.ShouldBeEmpty();
     }
 
     [Fact]
