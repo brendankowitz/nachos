@@ -76,9 +76,15 @@ public sealed class SessionAllowlistTests
     public void Over100_422()
     {
         var ids = Enumerable.Range(0, 101).Select(i => $"s{i.ToString(CultureInfo.InvariantCulture)}").ToArray();
-        var filters = new JsonObject { ["session_id"] = new JsonArray([.. ids.Select(id => (JsonNode)id)]) };
+        var listFilters = new JsonObject { ["session_id"] = new JsonArray([.. ids.Select(id => (JsonNode)id)]) };
+        var inFilters = new JsonObject
+        {
+            ["session_id"] = new JsonObject { ["in"] = new JsonArray([.. ids.Select(id => (JsonNode)id)]) }
+        };
 
-        Should.Throw<RequestValidationException>(() => SessionAllowlist.Parse(filters)).Errors.ShouldHaveSingleItem()
+        Should.Throw<RequestValidationException>(() => SessionAllowlist.Parse(listFilters)).Errors.ShouldHaveSingleItem()
+            .Loc.ShouldBe(["body", "filters", "session_id"]);
+        Should.Throw<RequestValidationException>(() => SessionAllowlist.Parse(inFilters)).Errors.ShouldHaveSingleItem()
             .Loc.ShouldBe(["body", "filters", "session_id"]);
         SessionAllowlist.Parse(new JsonObject { ["session_id"] = new JsonArray([.. ids.Take(100).Select(id => (JsonNode)id)]) })
             .ShouldNotBeNull().Count.ShouldBe(100);
