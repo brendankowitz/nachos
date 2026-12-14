@@ -151,6 +151,11 @@ public sealed class NachosOptions
                 continue;
             }
 
+            if (options.Profile is not null && string.IsNullOrWhiteSpace(options.Profile))
+            {
+                errors.Add($"{path}.Profile must not be blank.");
+            }
+
             if (options.MaxToolIterations < 1)
             {
                 errors.Add($"{path}.MaxToolIterations must be at least 1.");

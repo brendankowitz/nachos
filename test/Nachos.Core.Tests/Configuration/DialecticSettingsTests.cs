@@ -59,6 +59,17 @@ public sealed class DialecticSettingsTests
         options.ValidationErrors().ShouldBeEmpty();
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    public void BlankLevelProfile_FailsValidation(string profile)
+    {
+        var options = new NachosOptions();
+        options.Dialectic.Levels.Low.Profile = profile;
+
+        options.ValidationErrors().ShouldContain("Dialectic.Levels.Low.Profile must not be blank.");
+    }
+
     [Fact]
     public void ToolsArray_NotAppendedToDefault()
     {
