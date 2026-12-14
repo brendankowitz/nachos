@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nachos.Abstractions;
@@ -8,13 +9,10 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 
 /// <summary>
 /// A client-supplied <c>response_format</c> JSON schema, restricted to the subset Nachos can both send to a model and
-/// enforce on its output: typed scalars, objects with properties, arrays with items, enums, <c>anyOf</c>/<c>oneOf</c>,
+/// enforce on its output: typed scalars, objects with properties, arrays with items, enums, <c>const</c>, <c>anyOf</c>/<c>oneOf</c>,
 /// type lists, <c>required</c>, <c>default</c>, <c>description</c> and non-recursive local <c>$ref</c>s. Parsing
-/// rejects the keywords it knows it cannot honour (<c>allOf</c>, <c>not</c>, <c>if</c>/<c>then</c>/<c>else</c>,
-/// <c>patternProperties</c>, schema-valued <c>additionalProperties</c>, remote or non-definition references) and
-/// malformed uses of the keywords it supports with a 422. Keywords it does not recognise at all (<c>title</c>,
-/// <c>$schema</c>, <c>examples</c>, a boolean <c>additionalProperties</c>, ...) are ignored: they are neither enforced nor
-/// forwarded in <see cref="ModelSchema"/>.
+/// rejects unknown keywords and unsupported assertions with a 422. Recognized annotations other than description
+/// and a boolean <c>additionalProperties</c> are ignored, not forwarded in <see cref="ModelSchema"/>.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -25,7 +23,8 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 /// Defaults are written normalized, and filling in their own defaults is charged before each copy, so it stops at the
 /// cap; a replaced or shadowed default is not written but must fit the cap alone once normalized.
 /// Each parse also allows at most 8,388,608 UTF-8 bytes of normalization copies and default insertions, including
-/// those discarded by failed union alternatives.
+/// those discarded by failed union alternatives. Each parse, validation and candidate search also has one
+/// non-refundable work allowance for visits, comparisons, serialization and cloning.
 /// Following <c>$ref</c> chains of definitions that are themselves only references costs at most 50,000 steps, and
 /// each chain is walked once per parse. Any of these is a 422 at <c>["body", "response_format"]</c> or at the
 /// offending path.
@@ -33,16 +32,17 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 /// <para>
 /// <b>References.</b> Beside a <c>$ref</c> only <c>description</c>, <c>default</c> (which override the definition's) and
 /// ignored keywords are allowed; a supported assertion or hint (<c>type</c>, <c>properties</c>, <c>enum</c>,
-/// <c>minLength</c>, ...) there is rejected at its path rather than silently dropped.
+/// <c>maxLength</c>, ...) there is rejected at its path rather than silently dropped.
 /// </para>
 /// <para>
 /// <b>Omitted versus null.</b> A property that is absent from an output stays absent; one that is present as JSON null
 /// is a null value. A property with a default takes it when absent, required or not. A null member of a union admits
 /// an explicit null but never makes a property optional. Integral numbers (<c>1</c>, <c>1.0</c>, <c>1e2</c>) are
-/// integers, so they match <c>integer</c> and <c>number</c> alike when unions are matched.
+/// integers, so they match <c>integer</c> and <c>number</c> alike when unions are matched. Exact comparisons
+/// support up to 38 significant exponent digits.
 /// </para>
 /// <para>
-/// <b>Constraints.</b> <c>minLength</c>, <c>pattern</c>, <c>minimum</c> and the like are kept as hints in
+/// <b>Constraints.</b> Only <c>minItems</c>, <c>maxLength</c>, <c>pattern</c>, <c>minimum</c> and <c>format</c> are kept as hints in
 /// <see cref="ModelSchema"/> and never enforced.
 /// </para>
 /// </remarks>
@@ -50,7 +50,6 @@ public sealed class ResponseFormatSchema
 {
     private const int MaxDepth = 20;
     private const int MaxNodes = 500;
-    private const int MaxReasonLength = 300;
     private const int MaxJsonDepth = 64;
     private const int MaxSchemaBytes = SchemaNode.MaxSerializedBytes;
     private const int MaxResolutionSteps = 50_000;
@@ -64,10 +63,10 @@ public sealed class ResponseFormatSchema
 
     private readonly SchemaNode _root;
 
-    private ResponseFormatSchema(SchemaNode root)
+    private ResponseFormatSchema(SchemaNode root, NormalizationWork work)
     {
         _root = root;
-        ModelSchema = Serialize(root.ToJson());
+        ModelSchema = Serialize(root.ToJson(work), work);
     }
 
     /// <summary>
@@ -77,12 +76,14 @@ public sealed class ResponseFormatSchema
     public JsonElement ModelSchema { get; }
 
     /// <summary>The final, exact check of the expanded schema's JSON depth and serialized size.</summary>
-    private static JsonElement Serialize(JsonObject schema)
+    private static JsonElement Serialize(JsonObject schema, NormalizationWork work)
     {
         byte[] bytes;
         try
         {
+            work.ChargeTree(schema);
             bytes = JsonSerializer.SerializeToUtf8Bytes(schema);
+            work.Spend(bytes.Length);
         }
         catch (JsonException)
         {
@@ -96,19 +97,24 @@ public sealed class ResponseFormatSchema
 
     /// <summary>Parses <paramref name="responseFormat"/>, the client's schema object, into the supported subset.</summary>
     /// <exception cref="RequestValidationException">The schema is malformed or outside the subset (422).</exception>
-    public static ResponseFormatSchema Parse(JsonObject responseFormat)
+    public static ResponseFormatSchema Parse(JsonObject responseFormat) => Parse(responseFormat, new NormalizationWork());
+
+    internal static ResponseFormatSchema Parse(JsonObject responseFormat, NormalizationWork work)
     {
-        JsonNode? canonical;
         try
         {
-            canonical = StrictJsonData.ToCanonical(responseFormat);
+            var canonical = StrictJsonData.ToCanonical(responseFormat)!.AsObject();
+            work.ChargeTree(canonical);
+            return new ResponseFormatSchema(new Parser(canonical, work).ParseRoot(), work);
+        }
+        catch (WorkLimitException ex)
+        {
+            throw Reject(Location, ex.Message, "unsupported");
         }
         catch (NachosValidationException ex)
         {
             throw Reject(Location, ex.Detail);
         }
-
-        return new ResponseFormatSchema(new Parser(canonical!.AsObject()).ParseRoot());
     }
 
     /// <summary>
@@ -122,8 +128,23 @@ public sealed class ResponseFormatSchema
     /// text again returns it unchanged), or <see cref="StructuredOutputResult.Invalid"/> with a short reason that names
     /// the JSON path.
     /// </returns>
-    public StructuredOutputResult Validate(string output)
+    public StructuredOutputResult Validate(string output) => Validate(output, new NormalizationWork(OutputOptions));
+
+    internal StructuredOutputResult Validate(string output, NormalizationWork work)
     {
+        try
+        {
+            return ValidateCore(output, work);
+        }
+        catch (WorkLimitException ex)
+        {
+            return new StructuredOutputResult.Invalid("$: " + ex.Message);
+        }
+    }
+
+    private StructuredOutputResult ValidateCore(string output, NormalizationWork work)
+    {
+        work.Spend(output.Length);
         JsonNode? parsed;
         try
         {
@@ -140,7 +161,6 @@ public sealed class ResponseFormatSchema
         }
 
         var tooLarge = new StructuredOutputResult.Invalid($"output is larger than {SchemaNode.MaxSerializedBytes} bytes");
-        var work = new NormalizationWork(OutputOptions);
         var budget = new NormalizationBudget(SchemaNode.MaxSerializedBytes, work);
         if (!budget.TryCharge(work.SizeOf(parsed)))
         {
@@ -150,13 +170,12 @@ public sealed class ResponseFormatSchema
         var violation = _root.Conform(parsed, budget, out var normalized);
         if (violation is not null)
         {
-            var reason = violation.Reason;
-            return new StructuredOutputResult.Invalid(reason.Length > MaxReasonLength ? reason[..MaxReasonLength] + "..." : reason);
+            return new StructuredOutputResult.Invalid(violation.Reason);
         }
 
         // The budget bounds the work; this is the exact check of what is returned.
-        var content = normalized!.ToJsonString(OutputOptions);
-        return System.Text.Encoding.UTF8.GetByteCount(content) > SchemaNode.MaxSerializedBytes
+        var content = work.Serialize(normalized);
+        return Encoding.UTF8.GetByteCount(content) > SchemaNode.MaxSerializedBytes
             ? tooLarge
             : new StructuredOutputResult.Valid(content);
     }
@@ -164,10 +183,24 @@ public sealed class ResponseFormatSchema
     /// <summary>
     /// The smallest instance of the schema: required properties only, each the first valid candidate. If no candidate
     /// validates (an unsatisfiable schema, or one whose valid instances are all outside the bounded search) the
-    /// first candidate is returned and <see cref="Validate"/> rejects it.
+    /// first candidate is returned. Work exhaustion also returns the first choice, without further search.
+    /// As for any model answer, <see cref="Validate(string)"/> decides whether the result is usable.
     /// </summary>
-    public JsonObject MinimalInstance() =>
-        _root.Candidates()[0]?.DeepClone() as JsonObject ?? new JsonObject();
+    public JsonObject MinimalInstance() => MinimalInstance(new NormalizationWork(OutputOptions));
+
+    internal JsonObject MinimalInstance(NormalizationWork work)
+    {
+        var search = new SchemaNode.Search(work);
+        try
+        {
+            var candidate = _root.Candidates(search, root: true)[0];
+            return (JsonObject)work.Clone(candidate)!;
+        }
+        catch (WorkLimitException)
+        {
+            return _root.FirstRootCandidate(search);
+        }
+    }
 
     private static string StripFence(string output)
     {
@@ -196,15 +229,21 @@ public sealed class ResponseFormatSchema
         node is JsonValue value && value.GetValueKind() == JsonValueKind.String ? value.GetValue<string>() : null;
 
     /// <summary>Turns the (canonical) document into a <see cref="SchemaNode"/> tree, inlining references.</summary>
-    private sealed class Parser(JsonObject document)
+    private sealed class Parser(JsonObject document, NormalizationWork work)
     {
-        private static readonly string[] UnsupportedKeywords = ["allOf", "not", "if", "then", "else", "patternProperties"];
+        private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-        private static readonly string[] ReferenceSiblings = ["type", "properties", "required", "items", "enum", "anyOf", "oneOf", .. SchemaNode.HintKeywords];
+        private static readonly string[] ReferenceSiblings = ["type", "properties", "required", "items", "enum", "const", "anyOf", "oneOf", .. SchemaNode.HintKeywords];
+
+        private static readonly HashSet<string> AllowedKeywords = new(StringComparer.Ordinal)
+        {
+            "$ref", "$defs", "definitions", "description", "default", "additionalProperties",
+            "title", "examples", "$comment", "$schema", "$id", "deprecated", "readOnly", "writeOnly",
+        };
 
         private readonly Dictionary<string, Resolution> _resolutions = new(StringComparer.Ordinal);
         private readonly List<Resolution> _active = [];
-        private readonly NormalizationWork _work = new();
+        private readonly NormalizationWork _work = work;
         private int _nodes;
         private int _steps;
 
@@ -226,6 +265,7 @@ public sealed class ResponseFormatSchema
 
         private SchemaNode ParseNode(JsonNode? json, IReadOnlyList<object> path, int depth, bool descriptionReplaced = false, bool defaultReplaced = false)
         {
+            _work.Visit();
             if (json is not JsonObject schema)
             {
                 throw Reject(path, "a schema must be a JSON object");
@@ -251,16 +291,27 @@ public sealed class ResponseFormatSchema
             // about to replace is not part of the expanded form and is neither charged nor kept.
             var facts = FactsOf(schema, path);
             Charge(facts.PayloadBytes + (descriptionReplaced ? 0 : facts.DescriptionBytes));
+            var properties = ParseProperties(schema, path, depth);
+            var items = ParseItems(schema, path, depth);
+            var anyOf = ParseUnion(schema, "anyOf", path, depth);
+            var oneOf = ParseUnion(schema, "oneOf", path, depth);
             var node = new SchemaNode
             {
                 Types = facts.Types,
                 Description = descriptionReplaced ? null : facts.Description,
-                Properties = ParseProperties(schema, path, depth),
+                Properties = properties,
                 Required = facts.Required,
-                Items = ParseItems(schema, path, depth),
+                Items = items,
                 EnumValues = facts.EnumValues,
-                AnyOf = ParseUnion(schema, "anyOf", path, depth),
-                OneOf = ParseUnion(schema, "oneOf", path, depth),
+                Constant = facts.Constant,
+                AnyOf = anyOf,
+                OneOf = oneOf,
+                // Null cannot acquire defaults. Resolve its priority bottom-up so an exhausted search
+                // need not try any union alternatives to choose between null and a typed value.
+                AdmitsNull = (facts.Types.Count == 0 || facts.Types.Contains("null")) &&
+                    facts.EnumValues?.IncludesNull != false && facts.Constant?.IncludesNull != false &&
+                    (anyOf is null || anyOf.Any(branch => branch.AdmitsNull)) &&
+                    (oneOf is null || oneOf.Count(branch => branch.AdmitsNull) == 1),
                 Hints = facts.Hints,
             };
 
@@ -290,13 +341,15 @@ public sealed class ResponseFormatSchema
         /// </summary>
         private sealed class Facts
         {
-            public required IReadOnlyList<string> Types { get; init; }
+            public required List<string> Types { get; init; }
 
             public required string? Description { get; init; }
 
             public required IReadOnlyList<string> Required { get; init; }
 
-            public required IReadOnlyList<JsonNode?>? EnumValues { get; init; }
+            public required ScalarSet? EnumValues { get; init; }
+
+            public required ScalarSet? Constant { get; init; }
 
             public required IReadOnlyList<KeyValuePair<string, JsonNode?>> Hints { get; init; }
 
@@ -320,16 +373,22 @@ public sealed class ResponseFormatSchema
             var types = ParseTypes(schema, path);
             var description = ParseDescription(schema, path);
             var required = ParseRequired(schema, path);
-            var enumValues = ParseEnum(schema, path);
+            var enumValues = ParseValues(schema, "enum", path);
+            var constant = ParseValues(schema, "const", path);
             var hints = SchemaNode.HintKeywords
                 .Where(schema.ContainsKey)
-                .Select(keyword => new KeyValuePair<string, JsonNode?>(keyword, schema[keyword]?.DeepClone()))
+                .Select(keyword => new KeyValuePair<string, JsonNode?>(keyword, _work.Clone(schema[keyword])))
                 .ToList();
 
-            var payload = required.Sum(StringSize) + hints.Sum(hint => ValueSize(hint.Value));
+            var payload = required.Sum(StringSize) + hints.Sum(hint => _work.SizeOf(hint.Value));
             if (enumValues is not null)
             {
-                payload += enumValues.Sum(ValueSize) + 2;
+                payload += enumValues.Values.Sum(_work.SizeOf) + 2;
+            }
+
+            if (constant is not null)
+            {
+                payload += _work.SizeOf(constant.Values[0]);
             }
 
             if (schema["properties"] is JsonObject properties)
@@ -343,6 +402,7 @@ public sealed class ResponseFormatSchema
                 Description = description,
                 Required = required,
                 EnumValues = enumValues,
+                Constant = constant,
                 Hints = hints,
                 PayloadBytes = payload,
                 DescriptionBytes = description is null ? 0 : StringSize(description),
@@ -361,16 +421,18 @@ public sealed class ResponseFormatSchema
         }
 
         /// <summary>The serialized size of a string including its quotes (the default encoder, as <see cref="ModelSchema"/> uses).</summary>
-        private static long StringSize(string text) => JsonEncodedText.Encode(text).EncodedUtf8Bytes.Length + 2L;
-
-        private static long ValueSize(JsonNode? value) => value is null ? 4 : System.Text.Encoding.UTF8.GetByteCount(value.ToJsonString());
-
-        private static void RejectUnsupported(JsonObject schema, IReadOnlyList<object> path)
+        private long StringSize(string text)
         {
-            // Known keys are looked up, not the schema's keys scanned: a schema may carry any number of ignored ones.
-            foreach (var key in UnsupportedKeywords)
+            _work.Visit(text);
+            return JsonEncodedText.Encode(text).EncodedUtf8Bytes.Length + 2L;
+        }
+
+        private void RejectUnsupported(JsonObject schema, IReadOnlyList<object> path)
+        {
+            foreach (var (key, _) in schema)
             {
-                if (schema.ContainsKey(key))
+                _work.Visit(key);
+                if (!AllowedKeywords.Contains(key) && !ReferenceSiblings.Contains(key))
                 {
                     throw RequestValidationException.Unsupported(At(path, key));
                 }
@@ -497,6 +559,7 @@ public sealed class ResponseFormatSchema
         /// </summary>
         private Resolution Resolve(string text, IReadOnlyList<object> referencePath)
         {
+            _work.Visit(text);
             if (_resolutions.TryGetValue(text, out var known))
             {
                 return known;
@@ -509,6 +572,7 @@ public sealed class ResponseFormatSchema
             var currentPath = referencePath;
             while (true)
             {
+                _work.Visit(current);
                 if (_resolutions.TryGetValue(current, out tail))
                 {
                     break;
@@ -607,24 +671,60 @@ public sealed class ResponseFormatSchema
             return string.Join(" -> ", head.Take(Shown)) + (head.Count > Shown ? " -> ..." : string.Empty) + " -> " + closing;
         }
 
-        /// <summary>Splits <c>#/$defs/Name</c> or <c>#/definitions/Name</c> (one decoded token), or null for any other form.</summary>
+        /// <summary>Decode the URI fragment once, then split and unescape the two JSON Pointer tokens.</summary>
         private static (string Container, string Name)? SplitReference(string reference)
         {
-            foreach (var container in new[] { "$defs", "definitions" })
+            if (!reference.StartsWith('#'))
             {
-                var prefix = "#/" + container + "/";
-                if (!reference.StartsWith(prefix, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                var token = reference[prefix.Length..];
-                return token.Length == 0 || token.Contains('/', StringComparison.Ordinal)
-                    ? null
-                    : (container, token.Replace("~1", "/", StringComparison.Ordinal).Replace("~0", "~", StringComparison.Ordinal));
+                return null;
             }
 
-            return null;
+            if (reference.Contains('%', StringComparison.Ordinal))
+            {
+                var bytes = StrictUtf8.GetBytes(reference);
+                var written = 0;
+                for (var i = 0; i < bytes.Length; i++)
+                {
+                    if (bytes[i] != '%')
+                    {
+                        bytes[written++] = bytes[i];
+                        continue;
+                    }
+
+                    if (bytes.Length - i < 3 || !char.IsAsciiHexDigit((char)bytes[i + 1]) || !char.IsAsciiHexDigit((char)bytes[i + 2]))
+                    {
+                        return null;
+                    }
+
+                    bytes[written++] = (byte)((Uri.FromHex((char)bytes[i + 1]) << 4) | Uri.FromHex((char)bytes[i + 2]));
+                    i += 2;
+                }
+
+                try
+                {
+                    reference = StrictUtf8.GetString(bytes, 0, written);
+                }
+                catch (DecoderFallbackException)
+                {
+                    return null;
+                }
+            }
+
+            if (reference.Split('/', 3) is not ["#", "$defs" or "definitions", { Length: > 0 } token] parts
+                || token.Contains('/', StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            for (var i = 0; i < token.Length; i++)
+            {
+                if (token[i] == '~' && (++i == token.Length || token[i] is not ('0' or '1')))
+                {
+                    return null;
+                }
+            }
+
+            return (parts[1], token.Replace("~1", "/", StringComparison.Ordinal).Replace("~0", "~", StringComparison.Ordinal));
         }
 
         private SchemaNode WithDefault(SchemaNode node, JsonNode? value, IReadOnlyList<object> path)
@@ -744,27 +844,40 @@ public sealed class ResponseFormatSchema
                 : throw Reject(At(path, "items"), "items must be a single schema");
         }
 
-        private static List<JsonNode?>? ParseEnum(JsonObject schema, IReadOnlyList<object> path)
+        private ScalarSet? ParseValues(JsonObject schema, string keyword, IReadOnlyList<object> path)
         {
-            if (!schema.TryGetPropertyValue("enum", out var values))
+            if (!schema.TryGetPropertyValue(keyword, out var value))
             {
                 return null;
             }
 
-            if (values is not JsonArray array || !array.All(IsEnumMember))
+            if (keyword == "enum" && value is not JsonArray)
             {
                 throw Reject(At(path, "enum"), "enum must be a list of strings, integers, booleans or null");
             }
 
-            return array.Select(member => member?.DeepClone()).ToList();
-        }
+            var members = new List<JsonNode?>();
+            var keys = new HashSet<ScalarKey>();
+            IEnumerable<JsonNode?> values = keyword == "enum" ? value!.AsArray() : new[] { value };
+            foreach (var member in values)
+            {
+                if (ScalarKey.Create(member, _work) is not { } key)
+                {
+                    throw Reject(keyword == "enum" ? At(path, keyword, members.Count) : At(path, keyword), ScalarKey.ExponentError);
+                }
 
-        private static bool IsEnumMember(JsonNode? member) => member?.GetValueKind() switch
-        {
-            null or JsonValueKind.Null or JsonValueKind.True or JsonValueKind.False or JsonValueKind.String => true,
-            JsonValueKind.Number => SchemaNode.IsIntegral(member!),
-            _ => false,
-        };
+                if (key.Kind is JsonValueKind.Array or JsonValueKind.Object || key.Scale < 0)
+                {
+                    throw Reject(At(path, keyword), keyword + " supports only strings, integers, booleans or null");
+                }
+
+                _work.Visit(key.Text);
+                keys.Add(key);
+                members.Add(_work.Clone(member));
+            }
+
+            return new ScalarSet(members, keys);
+        }
 
         private List<SchemaNode>? ParseUnion(JsonObject schema, string keyword, IReadOnlyList<object> path, int depth)
         {

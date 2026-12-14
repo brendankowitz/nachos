@@ -18,6 +18,98 @@ public sealed class ResponseFormatSchemaTests
     private static RequestValidationException Rejected(string json) =>
         Should.Throw<RequestValidationException>(() => Parse(json));
 
+    [Theory]
+    [InlineData("prefixItems")]
+    [InlineData("contains")]
+    [InlineData("propertyNames")]
+    [InlineData("unevaluatedProperties")]
+    [InlineData("unevaluatedItems")]
+    [InlineData("dependentSchemas")]
+    [InlineData("dependentRequired")]
+    [InlineData("additionalItems")]
+    [InlineData("minProperties")]
+    [InlineData("maxProperties")]
+    [InlineData("uniqueItems")]
+    [InlineData("multipleOf")]
+    [InlineData("exclusiveMinimum")]
+    [InlineData("exclusiveMaximum")]
+    [InlineData("minLength")]
+    [InlineData("maxItems")]
+    [InlineData("maximum")]
+    [InlineData("x0")]
+    public void OutsideSubset_RejectedAtKeyword(string keyword)
+    {
+        var error = Rejected("{\"type\":\"object\",\"properties\":{\"a\":{\"" + keyword + "\":true}}}");
+        error.Errors.ShouldHaveSingleItem().Loc.ShouldBe(new object[] { "body", "response_format", "properties", "a", keyword });
+    }
+
+    [Fact]
+    public void Annotations_IgnoredWithoutInterpretingTheirContents()
+    {
+        var schema = Parse("""
+            {"type":"object","title":"Example","examples":[{"contains":1}],"$comment":"ok","$schema":"schema",
+             "$id":"example","deprecated":true,"readOnly":true,"writeOnly":false,"description":"kept"}
+            """);
+        schema.ModelSchema.GetRawText().ShouldBe("""{"type":"object","description":"kept"}""");
+    }
+
+    [Theory]
+    [InlineData("1.5")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    public void Const_UsesEnumMemberSubset(string value)
+    {
+        var error = Rejected("{\"type\":\"object\",\"properties\":{\"p\":{\"const\":" + value + "}}}");
+        error.Errors.ShouldHaveSingleItem().Loc.ShouldBe(new object[] { "body", "response_format", "properties", "p", "const" });
+    }
+
+    [Fact]
+    public void Ref_DecodesFragmentOnceBeforePointerTokens()
+    {
+        var schema = Parse("""
+            {"type":"object","properties":{"x":{"$ref":"#%2F%24defs/a%7E1b%20%C3%A9+%2520"}},
+             "$defs":{"a/b é+%20":{"type":"string"}}}
+            """);
+        schema.ModelSchema.GetProperty("properties").GetProperty("x").GetProperty("type").GetString().ShouldBe("string");
+    }
+
+    [Theory]
+    [InlineData("a%")]
+    [InlineData("a%GG")]
+    [InlineData(@"a%1\u0000")]
+    [InlineData("%C3%28")]
+    [InlineData("a%2Fb")]
+    [InlineData("a~")]
+    [InlineData("a~2")]
+    public void Ref_BadEscapesDoNotResolveLiterally(string token)
+    {
+        var error = Rejected("{\"type\":\"object\",\"properties\":{\"x\":{\"$ref\":\"#/$defs/" + token
+            + "\"}},\"$defs\":{\"" + token + "\":{}}}");
+        error.Errors.ShouldHaveSingleItem().Loc.ShouldBe(new object[] { "body", "response_format", "properties", "x", "$ref" });
+    }
+
+    [Fact]
+    public void Enum_UnsupportedExponent_IsLocated()
+    {
+        var error = Rejected("""{"type":"object","properties":{"p":{"enum":[1e123456789012345678901234567890123456789]}}}""");
+        var detail = error.Errors.ShouldHaveSingleItem();
+        detail.Loc.ShouldBe(new object[] { "body", "response_format", "properties", "p", "enum", 0 });
+        detail.Msg.ShouldContain("exponent");
+    }
+
+    [Fact]
+    public void Parse_SharesWorkAcrossDefaultChecksAndRendering()
+    {
+        var input = Obj("""{"type":"object","properties":{"a":{"default":1},"b":{"default":2}}}""");
+        var work = new NormalizationWork(allowance: 10_000);
+        ResponseFormatSchema.Parse(input, work);
+        var cost = 10_000 - work.Remaining;
+        var shortByOne = new NormalizationWork(allowance: cost - 1);
+        var error = Should.Throw<RequestValidationException>(() => ResponseFormatSchema.Parse(input, shortByOne));
+        error.Errors.ShouldHaveSingleItem().Loc.ShouldBe(Root);
+        error.Errors[0].Msg.ShouldContain("work");
+    }
+
     /// <summary>A chain of <paramref name="levels"/> schema nodes: the root, then one nested property per level.</summary>
     private static string Chain(int levels)
     {
@@ -490,12 +582,12 @@ public sealed class ResponseFormatSchemaTests
     [InlineData("type")]
     public void Refs_RepeatedTarget_DoesNotRescanItsUnchargedInput(string kind)
     {
-        // 450 uses (under the node limit) of a definition with 300,000 ignored keys or duplicate list entries: none of
+        // 450 uses (under the node limit) of a definition with ignored examples or duplicate list entries: none of
         // that is written to the expanded schema, so it is read once and not again per use.
         const int Count = 300_000;
         var body = kind switch
         {
-            "ignored" => "\"type\":\"string\"," + string.Join(",", Enumerable.Range(0, Count).Select(i => "\"x" + i + "\":0")),
+            "ignored" => "\"type\":\"string\",\"examples\":[{\"x0\":0}]",
             "required" => "\"type\":\"object\",\"required\":[" + string.Join(",", Enumerable.Repeat("\"a\"", Count)) + "]",
             _ => "\"type\":[" + string.Join(",", Enumerable.Repeat("\"string\"", Count)) + "]",
         };
@@ -546,10 +638,10 @@ public sealed class ResponseFormatSchemaTests
     [InlineData("enum", "[\"a\"]")]
     [InlineData("anyOf", "[{}]")]
     [InlineData("oneOf", "[{}]")]
-    [InlineData("minLength", "1")]
+    [InlineData("maxLength", "1")]
     [InlineData("pattern", "\"a\"")]
     [InlineData("minimum", "0")]
-    [InlineData("uniqueItems", "true")]
+    [InlineData("const", "\"a\"")]
     public void Refs_SupportedKeywordBesideARef_IsRejectedAtThatKeyword(string keyword, string value)
     {
         var useSite = Rejected("{\"type\":\"object\",\"properties\":{\"p\":{\"$ref\":\"#/$defs/S\",\"" + keyword + "\":" + value + "}},\"$defs\":{\"S\":{\"type\":\"string\"}}}");
@@ -868,18 +960,16 @@ public sealed class ResponseFormatSchemaTests
     {
         var schema = Parse("""
             {"type":"object","properties":{
-              "s":{"type":"string","minLength":2,"maxLength":9,"pattern":"^a","format":"email"},
-              "n":{"type":"number","minimum":0,"maximum":5},
+              "s":{"type":"string","maxLength":9,"pattern":"^a","format":"email"},
+              "n":{"type":"number","minimum":0},
               "l":{"type":"array","items":{"type":"string"},"minItems":1}}}
             """);
 
         var props = schema.ModelSchema.GetProperty("properties");
-        props.GetProperty("s").GetProperty("minLength").GetInt32().ShouldBe(2);
         props.GetProperty("s").GetProperty("maxLength").GetInt32().ShouldBe(9);
         props.GetProperty("s").GetProperty("pattern").GetString().ShouldBe("^a");
         props.GetProperty("s").GetProperty("format").GetString().ShouldBe("email");
         props.GetProperty("n").GetProperty("minimum").GetInt32().ShouldBe(0);
-        props.GetProperty("n").GetProperty("maximum").GetInt32().ShouldBe(5);
         props.GetProperty("l").GetProperty("minItems").GetInt32().ShouldBe(1);
     }
 
@@ -904,7 +994,7 @@ public sealed class ResponseFormatSchemaTests
     public static TheoryData<string> RoundTripSchemas() => new()
     {
         """
-        {"type":"object","properties":{"name":{"type":"string","description":"d","minLength":1},"age":{"type":["integer","null"]}},"required":["name","age"]}
+        {"type":"object","properties":{"name":{"type":"string","description":"d","maxLength":1},"age":{"type":["integer","null"]}},"required":["name","age"]}
         """,
         """
         {"type":"object","properties":{"a":{"$ref":"#/$defs/Item"},"b":{"type":"array","items":{"$ref":"#/$defs/Item"}},"c":{"$ref":"#/$defs/Item","description":"own","default":{"id":5}}},

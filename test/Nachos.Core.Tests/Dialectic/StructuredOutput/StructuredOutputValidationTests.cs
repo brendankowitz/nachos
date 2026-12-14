@@ -20,6 +20,209 @@ public sealed class StructuredOutputValidationTests
         schema.Validate(output).ShouldBeOfType<StructuredOutputResult.Invalid>().Reason;
 
     [Fact]
+    public void Const_DiscriminatesReferencedCatAndDog()
+    {
+        var schema = Schema("""
+            {"type":"object","required":["pet"],"properties":{"pet":{"oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}]}},
+             "$defs":{"Cat":{"type":"object","properties":{"kind":{"const":"cat"}},"required":["kind"]},
+                      "Dog":{"type":"object","properties":{"kind":{"const":"dog"}},"required":["kind"]}}}
+            """);
+        var branches = schema.ModelSchema.GetProperty("properties").GetProperty("pet").GetProperty("oneOf");
+        branches[0].GetProperty("properties").GetProperty("kind").GetProperty("const").GetString().ShouldBe("cat");
+        schema.MinimalInstance().ToJsonString().ShouldBe("""{"pet":{"kind":"cat"}}""");
+        Valid(schema, """{"pet":{"kind":"cat"}}""");
+        Valid(Schema(schema.ModelSchema.GetRawText()), """{"pet":{"kind":"dog"}}""");
+        Invalid(schema, """{"pet":{"kind":"fish"}}""").ShouldContain("$.pet");
+    }
+
+    [Fact]
+    public void Const_AndEnum_BothApplyIncludingNullAndExactNumbers()
+    {
+        var schema = Props("""{"a":{"enum":[false,2,"2"],"const":20e-1},"b":{"const":null,"default":null}}""", """["a"]""");
+        Valid(schema, """{"a":2.0}""").ShouldBe("""{"a":2.0,"b":null}""");
+        Invalid(schema, """{"a":"2"}""").ShouldContain("$.a");
+        Invalid(schema, """{"a":2,"b":false}""").ShouldContain("$.b");
+        Invalid(Props("""{"x":{"enum":[1],"const":2}}"""), """{"x":2}""").ShouldContain("$.x");
+        Valid(schema, schema.MinimalInstance().ToJsonString());
+    }
+
+    [Fact]
+    public void Integer_UnsupportedExponent_IsNotAUnionMismatch()
+    {
+        var schema = Props("""{"n":{"anyOf":[{"type":"integer"},{}]}}""");
+        var reason = Invalid(schema, """{"n":1e123456789012345678901234567890123456789}""");
+        reason.ShouldContain("$.n");
+        reason.ShouldContain("exponent");
+    }
+
+    [Fact]
+    public void Reason_TruncationPreservesSurrogatePairs()
+    {
+        var name = new string('x', 39) + "🐈";
+        var schema = Props("{}", "[\"" + name + "\"]");
+        var reason = Invalid(schema, "{}");
+        reason.ShouldContain("...");
+        reason.ShouldNotContain("FFFD");
+        reason.ShouldNotContain("\uFFFD");
+        Violation.Shorten(new string('r', 299) + "🐈", 300).ShouldBe(new string('r', 299) + "...");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReadOnlyTrials_ExhaustOneBudgetEvenWhenDiscarded(bool anyOf)
+    {
+        var miss = new SchemaNode { Types = ["string"] };
+        SchemaNode[] branches = [miss, miss, SchemaNode.Any];
+        var node = anyOf ? new SchemaNode { AnyOf = branches } : new SchemaNode { OneOf = branches };
+        var work = new NormalizationWork(allowance: 48);
+        var budget = new NormalizationBudget(SchemaNode.MaxSerializedBytes, work);
+
+        Should.Throw<WorkLimitException>(() => node.Conform(null, budget, out _));
+        work.Remaining.ShouldBe(0);
+    }
+
+    [Fact]
+    public void Work_ChargesBothNodeOverheadAndLinearData()
+    {
+        var work = new NormalizationWork(allowance: 300);
+        work.Clone(new JsonArray(new JsonObject()));
+        Should.Throw<WorkLimitException>(() => work.Serialize(JsonValue.Create(new string('a', 48))));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Work_DenseSingleBranchFitsAtByteLimit(bool parse)
+    {
+        // Measure only one and two elements. Each further ",0" adds exactly two bytes and the same
+        // visits, comparisons and copies. The missing default forces a copy and a fixed-point recheck.
+        (long Units, int Bytes) Measure(string digits)
+        {
+            var input = """{"xs":[@]}""".Replace("@", digits, StringComparison.Ordinal);
+            var document = JsonNode.Parse("""
+                {"type":"object","properties":{"xs":{"type":"array","items":{"type":"integer","enum":[0],"const":0}},
+                 "d":{"default":0}},"default":@}
+                """.Replace("@", input, StringComparison.Ordinal))!.AsObject();
+            var work = new NormalizationWork();
+            var start = work.Remaining;
+            var text = parse
+                ? ResponseFormatSchema.Parse(document, work).ModelSchema.GetRawText()
+                : ResponseFormatSchema.Parse(document).Validate(input, work).ShouldBeOfType<StructuredOutputResult.Valid>().Content;
+            return (start - work.Remaining, Encoding.UTF8.GetByteCount(text));
+        }
+
+        var one = Measure("0");
+        var two = Measure("0,0");
+        (two.Bytes - one.Bytes).ShouldBe(2);
+        // Round up so the projection covers the boundary even if the wrapper leaves an odd byte.
+        var extra = (SchemaNode.MaxSerializedBytes - one.Bytes + 1) / 2;
+        var projected = one.Units + extra * (two.Units - one.Units);
+        projected.ShouldBeLessThanOrEqualTo(new NormalizationWork().Remaining);
+    }
+
+    [Fact]
+    public void MinimalInstance_ExhaustionUsesFirstChoiceWithoutFiltering()
+    {
+        var schema = Props("""{"p":{"oneOf":[{"type":"integer"},{"enum":[0]}]}}""", """["p"]""");
+        var fallback = schema.MinimalInstance(new NormalizationWork(allowance: 16));
+        fallback.ToJsonString().ShouldBe("""{"p":0}""");
+        Invalid(schema, fallback.ToJsonString()).ShouldContain("$.p");
+        schema.MinimalInstance().ToJsonString().ShouldBe("""{"p":1}""");
+    }
+
+    [Fact]
+    public void MinimalInstance_ExhaustionComposesDefaultsRefsAndBranchOrderAtNaturalDepth()
+    {
+        var schema = Schema("""
+            {"type":"object","required":["choice","nested","nullable","other"],"properties":{
+              "nested":{"$ref":"#/$defs/N"},
+              "choice":{"anyOf":[{"const":"first"},{"type":"integer"}]},
+              "nullable":{"oneOf":[{"type":"string"},{"type":"null"}]},
+              "optional":{"default":false}},
+             "$defs":{"N":{"type":"object","properties":{"a":{"$ref":"#/$defs/A","default":"override"},"b":{"type":"array"}},
+                           "required":["b","a"]},"A":{"type":"string","default":"base"}}}
+            """);
+        var fallback = schema.MinimalInstance(new NormalizationWork(allowance: 16));
+        fallback.ToJsonString().ShouldBe("""{"nested":{"a":"override","b":[]},"choice":"first","nullable":null,"other":null}""");
+        Valid(schema, fallback.ToJsonString()).ShouldBe("""{"nested":{"a":"override","b":[]},"choice":"first","nullable":null,"other":null,"optional":false}""");
+    }
+
+    [Fact]
+    public void MinimalInstance_ExhaustionReturnsDetachedNormalizedRootDefault()
+    {
+        var schema = Schema("""{"type":"object","default":{"d":{}},"properties":{"d":{"type":"object","properties":{"n":{"default":7}}}}}""");
+        var fallback = schema.MinimalInstance(new NormalizationWork(allowance: 0));
+        fallback.ToJsonString().ShouldBe("""{"d":{"n":7}}""");
+        fallback["d"]!["n"] = 9;
+        schema.MinimalInstance().ToJsonString().ShouldBe("""{"d":{"n":7}}""");
+    }
+
+    [Fact]
+    public void Candidates_SharedChildIsComputedOncePerSearch()
+    {
+        var node = new SchemaNode { Types = ["integer"] };
+        var search = new SchemaNode.Search(new NormalizationWork());
+        var first = node.Candidates(search);
+        node.Candidates(search).ShouldBeSameAs(first);
+        node.Candidates(new SchemaNode.Search(new NormalizationWork())).ShouldNotBeSameAs(first);
+    }
+
+    [Fact]
+    public void Validate_ChargesFailedAlternativesAndFinalSerialization()
+    {
+        var empty = Props("{}");
+        var work = new NormalizationWork(allowance: 1000);
+        empty.Validate("{}", work).ShouldBeOfType<StructuredOutputResult.Valid>();
+        var cost = 1000 - work.Remaining;
+        empty.Validate("{}", new NormalizationWork(allowance: cost - 1))
+            .ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("work");
+        var trials = Schema("""{"type":"object","anyOf":[{"required":["missing"]},{}]}""");
+        trials.Validate("{}", new NormalizationWork(allowance: cost))
+            .ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("work");
+    }
+
+    [Fact]
+    public void Enum_LookupCostDependsOnValueNotMemberCount()
+    {
+        static long LookupCost(string members, string output)
+        {
+            var schema = Props("{\"a\":{\"enum\":" + members + "}}");
+            var work = new NormalizationWork(allowance: 1000);
+            schema.Validate(output, work).ShouldBeOfType<StructuredOutputResult.Valid>();
+            return 1000 - work.Remaining;
+        }
+
+        var shortList = LookupCost("[1]", """{"a":10e-1}""");
+        LookupCost("""[null,true,false,"1",2,3,4,1.0]""", """{"a":10e-1}""").ShouldBe(shortList);
+        LookupCost("[1]", """{"a":1.00000000000000}""").ShouldBeGreaterThan(shortList);
+    }
+
+    [Fact]
+    public void ConstAndEnum_ChargeBothComparisons()
+    {
+        var work = new NormalizationWork(allowance: 1000);
+        Props("""{"a":{"enum":["cat"]}}""").Validate("""{"a":"cat"}""", work)
+            .ShouldBeOfType<StructuredOutputResult.Valid>();
+        var sameBudget = new NormalizationWork(allowance: 1000 - work.Remaining);
+        Props("""{"a":{"enum":["cat"],"const":"cat"}}""").Validate("""{"a":"cat"}""", sameBudget)
+            .ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("work");
+    }
+
+    [Fact]
+    public void MinimalInstance_ChargesTrialsAndReturnedCopyTogether()
+    {
+        var schema = Props("""{"p":{"oneOf":[{"type":"integer"},{"enum":[0]}]}}""", """["p"]""");
+        var work = new NormalizationWork(allowance: 10_000);
+        schema.MinimalInstance(work).ToJsonString().ShouldBe("""{"p":1}""");
+        var shortByOne = new NormalizationWork(allowance: 10_000 - work.Remaining - 1);
+        var fallback = schema.MinimalInstance(shortByOne);
+        fallback.ToJsonString().ShouldBe("""{"p":1}""");
+        Valid(schema, fallback.ToJsonString());
+        shortByOne.Remaining.ShouldBe(0);
+    }
+
+    [Fact]
     public void Valid_AppliesDefaults()
     {
         var schema = Props("""{"a":{"type":"string"},"n":{"type":"integer","default":7},"r":{"type":"string","default":"d"},"o":{"type":"object","properties":{"k":{"type":"boolean","default":true}},"default":{}}}""", """["a","r"]""");
@@ -416,12 +619,12 @@ public sealed class StructuredOutputValidationTests
     public void ConstraintKeywords_NotEnforced()
     {
         var schema = Props("""
-            {"s":{"type":"string","minLength":5,"maxLength":1,"pattern":"^z$","format":"date"},
-             "n":{"type":"integer","minimum":10,"maximum":0},
+            {"s":{"type":"string","maxLength":1,"pattern":"^z$","format":"date"},
+             "n":{"type":"integer","minimum":10},
              "l":{"type":"array","items":{"type":"string"},"minItems":3}}
             """);
 
-        Valid(schema, """{"s":"a","n":5,"l":[]}""").ShouldBe("""{"s":"a","n":5,"l":[]}""");
+        Valid(schema, """{"s":"ab","n":5,"l":[]}""").ShouldBe("""{"s":"ab","n":5,"l":[]}""");
     }
 
     [Fact]
