@@ -1,9 +1,13 @@
+using System.Globalization;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Nachos.Abstractions.Contracts;
 using Nachos.Core.Configuration;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.Tools;
+using Nachos.Core.Tests.Dialectic;
 using Nachos.Core.Tokens;
 using NSubstitute;
 using Shouldly;
@@ -119,6 +123,66 @@ public sealed class DialecticSettingsTests
     }
 
     [Fact]
+    public async Task StartupFloor_TooSmall_StopsStartup()
+    {
+        // The instructions alone (2 × 5,000) fit 10,000; the fixed prompts and the request-text reserve do not.
+        using var host = BuildHost(new()
+        {
+            ["Nachos:Dialectic:MaxInputTokens"] = "10000",
+            ["Nachos:Deriver:MaxCustomInstructionsTokens"] = "5000",
+        });
+        int floor;
+        using (var scope = host.Services.CreateScope())
+        {
+            floor = DialecticService.MinimumInputTokens(host.Services.GetRequiredService<ITokenCounter>(),
+                [.. scope.ServiceProvider.GetServices<IDialecticTool>()], host.Services.GetRequiredService<IOptions<NachosOptions>>().Value);
+        }
+
+        var error = await Should.ThrowAsync<OptionsValidationException>(() => host.StartAsync());
+
+        floor.ShouldBeGreaterThan(10_000);
+        error.Message.ShouldContain("Nachos:Dialectic:MaxInputTokens");
+        error.Message.ShouldContain("Nachos:Deriver:MaxCustomInstructionsTokens");
+        error.Message.ShouldContain(floor.ToString(CultureInfo.InvariantCulture));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(10_000)]
+    public async Task StartupFloor_DefaultsPass(int? maxInputTokens)
+    {
+        using var host = BuildHost(maxInputTokens is { } value
+            ? new() { ["Nachos:Dialectic:MaxInputTokens"] = value.ToString(CultureInfo.InvariantCulture) }
+            : []);
+
+        await host.StartAsync();
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task StartupFloor_EqualToolSets_UsesCostlierLevel()
+    {
+        var counter = new CharTokenCounter();
+        var prompts = await DialecticPrompts.CaptureAsync();
+        IDialecticTool[] tools = [new StubTool(DialecticToolNames.SearchMessages)];
+        var options = new NachosOptions();
+        foreach (var level in Enum.GetValues<ReasoningLevel>())
+        {
+            options.Dialectic.Levels.For(level).Tools = [DialecticToolNames.SearchMessages];
+        }
+
+        var allowances = 2 * options.Deriver.MaxCustomInstructionsTokens + 1_000;
+        int Floor(string level) =>
+            prompts.Fixed(counter, DialecticPrompts.Document(string.Empty, string.Empty, string.Empty, level, string.Empty), tools)
+            + allowances;
+
+        var floor = DialecticService.MinimumInputTokens(counter, tools, options);
+
+        floor.ShouldBe(Floor("minimal"));
+        (floor - Floor("low")).ShouldBe("minimal".Length - "low".Length);
+    }
+
+    [Fact]
     public void Invalid_ListsEveryError()
     {
         var options = new NachosOptions();
@@ -187,5 +251,16 @@ public sealed class DialecticSettingsTests
         var options = new NachosOptions();
         new ConfigurationBuilder().AddInMemoryCollection(values).Build().GetSection("Nachos").Bind(options);
         return options;
+    }
+
+    /// <summary>A host with the in-memory store, the default tools and <paramref name="settings"/> bound to the options.</summary>
+    private static IHost BuildHost(Dictionary<string, string?> settings)
+    {
+        var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+        builder.Configuration.AddInMemoryCollection(settings);
+        builder.Services.AddLogging();
+        builder.Services.AddNachos(nachos => nachos.UseInMemory());
+        builder.Services.Configure<NachosOptions>(builder.Configuration.GetSection("Nachos"));
+        return builder.Build();
     }
 }
