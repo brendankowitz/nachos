@@ -12,7 +12,7 @@ internal sealed record Violation(string Path, string Message)
     private const int MaxSegment = 40;
 
     /// <summary>
-    /// The value may conform, but filling in its defaults passed the <see cref="NormalizationBudget"/>. Unions report it
+    /// The value may conform, but normalization passed the size or work limit. Unions report it
     /// rather than trying another alternative, because the one tried first might be the match.
     /// </summary>
     public bool TooLarge { get; init; }
@@ -33,17 +33,24 @@ internal sealed record Violation(string Path, string Message)
 }
 
 /// <summary>
-/// Cumulative UTF-8 bytes of default insertions in one parse or validation. Discarding a trial frees space in
-/// the result but cannot undo the work of copying a default. Sizes are cached only for this operation's encoder.
+/// Cumulative UTF-8 bytes of default insertions and copies in one parse or validation. Discarding a trial frees
+/// space in the result but cannot undo the work. Only read-only inputs are sized, using this operation's encoder.
 /// </summary>
-internal sealed class DefaultInsertionWork(JsonSerializerOptions? options = null)
+internal sealed class NormalizationWork(JsonSerializerOptions? options = null)
 {
-    public const int MaxBytes = 8 * 1024 * 1024;
+    private const int MaxBytes = 8 * 1024 * 1024;
 
+    // Cache only schema defaults: retaining trial inputs here would keep discarded trees alive.
     private Dictionary<(string Name, JsonNode? Value), long>? _memberSizes;
     private long _remaining = MaxBytes;
 
+    public static Violation Overflow(string path = "") =>
+        new(path, $"cumulative normalization copies and default insertions exceed {MaxBytes} bytes") { TooLarge = true };
+
     public long SizeOf(JsonNode? value) => value is null ? 4 : Encoding.UTF8.GetByteCount(value.ToJsonString(options));
+
+    public T? Copy<T>(T input) where T : JsonNode =>
+        TryCharge(SizeOf(input)) ? (T)input.DeepClone() : null;
 
     // The quoted name, colon and immutable default, without the target-dependent separating comma.
     public long MemberSize(string name, JsonNode? value)
@@ -79,15 +86,17 @@ internal sealed class DefaultInsertionWork(JsonSerializerOptions? options = null
 /// A union tries its alternatives inside a trial (<see cref="BeginTrial"/> to <see cref="EndTrial"/>), rewinding what a
 /// failed alternative filled in. While any trial is open the work in progress may run to the limit past what was kept
 /// when the outermost trial began, so an alternative that fails is not refused for growth an output will never hold;
-/// the caller then charges what the union kept, against the real limit once no trial is open. Only actual insertions
-/// charge <see cref="DefaultInsertionWork"/>, not these transfers. One budget per normalization; not thread-safe.
+/// the caller then charges what the union kept, against the real limit once no trial is open. Only actual copies and
+/// insertions charge <see cref="NormalizationWork"/>, not these transfers. One budget per normalization; not thread-safe.
 /// </remarks>
-internal sealed class NormalizationBudget(long limit, DefaultInsertionWork work, string? sizeError = null)
+internal sealed class NormalizationBudget(long limit, NormalizationWork work, string? sizeError = null)
 {
     private long _floor;
     private int _trials;
 
     public long Used { get; private set; }
+
+    public NormalizationWork Work { get; } = work;
 
     public bool TryCharge(long bytes)
     {
@@ -100,19 +109,24 @@ internal sealed class NormalizationBudget(long limit, DefaultInsertionWork work,
         return true;
     }
 
-    /// <summary>Adds a copy of <paramref name="value"/> as the last member of <paramref name="target"/> if it fits; nothing is copied if not.</summary>
-    public Violation? AddDefault(JsonObject target, string name, JsonNode? value)
+    /// <summary>Charges the new member before copying either the containing object or the default.</summary>
+    public Violation? AddDefault(JsonObject input, ref JsonObject? target, string name, JsonNode? value)
     {
-        var bytes = (target.Count > 0 ? 1 : 0) + work.MemberSize(name, value);
+        var bytes = ((target ?? input).Count > 0 ? 1 : 0) + Work.MemberSize(name, value);
         if (!TryCharge(bytes))
         {
             return Overflow(Violation.Property(name));
         }
 
-        if (!work.TryCharge(bytes))
+        if (!Work.TryCharge(bytes))
         {
-            return new Violation(Violation.Property(name),
-                $"cumulative default insertions exceed {DefaultInsertionWork.MaxBytes} bytes") { TooLarge = true };
+            return NormalizationWork.Overflow(Violation.Property(name));
+        }
+
+        target ??= input.Count == 0 ? new JsonObject() : Work.Copy(input);
+        if (target is null)
+        {
+            return NormalizationWork.Overflow();
         }
 
         target[name] = value?.DeepClone();
@@ -322,10 +336,8 @@ internal sealed record SchemaNode
     }
 
     /// <summary>
-    /// Checks <paramref name="value"/> and builds its normalized copy: the same data with every missing property that has a
-    /// default added, in declaration order after the properties the value already had, each charged to
-    /// <paramref name="budget"/> before it is copied. The input is never modified, and a missing property without a
-    /// default stays missing.
+    /// Returns the input itself if unchanged, otherwise a detached copy with missing defaults added in declaration
+    /// order. A branch never writes to its input: other alternatives may still need the original value.
     /// </summary>
     /// <returns>The first violation, or <c>null</c> when the value conforms.</returns>
     public Violation? Check(JsonNode? value, NormalizationBudget budget, out JsonNode? normalized)
@@ -361,7 +373,7 @@ internal sealed record SchemaNode
 
                 break;
             default:
-                result = value?.DeepClone();
+                result = value;
                 break;
         }
 
@@ -455,7 +467,7 @@ internal sealed record SchemaNode
     private Violation? CheckObject(JsonObject input, NormalizationBudget budget, out JsonNode? normalized)
     {
         normalized = null;
-        var result = new JsonObject();
+        JsonObject? result = null;
         foreach (var (name, child) in input)
         {
             if (Properties.TryGetValue(name, out var schema))
@@ -466,11 +478,16 @@ internal sealed record SchemaNode
                     return violation.Under(Violation.Property(name));
                 }
 
-                result[name] = childResult;
-            }
-            else
-            {
-                result[name] = child?.DeepClone();
+                if (!ReferenceEquals(child, childResult))
+                {
+                    result ??= budget.Work.Copy(input);
+                    if (result is null)
+                    {
+                        return NormalizationWork.Overflow();
+                    }
+
+                    result[name] = childResult;
+                }
             }
         }
 
@@ -493,20 +510,20 @@ internal sealed record SchemaNode
 
         foreach (var (name, schema) in Properties)
         {
-            if (schema.HasDefault && !input.ContainsKey(name) && budget.AddDefault(result, name, schema.Default) is { } violation)
+            if (schema.HasDefault && !input.ContainsKey(name) && budget.AddDefault(input, ref result, name, schema.Default) is { } violation)
             {
                 return violation;
             }
         }
 
-        normalized = result;
+        normalized = result ?? input;
         return null;
     }
 
     private static Violation? CheckArray(JsonArray input, SchemaNode items, NormalizationBudget budget, out JsonNode? normalized)
     {
         normalized = null;
-        var result = new JsonArray();
+        JsonArray? result = null;
         for (var i = 0; i < input.Count; i++)
         {
             var violation = items.Check(input[i], budget, out var itemResult);
@@ -515,10 +532,19 @@ internal sealed record SchemaNode
                 return violation.Under(Violation.Index(i));
             }
 
-            result.Add(itemResult);
+            if (!ReferenceEquals(input[i], itemResult))
+            {
+                result ??= budget.Work.Copy(input);
+                if (result is null)
+                {
+                    return NormalizationWork.Overflow();
+                }
+
+                result[i] = itemResult;
+            }
         }
 
-        normalized = result;
+        normalized = result ?? input;
         return null;
     }
 
@@ -620,7 +646,7 @@ internal sealed record SchemaNode
             Add(Default);
         }
 
-        if (Conform(null, new NormalizationBudget(MaxSerializedBytes, new DefaultInsertionWork()), out _) is null)
+        if (Conform(null, new NormalizationBudget(MaxSerializedBytes, new NormalizationWork()), out _) is null)
         {
             Add(null);
         }
@@ -699,7 +725,7 @@ internal sealed record SchemaNode
         var valid = new List<JsonNode?>();
         foreach (var candidate in raw)
         {
-            if (Conform(candidate, new NormalizationBudget(MaxSerializedBytes, new DefaultInsertionWork()), out _) is null)
+            if (Conform(candidate, new NormalizationBudget(MaxSerializedBytes, new NormalizationWork()), out _) is null)
             {
                 valid.Add(candidate);
                 if (valid.Count == MaxCandidates)

@@ -604,6 +604,38 @@ public sealed class StructuredOutputValidationTests
     }
 
     [Fact]
+    public void DiscardedBranchCopies_ShareWorkWithInsertedDefaults()
+    {
+        // One 128 KiB default plus 63 copies (and their JSON overhead) exceed 8 MiB only together.
+        const string Trial = """{"properties":{"payload":{"type":"array"},"x":{"default":1}},"oneOf":[{"required":["missing"]}]}""";
+        var branches = string.Join(",", Enumerable.Repeat(Trial, 63));
+        var schema = Schema("{\"type\":\"object\",\"properties\":{\"payload\":{\"default\":[\"" + new string('p', 128 * 1024)
+            + "\"]}},\"oneOf\":[" + branches + ",{}]}");
+
+        var reason = Invalid(schema, "{}");
+
+        reason.ShouldContain("$");
+        reason.ShouldContain("8388608");
+    }
+
+    [Fact]
+    public void ReadOnlyAlternatives_DoNotCopyKnownOrUnknownSubtrees()
+    {
+        const string Trial = """{"properties":{"known":{"type":"array"}},"required":["missing"]}""";
+        var branches = string.Join(",", Enumerable.Repeat(Trial, 100));
+        var schema = Schema("{\"type\":\"object\",\"anyOf\":[" + branches + ",{}]}");
+        var array = "[" + string.Join(",", Enumerable.Repeat("0", 2048)) + "]";
+        var output = "{\"known\":" + array + ",\"unknown\":" + array + "}";
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var content = Valid(schema, output);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        content.ShouldBe(output);
+        allocated.ShouldBeLessThan(16L * OutputLimit);
+    }
+
+    [Fact]
     public void MinimalInstance_RequiredOnlyWithDefaults()
     {
         var schema = Props("""

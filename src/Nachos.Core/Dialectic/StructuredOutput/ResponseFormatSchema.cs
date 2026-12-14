@@ -24,8 +24,8 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 /// are arbitrary JSON and count); the size is charged while inlining, before a repeated payload is copied again.
 /// Defaults are written normalized, and filling in their own defaults is charged before each copy, so it stops at the
 /// cap; a replaced or shadowed default is not written but must fit the cap alone once normalized.
-/// Each parse also allows at most 8,388,608 UTF-8 bytes of cumulative default insertions, including those discarded
-/// by failed union alternatives.
+/// Each parse also allows at most 8,388,608 UTF-8 bytes of normalization copies and default insertions, including
+/// those discarded by failed union alternatives.
 /// Following <c>$ref</c> chains of definitions that are themselves only references costs at most 50,000 steps, and
 /// each chain is walked once per parse. Any of these is a 422 at <c>["body", "response_format"]</c> or at the
 /// offending path.
@@ -114,8 +114,8 @@ public sealed class ResponseFormatSchema
     /// <summary>
     /// Checks a model's text output: strips one surrounding code fence, parses it, applies defaults and validates it.
     /// The normalized output may take at most 1,048,576 UTF-8 bytes; filling in defaults stops as soon as it would pass
-    /// that, so a short output cannot expand into a huge one. Each call also limits cumulative default insertions,
-    /// including discarded alternatives, to 8,388,608 UTF-8 bytes.
+    /// that, so a short output cannot expand into a huge one. Each call also limits normalization copies and default
+    /// insertions, including discarded alternatives, to 8,388,608 UTF-8 bytes.
     /// </summary>
     /// <returns>
     /// <see cref="StructuredOutputResult.Valid"/> with the exact normalized JSON that was validated (validating that
@@ -140,7 +140,7 @@ public sealed class ResponseFormatSchema
         }
 
         var tooLarge = new StructuredOutputResult.Invalid($"output is larger than {SchemaNode.MaxSerializedBytes} bytes");
-        var work = new DefaultInsertionWork(OutputOptions);
+        var work = new NormalizationWork(OutputOptions);
         var budget = new NormalizationBudget(SchemaNode.MaxSerializedBytes, work);
         if (!budget.TryCharge(work.SizeOf(parsed)))
         {
@@ -204,7 +204,7 @@ public sealed class ResponseFormatSchema
 
         private readonly Dictionary<string, Resolution> _resolutions = new(StringComparer.Ordinal);
         private readonly List<Resolution> _active = [];
-        private readonly DefaultInsertionWork _defaultWork = new();
+        private readonly NormalizationWork _work = new();
         private int _nodes;
         private int _steps;
 
@@ -631,23 +631,29 @@ public sealed class ResponseFormatSchema
         {
             // The normalized value (defaults filled in) is what is kept and written, so what it adds may use only the room
             // the schema has left.
-            var source = ValueSize(value);
+            var source = _work.SizeOf(value);
             Charge(source);
             var normalized = NormalizeDefault(node, value, path, MaxSchemaBytes - _bytes, $"the schema is larger than {MaxSchemaBytes} bytes once references are inlined");
-            Charge(ValueSize(normalized) - source);
+            Charge(_work.SizeOf(normalized) - source);
+            // An unchanged default still belongs to the canonical document. Do not retain that entire tree.
+            if (normalized?.Parent is not null)
+            {
+                normalized = _work.Copy(normalized) ?? throw Reject(Location, NormalizationWork.Overflow().Message, "unsupported");
+            }
+
             return node with { HasDefault = true, Default = normalized };
         }
 
         /// <summary>Checks a default that is not written (one that is replaced or shadowed): its normalized form alone must fit the limit.</summary>
         private void NormalizeAloneDefault(SchemaNode node, JsonNode? value, IReadOnlyList<object> path) =>
-            NormalizeDefault(node, value, path, MaxSchemaBytes - ValueSize(value), $"a default is larger than {MaxSchemaBytes} bytes once its defaults are filled in");
+            NormalizeDefault(node, value, path, MaxSchemaBytes - _work.SizeOf(value), $"a default is larger than {MaxSchemaBytes} bytes once its defaults are filled in");
 
         /// <summary>
         /// Normalizes a default, refusing at the root with <paramref name="tooLarge"/> before what its defaults add passes
         /// <paramref name="room"/> bytes.
         /// </summary>
         private JsonNode? NormalizeDefault(SchemaNode node, JsonNode? value, IReadOnlyList<object> path, long room, string tooLarge) =>
-            node.Conform(value, new NormalizationBudget(room, _defaultWork, tooLarge), out var normalized) switch
+            node.Conform(value, new NormalizationBudget(room, _work, tooLarge), out var normalized) switch
             {
                 null => normalized,
                 { TooLarge: true } overflow => throw Reject(Location, overflow.Message, "unsupported"),

@@ -360,6 +360,22 @@ public sealed class ResponseFormatSchemaTests
         detail.Msg.ShouldContain("8388608");
     }
 
+    [Fact]
+    public void Default_DiscardedBranchCopies_ExhaustWorkAtResponseFormat()
+    {
+        // 242 nodes. Each trial adds a tiny member to a default with a 128 KiB unknown subtree, then fails.
+        // The final fallback would accept the original default if the discarded copies were free.
+        const string Trial = """{"properties":{"x":{"default":1}},"oneOf":[{"required":["missing"]}]}""";
+        var branches = string.Join(",", Enumerable.Repeat(Trial, 80));
+        var json = "{\"type\":\"object\",\"default\":{\"payload\":[\"" + new string('p', 128 * 1024)
+            + "\"]},\"anyOf\":[" + branches + ",{}]}";
+
+        var detail = Rejected(json).Errors.ShouldHaveSingleItem();
+
+        detail.Loc.ShouldBe(Root);
+        detail.Msg.ShouldContain("8388608");
+    }
+
     [Theory]
     [InlineData("\"enum\":[\"@\"]")]
     [InlineData("\"default\":\"@\"")]
