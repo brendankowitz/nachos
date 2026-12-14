@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json.Nodes;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
@@ -22,6 +24,12 @@ public abstract class SqlMessageSearchTests
     private const string Workspace = "ws-search";
     private const string Session = "sess-main";
     private const string Other = "sess-other";
+
+    /// <summary>A workspace whose tests mark it deleting and live again around each read.</summary>
+    private const string Live = "ws-live";
+
+    /// <summary>A workspace whose test deletes it for good.</summary>
+    private const string Retired = "ws-retired";
 
     private static readonly DateTimeOffset Start = new(2026, 3, 1, 12, 0, 0, TimeSpan.Zero);
 
@@ -259,6 +267,111 @@ public abstract class SqlMessageSearchTests
         }
     }
 
+    /// <summary>
+    /// A deletion that commits between a read's workspace lookup and the statement reading the messages: the lookup saw
+    /// the workspace live, so only the statement's own predicate can leave out its messages. The session stays live.
+    /// </summary>
+    [Fact]
+    public async Task WorkspaceMarkedDeletingAfterTheLookup_EveryStatementReadsNothing()
+    {
+        var corpus = await CorpusAsync(SeedWorkspacesAsync);
+        corpus.IsFullTextReady.ShouldBe(HasFullText);
+        using var deleting = new DeletingBeforeMessageStatement(corpus.ConnectionString);
+
+        var marked = 0;
+        foreach (var (name, count) in Readers(corpus, Live))
+        {
+            (await count()).ShouldBe(2, name);
+            deleting.Arm();
+            try
+            {
+                (await count()).ShouldBe(0, name);
+            }
+            finally
+            {
+                await ExecuteAsync(corpus.ConnectionString, "UPDATE dbo.Workspaces SET LifecycleState = 0 WHERE Name = @name", ("@name", Live));
+            }
+
+            deleting.Marked.ShouldBe(++marked, name);
+        }
+    }
+
+    [Fact]
+    public async Task DeletingWorkspace_WithAnInactiveSession_HasNoMessages()
+    {
+        var corpus = await CorpusAsync(SeedWorkspacesAsync);
+        foreach (var (name, count) in Readers(corpus, Retired))
+        {
+            (await count()).ShouldBe(2, name);
+        }
+
+        // No store write makes a session inactive, which workspace deletion requires; an earlier build or an import can.
+        // Its session then stays inactive while the workspace is deleting, so only the workspace's state hides it.
+        const string SessionState = "FROM dbo.Sessions AS s JOIN dbo.Workspaces AS w ON w.Id = s.WorkspaceId WHERE w.Name = @workspace";
+        await ExecuteAsync(
+            corpus.ConnectionString,
+            "UPDATE s SET LifecycleState = @inactive " + SessionState,
+            ("@inactive", (byte)LifecycleState.Inactive),
+            ("@workspace", Retired));
+        await corpus.Like.Deletion.BeginDeleteWorkspaceAsync(Retired, Ct);
+        (await corpus.Like.Workspaces.GetAsync(Retired, Ct)).ShouldNotBeNull().State.ShouldBe(LifecycleState.Deleting);
+        (await ScalarAsync(corpus.ConnectionString, "SELECT s.LifecycleState " + SessionState, ("@workspace", Retired)))
+            .ShouldBe((byte)LifecycleState.Inactive);
+
+        foreach (var (name, count) in Readers(corpus, Retired))
+        {
+            (await count()).ShouldBe(0, name);
+        }
+    }
+
+    /// <summary>
+    /// A peer's own message is its own whatever the membership: here in a session an earlier build left unfenced, dated
+    /// before the peer's timestamp membership, beside another peer's message of the same time that stays hidden.
+    /// </summary>
+    [Fact]
+    public async Task PeerPerspective_UnfencedLegacySession_KeepsTheOwnMessageOutsideTheTimestampWindow()
+    {
+        var corpus = await CorpusAsync(SeedWorkspacesAsync);
+        var workspace = $"ws-legacy-{Guid.NewGuid():N}";
+        await corpus.Like.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await ExecuteAsync(
+            corpus.ConnectionString,
+            """
+            DECLARE @w BIGINT = (SELECT Id FROM dbo.Workspaces WHERE Name = @workspace);
+            INSERT dbo.Peers (WorkspaceId, Name, CreatedAt) VALUES (@w, N'alice', @t0), (@w, N'bob', @t0);
+            INSERT dbo.Sessions (WorkspaceId, Name, LifecycleState, NextMessageSeq, CreatedAt) VALUES (@w, @session, 0, 4, @t0);
+            DECLARE @s BIGINT = SCOPE_IDENTITY();
+            INSERT dbo.SessionPeers (WorkspaceId, SessionId, PeerId, JoinedAt)
+                SELECT @w, @s, Id, CASE Name WHEN N'alice' THEN @t10 ELSE @t0 END FROM dbo.Peers WHERE WorkspaceId = @w;
+            INSERT dbo.Messages (WorkspaceId, SessionId, PeerId, PublicId, Seq, Content, TokenCount, CreatedAt)
+                SELECT @w, @s, p.Id, CONCAT(N'legacy', v.Seq, N'_', @s), v.Seq, v.Content, 1, v.CreatedAt
+                FROM (VALUES
+                    (1, N'alice', N'gnu from alice before joining', @t5),
+                    (2, N'bob', N'gnu from bob before alice joined', @t5),
+                    (3, N'bob', N'gnu from bob after alice joined', @t12)) AS v (Seq, Peer, Content, CreatedAt)
+                JOIN dbo.Peers AS p ON p.WorkspaceId = @w AND p.Name = v.Peer;
+            """,
+            ("@workspace", workspace),
+            ("@session", Session),
+            ("@t0", Start),
+            ("@t5", Start.AddMinutes(5)),
+            ("@t10", Start.AddMinutes(10)),
+            ("@t12", Start.AddMinutes(12)));
+
+        var alice = new MessageSearchRequest(workspace, new MessageSearchScope.PeerPerspective("alice"), null);
+        string[] visible = ["gnu from alice before joining", "gnu from bob after alice joined"];
+        async Task<IEnumerable<string>> ListAsync(MessageSearchRequest request, MessageWindow window) =>
+            (await corpus.Like.Search.ListAsync(request, window, 100, Ct)).Select(message => message.Content);
+
+        (await ListAsync(alice, new MessageWindow.Time(null, null, false))).ShouldBe(visible);
+        (await ListAsync(alice, new MessageWindow.Time(Start, Start.AddMinutes(10), false))).ShouldBe(["gnu from alice before joining"]);
+        (await ListAsync(alice, new MessageWindow.SeqRange(Session, 1, 10, false))).ShouldBe(visible);
+        (await corpus.Like.Search.LexicalAsync(alice, ["gnu"], 100, Ct)).Select(hit => hit.Message.Content)
+            .ShouldBe(["gnu from bob after alice joined", "gnu from alice before joining"]);
+        (await ListAsync(alice with { Scope = new MessageSearchScope.PeerPerspective("bob") }, new MessageWindow.Time(null, null, false)))
+            .Count().ShouldBe(3);
+    }
+
     /// <summary>A hit as the tests compare it: rank, content, session, sender and seq (public ids differ between stores).</summary>
     private static List<string> Describe(IReadOnlyList<MessageHit> hits) =>
         [.. hits.Select(hit => $"{hit.Rank}|{hit.Message.Content}|{hit.Message.SessionName}|{hit.Message.PeerName}|{hit.Message.Seq}")];
@@ -319,7 +432,8 @@ public abstract class SqlMessageSearchTests
             }
         }
 
-        return new Corpus(reference, database.CreateStore(sqlClock), database.CreateStore(sqlClock, state), state.IsReady);
+        return new Corpus(
+            reference, database.CreateStore(sqlClock), database.CreateStore(sqlClock, state), state.IsReady, database.ConnectionString);
     }
 
     private static async Task SeedWordsAsync(IMemoryStore store, FakeTimeProvider clock)
@@ -397,9 +511,155 @@ public abstract class SqlMessageSearchTests
         order.ShouldBe(vectors.Count);
     }
 
+    /// <summary>
+    /// <see cref="Live"/> and <see cref="Retired"/>, each with one session of embedded messages, for the tests that change
+    /// rows under the store; the in-memory reference is not used.
+    /// </summary>
+    private static async Task SeedWorkspacesAsync(IMemoryStore store, FakeTimeProvider clock)
+    {
+        foreach (var workspace in new[] { Live, Retired })
+        {
+            await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+            await store.Sessions.GetOrCreateAsync(workspace, Session, null, null, null, Ct);
+            var messages = await store.Messages.AppendAsync(
+                workspace,
+                Session,
+                new MessageAppend(
+                    [Msg("bob", "yak one", Start.AddMinutes(1)), Msg("bob", "yak two", Start.AddMinutes(2))],
+                    Chunks: [["yak one"], ["yak two"]]),
+                Ct);
+            var ids = messages.Select(message => message.PublicId).ToHashSet(StringComparer.Ordinal);
+            foreach (var chunk in (await store.Embeddings.ListPendingAsync(1000, Ct)).Where(chunk => ids.Contains(chunk.SourceId)))
+            {
+                await store.Embeddings.SaveAsync(chunk, Vector(0), "test-model", Ct);
+            }
+        }
+    }
+
+    /// <summary>Every reader of <paramref name="workspace"/>'s messages, one per statement shape the search builds, as its count.</summary>
+    private static (string Name, Func<Task<int>> Count)[] Readers(Corpus corpus, string workspace)
+    {
+        var request = new MessageSearchRequest(workspace, new MessageSearchScope.Workspace(), null);
+        var bob = request with { Scope = new MessageSearchScope.PeerPerspective("bob") };
+        return
+        [
+            ("vector", async () => (await corpus.Ready.Search.VectorAsync(request, Vector(0), 100, null, Ct)).Count),
+            ("vector capped", async () => (await corpus.Ready.Search.VectorAsync(request, Vector(0), 100, 10, Ct)).Count),
+            ("lexical like", async () => (await corpus.Like.Search.LexicalAsync(request, ["yak"], 100, Ct)).Count),
+            ("lexical ready", async () => (await corpus.Ready.Search.LexicalAsync(request, ["yak"], 100, Ct)).Count),
+            ("list time", async () => (await corpus.Ready.Search.ListAsync(request, new MessageWindow.Time(null, null, true), 100, Ct)).Count),
+            ("list time bounded", async () => (await corpus.Ready.Search.ListAsync(
+                bob, new MessageWindow.Time(Start, Start.AddMinutes(5), false), 100, Ct)).Count),
+            ("list seq", async () => (await corpus.Ready.Search.ListAsync(
+                request, new MessageWindow.SeqRange(Session, 1, 10, false), 100, Ct)).Count),
+        ];
+    }
+
+    private static async Task ExecuteAsync(string connectionString, string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new SqlCommand(sql, connection);
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
+    private static async Task<object?> ScalarAsync(string connectionString, string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new SqlCommand(sql, connection);
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
+        return await command.ExecuteScalarAsync(Ct);
+    }
+
     /// <param name="Like">A SQL store whose lexical search always uses LIKE.</param>
     /// <param name="Ready">A SQL store using the full-text index whenever the maintenance found it ready.</param>
-    private sealed record Corpus(IMemoryStore Reference, IMemoryStore Like, IMemoryStore Ready, bool IsFullTextReady);
+    /// <param name="ConnectionString">The SQL stores' database, for rows a test writes beneath them.</param>
+    private sealed record Corpus(IMemoryStore Reference, IMemoryStore Like, IMemoryStore Ready, bool IsFullTextReady, string ConnectionString);
+
+    /// <summary>
+    /// Marks <see cref="Live"/> deleting on a connection of its own as each armed read's message statement is about to run:
+    /// after the read's workspace lookup saw it live, so only the statement's own predicate can see the deletion. It watches
+    /// SqlClient's command events, which every connection in the process raises, so it acts only on its own database.
+    /// </summary>
+    private sealed class DeletingBeforeMessageStatement : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
+    {
+        private readonly string _connectionString;
+        private readonly string _database;
+        private readonly List<IDisposable> _subscriptions = [];
+        private int _armed;
+        private int _marked;
+
+        public DeletingBeforeMessageStatement(string connectionString)
+        {
+            _connectionString = connectionString;
+            _database = new SqlConnectionStringBuilder(connectionString).InitialCatalog;
+            _subscriptions.Add(DiagnosticListener.AllListeners.Subscribe(this));
+        }
+
+        /// <summary>How many message statements ran after the workspace was marked deleting beneath them.</summary>
+        public int Marked => Volatile.Read(ref _marked);
+
+        /// <summary>Marks the workspace deleting before the next message statement on this database, once.</summary>
+        public void Arm() => Volatile.Write(ref _armed, 1);
+
+        public void OnNext(DiagnosticListener value)
+        {
+            if (value.Name == "SqlClientDiagnosticListener")
+            {
+                lock (_subscriptions)
+                {
+                    _subscriptions.Add(value.Subscribe(this));
+                }
+            }
+        }
+
+        public void OnNext(KeyValuePair<string, object?> value)
+        {
+            if (value.Key != "Microsoft.Data.SqlClient.WriteCommandBefore"
+                || value.Value?.GetType().GetProperty("Command")?.GetValue(value.Value) is not SqlCommand command
+                || command.Connection?.Database != _database
+                || !command.CommandText.Contains("dbo.Messages", StringComparison.Ordinal)
+                || !command.Parameters.Contains("@workspace")
+                || Interlocked.Exchange(ref _armed, 0) == 0)
+            {
+                return;
+            }
+
+            // Synchronous: the command waits for this to commit.
+            using var connection = new SqlConnection(_connectionString);
+            connection.Open();
+            using var mark = new SqlCommand("UPDATE dbo.Workspaces SET LifecycleState = 2 WHERE Name = @name", connection);
+            mark.Parameters.AddWithValue("@name", Live);
+            mark.ExecuteNonQuery().ShouldBe(1);
+            Interlocked.Increment(ref _marked);
+        }
+
+        public void OnCompleted()
+        {
+        }
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void Dispose()
+        {
+            lock (_subscriptions)
+            {
+                _subscriptions.ForEach(subscription => subscription.Dispose());
+            }
+        }
+    }
 }
 
 [Collection(SqlServerDockerGroup.Name)]

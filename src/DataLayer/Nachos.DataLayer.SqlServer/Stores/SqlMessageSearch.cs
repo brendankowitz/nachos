@@ -19,7 +19,8 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// membership fence by the frozen
 /// <c>LegacyJoinedAt &lt;= CreatedAt &lt; LegacyLeftAt</c>, and in an unfenced session from an earlier build by
 /// <c>JoinedAt &lt;= CreatedAt &lt; LeftAt</c>; spec entry 18), then by the message filter
-/// (<see cref="SqlFilterCompiler"/>). A workspace or session being deleted (<c>LifecycleState = 2</c>) has none.
+/// (<see cref="SqlFilterCompiler"/>). A workspace or session being deleted (<c>LifecycleState = 2</c>) has none, as of
+/// the statement that reads the messages.
 /// </para>
 /// <para>
 /// <b>Vector</b> search is exact: <c>VECTOR_DISTANCE('cosine', …)</c> over the synced chunks of the candidates, each
@@ -62,6 +63,12 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
     private const string NewestFirst = "m.CreatedAt DESC, m.Seq DESC, m.PublicId";
 
     private const int MaxListTake = 100;
+
+    /// <summary>The workspace's messages while neither it nor their session is being deleted (<c>LifecycleState = 2</c>).</summary>
+    private const string LiveCandidates = """
+        m.WorkspaceId = @workspace AND s.LifecycleState <> 2
+        AND EXISTS (SELECT 1 FROM dbo.Workspaces AS lw WHERE lw.Id = @workspace AND lw.LifecycleState <> 2)
+        """;
 
     public async Task<IReadOnlyList<MessageHit>> VectorAsync(
         MessageSearchRequest request, ReadOnlyMemory<float> query, int take, int? maxCandidates, CancellationToken ct)
@@ -302,8 +309,10 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
             return [];
         }
 
+        // The lookup above is its own statement, so a deletion can commit before this one runs: the statement checks the
+        // workspace again itself, in the same snapshot as the messages it reads.
         var (scope, scopeParameters) = Scope(request.Scope);
-        var candidates = string.Concat("m.WorkspaceId = @workspace AND s.LifecycleState <> 2 AND ", scope, " AND ", filter);
+        var candidates = string.Concat(LiveCandidates, " AND ", scope, " AND ", filter);
         if (build(candidates) is not { } query)
         {
             return [];
