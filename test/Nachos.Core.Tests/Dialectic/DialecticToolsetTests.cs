@@ -97,7 +97,7 @@ public sealed class DialecticToolsetTests
         second.ServiceProvider.GetRequiredService<DialecticToolset>().ShouldNotBeSameAs(toolset);
 
         var tools = first.ServiceProvider.GetServices<IDialecticTool>().ToList();
-        tools.Select(t => t.Name).ShouldBe([DialecticToolNames.SearchConclusions, DialecticToolNames.GetReasoningChain], ignoreOrder: true);
+        tools.Select(t => t.Name).ShouldBe(DialecticToolNames.All, ignoreOrder: true);
         first.ServiceProvider.GetServices<IDialecticTool>().ShouldBe(tools);
         var others = second.ServiceProvider.GetServices<IDialecticTool>().ToList();
         others.Count.ShouldBe(tools.Count);
