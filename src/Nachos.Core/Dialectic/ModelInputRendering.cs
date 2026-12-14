@@ -15,8 +15,6 @@ namespace Nachos.Core.Dialectic;
 /// </remarks>
 public static class ModelInputRendering
 {
-    // AIJsonUtilities.DefaultOptions indents; results and arguments are measured compact, as the plan renders them.
-    private static readonly JsonSerializerOptions Compact = Freeze(new JsonSerializerOptions(AIJsonUtilities.DefaultOptions) { WriteIndented = false });
     /// <summary>
     /// The tokens in <paramref name="tools"/>' declarations (name, description and parameter schema) and in
     /// <paramref name="messages"/> (each role, then each content's text, call ids, names, arguments and results as JSON).
@@ -45,17 +43,13 @@ public static class ModelInputRendering
         [name, description, schema.GetRawText()];
 
     /// <summary>
-    /// A tool result in Nachos's canonical measure: a string as it is, anything else as compact JSON. It is the text
-    /// every budget charge and check counts, not the bytes a chat client adapter puts on the wire.
+    /// A tool result in Nachos's canonical measure: a string as it is, anything else as JSON serialized with
+    /// <see cref="AIJsonUtilities.DefaultOptions"/>. It is the text every budget charge and check counts, not a count of
+    /// the bytes a chat client adapter puts on the wire; the pinned OpenAI adapter sends this same text as the tool
+    /// message's content (<c>ModelInputRenderingTests.AdapterRequest_CarriesExactlyTheMeasuredText</c>).
     /// </summary>
     public static string ResultJson(object? result) =>
-        result as string ?? JsonSerializer.Serialize(result, Compact);
-
-    private static JsonSerializerOptions Freeze(JsonSerializerOptions options)
-    {
-        options.MakeReadOnly();
-        return options;
-    }
+        result as string ?? JsonSerializer.Serialize(result, AIJsonUtilities.DefaultOptions);
 
     private static int Sum(ITokenCounter counter, IEnumerable<string> parts) => parts.Sum(counter.Count);
 
@@ -76,8 +70,9 @@ public static class ModelInputRendering
                 case FunctionCallContent call:
                     yield return call.CallId;
                     yield return call.Name;
-                    // Null when the adapter could not parse the model's arguments; the model still sent them.
-                    yield return JsonSerializer.Serialize(call.Arguments, Compact);
+                    // As the adapter serializes them (indented), so the measured text is the sent text. Null when the
+                    // adapter could not parse the model's arguments; the model still sent them.
+                    yield return JsonSerializer.Serialize(call.Arguments, AIJsonUtilities.DefaultOptions);
                     break;
                 case FunctionResultContent result:
                     yield return result.CallId;

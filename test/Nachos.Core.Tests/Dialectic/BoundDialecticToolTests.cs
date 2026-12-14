@@ -45,9 +45,10 @@ public sealed class BoundDialecticToolTests
         context.Evidence.CommitRound();
 
         tool.Received.ShouldHaveSingleItem().ToJsonString().ShouldBe("""{"q":"tea","n":3}""");
+        result.ShouldBeOfType<string>().ShouldNotContain("\n", customMessage: "the result is the compact JSON the adapter sends as is");
         ToolKit.Ids(result, "conclusions").ShouldBe(["c1", "c2"]);
         ToolKit.Ids(result, "messages").ShouldBe(["m1"]);
-        var first = ((JsonObject)result!)["conclusions"]![0]!.AsObject();
+        var first = ToolKit.Parse(result)["conclusions"]![0]!.AsObject();
         first.ContainsKey("source_ids").ShouldBeFalse("only get_reasoning_chain rows carry their premises");
         context.Budget.Remaining.ShouldBe(10_000 - Charged(result));
         context.Budget.ToolResultCut.ShouldBeFalse();
@@ -92,7 +93,8 @@ public sealed class BoundDialecticToolTests
         var result = await bound.InvokeAsync(new AIFunctionArguments());
         context.Evidence.CommitRound();
 
-        ToolKit.Ids(result, "conclusions").ShouldBeEmpty();
+        result.ShouldBe(BoundDialecticTool.EmptyResult);
+        BoundDialecticTool.EmptyResult.ShouldBe("""{"conclusions":[],"messages":[]}""");
         context.Budget.Remaining.ShouldBe(0);
         context.Budget.ToolResultCut.ShouldBeTrue();
         context.Evidence.ToEvidence().Conclusions.ShouldBeEmpty();
@@ -110,7 +112,8 @@ public sealed class BoundDialecticToolTests
         context.Evidence.BeginRound();
         var result = await bound.InvokeAsync(new AIFunctionArguments { ["top_k"] = 0 });
 
-        ModelInputRendering.ResultJson(result).ShouldBe("""{"error":"top_k must be from 1 to 25."}""");
+        result.ShouldBe("""{"error":"top_k must be from 1 to 25."}""");
+        result.ShouldBe(BoundDialecticTool.ErrorResult("top_k must be from 1 to 25."));
         context.Budget.Remaining.ShouldBe(1_000, "the tool loop charges each error result, so the bound tool must not");
         context.Budget.ToolResultCut.ShouldBeFalse();
         ShouldRecordNothing(context);

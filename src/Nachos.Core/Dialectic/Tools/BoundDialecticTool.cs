@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
@@ -12,14 +13,28 @@ namespace Nachos.Core.Dialectic.Tools;
 /// what remains of the request's <see cref="InputBudget"/>, charges the result, and records only the rows it rendered.
 /// </summary>
 /// <remarks>
-/// A <see cref="ToolArgumentException"/> becomes an <c>{"error": …}</c> result the model can act on, with nothing
-/// recorded. Every other exception, cancellation included, propagates. The tool message's envelope (its role and call
-/// id) is not charged here: the tool loop reserves it for the whole round.
+/// Every result is the compact JSON text the chat client sends as the tool message's content, so the tokens charged
+/// are the tokens sent. A <see cref="ToolArgumentException"/> becomes an <see cref="ErrorResult"/> the model can act on,
+/// with nothing recorded or charged. Every other exception, cancellation included, propagates. The tool message's
+/// envelope (its role and call id) is not charged here: the tool loop reserves it for the whole round.
 /// </remarks>
 public sealed class BoundDialecticTool : AIFunction
 {
     /// <summary>The most a single result may cost, whatever the budget.</summary>
     public const int MaxResultTokens = 4_000;
+
+    /// <summary>The result of a call that returns no row, which the tool loop reserves for each call before it runs.</summary>
+    public const string EmptyResult = """{"conclusions":[],"messages":[]}""";
+
+    /// <summary>
+    /// The result that tells the model why its call failed: <c>{"error": message}</c> as compact JSON text. The tool
+    /// loop sends it for every failed call (an argument error here, an unknown tool or unparsable arguments there) and
+    /// charges it; a normal result never has an <c>error</c> property.
+    /// </summary>
+    public static string ErrorResult(string message) => new JsonObject { ["error"] = message }.ToJsonString(ResultText);
+
+    // Model-bound text only, as the Deriver and Summarizer write theirs: an escape spends budget on no information.
+    private static readonly JsonSerializerOptions ResultText = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     private readonly IDialecticTool _tool;
     private readonly DialecticToolContext _context;
@@ -56,7 +71,7 @@ public sealed class BoundDialecticTool : AIFunction
         {
             activity?.SetTag("error.type", nameof(ToolArgumentException));
             // Not charged here: the tool loop charges each error result it sends.
-            return new JsonObject { ["error"] = ex.Message };
+            return ErrorResult(ex.Message);
         }
         catch (Exception ex)
         {
@@ -68,13 +83,14 @@ public sealed class BoundDialecticTool : AIFunction
         return Render(input, result);
     }
 
-    private JsonObject Render(JsonObject input, ToolResult result)
+    private string Render(JsonObject input, ToolResult result)
     {
         var limit = Math.Min(MaxResultTokens, _context.Budget.Remaining);
         var conclusionRows = new JsonArray();
         var messageRows = new JsonArray();
         var rendered = new JsonObject { ["conclusions"] = conclusionRows, ["messages"] = messageRows };
-        var tokens = Measure(rendered);
+        var text = EmptyResult;
+        var tokens = _counter.Count(text);
         var full = tokens > limit;
         var conclusions = new List<ProjectedConclusion>();
         var messages = new List<MessageRecord>();
@@ -115,24 +131,23 @@ public sealed class BoundDialecticTool : AIFunction
         _context.Evidence.RecordConclusions(conclusions);
         _context.Evidence.RecordMessages(messages);
         _context.Evidence.RecordToolCall(Name, input);
-        return rendered;
+        return text;
 
         bool TryAppend(JsonArray rows, JsonObject row)
         {
             rows.Add(row);
-            var withRow = Measure(rendered);
-            if (withRow > limit)
+            var withRow = rendered.ToJsonString(ResultText);
+            var withRowTokens = _counter.Count(withRow);
+            if (withRowTokens > limit)
             {
                 rows.RemoveAt(rows.Count - 1);
                 return false;
             }
 
-            tokens = withRow;
+            (text, tokens) = (withRow, withRowTokens);
             return true;
         }
     }
-
-    private int Measure(JsonObject result) => _counter.Count(ModelInputRendering.ResultJson(result));
 
     private static JsonObject ToJsonObject(AIFunctionArguments arguments)
     {

@@ -50,16 +50,23 @@ public sealed class GetReasoningChainTool(ConclusionService conclusions) : IDial
 
         var chain = new List<ConclusionRecord> { root };
         var seen = new HashSet<string>(StringComparer.Ordinal) { root.PublicId };
+        // Every id the walk has authorized or rejected, so projecting the chain reads none of them again.
+        var checkedIds = new Dictionary<string, bool>(StringComparer.Ordinal) { [root.PublicId] = true };
         IReadOnlyList<ConclusionRecord> level = [root];
         for (var step = 0; step < depth && level.Count > 0 && chain.Count < MaxConclusions; step++)
         {
             var premiseIds = level.SelectMany(c => c.SourceIds).Where(seen.Add).ToList();
             var readable = await ToolProjection.ReadAuthorizedAsync(conclusions, context, premiseIds, ct).ConfigureAwait(false);
+            foreach (var premiseId in premiseIds)
+            {
+                checkedIds[premiseId] = readable.ContainsKey(premiseId);
+            }
+
             level = [.. premiseIds.Where(readable.ContainsKey).Select(p => readable[p]).Take(MaxConclusions - chain.Count)];
             chain.AddRange(level);
         }
 
-        var projected = await ToolProjection.ProjectAsync(conclusions, context, chain, ct).ConfigureAwait(false);
+        var projected = await ToolProjection.ProjectKnownAsync(conclusions, context, chain, checkedIds, ct).ConfigureAwait(false);
         return new ToolResult([.. projected.Select(p => p.Record with { SourceIds = p.SourceIds })], []);
     }
 }

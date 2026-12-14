@@ -11,7 +11,10 @@ public static class DialecticToolNames
     public const string SearchMessagesTemporal = "search_messages_temporal";
     public const string GetConclusionContext = "get_conclusion_context";
 
-    /// <summary>Every tool, in the order they are offered.</summary>
+    /// <summary>
+    /// Every tool, in a fixed order. <see cref="DialecticToolset.For"/> offers tools in the order its caller lists
+    /// them, not in this order.
+    /// </summary>
     public static IReadOnlyList<string> All { get; } =
     [
         SearchConclusions,

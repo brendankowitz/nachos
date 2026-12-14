@@ -1,8 +1,13 @@
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Filtering;
+using Nachos.Abstractions.Stores;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.Tools;
+using Nachos.Core.Memory;
 using Nachos.Core.Tests.Memory;
 using Shouldly;
 
@@ -121,11 +126,108 @@ public sealed class GetReasoningChainToolTests
         context.Evidence.CommitRound();
 
         ToolKit.Ids(result, "conclusions").ShouldBe([root.PublicId]);
-        ((JsonObject)result!)["conclusions"]![0]!["source_ids"]!.AsArray().ShouldBeEmpty();
+        ToolKit.Parse(result)["conclusions"]![0]!["source_ids"]!.AsArray().ShouldBeEmpty();
         var text = ModelInputRendering.ResultJson(result);
         hidden.ShouldAllBe(id => !text.Contains(id, StringComparison.Ordinal));
         var observation = context.Evidence.ToEvidence().Conclusions.ShouldHaveSingleItem();
         observation.Id.ShouldBe(root.PublicId);
         observation.SourceIds.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task EachPremiseAuthorizedAtMostOnce()
+    {
+        using var fixture = await new MemoryFixture().SeedAsync();
+        var behind = await fixture.InsertAsync("alice drinks tea", level: ConclusionLevel.Explicit);
+        var crossing = await fixture.InsertAsync("bob thinks alice drinks tea", [behind.PublicId], observer: "alice", observed: "bob");
+        var leaf = await fixture.InsertAsync("leaf", level: ConclusionLevel.Explicit);
+        // middle cites the rejected premise again, and leaf, which only a deeper walk reads.
+        var middle = await fixture.InsertAsync("middle", [crossing.PublicId, leaf.PublicId]);
+        var root = await fixture.InsertAsync("root", [middle.PublicId, crossing.PublicId]);
+
+        foreach (var depth in new[] { 1, 3 })
+        {
+            var reads = new List<string>();
+            var conclusions = new ConclusionService(ConclusionReadSpy.Wrap(fixture.Store, reads));
+
+            var result = await new GetReasoningChainTool(conclusions)
+                .InvokeAsync(ToolKit.Context(), Args(root.PublicId, depth), CancellationToken.None);
+
+            reads.GroupBy(id => id).Where(g => g.Count() > 1).Select(g => g.Key).ShouldBeEmpty($"depth {depth}");
+            Ids(result).ShouldBe(depth == 1 ? [root.PublicId, middle.PublicId] : [root.PublicId, middle.PublicId, leaf.PublicId]);
+            SourcesOf(result, root).ShouldBe([middle.PublicId], "a rejected premise stays rejected");
+            SourcesOf(result, middle).ShouldBe([leaf.PublicId], $"depth {depth}: a premise the walk did not reach is still read");
+            reads.ShouldContain(leaf.PublicId);
+        }
+    }
+
+    /// <summary>Forwards every store call and records each conclusion id an authorized read asks for.</summary>
+    public class ConclusionReadSpy : DispatchProxy
+    {
+        private object _target = null!;
+        private IConclusionStore? _conclusions;
+        private List<string> _reads = null!;
+
+        internal static IMemoryStore Wrap(IMemoryStore store, List<string> reads)
+        {
+            var conclusions = Create<IConclusionStore, ConclusionReadSpy>();
+            ((ConclusionReadSpy)(object)conclusions).Init(store.Conclusions, null, reads);
+            var memory = Create<IMemoryStore, ConclusionReadSpy>();
+            ((ConclusionReadSpy)(object)memory).Init(store, conclusions, reads);
+            return memory;
+        }
+
+        private void Init(object target, IConclusionStore? conclusions, List<string> reads) =>
+            (_target, _conclusions, _reads) = (target, conclusions, reads);
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod!.DeclaringType == typeof(IMemoryStore) && targetMethod.Name == $"get_{nameof(IMemoryStore.Conclusions)}")
+            {
+                return _conclusions;
+            }
+
+            if (targetMethod.DeclaringType == typeof(IConclusionStore))
+            {
+                switch (targetMethod.Name)
+                {
+                    case nameof(IConclusionStore.GetAsync):
+                        _reads.Add((string)args![1]!);
+                        break;
+                    case nameof(IConclusionStore.ListAsync):
+                        Collect((FilterNode?)args![1]);
+                        break;
+                }
+            }
+
+            try
+            {
+                return targetMethod.Invoke(_target, args);
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException is not null)
+            {
+                ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                throw;
+            }
+        }
+
+        private void Collect(FilterNode? node)
+        {
+            switch (node)
+            {
+                case FilterNode.And and:
+                    and.Children.ToList().ForEach(Collect);
+                    break;
+                case FilterNode.Or or:
+                    or.Children.ToList().ForEach(Collect);
+                    break;
+                case FilterNode.Not not:
+                    not.Children.ToList().ForEach(Collect);
+                    break;
+                case FilterNode.Field { Column: FilterColumns.PublicId, Op: FilterOp.In } field:
+                    _reads.AddRange(field.Value!.AsArray().Select(id => id!.GetValue<string>()));
+                    break;
+            }
+        }
     }
 }

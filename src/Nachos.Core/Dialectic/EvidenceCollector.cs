@@ -51,6 +51,7 @@ public sealed class EvidenceCollector(string? traceId)
     /// <summary>Records a call that executed successfully; <paramref name="arguments"/> is copied.</summary>
     public void RecordToolCall(string toolName, JsonObject arguments)
     {
+        ArgumentNullException.ThrowIfNull(toolName);
         ArgumentNullException.ThrowIfNull(arguments);
         Current.Calls.Add(new EvidenceToolCall(toolName, (JsonObject)arguments.DeepClone()));
     }

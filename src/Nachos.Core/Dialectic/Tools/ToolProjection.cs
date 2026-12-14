@@ -16,16 +16,29 @@ public static class ToolProjection
     /// <paramref name="conclusions"/> with only the premises the request may read: those one authorized read of the
     /// observer→observed collection, under the request policy, returns.
     /// </summary>
-    public static async Task<IReadOnlyList<ProjectedConclusion>> ProjectAsync(
+    public static Task<IReadOnlyList<ProjectedConclusion>> ProjectAsync(
         ConclusionService service,
         DialecticToolContext context,
         IReadOnlyList<ConclusionRecord> conclusions,
+        CancellationToken ct) =>
+        ProjectKnownAsync(service, context, conclusions, new Dictionary<string, bool>(), ct);
+
+    /// <summary>
+    /// As <see cref="ProjectAsync"/>, trusting <paramref name="checkedIds"/>: an id in it is readable when its value is
+    /// true and is not read again.
+    /// </summary>
+    internal static async Task<IReadOnlyList<ProjectedConclusion>> ProjectKnownAsync(
+        ConclusionService service,
+        DialecticToolContext context,
+        IReadOnlyList<ConclusionRecord> conclusions,
+        IReadOnlyDictionary<string, bool> checkedIds,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(conclusions);
-        var readable = await ReadAuthorizedAsync(service, context, conclusions.SelectMany(c => c.SourceIds), ct)
-            .ConfigureAwait(false);
-        return [.. conclusions.Select(c => new ProjectedConclusion(c, [.. c.SourceIds.Where(readable.ContainsKey)]))];
+        var unknown = conclusions.SelectMany(c => c.SourceIds).Where(id => !checkedIds.ContainsKey(id));
+        var readable = await ReadAuthorizedAsync(service, context, unknown, ct).ConfigureAwait(false);
+        bool Readable(string id) => checkedIds.TryGetValue(id, out var known) ? known : readable.ContainsKey(id);
+        return [.. conclusions.Select(c => new ProjectedConclusion(c, [.. c.SourceIds.Where(Readable)]))];
     }
 
     /// <summary>A conclusion row: <c>{ id, level, content, created_at, session_id }</c>, and <c>source_ids</c> when asked.</summary>

@@ -67,13 +67,26 @@ public sealed class SearchConclusionsToolTests
         (await SearchAsync(fixture, Args("tea", 25))).Length.ShouldBe(12);
         (await SearchAsync(fixture, Args(string.Concat(Enumerable.Repeat("🍵", 1000))))).Length.ShouldBe(10,
             "the query is measured in characters, not UTF-16 code units");
+        // JSON Schema's integer is any integral number, however it is spelled (as M4-2's validator reads it).
+        string[] validSpellings = ["3.0", "3e0", "30e-1", "0.3e1", "3.000E+0"];
+        foreach (var spelling in validSpellings)
+        {
+            var arguments = JsonNode.Parse($$"""{"query":"tea","top_k":{{spelling}}}""")!.AsObject();
+            (await SearchAsync(fixture, arguments)).Length.ShouldBe(3, spelling);
+        }
 
+        (await SearchAsync(fixture, JsonNode.Parse("""{"query":"tea","top_k":25.0}""")!.AsObject())).Length.ShouldBe(12);
+
+        string[] invalidSpellings =
+            ["2.5", "3.0000000000000000000000000000001", "25.000000000000000000000000000001", "1e400", "1e-400", "-0.5", "26.0", "0e0", "2.5e-1"];
         JsonObject[] invalid =
         [
             Args("tea", 0),
             Args("tea", 26),
             new() { ["query"] = "tea", ["top_k"] = "5" },
             new() { ["query"] = "tea", ["top_k"] = 2.5 },
+            new() { ["query"] = "tea", ["top_k"] = true },
+            .. invalidSpellings.Select(spelling => JsonNode.Parse($$"""{"query":"tea","top_k":{{spelling}}}""")!.AsObject()),
             Args(""),
             Args(new string('a', 1001)),
             new() { ["top_k"] = 5 },

@@ -148,9 +148,12 @@ internal static class ToolKit
 
     public static ProjectedConclusion Projected(ConclusionRecord record) => new(record, record.SourceIds);
 
+    /// <summary>A bound tool's result: the compact JSON text the adapter sends, parsed.</summary>
+    public static JsonObject Parse(object? result) => JsonNode.Parse(result.ShouldBeOfType<string>())!.AsObject();
+
     /// <summary>The ids of the rows under <paramref name="key"/> in a rendered tool result.</summary>
     public static string[] Ids(object? result, string key) =>
-        [.. result.ShouldBeAssignableTo<JsonObject>()![key]!.AsArray().Select(row => row!["id"]!.GetValue<string>())];
+        [.. Parse(result)[key]!.AsArray().Select(row => row!["id"]!.GetValue<string>())];
 
     /// <summary>Stores a conclusion with the given premises, as the Deriver will in M5.</summary>
     public static async Task<ConclusionRecord> InsertAsync(

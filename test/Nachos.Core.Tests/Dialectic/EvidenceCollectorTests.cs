@@ -99,6 +99,16 @@ public sealed class EvidenceCollectorTests
     }
 
     [Fact]
+    public void RecordToolCall_NullName_Throws()
+    {
+        var evidence = new EvidenceCollector(null);
+        evidence.BeginRound();
+
+        Should.Throw<ArgumentNullException>(() => evidence.RecordToolCall(null!, Args("tea"))).ParamName.ShouldBe("toolName");
+        Should.Throw<ArgumentNullException>(() => evidence.RecordToolCall(DialecticToolNames.SearchMessages, null!));
+    }
+
+    [Fact]
     public void ReadNothing_FalseAfterARowOrACard()
     {
         var empty = new EvidenceCollector(null);
