@@ -76,10 +76,11 @@ public sealed class SearchEndpointTests : MemoryApiTest
     {
         await SeedMessages();
 
-        // bob is a member of s only (he joined by sending there), so the other session's match is outside his view.
-        var found = await Post(W + "/peers/bob/search", """{"query":"green tea"}""");
+        // bob is a member of s only: he joined by sending there, at his own message, which follows alice's in the same
+        // batch. So he sees his own message, not alice's earlier one, and not the other session's match.
+        var found = await Post(W + "/peers/bob/search", """{"query":"green tea train"}""");
 
-        Contents(found).ShouldContain("I like green tea");
+        Contents(found).ShouldBe(["The train was late"]);
         Sessions(found).ShouldBe(["s"]);
         Sessions(await Post(Alice + "/search", """{"query":"green tea"}""")).ShouldBe(["s", "other"], ignoreOrder: true);
     }

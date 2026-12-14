@@ -13,8 +13,9 @@ public interface IMessageStore
 {
     /// <summary>
     /// Appends the messages in one transaction: upserts the sender peers and their memberships
-    /// (when not already active, <c>JoinedAt</c> is now or, if earlier, the <c>CreatedAt</c> of the sender's earliest message in
-    /// the batch, so a backdated import is inside its sender's window; a sender who previously left is reactivated in place with its
+    /// (a sender not already active joins, opening a membership window at the <c>Seq</c> of its first message in the batch,
+    /// so its earlier messages in the batch, and every message before the batch, stay outside it whatever their
+    /// <c>CreatedAt</c>; a sender who previously left is reactivated in place with its
     /// previous membership configuration kept, unlike <see cref="ISessionStore.AddPeersAsync"/> which sets config), allocates contiguous per-session <c>Seq</c> values,
     /// inserts the messages (null metadata becomes <c>{}</c>; a null <see cref="NewMessage.CreatedAt"/> becomes now),
     /// and, when <see cref="MessageAppend.Idempotency"/> is given, inserts its record; then stores the chunks and
@@ -42,8 +43,8 @@ public interface IMessageStore
     /// <para>
     /// <b>Derivation work</b> (<see cref="MessageAppend.Derive"/>): for each message whose intent has
     /// <see cref="DeriveIntent.ShouldDerive"/>, the store resolves the observers with
-    /// <see cref="Observation.ObserverRule"/> at the message's <c>CreatedAt</c>, over the memberships as the append
-    /// leaves them, and, when there is at least one, enqueues one <see cref="WorkTaskType.Representation"/> item:
+    /// <see cref="Observation.ObserverRule"/> at the message's <c>Seq</c>, over the membership windows as the append
+    /// leaves them (never at its <c>CreatedAt</c>, which the caller chooses), and, when there is at least one, enqueues one <see cref="WorkTaskType.Representation"/> item:
     /// key <see cref="Work.WorkUnitKeys.Representation"/> (workspace, session, sender), payload
     /// <see cref="Work.RepresentationPayload"/> (the observers, plus the intent's <see cref="DeriveIntent.ReasoningEnabled"/>
     /// and <see cref="DeriveIntent.CustomInstructions"/>), the message's <c>TokenCount</c> and public id, enqueued now.

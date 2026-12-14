@@ -121,10 +121,10 @@ internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearc
             .Where(session => session.Members.ContainsKey(peer))
             .Select(session =>
             {
+                // By arrival order (Seq), not CreatedAt: a backdated message stays outside a window it did not arrive in.
                 var membership = session.Members[peer];
                 return (session, (Func<MessageRecord, bool>)(message =>
-                    string.Equals(message.PeerName, peer, StringComparison.Ordinal)
-                    || (membership.JoinedAt <= message.CreatedAt && (membership.LeftAt is not { } left || message.CreatedAt < left))));
+                    string.Equals(message.PeerName, peer, StringComparison.Ordinal) || membership.Covers(message.Seq)));
             }),
         _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unknown message search scope."),
     };

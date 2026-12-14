@@ -132,40 +132,92 @@ public abstract class SearchContractTests : M3ContractTestBase
     }
 
     [Fact]
-    public async Task Search_PeerPerspective_JoiningByAppend_OpensTheWindowAtTheEarliestMessageOfTheBatch()
+    public async Task Search_PeerPerspective_JoiningByAppend_OpensTheWindowAtTheSendersFirstMessageOfTheBatch()
     {
         var (store, clock) = await NewStoreAsync();
         var (workspace, session) = await NewSessionAsync(store);
         clock.SetUtcNow(Start.AddMinutes(60));
         await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "ibex before the import", Start.AddMinutes(5)), Vector(0));
-        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "ibex inside the import", Start.AddMinutes(15)), Vector(0));
+        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "ibex dated inside the import", Start.AddMinutes(15)), Vector(0));
         await store.Messages.AppendAsync(
             workspace,
             session,
             new MessageAppend([Msg("alice", "late import", Start.AddMinutes(20)), Msg("alice", "early import", Start.AddMinutes(10))]),
             Ct);
 
+        // Arrived after alice joined, though dated before any of her messages.
+        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "ibex after the import", Start.AddMinutes(1)), Vector(0));
+
         var perspective = Request(workspace, new MessageSearchScope.PeerPerspective("alice"));
-        (await LexicalAsync(store, perspective, "ibex")).ShouldBe(["ibex inside the import"]);
-        (await VectorAsync(store, perspective, Vector(0))).ShouldBe(["ibex inside the import"]);
+        (await LexicalAsync(store, perspective, "ibex")).ShouldBe(["ibex after the import"]);
+        (await VectorAsync(store, perspective, Vector(0))).ShouldBe(["ibex after the import"]);
     }
 
     [Fact]
-    public async Task Search_PeerPerspective_AnotherPeersBackdatedMessage_StaysOutsideALaterJoinersWindow()
+    public async Task Search_PeerPerspective_AMessageArrivingInsideTheWindow_IsVisibleWhateverItsDate()
     {
         var (store, clock) = await NewStoreAsync();
         var (workspace, session) = await NewSessionAsync(store);
         clock.SetUtcNow(Start.AddMinutes(60));
-        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "yak imported before alice", Start.AddMinutes(5)), Vector(0));
+        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "yak imported before alice", Start.AddMinutes(72)), Vector(0));
         clock.SetUtcNow(Start.AddMinutes(70));
         await store.Sessions.AddPeersAsync(workspace, session, Members("alice"), Ct);
-        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "yak backdated after alice joined", Start.AddMinutes(65)), Vector(0));
+        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "yak backdated after alice joined", Start.AddMinutes(5)), Vector(0));
         await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "yak while alice is a member", Start.AddMinutes(75)), Vector(0));
 
         var perspective = Request(workspace, new MessageSearchScope.PeerPerspective("alice"));
-        (await LexicalAsync(store, perspective, "yak")).ShouldBe(["yak while alice is a member"]);
-        (await VectorAsync(store, perspective, Vector(0))).ShouldBe(["yak while alice is a member"]);
+        string[] visible = ["yak while alice is a member", "yak backdated after alice joined"];
+        (await LexicalAsync(store, perspective, "yak")).ShouldBe(visible);
+        (await VectorAsync(store, perspective, Vector(0))).ShouldBe(visible);
         (await LexicalAsync(store, Request(workspace, new MessageSearchScope.PeerPerspective("bob")), "yak")).Count.ShouldBe(3);
+    }
+
+    [Fact]
+    public async Task Search_PeerPerspective_Rejoining_KeepsEveryEarlierWindowAndHidesTheGaps()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        clock.SetUtcNow(Start.AddMinutes(10));
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice"), Ct);
+        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "quail in the first window", Start.AddMinutes(10)), Vector(0));
+        clock.SetUtcNow(Start.AddMinutes(20));
+        await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+
+        // A membership that ends before any message arrives covers nothing.
+        clock.SetUtcNow(Start.AddMinutes(22));
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice"), Ct);
+        await store.Sessions.SetPeersAsync(workspace, session, Members("bob"), Ct);
+        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "quail in the gap", Start.AddMinutes(25)), Vector(0));
+        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "quail in the gap dated inside the first window", Start.AddMinutes(12)), Vector(0));
+        clock.SetUtcNow(Start.AddMinutes(30));
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice"), Ct);
+        await AppendEmbeddedAsync(store, workspace, session, Msg("bob", "quail in the second window", Start.AddMinutes(35)), Vector(0));
+
+        var perspective = Request(workspace, new MessageSearchScope.PeerPerspective("alice"));
+        string[] visible = ["quail in the second window", "quail in the first window"];
+        (await LexicalAsync(store, perspective, "quail")).ShouldBe(visible);
+        (await VectorAsync(store, perspective, Vector(0))).ShouldBe(visible);
+    }
+
+    [Fact]
+    public async Task Search_PeerPerspective_MixedBatch_JoinsAtTheSendersFirstInput()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        clock.SetUtcNow(Start.AddMinutes(60));
+        NewMessage[] batch =
+        [
+            Msg("bob", "xerus before alice speaks", Start.AddMinutes(50)),
+            Msg("alice", "alice speaks", Start.AddMinutes(40)),
+            Msg("bob", "xerus after alice speaks", Start.AddMinutes(45)),
+        ];
+        var records = await store.Messages.AppendAsync(
+            workspace, session, new MessageAppend(batch, Chunks: [.. batch.Select(message => (IReadOnlyList<string>)[message.Content])]), Ct);
+        await EmbedChunksAsync(store, records.ToDictionary(record => (record.PublicId, 0), _ => Vector(0)));
+
+        var perspective = Request(workspace, new MessageSearchScope.PeerPerspective("alice"));
+        (await LexicalAsync(store, perspective, "xerus")).ShouldBe(["xerus after alice speaks"]);
+        (await VectorAsync(store, perspective, Vector(0))).ShouldBe(["xerus after alice speaks", "alice speaks"]);
     }
 
     [Fact]

@@ -10,10 +10,25 @@ namespace Nachos.Abstractions.Observation;
 public static class ObserverRule
 {
     /// <summary>
-    /// The observers of a message <paramref name="sender"/> sent at <paramref name="at"/>, ordinal-sorted and distinct.
-    /// Nobody observes a sender whose peer-level or session-level <c>observe_me</c> is false. Otherwise the sender
-    /// observes itself, and so does every other member that is active at <paramref name="at"/> and whose session-level
-    /// <c>observe_others</c> is true.
+    /// The observers of a message <paramref name="sender"/> sent at <c>Seq</c> <paramref name="seq"/>, ordinal-sorted and
+    /// distinct. Nobody observes a sender whose peer-level or session-level <c>observe_me</c> is false. Otherwise the
+    /// sender observes itself, and so does every other member with a window holding <paramref name="seq"/> and a
+    /// session-level <c>observe_others</c> of true. This is the rule both providers apply (spec §10.2).
+    /// </summary>
+    /// <param name="sender">The sender's settings.</param>
+    /// <param name="windows">The session's membership windows, current and former; the sender's own are ignored.</param>
+    /// <param name="seq">The message's <c>Seq</c>.</param>
+    public static IReadOnlyList<string> Resolve(PeerObservation sender, IReadOnlyList<MemberWindow> windows, long seq)
+    {
+        ArgumentNullException.ThrowIfNull(sender);
+        ArgumentNullException.ThrowIfNull(windows);
+        return Observers(sender, windows.Where(window => window.IsActiveAt(seq)).Select(window => (window.PeerName, window.ObserveOthers)));
+    }
+
+    /// <summary>
+    /// The observers of a message <paramref name="sender"/> sent at <paramref name="at"/>, by the timestamp windows an
+    /// earlier build used. Kept for callers outside the stores; the stores resolve by <c>Seq</c> (see the other overload),
+    /// because a timestamp window lets a backdated message reach a peer that was not a member when it arrived.
     /// </summary>
     /// <param name="sender">The sender's settings.</param>
     /// <param name="members">The session's memberships, current and former; the sender's own is ignored.</param>
@@ -23,15 +38,18 @@ public static class ObserverRule
     {
         ArgumentNullException.ThrowIfNull(sender);
         ArgumentNullException.ThrowIfNull(members);
+        return Observers(sender, members.Where(member => member.IsActiveAt(at)).Select(member => (member.PeerName, member.ObserveOthers)));
+    }
 
+    private static IReadOnlyList<string> Observers(PeerObservation sender, IEnumerable<(string PeerName, bool? ObserveOthers)> activeMembers)
+    {
         if (sender.PeerObserveMe == false || sender.SessionObserveMe == false)
         {
             return [];
         }
 
-        var observers = members
+        var observers = activeMembers
             .Where(member => member.ObserveOthers == true
-                && member.IsActiveAt(at)
                 && !string.Equals(member.PeerName, sender.PeerName, StringComparison.Ordinal))
             .Select(member => member.PeerName)
             .Append(sender.PeerName)
