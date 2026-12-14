@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions;
@@ -14,10 +16,12 @@ namespace Nachos.DataLayer.SqlServer.Tests;
 /// <summary>
 /// The SQL Server side of <c>Seq</c>-based membership windows (spec §9.4, entries 18–19): the fence that keeps a session
 /// written by an earlier build on its timestamp windows for the messages it already had, the <c>JoinedAt</c>/<c>LeftAt</c>
-/// projection that writers still maintain but readers no longer trust, the additive upgrade, and the purge.
+/// projection that writers still maintain, the additive upgrade, and the purge. The roster timestamps do not define
+/// post-fence history, but <c>LeftAt</c> still guards open windows: a native leave or rejoin discards an open window
+/// left behind by an earlier build's leave rather than guessing its end.
 /// </summary>
 [Collection(SqlServerDockerGroup.Name)]
-public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
+public sealed partial class SqlMembershipWindowTests(SqlServerFixture fixture)
 {
     private static readonly DateTimeOffset T0 = new(2026, 3, 1, 12, 0, 0, TimeSpan.Zero);
 
@@ -604,6 +608,25 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
                 "INSERT dbo.SessionPeerWindows (WorkspaceId, SessionId, PeerId, FromSeq, ToSeq) SELECT w.WorkspaceId, w.SessionId, w.PeerId, 0, 1 "))
             .Message.ShouldContain("CK_SessionPeerWindows_FromSeq");
         (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (1, null) });
+
+        // The unique index is over ToSeq as well, so two windows cannot close at the same Seq either.
+        await ExecuteAsync(database, "UPDATE w SET ToSeq = 5 " + Alice, ("@workspace", workspace), ("@session", session));
+        (await Should.ThrowAsync<SqlException>(
+                () => ExecuteAsync(
+                    database,
+                    """
+                    INSERT dbo.SessionPeerWindows (WorkspaceId, SessionId, PeerId, FromSeq, ToSeq)
+                    SELECT w.WorkspaceId, w.SessionId, w.PeerId, 2, 5
+                    FROM dbo.SessionPeerWindows AS w
+                    JOIN dbo.Workspaces AS ws ON ws.Id = w.WorkspaceId
+                    JOIN dbo.Sessions AS s ON s.WorkspaceId = w.WorkspaceId AND s.Id = w.SessionId
+                    JOIN dbo.Peers AS p ON p.WorkspaceId = w.WorkspaceId AND p.Id = w.PeerId
+                    WHERE ws.Name = @workspace AND s.Name = @session AND p.Name = N'alice' AND w.ToSeq = 5
+                    """,
+                    ("@workspace", workspace),
+                    ("@session", session))))
+            .Message.ShouldContain("UX_SessionPeerWindows_Open");
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (1, 5) });
     }
 
     [Fact]
@@ -725,8 +748,17 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
         await store.Messages.AppendAsync(workspace, deleted, new MessageAppend([Msg("bob", "hello again")]), Ct);
         (await SeenByAsync(store, workspace, "alice", "again")).ShouldBeEmpty();
 
+        // Workspace deletion requires inactive sessions. Keep their membership rows so workspace purge exercises them.
+        await ExecuteAsync(
+            database,
+            "UPDATE s SET LifecycleState = @inactive FROM dbo.Sessions AS s JOIN dbo.Workspaces AS w ON w.Id = s.WorkspaceId WHERE w.Name = @workspace",
+            ("@inactive", (byte)LifecycleState.Inactive),
+            ("@workspace", workspace));
+        (await WindowCountAsync(database, workspace)).ShouldBe(4);
         await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
         await RunDeletionAsync(store, DeletionTarget.Workspace(workspace));
+        (await ScalarAsync(database, "SELECT COUNT(*) FROM dbo.Workspaces WHERE Name = @workspace", ("@workspace", workspace)))
+            .ShouldBe(0);
         (await ScalarAsync(database, "SELECT COUNT(*) FROM dbo.SessionPeerWindows AS r WHERE NOT EXISTS (SELECT 1 FROM dbo.Workspaces AS w WHERE w.Id = r.WorkspaceId)"))
             .ShouldBe(0);
     }
@@ -744,18 +776,53 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
         await store.Deletion.RemoveAsync(lease, target, Ct);
     }
 
+    /// <summary>
+    /// Creates the database as M3 left it, from the pinned DacFx creation script (<c>script-m3-pinned-create.sql</c>, whose
+    /// header gives its provenance). The script is SQLCMD: the <c>:</c> directives, the SQLCMD-mode check and
+    /// <c>USE [$(DatabaseName)]</c> (the connection already names the database) are dropped, every other batch runs as is.
+    /// The script carries tables only; the database option the M3 bootstrap applied, <c>READ_COMMITTED_SNAPSHOT</c>, is set
+    /// separately so the upgrade report shows the schema change alone, as it does for a real M3 database.
+    /// </summary>
+    private static async Task CreateM3DatabaseAsync(string connectionString)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(Ct);
+        foreach (var batch in BatchSeparator().Split(Fixtures.Read("script-m3-pinned-create.sql")))
+        {
+            if (batch.Contains("__IsSqlCmdEnabled", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var sql = string.Join(
+                '\n',
+                batch.Split('\n').Where(line => !line.StartsWith(':')).Select(line => line.Replace("USE [$(DatabaseName)];", "", StringComparison.Ordinal)));
+            sql.ShouldNotContain("$(", Case.Sensitive);
+            if (string.IsNullOrWhiteSpace(sql))
+            {
+                continue;
+            }
+
+            await using var command = new SqlCommand(sql, connection);
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        await using var option = new SqlCommand("ALTER DATABASE CURRENT SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE", connection);
+        await option.ExecuteNonQueryAsync(Ct);
+    }
+
+    [GeneratedRegex(@"^GO[ \t]*\r?$", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
+    private static partial Regex BatchSeparator();
+
     [Fact]
     public async Task DatabaseWithoutWindowHistory_UpgradesAutoSafe_WithoutTouchingARow()
     {
         var connectionString = await fixture.CreateDatabaseAsync();
-        await DeployAsync(connectionString);
+        await CreateM3DatabaseAsync(connectionString);
         await SchemaTestSql.ExecuteAsync(
             connectionString,
             """
             INSERT [dbo].[Workspaces] ([Name], [LifecycleState], [CreatedAt]) VALUES (N'kept', 0, SYSDATETIMEOFFSET());
-            DROP TABLE [dbo].[SessionPeerWindows];
-            ALTER TABLE [dbo].[SessionPeers] DROP COLUMN [LegacyJoinedAt], [LegacyLeftAt];
-            ALTER TABLE [dbo].[Sessions] DROP COLUMN [MembershipFenceSeq];
             INSERT [dbo].[Sessions] ([WorkspaceId], [Name], [LifecycleState], [CreatedAt]) SELECT [Id], N'old', 0, SYSDATETIMEOFFSET() FROM [dbo].[Workspaces];
             INSERT [dbo].[Peers] ([WorkspaceId], [Name], [CreatedAt]) SELECT [Id], N'former', SYSDATETIMEOFFSET() FROM [dbo].[Workspaces];
             -- A membership of the earlier shape: a timestamp interval, no Legacy* columns, no window rows.
@@ -768,6 +835,31 @@ public sealed class SqlMembershipWindowTests(SqlServerFixture fixture)
         var report = await deployer.ReportAsync(Ct);
         report.HasPendingChanges.ShouldBeTrue();
         report.Classification.ShouldBe(DeployClassification.AutoSafe, string.Join(' ', report.Reasons));
+
+        // The report itself, not only its classification: additive, no rebuild, no advisory of any kind.
+        XNamespace dac = "http://schemas.microsoft.com/sqlserver/dac/DeployReport/2012/02";
+        var root = XDocument.Parse(report.ReportXml).Root.ShouldNotBeNull();
+        root.Element(dac + "Alerts").ShouldNotBeNull().Elements().ShouldBeEmpty();
+        root.Descendants(dac + "Alert").ShouldBeEmpty();
+        root.Descendants().Where(e => (string?)e.Attribute("Name") is "TableRebuild" or "DataMotion").ShouldBeEmpty();
+        var operations = root.Element(dac + "Operations").ShouldNotBeNull().Elements(dac + "Operation")
+            .ToDictionary(
+                operation => (string)operation.Attribute("Name")!,
+                operation => operation.Elements(dac + "Item")
+                    .Select(item => (Value: (string)item.Attribute("Value")!, Type: (string)item.Attribute("Type")!))
+                    .ToList());
+        operations.Keys.ShouldBe(["Alter", "Create"], ignoreOrder: true);
+        operations["Alter"].ShouldBe([("[dbo].[SessionPeers]", "SqlTable"), ("[dbo].[Sessions]", "SqlTable")], ignoreOrder: true);
+        operations["Create"].ShouldBe(
+            [
+                ("[dbo].[CK_SessionPeerWindows_FromSeq]", "SqlCheckConstraint"),
+                ("[dbo].[CK_SessionPeerWindows_Range]", "SqlCheckConstraint"),
+                ("[dbo].[FK_SessionPeerWindows_SessionPeers]", "SqlForeignKeyConstraint"),
+                ("[dbo].[SessionPeerWindows].[UX_SessionPeerWindows_Open]", "SqlIndex"),
+                ("[dbo].[SessionPeerWindows]", "SqlTable"),
+            ],
+            ignoreOrder: true);
+
         (await deployer.DeployAsync(DeployApproval.AutoSafeOnly, allowDataLoss: false, adoptUnstamped: false, Ct)).Applied.ShouldBeTrue();
 
         (await SchemaTestSql.ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM [dbo].[Workspaces] WHERE [Name] = N'kept'")).ShouldBe(1);
