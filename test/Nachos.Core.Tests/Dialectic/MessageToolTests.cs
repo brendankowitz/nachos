@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
@@ -10,6 +11,7 @@ using Nachos.Core.Configuration;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Memory;
+using Nachos.Core.Search;
 using Nachos.Core.Tests.Deriver;
 using Nachos.Core.Tests.Memory;
 using Nachos.Core.Tokens;
@@ -36,6 +38,25 @@ public sealed class MessageToolTests
         MessageToolKit.Ids(result).ShouldBe([teaToo.PublicId, tea.PublicId], ignoreOrder: true);
         (await MessageToolKit.InvokeAsync(MessageToolKit.SearchMessages(f), new() { ["query"] = "tea", ["limit"] = 1 }))
             .Messages.Count.ShouldBe(1);
+        // A message matching both query terms ranks ahead of one matching one.
+        MessageToolKit.Ids(await MessageToolKit.InvokeAsync(MessageToolKit.SearchMessages(f), new() { ["query"] = "green tea" }))
+            .ShouldBe([tea.PublicId, teaToo.PublicId]);
+    }
+
+    [Fact]
+    public async Task SearchMessages_WithoutEmbeddingGenerator_IsLexicalAndStillFinds()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var tea = await f.PostAsync("alice", "green tea in the morning");
+        await f.PostAsync("alice", "black coffee at noon");
+        var teaToo = await f.PostAsync("alice", "more tea, and tea again", session: "S2");
+        var lexical = new SearchMessagesTool(new HybridSearchService(f.Store, Options.Create(new NachosOptions())));
+        var embedded = f.Embeddings.Calls;
+
+        var result = await MessageToolKit.InvokeAsync(lexical, new() { ["query"] = "green tea" });
+
+        MessageToolKit.Ids(result).ShouldBe([tea.PublicId, teaToo.PublicId]);
+        f.Embeddings.Calls.ShouldBe(embedded, "without a generator nothing is embedded");
     }
 
     [Fact]
