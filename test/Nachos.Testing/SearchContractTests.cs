@@ -638,6 +638,20 @@ public abstract class SearchContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task List_SeqWindowNullSession_Throws()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await AppendAsync(store, workspace, session, Msg("bob", "only"));
+
+        // A window without a session cannot be built, so no store sees one.
+        await Should.ThrowAsync<ArgumentNullException>(async () =>
+            await store.Search.ListAsync(Request(workspace), new MessageWindow.SeqRange(null!, 1, 1, false), 1, Ct));
+        await Should.ThrowAsync<ArgumentNullException>(async () =>
+            await store.Search.ListAsync(Request(workspace), WholeSession(session) with { SessionName = null! }, 1, Ct));
+    }
+
+    [Fact]
     public async Task List_MissingWorkspace_NotFound()
     {
         var (store, _) = await NewStoreAsync();

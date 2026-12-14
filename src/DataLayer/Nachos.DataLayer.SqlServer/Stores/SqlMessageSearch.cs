@@ -37,8 +37,10 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// <para>Ties go to the newest message: <c>CreatedAt</c>, then <c>Seq</c>, descending, then public id.</para>
 /// <para>
 /// <b>Range reads</b> (<see cref="ListAsync"/>) take the same candidates inside the window, with no index of their own:
-/// a <see cref="MessageWindow.SeqRange"/> seeks <c>UQ_Messages_Session_Seq</c> in its one session, and a
-/// <see cref="MessageWindow.Time"/> window sorts the candidates (under a peer perspective, the peer's sessions' messages).
+/// a <see cref="MessageWindow.SeqRange"/> seeks <c>UQ_Messages_Session_Seq</c> in its one session. A
+/// <see cref="MessageWindow.Time"/> window has no index on <c>CreatedAt</c> (D18: no new index; one is a later additive
+/// change): it reads the workspace's messages inside the window and applies the scope to them row by row, sorting narrow
+/// columns only, and reads in full just the <c>take</c> rows it keeps.
 /// </para>
 /// </remarks>
 internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexState fullTextIndex) : IMessageSearch
@@ -47,9 +49,10 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
 
     private const string Folded = $"UPPER(m.Content COLLATE {Bin2})";
 
-    private const string SelectHits = """
-        SELECT TOP (@take) m.PublicId, s.Name AS SessionName, p.Name AS PeerName, m.Seq, m.Content, m.TokenCount, m.Metadata, m.CreatedAt
-        """;
+    private const string HitColumns =
+        "m.PublicId, s.Name AS SessionName, p.Name AS PeerName, m.Seq, m.Content, m.TokenCount, m.Metadata, m.CreatedAt";
+
+    private const string SelectHits = "SELECT TOP (@take) " + HitColumns;
 
     private const string HitsFrom = """
         JOIN dbo.Sessions AS s ON s.Id = m.SessionId
@@ -139,38 +142,22 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
         ArgumentNullException.ThrowIfNull(window);
         ArgumentOutOfRangeException.ThrowIfLessThan(take, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(take, MaxListTake);
-        var (bounds, order, parameters) = Window(window);
-        return await ReadAsync(
-            request,
-            take,
-            candidates => (
-                Lines(SelectHits, "FROM dbo.Messages AS m", HitsFrom, "WHERE " + candidates, bounds, "ORDER BY " + order),
-                parameters),
-            ct);
+        Func<string, (string Sql, SqlParameter[] Parameters)?> build = window switch
+        {
+            MessageWindow.Time time => candidates => TimeQuery(candidates, time),
+            MessageWindow.SeqRange range => candidates => SeqRangeQuery(candidates, range),
+            _ => throw new ArgumentOutOfRangeException(nameof(window), window, "Unknown message window."),
+        };
+        return await ReadAsync(request, take, build, ct);
     }
 
-    /// <summary>The window as a predicate over <c>m</c> and <c>s</c> (each line starting <c>AND</c>) and its order.</summary>
-    private static (string Bounds, string Order, SqlParameter[] Parameters) Window(MessageWindow window) => window switch
-    {
-        MessageWindow.Time time => TimeWindow(time),
-
-        // The session is resolved by its (WorkspaceId, Name) key, so the range seeks UQ_Messages_Session_Seq in Seq order.
-        MessageWindow.SeqRange range => (
-            """
-            AND s.WorkspaceId = @workspace
-            AND s.Name = @windowSession AND DATALENGTH(s.Name) = DATALENGTH(@windowSession)
-            AND m.Seq >= @fromSeq AND m.Seq <= @toSeq
-            """,
-            range.NewestFirst ? "m.Seq DESC" : "m.Seq",
-            [
-                SqlParameters.Text("@windowSession", range.SessionName),
-                SqlParameters.Long("@fromSeq", range.FromSeq),
-                SqlParameters.Long("@toSeq", range.ToSeq),
-            ]),
-        _ => throw new ArgumentOutOfRangeException(nameof(window), window, "Unknown message window."),
-    };
-
-    private static (string Bounds, string Order, SqlParameter[] Parameters) TimeWindow(MessageWindow.Time window)
+    /// <remarks>
+    /// The window has no index, so the inner query picks the kept rows carrying only narrow columns through its sort, and
+    /// the outer query reads just those rows in full: the wide columns (<c>Content</c>, <c>Metadata</c>) never pass through
+    /// the sort. The inner query keeps every predicate, so the candidates are unchanged, and the outer query repeats its
+    /// order over the kept keys.
+    /// </remarks>
+    private static (string Sql, SqlParameter[] Parameters) TimeQuery(string candidates, MessageWindow.Time window)
     {
         var bounds = new List<string>(2);
         var parameters = new List<SqlParameter>(2);
@@ -186,9 +173,49 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
             parameters.Add(SqlParameters.Time("@before", before));
         }
 
-        var order = window.NewestFirst ? "m.CreatedAt DESC, m.Seq DESC, m.PublicId DESC" : "m.CreatedAt, m.Seq, m.PublicId";
-        return (Lines([.. bounds]), order, [.. parameters]);
+        return (
+            Lines(
+                "SELECT " + HitColumns,
+                """
+                FROM (
+                    SELECT TOP (@take) m.Id, m.CreatedAt, m.Seq, m.PublicId
+                    FROM dbo.Messages AS m
+                    JOIN dbo.Sessions AS s ON s.Id = m.SessionId
+                """,
+                "WHERE " + candidates,
+                Lines([.. bounds]),
+                "ORDER BY " + TimeOrder("m", window.NewestFirst),
+                """
+                ) AS k
+                JOIN dbo.Messages AS m ON m.Id = k.Id
+                """,
+                HitsFrom,
+                "ORDER BY " + TimeOrder("k", window.NewestFirst)),
+            [.. parameters]);
     }
+
+    private static string TimeOrder(string alias, bool newestFirst) => newestFirst
+        ? $"{alias}.CreatedAt DESC, {alias}.Seq DESC, {alias}.PublicId DESC"
+        : $"{alias}.CreatedAt, {alias}.Seq, {alias}.PublicId";
+
+    /// <remarks>The session is resolved by its (WorkspaceId, Name) key, so the range seeks UQ_Messages_Session_Seq in Seq order.</remarks>
+    private static (string Sql, SqlParameter[] Parameters) SeqRangeQuery(string candidates, MessageWindow.SeqRange range) => (
+        Lines(
+            SelectHits,
+            "FROM dbo.Messages AS m",
+            HitsFrom,
+            "WHERE " + candidates,
+            """
+            AND s.WorkspaceId = @workspace
+            AND s.Name = @windowSession AND DATALENGTH(s.Name) = DATALENGTH(@windowSession)
+            AND m.Seq >= @fromSeq AND m.Seq <= @toSeq
+            """,
+            "ORDER BY " + (range.NewestFirst ? "m.Seq DESC" : "m.Seq")),
+        [
+            SqlParameters.Text("@windowSession", range.SessionName),
+            SqlParameters.Long("@fromSeq", range.FromSeq),
+            SqlParameters.Long("@toSeq", range.ToSeq),
+        ]);
 
     private static (string Sql, SqlParameter[] Parameters) FullTextQuery(string candidates, string condition, string[] terms)
     {

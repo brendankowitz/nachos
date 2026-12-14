@@ -21,5 +21,16 @@ public abstract record MessageWindow
     /// The messages of one session with <c><paramref name="FromSeq"/> &lt;= Seq &lt;= <paramref name="ToSeq"/></c>, in
     /// <c>Seq</c> order, descending when <paramref name="NewestFirst"/>.
     /// </summary>
-    public sealed record SeqRange(string SessionName, long FromSeq, long ToSeq, bool NewestFirst) : MessageWindow;
+    /// <exception cref="ArgumentNullException"><paramref name="SessionName"/> is null.</exception>
+    public sealed record SeqRange(string SessionName, long FromSeq, long ToSeq, bool NewestFirst) : MessageWindow
+    {
+        /// <summary>The session's name; never null, whether set by the constructor or a <c>with</c> expression.</summary>
+        public string SessionName { get; init => field = Required(value); } = Required(SessionName);
+
+        private static string Required(string value)
+        {
+            ArgumentNullException.ThrowIfNull(value, nameof(SessionName));
+            return value;
+        }
+    }
 }
