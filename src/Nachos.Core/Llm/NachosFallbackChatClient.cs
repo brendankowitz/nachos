@@ -10,7 +10,7 @@ namespace Nachos.Core.Llm;
 /// to each fallback in order. Streaming falls back only if the failure happens before the first update.
 /// A request carrying a <see cref="FallbackPin"/> goes to the link that answered its first successful call and never falls
 /// back after that; the pin belongs to one request, whose calls run one at a time, and to this chain.
-/// The profile name of the link that answered is tagged on the current span as <see cref="AgentCallTags.ProfileTag"/>.
+/// The profile name of the link that answered is tagged on the OpenTelemetry chat span as <see cref="AgentCallTags.ProfileTag"/>.
 /// </summary>
 public sealed partial class NachosFallbackChatClient : DelegatingChatClient
 {
@@ -126,7 +126,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
         return link <= _fallbacks.Count
             ? link
             : throw new InvalidOperationException(
-                $"The request is pinned to chain link {link}, but this chain has only {_profileNames.Count} links ({string.Join(", ", _profileNames)}).");
+                $"The request is pinned to chain link index {link}, but this chain's valid indices are 0–{_profileNames.Count - 1} ({string.Join(", ", _profileNames)}).");
     }
 
     /// <summary>A request whose pin is set has a provider already, so it never moves to another one.</summary>
@@ -136,7 +136,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
     private void Answered(int link, FallbackPin? pin)
     {
         pin?.Set(link);
-        Activity.Current?.SetTag(AgentCallTags.ProfileTag, _profileNames[link]);
+        AgentCallTags.ChatActivity()?.SetTag(AgentCallTags.ProfileTag, _profileNames[link]);
     }
 
     private void ReportFallback(int failedAttempt, Exception exception)

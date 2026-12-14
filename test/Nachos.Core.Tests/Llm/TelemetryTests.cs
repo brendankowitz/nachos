@@ -8,6 +8,8 @@ using Nachos.Testing;
 
 namespace Nachos.Core.Tests.Llm;
 
+// Shares the process-wide Nachos.Llm activity source with FallbackChatClientTests; see NoChatSpan_LeavesTheEnclosingSpanUntagged.
+[Collection("Nachos.Llm activity source")]
 public sealed class TelemetryTests
 {
     [Fact]
@@ -37,6 +39,7 @@ public sealed class TelemetryTests
             .ShouldHaveSingleItem();
         span.GetTagItem("gen_ai.usage.input_tokens").ShouldBe(12);
         span.GetTagItem("gen_ai.usage.output_tokens").ShouldBe(3);
+        span.GetTagItem("gen_ai.operation.name").ShouldBe("chat");
         span.GetTagItem(AgentCallTags.AgentTag).ShouldBe("deriver");
         span.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBe(workspaceName);
     }
@@ -114,6 +117,58 @@ public sealed class TelemetryTests
         var span = SpanOf(spans, workspaceName);
         span.GetTagItem(AgentCallTags.PromptTag).ShouldBe("dialectic@1");
         span.GetTagItem(AgentCallTags.AgentTag).ShouldBe("deriver");
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NoChatSpan_LeavesTheEnclosingSpanUntagged(bool fallbackChain, bool streaming)
+    {
+        var prompt = PromptTemplate.Parse("---\nid: dialectic\nversion: 1\n---\nBody.\n");
+        var options = fallbackChain
+            ? new LlmOptions
+            {
+                Profiles =
+                {
+                    ["first"] = new ModelProfile { Model = "a", Fallback = "second" },
+                    ["second"] = new ModelProfile { Model = "b" },
+                },
+            }
+            : new LlmOptions { Profiles = { ["first"] = new ModelProfile() } };
+        using var clients = new NachosChatClients(options, _ =>         new ScriptedChatClient().EnqueueStream("o", "k"), NullLogger.Instance);
+
+        // Nothing listens to the Nachos.Llm source, so OpenTelemetry starts no chat span and the parent stays current.
+        using var parentSource = new ActivitySource($"parent-{Guid.NewGuid():N}");
+        using var parentListener = new ActivityListener
+        {
+            ShouldListenTo = source => source == parentSource,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+        };
+        ActivitySource.AddActivityListener(parentListener);
+        using var parent = parentSource.StartActivity("unrelated");
+        parent.ShouldNotBeNull();
+        var callOptions = AgentCallTags.CreateOptions("deriver", "ws", prompt);
+
+        if (streaming)
+        {
+            await foreach (var _ in clients.ForProfile("first").GetStreamingResponseAsync(
+                [new ChatMessage(ChatRole.User, "hi")], callOptions, CancellationToken.None))
+            {
+            }
+        }
+        else
+        {
+            await clients.ForProfile("first").GetResponseAsync(
+                [new ChatMessage(ChatRole.User, "hi")], callOptions, CancellationToken.None);
+        }
+
+        Activity.Current.ShouldBeSameAs(parent);
+        parent.GetTagItem(AgentCallTags.AgentTag).ShouldBeNull();
+        parent.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBeNull();
+        parent.GetTagItem(AgentCallTags.PromptTag).ShouldBeNull();
+        parent.GetTagItem(AgentCallTags.ProfileTag).ShouldBeNull();
     }
 
     private static SpanListener Listen() => new();

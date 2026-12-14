@@ -11,8 +11,12 @@ using Nachos.Testing;
 
 namespace Nachos.Core.Tests.Llm;
 
+// Shares the process-wide Nachos.Llm activity source with TelemetryTests, whose no-listener case needs it unobserved.
+[Collection("Nachos.Llm activity source")]
 public sealed class FallbackChatClientTests
 {
+    private const string ChatOperation = "chat";
+
     private static readonly ChatMessage[] Prompt = [new(ChatRole.User, "hello")];
 
     public static TheoryData<Exception> RetryableErrors() => new()
@@ -280,22 +284,16 @@ public sealed class FallbackChatClientTests
         var primary = new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
         var secondary = new ScriptedChatClient().EnqueueText("from fallback").EnqueueText("again");
         using var client = Create(primary, secondary);
-        using var source = new ActivitySource("fallback-tag-test");
-        using var listener = new ActivityListener
-        {
-            ShouldListenTo = s => s.Name == "fallback-tag-test",
-            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
-        };
-        ActivitySource.AddActivityListener(listener);
+        using var spans = new SpanScope(NachosChatClients.TelemetrySourceName, ChatOperation);
         var pin = new FallbackPin();
 
-        using var fallbackSpan = source.StartActivity("fallback");
+        using var fallbackSpan = spans.Start("fallback");
         await Call(client, streaming, PinOptions(pin));
-        using var pinnedSpan = source.StartActivity("pinned");
+        using var pinnedSpan = spans.Start("pinned");
         await Call(client, streaming, PinOptions(pin));
 
-        fallbackSpan!.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("secondary");
-        pinnedSpan!.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("secondary");
+        fallbackSpan.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("secondary");
+        pinnedSpan.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("secondary");
     }
 
     [Fact]
@@ -304,18 +302,34 @@ public sealed class FallbackChatClientTests
         var primary = new ScriptedChatClient().EnqueueText("ok");
         var secondary = new ScriptedChatClient();
         using var client = Create(primary, secondary);
-        using var source = new ActivitySource("fallback-tag-test-2");
-        using var listener = new ActivityListener
-        {
-            ShouldListenTo = s => s.Name == "fallback-tag-test-2",
-            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
-        };
-        ActivitySource.AddActivityListener(listener);
-        using var span = source.StartActivity("call");
+        using var spans = new SpanScope(NachosChatClients.TelemetrySourceName, ChatOperation);
+        using var span = spans.Start("call");
 
         await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
 
-        span!.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("primary");
+        span.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("primary");
+    }
+
+    public static TheoryData<string, string?> NonChatSpans() => new()
+    {
+        { "other-source", ChatOperation },
+        { NachosChatClients.TelemetrySourceName, null },
+        { NachosChatClients.TelemetrySourceName, "embeddings" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NonChatSpans))]
+    public async Task AnsweringProfile_NotTaggedOnANonChatSpan(string sourceName, string? operation)
+    {
+        var primary = new ScriptedChatClient().EnqueueText("ok");
+        var secondary = new ScriptedChatClient();
+        using var client = Create(primary, secondary);
+        using var spans = new SpanScope(sourceName, operation);
+        using var span = spans.Start("call");
+
+        await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
+
+        span.GetTagItem(AgentCallTags.ProfileTag).ShouldBeNull();
     }
 
     [Fact]
@@ -345,7 +359,8 @@ public sealed class FallbackChatClientTests
 
         var error = await Should.ThrowAsync<InvalidOperationException>(() => Call(client, streaming, PinOptions(pin)));
 
-        error.Message.ShouldContain("link 2");
+        error.Message.ShouldContain("link index 2");
+        error.Message.ShouldContain("valid indices are 0–1");
         error.Message.ShouldContain("primary, secondary");
         primary.Requests.ShouldBeEmpty();
         secondary.Requests.ShouldBeEmpty();
@@ -385,6 +400,43 @@ public sealed class FallbackChatClientTests
 
     private static NachosFallbackChatClient Create(IChatClient first, IChatClient second, IChatClient third) =>
         new(first, [second, third], ["first", "second", "third"], new ListLogger());
+
+    /// <summary>Starts spans the way OpenTelemetryChatClient does: from a source, tagged with the GenAI operation name.</summary>
+    private sealed class SpanScope : IDisposable
+    {
+        private readonly ActivitySource _source;
+        private readonly ActivityListener _listener;
+        private readonly string? _operation;
+
+        public SpanScope(string sourceName, string? operation)
+        {
+            _operation = operation;
+            _source = new ActivitySource(sourceName);
+            _listener = new ActivityListener
+            {
+                ShouldListenTo = source => source == _source,
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            };
+            ActivitySource.AddActivityListener(_listener);
+        }
+
+        public Activity Start(string name)
+        {
+            var activity = _source.StartActivity(name).ShouldNotBeNull();
+            if (_operation is not null)
+            {
+                activity.SetTag("gen_ai.operation.name", _operation);
+            }
+
+            return activity;
+        }
+
+        public void Dispose()
+        {
+            _listener.Dispose();
+            _source.Dispose();
+        }
+    }
 
     private sealed class ListLogger : ILogger
     {

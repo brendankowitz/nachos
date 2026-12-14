@@ -1,10 +1,10 @@
-using System.Diagnostics;
 using Microsoft.Extensions.AI;
 
 namespace Nachos.Core.Llm;
 
 /// <summary>
-/// Copies <see cref="AgentCallTags"/> onto the current span; it sits inside the OpenTelemetry client so the usage span carries them.
+/// Copies <see cref="AgentCallTags"/> onto the OpenTelemetry chat span; it sits inside the OpenTelemetry client so the usage span carries them,
+/// and writes nothing when no such span exists (see <see cref="AgentCallTags.ChatActivity"/>).
 /// <paramref name="profileName"/> is the profile of a single-profile chain, which has no fallback client to tag it.
 /// </summary>
 internal sealed class AgentTagChatClient(IChatClient inner, string? profileName = null) : DelegatingChatClient(inner)
@@ -25,7 +25,7 @@ internal sealed class AgentTagChatClient(IChatClient inner, string? profileName 
 
     private void Tag(ChatOptions? options)
     {
-        var activity = Activity.Current;
+        var activity = AgentCallTags.ChatActivity();
         if (activity is null)
         {
             return;
