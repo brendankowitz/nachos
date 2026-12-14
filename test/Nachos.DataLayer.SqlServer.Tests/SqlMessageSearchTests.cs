@@ -296,6 +296,10 @@ public abstract class SqlMessageSearchTests
         }
     }
 
+    /// <summary>
+    /// This test covers the end state only; it passes through the lookup's early return, so the in-statement workspace check
+    /// is pinned by <see cref="WorkspaceMarkedDeletingAfterTheLookup_EveryStatementReadsNothing"/>.
+    /// </summary>
     [Fact]
     public async Task DeletingWorkspace_WithAnInactiveSession_HasNoMessages()
     {
@@ -603,7 +607,10 @@ public abstract class SqlMessageSearchTests
         {
             _connectionString = connectionString;
             _database = new SqlConnectionStringBuilder(connectionString).InitialCatalog;
-            _subscriptions.Add(DiagnosticListener.AllListeners.Subscribe(this));
+            lock (_subscriptions)
+            {
+                _subscriptions.Add(DiagnosticListener.AllListeners.Subscribe(this));
+            }
         }
 
         /// <summary>How many message statements ran after the workspace was marked deleting beneath them.</summary>
