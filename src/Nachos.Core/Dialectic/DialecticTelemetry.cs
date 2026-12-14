@@ -32,7 +32,8 @@ public static class DialecticTelemetry
         "nachos.dialectic.requests", "{request}", "Chat requests, by reasoning level and outcome.");
 
     private static Histogram<int> ToolCalls { get; } = Meter.CreateHistogram<int>(
-        "nachos.dialectic.tool_calls", "{call}", "Tool calls the tool loop answered per chat request, by reasoning level.");
+        "nachos.dialectic.tool_calls", "{call}",
+        "Tool calls the tool loop began to answer per chat request, by reasoning level.");
 
     /// <summary>Starts the request's <c>nachos.dialectic.chat</c> span; disposing the scope records the instruments.</summary>
     internal static ChatScope StartChat(string workspaceName, ReasoningLevel level, string prompt) =>

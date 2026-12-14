@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -212,6 +213,81 @@ public sealed class DialecticServiceTests
             text.StartsWith("Write the final answer to the query now", StringComparison.Ordinal) && _synthesisCounts++ > 0
                 ? 1_000_000
                 : _inner.Count(text);
+    }
+
+    /// <summary>
+    /// The request outcome the chat span carries when it ends, as the <c>nachos.dialectic.requests</c> counter records
+    /// it; only <c>failed</c> marks the span as an error.
+    /// </summary>
+    [Theory]
+    [InlineData(DialecticTelemetry.Answered)]
+    [InlineData(DialecticTelemetry.NothingRead)]
+    [InlineData(DialecticTelemetry.StructuredInvalid)]
+    [InlineData(DialecticTelemetry.Failed)]
+    public async Task ChatSpan_CarriesOutcome(string outcome)
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        if (outcome != DialecticTelemetry.NothingRead)
+        {
+            await f.Memory.AddAsync("likes tea");
+        }
+
+        if (outcome == DialecticTelemetry.StructuredInvalid)
+        {
+            f.Chat.EnqueueText("""{"drink":1}""").EnqueueText("""{"drink":1}""");
+        }
+        else
+        {
+            f.Chat.EnqueueText("tea");
+        }
+
+        var chats = new List<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == DialecticTelemetry.SourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                lock (chats)
+                {
+                    chats.Add(activity);
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+        // Other tests' spans reach this listener too; the parent's trace id singles out this request's.
+        using var parent = new Activity("test-request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var cts = new CancellationTokenSource();
+        if (outcome == DialecticTelemetry.Failed)
+        {
+            await cts.CancelAsync();
+        }
+
+        var ask = DialecticFixture.Ask(
+            responseFormat: outcome == DialecticTelemetry.StructuredInvalid ? DialecticFixture.DrinkSchema() : null);
+        var answering = f.AnswerAsync(ask, cts.Token);
+        if (outcome == DialecticTelemetry.StructuredInvalid)
+        {
+            await Should.ThrowAsync<NachosValidationException>(() => answering);
+        }
+        else if (outcome == DialecticTelemetry.Failed)
+        {
+            await Should.ThrowAsync<OperationCanceledException>(() => answering);
+        }
+        else
+        {
+            (await answering).Content.ShouldBe(outcome == DialecticTelemetry.Answered ? "tea" : null);
+        }
+
+        Activity span;
+        lock (chats)
+        {
+            span = chats.Where(a => a.OperationName == "nachos.dialectic.chat" && a.TraceId == parent.TraceId)
+                .ShouldHaveSingleItem();
+        }
+
+        span.GetTagItem("nachos.dialectic.outcome").ShouldBe(outcome);
+        span.Status.ShouldBe(outcome == DialecticTelemetry.Failed ? ActivityStatusCode.Error : ActivityStatusCode.Unset);
     }
 }
 
