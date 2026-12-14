@@ -267,7 +267,7 @@ public sealed class DialecticBudgetTests
     [InlineData(true)]
     public async Task FullRequestReserve_MaxInstructions_AtComputedFloor_ContentNull(bool withSession)
     {
-        var counter = new CharTokenCounter();
+        var counter = new RecordingCharCounter();
         var prompts = await DialecticPrompts.CaptureAsync();
         using var f = await new DialecticFixture(counter).SeedAsync();
         var floor = AtComputedFloor(f, counter, prompts, out var level, out var instructions);
@@ -286,10 +286,20 @@ public sealed class DialecticBudgetTests
         }
 
         f.Chat.EnqueueText("memory does not say");
+        var countedBefore = counter.Counted.Length;
 
         var answer = await f.AnswerAsync(DialecticFixture.Ask(query: query, level: level, sessionId: sessionId));
 
+        // Taken before this test recounts anything: what the service itself counted for the request.
+        var counted = counter.Counted[countedBefore..];
         answer.Content.ShouldBeNull();
+        // The fixed part is charged with the system prompt and each instruction as separate inputs, as they are sent.
+        RecordingCharCounter.ContainsRun(counted,
+        [
+            ChatRole.System.Value, prompts.System, .. instructions,
+            ChatRole.User.Value, DialecticPrompts.Document(query, level, sessionId),
+            ChatRole.User.Value, prompts.Synthesis,
+        ]).ShouldBeTrue();
         var request = f.Chat.Requests.ShouldHaveSingleItem();
         DialecticFixture.ToolNames(request).ShouldBe(offered.Select(t => t.Name));
         DialecticFixture.PromptOf(request).ShouldBe("dialectic@1");
@@ -459,6 +469,24 @@ public sealed class DialecticBudgetTests
 internal sealed class CharTokenCounter : ITokenCounter
 {
     public int Count(string text) => text.Length;
+}
+
+/// <summary>One token per character, recording every text it counts, in order.</summary>
+internal sealed class RecordingCharCounter : ITokenCounter
+{
+    private readonly List<string> _counted = [];
+
+    public string[] Counted => [.. _counted];
+
+    public int Count(string text)
+    {
+        _counted.Add(text);
+        return text.Length;
+    }
+
+    public static bool ContainsRun(string[] counted, string[] run) =>
+        Enumerable.Range(0, Math.Max(0, counted.Length - run.Length + 1))
+            .Any(start => Enumerable.Range(0, run.Length).All(i => counted[start + i] == run[i]));
 }
 
 /// <summary>One token per character, except that the input document weighs double.</summary>

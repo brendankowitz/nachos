@@ -289,7 +289,7 @@ public sealed class DialecticStructuredOutputTests
         Texts(synthesis.Messages).ShouldBe(Texts(firstSynthesis.Messages));
         DialecticFixture.Ids(DialecticFixture.Document(synthesis)["explicit_conclusions"]).ShouldBe([row.PublicId]);
         // The retry was decided by counting exactly this candidate.
-        ContainsRun(counter.Counted[countedBefore..], measure.Counted).ShouldBeTrue();
+        RecordingCharCounter.ContainsRun(counter.Counted[countedBefore..], measure.Counted).ShouldBeTrue();
         if (overBy > 0)
         {
             error.ShouldNotBeNull().Detail.ShouldBe(NotMatched);
@@ -311,10 +311,6 @@ public sealed class DialecticStructuredOutputTests
     private static List<(ChatRole Role, string Text)> Texts(IEnumerable<ChatMessage> messages) =>
         [.. messages.Select(m => (m.Role, m.Text))];
 
-    private static bool ContainsRun(string[] counted, string[] run) =>
-        Enumerable.Range(0, Math.Max(0, counted.Length - run.Length + 1))
-            .Any(start => Enumerable.Range(0, run.Length).All(i => counted[start + i] == run[i]));
-
     /// <summary>A fixture with a prefetched row and a tool, so the loop runs before the synthesis.</summary>
     private static async Task<DialecticFixture> ToolFixtureAsync()
     {
@@ -332,18 +328,4 @@ public sealed class DialecticStructuredOutputTests
 
     private static string ValidContent(JsonObject schema, string output) =>
         ResponseFormatSchema.Parse(schema).Validate(output).ShouldBeOfType<StructuredOutputResult.Valid>().Content;
-
-    /// <summary>One token per character, recording every text it counts, in order.</summary>
-    private sealed class RecordingCharCounter : ITokenCounter
-    {
-        private readonly List<string> _counted = [];
-
-        public string[] Counted => [.. _counted];
-
-        public int Count(string text)
-        {
-            _counted.Add(text);
-            return text.Length;
-        }
-    }
 }
