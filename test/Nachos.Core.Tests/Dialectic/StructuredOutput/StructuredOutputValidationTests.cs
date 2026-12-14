@@ -584,6 +584,25 @@ public sealed class StructuredOutputValidationTests
         Utf8(content).ShouldBeLessThan(OutputLimit);
     }
 
+    [Theory]
+    [InlineData("anyOf")]
+    [InlineData("oneOf")]
+    public void DiscardedDefaults_ChargeWorkOncePerInsertion_PerValidation(string keyword)
+    {
+        // The inner anyOf keeps exactly 8 KiB ("a":"..." including the quotes and colon), then oneOf fails.
+        // Moving that charge out of the inner trial is not another insertion. The fallback keeps nothing.
+        var fill = "{\"properties\":{\"a\":{\"default\":\"" + new string('x', 8192 - 6) + "\"}}}";
+        var trial = "{\"anyOf\":[" + fill + "],\"oneOf\":[{\"required\":[\"missing\"]}]}";
+        var schema = Props("{\"list\":{\"type\":\"array\",\"items\":{\"" + keyword + "\":[" + trial + ",{}]}}}");
+
+        var atLimit = EmptyObjects(1024);
+        Valid(schema, atLimit).ShouldBe(atLimit);
+        var reason = Invalid(schema, EmptyObjects(1025));
+
+        reason.ShouldContain("$.list[1024].a");
+        reason.ShouldContain("8388608");
+    }
+
     [Fact]
     public void MinimalInstance_RequiredOnlyWithDefaults()
     {

@@ -33,7 +33,45 @@ internal sealed record Violation(string Path, string Message)
 }
 
 /// <summary>
-/// The UTF-8 size of a value being normalized, written with the given serializer options' encoder. Each default is
+/// Cumulative UTF-8 bytes of default insertions in one parse or validation. Discarding a trial frees space in
+/// the result but cannot undo the work of copying a default. Sizes are cached only for this operation's encoder.
+/// </summary>
+internal sealed class DefaultInsertionWork(JsonSerializerOptions? options = null)
+{
+    public const int MaxBytes = 8 * 1024 * 1024;
+
+    private Dictionary<(string Name, JsonNode? Value), long>? _memberSizes;
+    private long _remaining = MaxBytes;
+
+    public long SizeOf(JsonNode? value) => value is null ? 4 : Encoding.UTF8.GetByteCount(value.ToJsonString(options));
+
+    // The quoted name, colon and immutable default, without the target-dependent separating comma.
+    public long MemberSize(string name, JsonNode? value)
+    {
+        _memberSizes ??= [];
+        if (!_memberSizes.TryGetValue((name, value), out var bytes))
+        {
+            bytes = JsonEncodedText.Encode(name, options?.Encoder).EncodedUtf8Bytes.Length + 3L + SizeOf(value);
+            _memberSizes.Add((name, value), bytes);
+        }
+
+        return bytes;
+    }
+
+    public bool TryCharge(long bytes)
+    {
+        if (bytes > _remaining)
+        {
+            return false;
+        }
+
+        _remaining -= bytes;
+        return true;
+    }
+}
+
+/// <summary>
+/// The retained UTF-8 size of a value being normalized. Each default is
 /// charged before it is copied in, so filling in defaults stops before it builds more than the limit.
 /// <see cref="Used"/> starts at what the caller charged for the input (nothing, when only the additions are bounded).
 /// </summary>
@@ -41,17 +79,15 @@ internal sealed record Violation(string Path, string Message)
 /// A union tries its alternatives inside a trial (<see cref="BeginTrial"/> to <see cref="EndTrial"/>), rewinding what a
 /// failed alternative filled in. While any trial is open the work in progress may run to the limit past what was kept
 /// when the outermost trial began, so an alternative that fails is not refused for growth an output will never hold;
-/// the caller then charges what the union kept, against the real limit once no trial is open. So at most twice the
-/// limit is ever built. One budget per normalization; not thread-safe.
+/// the caller then charges what the union kept, against the real limit once no trial is open. Only actual insertions
+/// charge <see cref="DefaultInsertionWork"/>, not these transfers. One budget per normalization; not thread-safe.
 /// </remarks>
-internal sealed class NormalizationBudget(long limit, JsonSerializerOptions? options = null)
+internal sealed class NormalizationBudget(long limit, DefaultInsertionWork work, string? sizeError = null)
 {
     private long _floor;
     private int _trials;
 
     public long Used { get; private set; }
-
-    public long SizeOf(JsonNode? value) => value is null ? 4 : Encoding.UTF8.GetByteCount(value.ToJsonString(options));
 
     public bool TryCharge(long bytes)
     {
@@ -65,17 +101,22 @@ internal sealed class NormalizationBudget(long limit, JsonSerializerOptions? opt
     }
 
     /// <summary>Adds a copy of <paramref name="value"/> as the last member of <paramref name="target"/> if it fits; nothing is copied if not.</summary>
-    public bool TryAdd(JsonObject target, string name, JsonNode? value)
+    public Violation? AddDefault(JsonObject target, string name, JsonNode? value)
     {
-        // A separating comma, the quoted name, the colon and the value.
-        var bytes = (target.Count > 0 ? 1 : 0) + JsonEncodedText.Encode(name, options?.Encoder).EncodedUtf8Bytes.Length + 3 + SizeOf(value);
+        var bytes = (target.Count > 0 ? 1 : 0) + work.MemberSize(name, value);
         if (!TryCharge(bytes))
         {
-            return false;
+            return Overflow(Violation.Property(name));
+        }
+
+        if (!work.TryCharge(bytes))
+        {
+            return new Violation(Violation.Property(name),
+                $"cumulative default insertions exceed {DefaultInsertionWork.MaxBytes} bytes") { TooLarge = true };
         }
 
         target[name] = value?.DeepClone();
-        return true;
+        return null;
     }
 
     /// <returns>The mark to pass to <see cref="Rewind"/> and <see cref="EndTrial"/>.</returns>
@@ -106,7 +147,7 @@ internal sealed class NormalizationBudget(long limit, JsonSerializerOptions? opt
     }
 
     public Violation Overflow(string path) =>
-        new(path, "filling in defaults makes it larger than " + limit.ToString(CultureInfo.InvariantCulture) + " bytes") { TooLarge = true };
+        new(path, sizeError ?? "filling in defaults makes it larger than " + limit.ToString(CultureInfo.InvariantCulture) + " bytes") { TooLarge = true };
 }
 
 /// <summary>
@@ -452,9 +493,9 @@ internal sealed record SchemaNode
 
         foreach (var (name, schema) in Properties)
         {
-            if (schema.HasDefault && !input.ContainsKey(name) && !budget.TryAdd(result, name, schema.Default))
+            if (schema.HasDefault && !input.ContainsKey(name) && budget.AddDefault(result, name, schema.Default) is { } violation)
             {
-                return budget.Overflow(Violation.Property(name));
+                return violation;
             }
         }
 
@@ -579,7 +620,7 @@ internal sealed record SchemaNode
             Add(Default);
         }
 
-        if (Conform(null, new NormalizationBudget(MaxSerializedBytes), out _) is null)
+        if (Conform(null, new NormalizationBudget(MaxSerializedBytes, new DefaultInsertionWork()), out _) is null)
         {
             Add(null);
         }
@@ -658,7 +699,7 @@ internal sealed record SchemaNode
         var valid = new List<JsonNode?>();
         foreach (var candidate in raw)
         {
-            if (Conform(candidate, new NormalizationBudget(MaxSerializedBytes), out _) is null)
+            if (Conform(candidate, new NormalizationBudget(MaxSerializedBytes, new DefaultInsertionWork()), out _) is null)
             {
                 valid.Add(candidate);
                 if (valid.Count == MaxCandidates)

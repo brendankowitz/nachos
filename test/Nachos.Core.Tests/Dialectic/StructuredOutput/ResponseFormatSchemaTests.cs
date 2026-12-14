@@ -342,6 +342,24 @@ public sealed class ResponseFormatSchemaTests
         items.ShouldAllBe(item => item.EnumerateObject().Count() == 1);
     }
 
+    [Fact]
+    public void DiscardedDefaults_WorkIsSharedAcrossShadowedAliasAndKeptDefaults_422AtResponseFormat()
+    {
+        // Each default discards about 3 MiB in small failed trials. Only all three together exceed 8 MiB.
+        var trial = "{\"properties\":{\"a\":{\"default\":\"" + new string('x', 8192) + "\"}},\"oneOf\":[{\"required\":[\"missing\"]}]}";
+        var body = """
+            {"p":{"$ref":"#/$defs/A","default":OBJECTS}},
+            "$defs":{"A":{"$ref":"#/$defs/E","default":OBJECTS},
+                     "E":{"type":"array","default":OBJECTS,"items":{"anyOf":[TRIAL,{}]}}}
+            """.Replace("TRIAL", trial, StringComparison.Ordinal);
+
+        var error = Rejected(ShadowedSchema(body, 384));
+
+        var detail = error.Errors.ShouldHaveSingleItem();
+        detail.Loc.ShouldBe(Root);
+        detail.Msg.ShouldContain("8388608");
+    }
+
     [Theory]
     [InlineData("\"enum\":[\"@\"]")]
     [InlineData("\"default\":\"@\"")]
