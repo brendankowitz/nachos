@@ -366,9 +366,10 @@ public sealed partial class DialecticService
     /// by its own count within half of what remains after the fixed part. The half bounds the rendered share too: the
     /// document's count less <paramref name="emptyDocumentTokens"/> (its count with no entry), which separators and
     /// tokenization across entries can raise above the sum of their own counts; while it is over, the last-admitted
-    /// entry is removed (higher-level rows from the worst-ranked end, then explicit rows, then the card).
+    /// entry is removed (higher-level rows from the worst-ranked end, then explicit rows, then the card) and its charge
+    /// refunded.
     /// </summary>
-    /// <returns>The tokens charged for the entries admitted one by one, including any removed afterwards.</returns>
+    /// <returns>The tokens charged for the entries kept, each by its own count.</returns>
     private async Task<int> PrefetchAsync(
         DialecticRequest request,
         DialecticToolContext context,
@@ -393,6 +394,8 @@ public sealed partial class DialecticService
         var halfShare = budget.Remaining / 2;
         var share = halfShare;
         var charged = 0;
+        // Each admitted entry's charge, last admitted on top: the document holds only these entries, so it removes them in this order.
+        var charges = new Stack<int>();
         bool Admit(string json)
         {
             var tokens = _tokenCounter.Count(json);
@@ -403,6 +406,7 @@ public sealed partial class DialecticService
 
             share -= tokens;
             charged += tokens;
+            charges.Push(tokens);
             return true;
         }
 
@@ -427,10 +431,14 @@ public sealed partial class DialecticService
             }
         }
 
-        // With every entry removed the rendered share is zero, so this ends.
+        // With every entry removed the rendered share is zero, so this ends. A removed entry's charge is refunded now, so
+        // the session history, read next, has what remains after the kept entries.
         while (Count([new ChatMessage(ChatRole.User, document.Render())]) - emptyDocumentTokens > halfShare)
         {
             document.RemoveLast();
+            var refund = charges.Pop();
+            budget.Refund(refund);
+            charged -= refund;
         }
 
         return charged;

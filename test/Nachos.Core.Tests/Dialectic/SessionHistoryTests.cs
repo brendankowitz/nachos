@@ -86,6 +86,50 @@ public sealed class SessionHistoryTests
         answer.Evidence.Messages.Select(m => m.Id).ShouldNotContain(m1.PublicId);
     }
 
+    /// <summary>
+    /// The prefetch row is placed within half of what remains after the fixed part, and the rows its trim removes are
+    /// refunded before the history is read, so the history fills the rest exactly.
+    /// </summary>
+    [Fact]
+    public async Task History_FillsWhatRemainsAfterTrimmedPrefetch()
+    {
+        var prompts = await DialecticPrompts.CaptureAsync();
+        using var f = await new DialecticFixture(Counter) { WithEmbeddings = false }.SeedAsync();
+        var older = await f.Memory.AddAsync(new string('o', 300));
+        var newer = await f.Memory.AddAsync(new string('n', 300));
+        var m1 = await f.Memory.PostAsync("alice", "the oldest message of the session");
+        var m2 = await f.Memory.PostAsync("alice", "an older message of the session");
+        var m3 = await f.Memory.PostAsync("alice", "a newer message");
+        var instruction = PadFixedPart(f);
+        var emptyDocument = DialecticPrompts.Document(DialecticFixture.Query, "low", "S1");
+        var fixedTokens = prompts.Fixed(Counter, emptyDocument, f.Tools, instruction);
+        var (rowNewer, rowOlder) = (DialecticPrompts.RowTokens(Counter, newer), DialecticPrompts.RowTokens(Counter, older));
+        // Both rows fit half of what remains by their own counts, so both are admitted; with the comma between them the
+        // rendered share is one over, so the trim removes the older. What remains past the kept row is the history's.
+        var remaining = 2 * (rowNewer + rowOlder);
+        var history = remaining - rowNewer;
+        // The newest message is padded so that it, m3 and m2, with the commas between them, fill the history exactly.
+        var rowOverhead = Tokens(m3) - m3.Content.Length;
+        var m4 = await f.Memory.PostAsync("alice", new string('m', history - Tokens(m3) - Tokens(m2) - 2 - rowOverhead));
+        Tokens(m4).ShouldBe(history - Tokens(m3) - Tokens(m2) - 2);
+        // Had the history been read before the prefetch, the reader would also have taken m1.
+        Tokens(m1).ShouldBeLessThanOrEqualTo(remaining - history + 2);
+        f.Nachos.Dialectic.MaxInputTokens = fixedTokens + remaining;
+        f.Nachos.Dialectic.SessionHistoryTokens = remaining;
+        f.Chat.EnqueueText("answer");
+
+        var answer = await f.AnswerAsync(DialecticFixture.Ask(sessionId: "S1"));
+
+        var request = f.Chat.Requests.ShouldHaveSingleItem();
+        var document = DialecticFixture.Document(request);
+        DialecticFixture.Ids(document["explicit_conclusions"]).ShouldBe([newer.PublicId]);
+        rowNewer.ShouldBeLessThanOrEqualTo(remaining / 2);
+        DialecticFixture.Ids(document["session"]!["messages"]).ShouldBe([m2.PublicId, m3.PublicId, m4.PublicId]);
+        DialecticPrompts.Measure(Counter, request).ShouldBe(f.Nachos.Dialectic.MaxInputTokens);
+        answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([newer.PublicId]);
+        answer.Evidence.Messages.Select(m => m.Id).ShouldBe([m2.PublicId, m3.PublicId, m4.PublicId]);
+    }
+
     [Fact]
     public async Task History_TrimmedWhole_OldestRemovedFirst()
     {
