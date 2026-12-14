@@ -7,6 +7,7 @@ using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.StructuredOutput;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Tests.Memory;
+using Nachos.Core.Tokens;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Dialectic;
@@ -232,11 +233,12 @@ public sealed class DialecticStructuredOutputTests
 
     /// <summary>
     /// Sets <c>MaxInputTokens</c> to the complete retry candidate's count with no tools, less <paramref name="overBy"/>.
-    /// The candidate is measured from a first run at the default budget, in which the same request's retry ran.
+    /// The candidate is the first synthesis request, then the whole scripted invalid answer and the message carrying its
+    /// validation reason; the first synthesis request and that message come from a first run at the default budget.
     /// </summary>
     private static async Task RetryAtBudget(int overBy)
     {
-        var counter = new CharTokenCounter();
+        var counter = new RecordingCharCounter();
         using var f = await new DialecticFixture(counter).SeedAsync();
         var row = await f.Memory.AddAsync("likes tea");
         f.Tools.Add(new StubTool(DialecticToolNames.SearchMessages));
@@ -246,33 +248,72 @@ public sealed class DialecticStructuredOutputTests
         var ask = Structured();
         f.Chat.EnqueueText("early").EnqueueText(invalid).EnqueueText(Valid);
         (await f.AnswerAsync(ask)).Content.ShouldBe(Valid);
-        var measured = f.Chat.Requests[2];
-        measured.Options!.Tools.ShouldBeNull();
-        var candidate = DialecticPrompts.Measure(counter, measured);
+        var firstSynthesis = f.Chat.Requests[1];
+        var reason = f.Chat.Requests[2].Messages[^1];
+        reason.Role.ShouldBe(ChatRole.User);
+        reason.Text.ShouldContain(Reason(invalid));
+        List<ChatMessage> candidate =
+        [
+            .. firstSynthesis.Messages,
+            new ChatMessage(ChatRole.Assistant, invalid),
+            new ChatMessage(ChatRole.User, reason.Text),
+        ];
+        var measure = new RecordingCharCounter();
+        var candidateTokens = ModelInputRendering.Count(measure, candidate, null);
 
-        f.Nachos.Dialectic.MaxInputTokens = candidate - overBy;
+        f.Nachos.Dialectic.MaxInputTokens = candidateTokens - overBy;
         f.Chat.EnqueueText("early").EnqueueText(invalid);
+        if (overBy == 0)
+        {
+            f.Chat.EnqueueText(Valid);
+        }
+
+        var countedBefore = counter.Counted.Length;
+        DialecticAnswer? answer = null;
+        NachosValidationException? error = null;
+        try
+        {
+            answer = await f.AnswerAsync(ask);
+        }
+        catch (NachosValidationException ex)
+        {
+            error = ex;
+        }
+
+        var requests = f.Chat.Requests;
+        var (loop, synthesis) = (requests[3], requests[4]);
+        // The loop offered declarations and the synthesis did not, so the retry fits only if their charge was released.
+        DialecticFixture.ToolNames(loop).ShouldBe([DialecticToolNames.SearchMessages]);
+        synthesis.Options!.Tools.ShouldBeNull();
+        synthesis.Options.ToolMode.ShouldBeNull();
+        Texts(synthesis.Messages).ShouldBe(Texts(firstSynthesis.Messages));
+        DialecticFixture.Ids(DialecticFixture.Document(synthesis)["explicit_conclusions"]).ShouldBe([row.PublicId]);
+        // The retry was decided by counting exactly this candidate.
+        ContainsRun(counter.Counted[countedBefore..], measure.Counted).ShouldBeTrue();
         if (overBy > 0)
         {
-            (await Should.ThrowAsync<NachosValidationException>(() => f.AnswerAsync(ask))).Detail.ShouldBe(NotMatched);
-            f.Chat.Requests.Count.ShouldBe(5);
-            DialecticFixture.Ids(DialecticFixture.Document(f.Chat.Requests[4])["explicit_conclusions"]).ShouldBe([row.PublicId]);
+            error.ShouldNotBeNull().Detail.ShouldBe(NotMatched);
+            requests.Count.ShouldBe(5);
             return;
         }
 
-        f.Chat.EnqueueText(Valid);
-        var answer = await f.AnswerAsync(ask);
-
-        answer.Content.ShouldBe(Valid);
+        error.ShouldBeNull();
+        answer.ShouldNotBeNull().Content.ShouldBe(Valid);
         answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([row.PublicId]);
-        var requests = f.Chat.Requests;
         requests.Count.ShouldBe(6);
         var retry = requests[5];
         retry.Options!.Tools.ShouldBeNull();
         DialecticFixture.PromptOf(retry).ShouldBe("dialectic-synthesis@1");
+        Texts(retry.Messages).ShouldBe(Texts(candidate));
         DialecticPrompts.Measure(counter, retry).ShouldBe(f.Nachos.Dialectic.MaxInputTokens);
-        retry.Messages.Select(m => m.Text).ShouldBe(measured.Messages.Select(m => m.Text));
     }
+
+    private static List<(ChatRole Role, string Text)> Texts(IEnumerable<ChatMessage> messages) =>
+        [.. messages.Select(m => (m.Role, m.Text))];
+
+    private static bool ContainsRun(string[] counted, string[] run) =>
+        Enumerable.Range(0, Math.Max(0, counted.Length - run.Length + 1))
+            .Any(start => Enumerable.Range(0, run.Length).All(i => counted[start + i] == run[i]));
 
     /// <summary>A fixture with a prefetched row and a tool, so the loop runs before the synthesis.</summary>
     private static async Task<DialecticFixture> ToolFixtureAsync()
@@ -291,4 +332,18 @@ public sealed class DialecticStructuredOutputTests
 
     private static string ValidContent(JsonObject schema, string output) =>
         ResponseFormatSchema.Parse(schema).Validate(output).ShouldBeOfType<StructuredOutputResult.Valid>().Content;
+
+    /// <summary>One token per character, recording every text it counts, in order.</summary>
+    private sealed class RecordingCharCounter : ITokenCounter
+    {
+        private readonly List<string> _counted = [];
+
+        public string[] Counted => [.. _counted];
+
+        public int Count(string text)
+        {
+            _counted.Add(text);
+            return text.Length;
+        }
+    }
 }

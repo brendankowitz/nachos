@@ -129,16 +129,31 @@ public sealed class DialecticBudgetTests
         var prompts = await DialecticPrompts.CaptureAsync();
         using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
         var row = await f.Memory.AddAsync("likes tea");
-        var search = new StubTool(DialecticToolNames.SearchMessages, (_, _) =>
-            new ToolResult([], [.. Enumerable.Range(0, 20).Select(i => ToolKit.Message($"m{i}", new string('m', 100)))]));
-        var grep = new StubTool(DialecticToolNames.GrepMessages, (_, _) => throw new ToolArgumentException(new string('e', 500)));
+        // A small, known first result; the second call's argument error is long.
+        MessageRecord[] firstRows = [ToolKit.Message("m0", "likes tea"), ToolKit.Message("m1", "drinks tea")];
+        var errorMessage = new string('e', 500);
+        var search = new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult([], firstRows));
+        var grep = new StubTool(DialecticToolNames.GrepMessages, (_, _) => throw new ToolArgumentException(errorMessage));
         f.Tools.AddRange([search, grep]);
         // Long arguments make the round's reserve larger than the prefetched row, so the row still fits its share.
         var arguments = new JsonObject { ["q"] = new string('a', 300) };
         var reserve = DialecticPrompts.Measure(counter,
             DialecticPrompts.Round([(DialecticToolNames.SearchMessages, arguments), (DialecticToolNames.GrepMessages, arguments)],
                 BoundDialecticTool.EmptyResult));
-        var remaining = overflow == "reserve" ? reserve - 1 : reserve + 1_000;
+        // Each call's empty result is reserved; running a call replaces it with its actual result.
+        var empty = counter.Count(BoundDialecticTool.EmptyResult);
+        var firstGrowth = counter.Count(new JsonObject
+        {
+            ["conclusions"] = new JsonArray(),
+            ["messages"] = new JsonArray([.. firstRows.Select(JsonNode (m) => ToolProjection.Message(m))]),
+        }.ToJsonString(DialecticPrompts.ModelText)) - empty;
+        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - empty;
+        // Above the reserve: room for every row of the first result, and one token less than the error then needs.
+        var spare = firstGrowth + errorGrowth - 1;
+        firstGrowth.ShouldBeGreaterThan(0);
+        firstGrowth.ShouldBeLessThanOrEqualTo(spare);
+        (firstGrowth + errorGrowth).ShouldBeGreaterThan(spare);
+        var remaining = overflow == "reserve" ? reserve - 1 : reserve + spare;
         var rowTokens = DialecticPrompts.RowTokens(counter, row);
         rowTokens.ShouldBeLessThanOrEqualTo(remaining);
         f.Nachos.Dialectic.MaxInputTokens =
@@ -278,8 +293,15 @@ public sealed class DialecticBudgetTests
         var request = f.Chat.Requests.ShouldHaveSingleItem();
         DialecticFixture.ToolNames(request).ShouldBe(offered.Select(t => t.Name));
         DialecticFixture.PromptOf(request).ShouldBe("dialectic@1");
-        DialecticPrompts.Measure(counter, request).ShouldBeLessThanOrEqualTo(floor);
-        request.Messages[1].Text.ShouldBe(DialecticPrompts.Document(query, level, sessionId));
+        request.Messages.Count.ShouldBe(2);
+        // The system prompt and each instruction are sent as their own parts, as the fixed part charged them.
+        request.Messages[0].Role.ShouldBe(ChatRole.System);
+        request.Messages[0].Contents.Select(c => c.ShouldBeOfType<TextContent>().Text).ShouldBe([prompts.System, .. instructions]);
+        request.Messages[1].Contents.ShouldHaveSingleItem().ShouldBeOfType<TextContent>()
+            .Text.ShouldBe(DialecticPrompts.Document(query, level, sessionId));
+        // The request sent, with the synthesis instruction it reserved, is the fixed part: exactly the floor.
+        ModelInputRendering.Count(counter,
+            [.. request.Messages, new ChatMessage(ChatRole.User, prompts.Synthesis)], request.Options!.Tools).ShouldBe(floor);
 
         // One more letter is one token over: the fixed part no longer fits, before any model call.
         var over = await Should.ThrowAsync<RequestValidationException>(() =>
@@ -309,6 +331,14 @@ public sealed class DialecticBudgetTests
 
         answer.Content.ShouldBe("synthesized");
         var requests = f.Chat.Requests;
+        // The loop ran: every call before the synthesis offered the floor level's declarations.
+        requests.Count.ShouldBeGreaterThan(1);
+        foreach (var loopCall in requests.Take(requests.Count - 1))
+        {
+            DialecticFixture.ToolNames(loopCall).ShouldBe(offered.Select(t => t.Name));
+            DialecticFixture.PromptOf(loopCall).ShouldBe("dialectic@1");
+        }
+
         requests[^1].Options!.Tools.ShouldBeNull();
         DialecticFixture.PromptOf(requests[^1]).ShouldBe("dialectic-synthesis@1");
         requests.ShouldAllBe(request => DialecticPrompts.Measure(counter, request) <= floor);
@@ -401,7 +431,7 @@ public sealed class DialecticBudgetTests
         f.Nachos.CustomInstructions = new string('g', 5_000);
         f.Nachos.Dialectic.CustomInstructions = new string('d', 5_000);
         instructions = [f.Nachos.CustomInstructions, f.Nachos.Dialectic.CustomInstructions];
-        var floor = DialecticService.MinimumInputTokens(counter, f.Tools, f.Nachos);
+        var floor = checked((int)DialecticService.MinimumInputTokens(counter, f.Tools, f.Nachos));
         f.Nachos.Dialectic.MaxInputTokens = floor;
 
         int Baseline(ReasoningLevel l) => prompts.Fixed(counter,

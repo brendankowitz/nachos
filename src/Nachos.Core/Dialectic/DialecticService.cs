@@ -217,31 +217,35 @@ public sealed partial class DialecticService
     /// custom instructions and the level's configured tools among <paramref name="tools"/>; plus both custom
     /// instructions at <c>Nachos:Deriver:MaxCustomInstructionsTokens</c> and the request-text reserve.
     /// </summary>
-    /// <exception cref="OverflowException">The settings are so large that the floor does not fit an <see cref="int"/>.</exception>
-    public static int MinimumInputTokens(ITokenCounter counter, IReadOnlyList<IDialecticTool> tools, NachosOptions options)
+    /// <remarks>
+    /// A <see langword="long"/>: options validation accepts any positive instruction limit, so twice it can exceed
+    /// <see cref="int.MaxValue"/>, and the startup check must still report that floor.
+    /// </remarks>
+    public static long MinimumInputTokens(ITokenCounter counter, IReadOnlyList<IDialecticTool> tools, NachosOptions options)
     {
         ArgumentNullException.ThrowIfNull(counter);
         ArgumentNullException.ThrowIfNull(tools);
         ArgumentNullException.ThrowIfNull(options);
         ChatMessage[] fixedMessages = [SystemMessage([]), SynthesisInstruction(null)];
-        var fixedTokens = ModelInputRendering.Count(counter, fixedMessages, null);
-        var baseline = 0;
+        long fixedTokens = ModelInputRendering.Count(counter, fixedMessages, null);
+        var baseline = 0L;
         foreach (var level in Enum.GetValues<ReasoningLevel>())
         {
             var declarations = ToolNames(level, options.Dialectic.Levels.For(level))
                 .Distinct(StringComparer.Ordinal)
                 .Select(name => tools.FirstOrDefault(tool => tool.Name == name))
                 .OfType<IDialecticTool>()
-                .Sum(tool => ModelInputRendering.Declaration(tool.Name, tool.Description, tool.ParametersSchema).Sum(counter.Count));
+                .Sum(tool => ModelInputRendering.Declaration(tool.Name, tool.Description, tool.ParametersSchema)
+                    .Sum(part => (long)counter.Count(part)));
             foreach (var session in new[] { null, string.Empty })
             {
                 var document = new InputDocument(string.Empty, string.Empty, string.Empty, level, session);
-                var documentTokens = ModelInputRendering.Count(counter, [new ChatMessage(ChatRole.User, document.Render())], null);
-                baseline = Math.Max(baseline, checked(fixedTokens + documentTokens + declarations));
+                long documentTokens = ModelInputRendering.Count(counter, [new ChatMessage(ChatRole.User, document.Render())], null);
+                baseline = Math.Max(baseline, fixedTokens + documentTokens + declarations);
             }
         }
 
-        return checked(baseline + 2 * options.Deriver.MaxCustomInstructionsTokens + RequestTextReserve);
+        return baseline + 2L * options.Deriver.MaxCustomInstructionsTokens + RequestTextReserve;
     }
 
     /// <summary>Steps 1 to 6 of the flow: everything up to the answer, with the synthesis request ready.</summary>

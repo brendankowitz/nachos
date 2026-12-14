@@ -25,7 +25,7 @@ internal sealed class DialecticInputFloorCheck(
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         var settings = options.Value;
-        int floor;
+        long floor;
         await using (var scope = scopes.CreateAsyncScope())
         {
             floor = DialecticService.MinimumInputTokens(

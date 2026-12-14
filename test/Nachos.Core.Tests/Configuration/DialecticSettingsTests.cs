@@ -131,7 +131,7 @@ public sealed class DialecticSettingsTests
             ["Nachos:Dialectic:MaxInputTokens"] = "10000",
             ["Nachos:Deriver:MaxCustomInstructionsTokens"] = "5000",
         });
-        int floor;
+        long floor;
         using (var scope = host.Services.CreateScope())
         {
             floor = DialecticService.MinimumInputTokens(host.Services.GetRequiredService<ITokenCounter>(),
@@ -144,6 +144,36 @@ public sealed class DialecticSettingsTests
         error.Message.ShouldContain("Nachos:Dialectic:MaxInputTokens");
         error.Message.ShouldContain("Nachos:Deriver:MaxCustomInstructionsTokens");
         error.Message.ShouldContain(floor.ToString(CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task StartupFloor_InstructionLimitPastIntRange_StopsStartupNamingTheFloor()
+    {
+        // Twice this limit is past int.MaxValue: the floor must still be computed and reported, not overflow.
+        const int HugeLimit = 1_073_741_824;
+        using var host = BuildHost(new()
+        {
+            ["Nachos:Deriver:MaxCustomInstructionsTokens"] = HugeLimit.ToString(CultureInfo.InvariantCulture),
+        });
+        var options = host.Services.GetRequiredService<IOptions<NachosOptions>>().Value;
+        long defaultFloor;
+        using (var scope = host.Services.CreateScope())
+        {
+            var atDefaultLimit = new NachosOptions();
+            defaultFloor = DialecticService.MinimumInputTokens(host.Services.GetRequiredService<ITokenCounter>(),
+                [.. scope.ServiceProvider.GetServices<IDialecticTool>()], atDefaultLimit);
+        }
+
+        // The same baseline and reserve; only the instruction allowance differs.
+        var floor = defaultFloor + 2L * (HugeLimit - new NachosOptions().Deriver.MaxCustomInstructionsTokens);
+        options.Deriver.MaxCustomInstructionsTokens.ShouldBe(HugeLimit);
+        floor.ShouldBeGreaterThan(int.MaxValue);
+
+        var error = await Should.ThrowAsync<OptionsValidationException>(() => host.StartAsync());
+
+        error.Message.ShouldContain("Nachos:Dialectic:MaxInputTokens");
+        error.Message.ShouldContain("Nachos:Deriver:MaxCustomInstructionsTokens");
+        error.Message.ShouldContain($"floor of {floor.ToString(CultureInfo.InvariantCulture)} tokens");
     }
 
     [Theory]
@@ -164,7 +194,16 @@ public sealed class DialecticSettingsTests
     {
         var counter = new CharTokenCounter();
         var prompts = await DialecticPrompts.CaptureAsync();
-        IDialecticTool[] tools = [new StubTool(DialecticToolNames.SearchMessages)];
+        var searchMessages = new StubTool(DialecticToolNames.SearchMessages);
+        // Offered by default at every level but minimal, and dearer than the levels' name difference: a floor that
+        // ignored the overrides below would take it from a non-minimal level and come out higher.
+        var dateRange = new StubTool(DialecticToolNames.GetMessagesByDateRange);
+        DialecticToolNames.Minimal.ShouldNotContain(dateRange.Name);
+        DialecticToolNames.All.ShouldContain(dateRange.Name);
+        var dateRangeTokens = ModelInputRendering.Declaration(dateRange.Name, dateRange.Description, dateRange.ParametersSchema)
+            .Sum(counter.Count);
+        dateRangeTokens.ShouldBeGreaterThan("minimal".Length - "low".Length);
+        IDialecticTool[] registered = [searchMessages, dateRange];
         var options = new NachosOptions();
         foreach (var level in Enum.GetValues<ReasoningLevel>())
         {
@@ -172,11 +211,13 @@ public sealed class DialecticSettingsTests
         }
 
         var allowances = 2 * options.Deriver.MaxCustomInstructionsTokens + 1_000;
+        // Rendered independently, offering only the one overriding tool.
         int Floor(string level) =>
-            prompts.Fixed(counter, DialecticPrompts.Document(string.Empty, string.Empty, string.Empty, level, string.Empty), tools)
+            prompts.Fixed(counter, DialecticPrompts.Document(string.Empty, string.Empty, string.Empty, level, string.Empty),
+                [searchMessages])
             + allowances;
 
-        var floor = DialecticService.MinimumInputTokens(counter, tools, options);
+        var floor = DialecticService.MinimumInputTokens(counter, registered, options);
 
         floor.ShouldBe(Floor("minimal"));
         (floor - Floor("low")).ShouldBe("minimal".Length - "low".Length);
