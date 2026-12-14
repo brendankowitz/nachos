@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shouldly;
@@ -15,6 +16,9 @@ namespace Nachos.Core.Tests.Llm;
 public sealed class TelemetryTests
 {
     private static readonly PromptTemplate Prompt = PromptTemplate.Parse("---\nid: dialectic\nversion: 1\n---\nBody.\n");
+
+    /// <summary>The name of a span a test starts from a pipeline's source to check attribution, not one a call started.</summary>
+    private const string ProbeName = "probe";
 
     [Fact]
     public async Task TokenUsageCarriesAgentAndWorkspaceTags()
@@ -218,6 +222,64 @@ public sealed class TelemetryTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task SampledOutCall_LeavesASameNameSpanFromAnotherSourceUntagged(bool streaming)
+    {
+        using var clients = FallbackClients();
+        var pipeline = clients.ForProfile("fast");
+        var pipelineSource = pipeline.GetService<ActivitySource>().ShouldNotBeNull();
+        using var foreign = new ActivitySource(NachosChatClients.TelemetrySourceName);
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source == foreign || source == pipelineSource,
+            // The pipeline's chat span is sampled out, so the only Nachos.Llm span under the enclosing one is the foreign child.
+            Sample = (ref ActivityCreationOptions<ActivityContext> creation) =>
+                creation.Source == foreign ? ActivitySamplingResult.AllData : ActivitySamplingResult.None,
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var enclosing = foreign.StartActivity("enclosing").ShouldNotBeNull();
+        Activity? child = null;
+
+        // Materialising the messages, as the fallback client does inside the call, starts the foreign child and leaves it current.
+        IEnumerable<ChatMessage> Messages()
+        {
+            child ??= foreign.StartActivity("foreign child").ShouldNotBeNull();
+            yield return new ChatMessage(ChatRole.User, "hi");
+        }
+
+        try
+        {
+            var options = AgentCallTags.CreateOptions("deriver", "ws", Prompt);
+            if (streaming)
+            {
+                await foreach (var _ in pipeline.GetStreamingResponseAsync(Messages(), options, CancellationToken.None))
+                {
+                }
+            }
+            else
+            {
+                await pipeline.GetResponseAsync(Messages(), options, CancellationToken.None);
+            }
+
+            var actual = child.ShouldNotBeNull();
+            actual.Parent.ShouldBeSameAs(enclosing);
+            foreach (var span in new[] { actual, enclosing })
+            {
+                span.GetTagItem(AgentCallTags.AgentTag).ShouldBeNull();
+                span.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBeNull();
+                span.GetTagItem(AgentCallTags.PromptTag).ShouldBeNull();
+                span.GetTagItem(AgentCallTags.ProfileTag).ShouldBeNull();
+                span.Events.ShouldBeEmpty();
+            }
+        }
+        finally
+        {
+            child?.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task PropagationOnlyChatSpan_CarriesTheNachosTagsAndTheFallbackEvent(bool streaming)
     {
         using var clients = FallbackClients();
@@ -282,6 +344,157 @@ public sealed class TelemetryTests
 
         var inner = spans.Single(span => span.Source == sources[0]);
         var outer = spans.Single(span => span.Source == sources[1]);
+        inner.Parent.ShouldBeSameAs(outer);
+        inner.GetTagItem(AgentCallTags.AgentTag).ShouldBe("summarizer");
+        inner.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBe("ws-inner");
+        inner.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("inner");
+        inner.Events.ShouldBeEmpty();
+        outer.GetTagItem(AgentCallTags.AgentTag).ShouldBe("deriver");
+        outer.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBe("ws-outer");
+        outer.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("big");
+        outer.Events.ShouldHaveSingleItem().Name.ShouldBe("nachos.llm.fallback");
+    }
+
+    [Fact]
+    public async Task Streaming_AttributesTheSpanStartedWhereEnumerationBegins()
+    {
+        using var clients = FallbackClients();
+        var pipeline = clients.ForProfile("fast");
+        var pipelineSource = pipeline.GetService<ActivitySource>().ShouldNotBeNull();
+        using var callerSource = new ActivitySource($"caller-{Guid.NewGuid():N}");
+        var chatSpans = new ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source == callerSource || source == pipelineSource,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.Source == pipelineSource)
+                {
+                    chatSpans.Enqueue(activity);
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        // The stream is created under one span, which then ends, and first enumerated under another.
+        using var created = callerSource.StartActivity("created").ShouldNotBeNull();
+        var updates = pipeline.GetStreamingResponseAsync(
+                [new ChatMessage(ChatRole.User, "hi")], AgentCallTags.CreateOptions("deriver", "ws", Prompt), CancellationToken.None)
+            .GetAsyncEnumerator(CancellationToken.None);
+        created.Stop();
+        using var enumerated = callerSource.StartActivity("enumerated").ShouldNotBeNull();
+        enumerated.Parent.ShouldBeNull();
+        await using (updates)
+        {
+            while (await updates.MoveNextAsync())
+            {
+            }
+        }
+
+        var span = chatSpans.ShouldHaveSingleItem();
+        span.Parent.ShouldBeSameAs(enumerated);
+        span.GetTagItem(AgentCallTags.AgentTag).ShouldBe("deriver");
+        span.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBe("ws");
+        span.GetTagItem(AgentCallTags.PromptTag).ShouldBe("dialectic@1");
+        span.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("big");
+        span.Events.ShouldHaveSingleItem().Name.ShouldBe("nachos.llm.fallback");
+        Activity.Current.ShouldBeSameAs(enumerated);
+        foreach (var caller in new[] { created, enumerated })
+        {
+            caller.GetTagItem(AgentCallTags.AgentTag).ShouldBeNull();
+            caller.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBeNull();
+            caller.GetTagItem(AgentCallTags.PromptTag).ShouldBeNull();
+            caller.GetTagItem(AgentCallTags.ProfileTag).ShouldBeNull();
+            caller.Events.ShouldBeEmpty();
+        }
+    }
+
+    [Fact]
+    public async Task NestedInterleavedStreams_WithAnEarlyBreak_EachTagOnlyTheirOwnSpan()
+    {
+        var innerOptions = new LlmOptions { Profiles = { ["inner"] = new ModelProfile() } };
+        using var innerClients = new NachosChatClients(
+            innerOptions, _ => new ScriptedChatClient().EnqueueStream("b1", "b2", "b3"), NullLogger.Instance);
+        var innerPipeline = innerClients.ForProfile("inner");
+        var innerReads = new List<string>();
+
+        // The answering outer link interleaves its own answer with a Nachos stream it stops reading before the end.
+        async IAsyncEnumerable<ChatResponseUpdate> Answer(
+            IEnumerable<ChatMessage> messages, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await using (var inner = innerPipeline.GetStreamingResponseAsync(
+                    messages, AgentCallTags.CreateOptions("summarizer", "ws-inner"), cancellationToken)
+                .GetAsyncEnumerator(cancellationToken))
+            {
+                (await inner.MoveNextAsync()).ShouldBeTrue();
+                innerReads.Add(inner.Current.Text);
+                yield return new ChatResponseUpdate(ChatRole.Assistant, "a1");
+                (await inner.MoveNextAsync()).ShouldBeTrue();
+                innerReads.Add(inner.Current.Text);
+            }
+
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "a2");
+        }
+
+        using var outerClients = new NachosChatClients(FallbackOptions(), profile => profile.Model == "a"
+            ? new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, System.Net.HttpStatusCode.TooManyRequests))
+            : new ChatClientBuilder(new ScriptedChatClient())
+                .Use(null, (messages, _, _, cancellationToken) => Answer(messages, cancellationToken))
+                .Build(), NullLogger.Instance);
+        var outerPipeline = outerClients.ForProfile("fast");
+        var sources = new[] { innerPipeline, outerPipeline }
+            .Select(client => client.GetService<ActivitySource>().ShouldNotBeNull())
+            .ToList();
+        var spans = new ConcurrentQueue<Activity>();
+        Activity? outerSpan = null;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = sources.Contains,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStarted = activity => outerSpan ??= activity.Source == sources[1] ? activity : null,
+            ActivityStopped = spans.Enqueue,
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        // Were either pipeline's invocation still current, a span its client could start here would be attributed to it.
+        void NoInvocationReachesTheConsumer()
+        {
+            var current = Activity.Current;
+            try
+            {
+                using (sources[1].StartActivity(ProbeName).ShouldNotBeNull())
+                {
+                    AgentCallTags.ChatActivity().ShouldBeNull();
+                }
+
+                Activity.Current = outerSpan.ShouldNotBeNull();
+                using (sources[0].StartActivity(ProbeName).ShouldNotBeNull())
+                {
+                    AgentCallTags.ChatActivity().ShouldBeNull();
+                }
+            }
+            finally
+            {
+                Activity.Current = current;
+            }
+        }
+
+        var received = new List<string>();
+        await foreach (var update in outerPipeline.GetStreamingResponseAsync(
+            [new ChatMessage(ChatRole.User, "hi")], AgentCallTags.CreateOptions("deriver", "ws-outer"), CancellationToken.None))
+        {
+            received.Add(update.Text);
+            NoInvocationReachesTheConsumer();
+        }
+
+        NoInvocationReachesTheConsumer();
+        received.ShouldBe(["a1", "a2"]);
+        innerReads.ShouldBe(["b1", "b2"]);
+        var chatSpans = spans.Where(span => span.OperationName != ProbeName).ToList();
+        var inner = chatSpans.Single(span => span.Source == sources[0]);
+        var outer = chatSpans.Single(span => span.Source == sources[1]);
+        outer.ShouldBeSameAs(outerSpan);
         inner.Parent.ShouldBeSameAs(outer);
         inner.GetTagItem(AgentCallTags.AgentTag).ShouldBe("summarizer");
         inner.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBe("ws-inner");

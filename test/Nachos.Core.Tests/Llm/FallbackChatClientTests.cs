@@ -113,7 +113,7 @@ public sealed class FallbackChatClientTests
         var secondary = new ScriptedChatClient().EnqueueText("from fallback");
         using var client = new NachosFallbackChatClient(primary, [secondary], ["fast", "big"], logger);
         using var spans = new SpanScope(NachosChatClients.TelemetrySourceName);
-        using var invocation = AgentCallTags.BeginInvocation();
+        using var invocation = AgentCallTags.BeginInvocation(spans.Source);
         using var activity = spans.Start("call");
 
         await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
@@ -296,7 +296,7 @@ public sealed class FallbackChatClientTests
         var secondary = new ScriptedChatClient();
         using var client = Create(primary, secondary);
         using var spans = new SpanScope(NachosChatClients.TelemetrySourceName);
-        using var invocation = AgentCallTags.BeginInvocation();
+        using var invocation = AgentCallTags.BeginInvocation(spans.Source);
         using var span = spans.Start("call");
 
         await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
@@ -310,6 +310,9 @@ public sealed class FallbackChatClientTests
         /// <summary>A child of the invocation's enclosing activity, but from another source.</summary>
         OtherSource,
 
+        /// <summary>A child of the invocation's enclosing activity from another source instance with the chat source's name.</summary>
+        SameNameOtherInstance,
+
         /// <summary>A chat-source span with no invocation begun, as when the client is used outside a pipeline.</summary>
         NoInvocation,
 
@@ -322,6 +325,7 @@ public sealed class FallbackChatClientTests
 
     [Theory]
     [InlineData(ForeignSpan.OtherSource)]
+    [InlineData(ForeignSpan.SameNameOtherInstance)]
     [InlineData(ForeignSpan.NoInvocation)]
     [InlineData(ForeignSpan.EnclosingSpan)]
     [InlineData(ForeignSpan.Grandchild)]
@@ -339,6 +343,7 @@ public sealed class FallbackChatClientTests
 
     [Theory]
     [InlineData(ForeignSpan.OtherSource)]
+    [InlineData(ForeignSpan.SameNameOtherInstance)]
     [InlineData(ForeignSpan.NoInvocation)]
     [InlineData(ForeignSpan.EnclosingSpan)]
     [InlineData(ForeignSpan.Grandchild)]
@@ -426,7 +431,7 @@ public sealed class FallbackChatClientTests
     /// <summary>Runs <paramref name="call"/> as the pipeline does: an invocation begun, then its chat span started inside it.</summary>
     private static async Task<Activity> CallInChatSpan(SpanScope spans, Func<Task> call)
     {
-        using var invocation = AgentCallTags.BeginInvocation();
+        using var invocation = AgentCallTags.BeginInvocation(spans.Source);
         using var span = spans.Start("chat");
         await call();
         return span;
@@ -435,55 +440,65 @@ public sealed class FallbackChatClientTests
     /// <summary>Starts spans from a source of the given name, as OpenTelemetryChatClient does, with no GenAI tags.</summary>
     private sealed class SpanScope : IDisposable
     {
-        private readonly ActivitySource _source;
         private readonly ActivityListener _listener;
 
         public SpanScope(string sourceName)
         {
-            _source = new ActivitySource(sourceName);
+            Source = new ActivitySource(sourceName);
             _listener = new ActivityListener
             {
-                ShouldListenTo = source => source == _source,
+                ShouldListenTo = source => source == Source,
                 Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
             };
             ActivitySource.AddActivityListener(_listener);
         }
 
-        public Activity Start(string name) => _source.StartActivity(name).ShouldNotBeNull();
+        /// <summary>The source the spans come from, which an invocation run as the pipeline's carries.</summary>
+        public ActivitySource Source { get; }
+
+        public Activity Start(string name) => Source.StartActivity(name).ShouldNotBeNull();
 
         public void Dispose()
         {
             _listener.Dispose();
-            _source.Dispose();
+            Source.Dispose();
         }
     }
 
     /// <summary>Makes a <see cref="ForeignSpan"/> current, with an invocation begun where that case has one.</summary>
     private sealed class ForeignSpanScenario : IDisposable
     {
-        private readonly SpanScope _spans;
+        // The pipeline's chat source, which the invocation carries, and the source the foreign span comes from.
+        private readonly SpanScope _chat = new(NachosChatClients.TelemetrySourceName);
+        private readonly SpanScope _foreign;
         private readonly Stack<IDisposable> _scopes = new();
 
         public ForeignSpanScenario(ForeignSpan kind)
         {
-            _spans = new SpanScope(kind == ForeignSpan.OtherSource ? "other-source" : NachosChatClients.TelemetrySourceName);
+            _foreign = kind switch
+            {
+                ForeignSpan.OtherSource => new SpanScope("other-source"),
+                ForeignSpan.SameNameOtherInstance => new SpanScope(NachosChatClients.TelemetrySourceName),
+                _ => _chat,
+            };
             switch (kind)
             {
                 case ForeignSpan.OtherSource:
+                case ForeignSpan.SameNameOtherInstance:
                     BeginInvocation();
-                    Span = Start("call");
+                    Span = Start(_foreign, "call");
                     break;
                 case ForeignSpan.NoInvocation:
-                    Span = Start("call");
+                    Span = Start(_chat, "call");
                     break;
                 case ForeignSpan.EnclosingSpan:
-                    Span = Start("enclosing");
+                    Span = Start(_chat, "enclosing");
                     BeginInvocation();
                     break;
                 case ForeignSpan.Grandchild:
                     BeginInvocation();
-                    Start("chat");
-                    Span = Start("nested");
+                    Start(_chat, "chat");
+                    Span = Start(_chat, "nested");
                     break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(kind));
@@ -500,14 +515,19 @@ public sealed class FallbackChatClientTests
                 scope.Dispose();
             }
 
-            _spans.Dispose();
+            if (_foreign != _chat)
+            {
+                _foreign.Dispose();
+            }
+
+            _chat.Dispose();
         }
 
-        private void BeginInvocation() => _scopes.Push(AgentCallTags.BeginInvocation());
+        private void BeginInvocation() => _scopes.Push(AgentCallTags.BeginInvocation(_chat.Source));
 
-        private Activity Start(string name)
+        private Activity Start(SpanScope spans, string name)
         {
-            var span = _spans.Start(name);
+            var span = spans.Start(name);
             _scopes.Push(span);
             return span;
         }

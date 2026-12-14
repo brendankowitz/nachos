@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -138,14 +139,18 @@ public sealed class NachosChatClients : IDisposable
 
     /// <summary>
     /// The outermost stage: begins an <see cref="AgentCallTags.Invocation"/> immediately outside the OpenTelemetry client, so
-    /// the stages inside it tag only the span that client starts for this call.
+    /// the stages inside it tag only the span that client starts for this call. The client's source is resolved once, here:
+    /// Microsoft.Extensions.AI's OpenTelemetry client answers <see cref="ActivitySource"/> with the instance it starts its
+    /// spans from.
     /// </summary>
     private sealed class InvocationChatClient(IChatClient inner) : DelegatingChatClient(inner)
     {
+        private readonly ActivitySource? _source = inner.GetService<ActivitySource>();
+
         public override async Task<ChatResponse> GetResponseAsync(
             IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
-            using var invocation = AgentCallTags.BeginInvocation();
+            using var invocation = AgentCallTags.BeginInvocation(_source);
             return await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
         }
 
@@ -154,7 +159,7 @@ public sealed class NachosChatClients : IDisposable
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             // Captured at the first MoveNext, as the OpenTelemetry client's own iterator starts its span then.
-            var invocation = new AgentCallTags.Invocation();
+            var invocation = new AgentCallTags.Invocation(_source);
             await using var updates = base.GetStreamingResponseAsync(messages, options, cancellationToken)
                 .GetAsyncEnumerator(cancellationToken);
             while (true)
