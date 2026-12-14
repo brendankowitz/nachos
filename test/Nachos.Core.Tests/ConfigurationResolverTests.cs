@@ -109,7 +109,7 @@ public sealed class ConfigurationResolverTests
             Summary = new() { Enabled = true, MessagesPerShort = 11, MessagesPerLong = 22,
                 MaxTokensShort = 333, MaxTokensLong = 444, CustomInstructions = "global summary" },
             Dream = new(false, "global dream"),
-            Dialectic = new("global dialectic"),
+            Dialectic = new() { CustomInstructions = "global dialectic" },
             CustomInstructions = "global root",
             Deriver = new() { MaxCustomInstructionsTokens = 555 },
         };

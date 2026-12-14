@@ -14,9 +14,13 @@ public sealed class RankedRepresentation
     internal RankedRepresentation(IReadOnlyList<(int Rank, ConclusionRecord Conclusion)> ranked)
     {
         _ranked = ranked;
+        Conclusions = [.. ranked.Select(c => c.Conclusion)];
     }
 
     public int Count => _ranked.Count;
+
+    /// <summary>The kept conclusions, best-ranked first.</summary>
+    public IReadOnlyList<ConclusionRecord> Conclusions { get; }
 
     /// <summary>
     /// The Markdown of the <paramref name="count"/> best-ranked conclusions: one section per level that has any, in level
