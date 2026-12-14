@@ -3,12 +3,12 @@ using Nachos.Abstractions.Domain;
 namespace Nachos.Abstractions.Stores;
 
 /// <summary>
-/// Candidate retrieval for message search, one list per method, each in rank order and fused by the caller. See
-/// <see cref="IMemoryStore"/> for the rules shared by all stores.
+/// Candidate retrieval for message search, one list per method, each in rank order and fused by the caller, and range
+/// reads of the same candidates (<see cref="ListAsync"/>). See <see cref="IMemoryStore"/> for the rules shared by all stores.
 /// </summary>
 /// <remarks>
 /// The candidate set is <see cref="MessageSearchRequest.Scope"/> narrowed by <see cref="MessageSearchRequest.Filter"/>,
-/// both applied inside the store. Messages of a workspace or session being deleted are never candidates. Both methods throw <see cref="NotFoundException"/> when the workspace does not exist;
+/// both applied inside the store. Messages of a workspace or session being deleted are never candidates. Every method throws <see cref="NotFoundException"/> when the workspace does not exist;
 /// a scope naming a session or peer that does not exist matches nothing.
 /// <para>
 /// <see cref="LexicalAsync"/> may be served by a full-text index. While one is active, a term matches words and word
@@ -50,4 +50,12 @@ public interface IMessageSearch
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="take"/> is less than 1.</exception>
     Task<IReadOnlyList<MessageHit>> LexicalAsync(
         MessageSearchRequest request, IReadOnlyList<string> terms, int take, CancellationToken ct);
+
+    /// <summary>
+    /// The first <paramref name="take"/> candidates inside <paramref name="window"/>, in the window's order. A
+    /// <see cref="MessageWindow.SeqRange"/> naming a session outside the scope, or one that does not exist, matches nothing.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="take"/> is less than 1 or more than 100.</exception>
+    Task<IReadOnlyList<MessageRecord>> ListAsync(
+        MessageSearchRequest request, MessageWindow window, int take, CancellationToken ct);
 }

@@ -23,6 +23,16 @@ public abstract class SearchContractTests : M3ContractTestBase
     private static async Task<List<string>> VectorAsync(IMemoryStore store, MessageSearchRequest request, float[] query, int take = 100) =>
         [.. (await store.Search.VectorAsync(request, query, take, null, Ct)).Select(hit => hit.Message.Content)];
 
+    private static async Task<List<string>> ListAsync(IMemoryStore store, MessageSearchRequest request, MessageWindow window, int take = 100) =>
+        [.. (await store.Search.ListAsync(request, window, take, Ct)).Select(message => message.Content)];
+
+    private static MessageWindow.Time All(bool newestFirst = false) => new(null, null, newestFirst);
+
+    private static MessageWindow.SeqRange WholeSession(string session, bool newestFirst = false) => new(session, 1, long.MaxValue, newestFirst);
+
+    private static async Task<MessageRecord> AppendAsync(IMemoryStore store, string workspace, string session, NewMessage message) =>
+        (await store.Messages.AppendAsync(workspace, session, new MessageAppend([message]), Ct)).Single();
+
     /// <summary>Appends one message whose single chunk is its content, embedded as <paramref name="vector"/>.</summary>
     private static async Task<MessageRecord> AppendEmbeddedAsync(
         IMemoryStore store, string workspace, string session, NewMessage message, float[] vector)
@@ -399,4 +409,261 @@ public abstract class SearchContractTests : M3ContractTestBase
         // "mixed" ranks by its one synced chunk (far), not by a pending or failed one; "never synced" is no candidate.
         (await VectorAsync(store, Request(workspace), Vector(0))).ShouldBe(["synced only", "mixed"]);
     }
+
+    [Fact]
+    public async Task List_TimeWindow_BoundsAndOrder()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var other = Unique("sess");
+        await store.Sessions.GetOrCreateAsync(workspace, other, null, null, null, Ct);
+        var t10 = Start.AddMinutes(10);
+        var t15 = Start.AddMinutes(15);
+        var t20 = Start.AddMinutes(20);
+        await AppendAsync(store, workspace, session, new NewMessage("bob", "a1 at from", 3, new JsonObject { ["topic"] = "fruit" }, t10));
+        var a2 = await AppendAsync(store, workspace, session, Msg("bob", "a2 tie", t15));
+        await AppendAsync(store, workspace, session, Msg("bob", "a3 tie", t15));
+        await AppendAsync(store, workspace, session, Msg("bob", "a4 at before", t20));
+        await AppendAsync(store, workspace, session, Msg("bob", "a5 too early", Start.AddMinutes(5)));
+        await AppendAsync(store, workspace, other, Msg("bob", "b1 tie", t15));
+        var b2 = await AppendAsync(store, workspace, other, Msg("bob", "b2 tie", t15));
+
+        // a2 and b2 tie on CreatedAt and Seq (2 in each session), so the public id orders them.
+        string[] seq2 = string.CompareOrdinal(a2.PublicId, b2.PublicId) < 0 ? ["a2 tie", "b2 tie"] : ["b2 tie", "a2 tie"];
+        string[] window = ["a1 at from", "b1 tie", .. seq2, "a3 tie"];
+        string[] all = ["a5 too early", .. window, "a4 at before"];
+        var request = Request(workspace);
+
+        (await ListAsync(store, request, new MessageWindow.Time(t10, t20, false))).ShouldBe(window);
+        (await ListAsync(store, request, new MessageWindow.Time(t10, t20, true))).ShouldBe(Reversed(window));
+        (await ListAsync(store, request, new MessageWindow.Time(t10, t20, true), take: 2)).ShouldBe(Reversed(window).Take(2));
+        (await ListAsync(store, request, new MessageWindow.Time(t10, t20, false), take: 1)).ShouldBe(["a1 at from"]);
+        (await ListAsync(store, request, All())).ShouldBe(all);
+        (await ListAsync(store, request, All(newestFirst: true))).ShouldBe(Reversed(all));
+        (await ListAsync(store, request, new MessageWindow.Time(t15, null, false))).ShouldBe(["b1 tie", .. seq2, "a3 tie", "a4 at before"]);
+        (await ListAsync(store, request, new MessageWindow.Time(null, t10, false))).ShouldBe(["a5 too early"]);
+        (await ListAsync(store, request, new MessageWindow.Time(t20, t20, false))).ShouldBeEmpty();
+
+        // The whole record, as the message store reads it.
+        var record = (await store.Search.ListAsync(request, new MessageWindow.Time(t10, t15, false), 100, Ct)).Single();
+        Describe(record).ShouldBe(Describe((await store.Messages.GetAsync(workspace, session, record.PublicId, Ct))!));
+        record.Metadata["topic"]!.GetValue<string>().ShouldBe("fruit");
+    }
+
+    [Fact]
+    public async Task List_SeqWindow_OneSessionInSeqOrder()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var other = Unique("sess");
+        await store.Sessions.GetOrCreateAsync(workspace, other, null, null, null, Ct);
+
+        // Dated out of arrival order: a Seq window follows Seq, not CreatedAt.
+        int[] minutes = [50, 10, 40, 20, 30];
+        foreach (var (minute, i) in minutes.Select((minute, i) => (minute, i)))
+        {
+            await AppendAsync(store, workspace, session, Msg("bob", $"seq {i + 1}", Start.AddMinutes(minute)));
+            await AppendAsync(store, workspace, other, Msg("bob", $"other {i + 1}", Start.AddMinutes(minute)));
+        }
+
+        var request = Request(workspace);
+        (await ListAsync(store, request, new MessageWindow.SeqRange(session, 2, 4, false))).ShouldBe(["seq 2", "seq 3", "seq 4"]);
+        (await ListAsync(store, request, new MessageWindow.SeqRange(session, 2, 4, true))).ShouldBe(["seq 4", "seq 3", "seq 2"]);
+        (await ListAsync(store, request, new MessageWindow.SeqRange(session, 2, 4, true), take: 2)).ShouldBe(["seq 4", "seq 3"]);
+        (await ListAsync(store, request, new MessageWindow.SeqRange(session, 5, 5, false))).ShouldBe(["seq 5"]);
+        (await ListAsync(store, request, new MessageWindow.SeqRange(session, 4, 2, false))).ShouldBeEmpty();
+        (await ListAsync(store, request, WholeSession(other, newestFirst: true))).ShouldBe(["other 5", "other 4", "other 3", "other 2", "other 1"]);
+        (await ListAsync(store, Request(workspace, new MessageSearchScope.Session(session)), new MessageWindow.SeqRange(session, 1, 2, false)))
+            .ShouldBe(["seq 1", "seq 2"]);
+    }
+
+    [Fact]
+    public async Task List_PeerPerspective_ExcludesOutsideMembership()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var never = Unique("sess");
+        await store.Sessions.GetOrCreateAsync(workspace, never, null, null, null, Ct);
+
+        // alice joins, leaves and rejoins; the membership windows are by arrival (Seq), whatever a message's CreatedAt.
+        await AppendAsync(store, workspace, session, Msg("bob", "before joining", Start.AddMinutes(5)));
+        clock.SetUtcNow(Start.AddMinutes(10));
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice"), Ct);
+        await AppendAsync(store, workspace, session, Msg("bob", "in the first window", Start.AddMinutes(10)));
+        clock.SetUtcNow(Start.AddMinutes(20));
+        await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+        await AppendAsync(store, workspace, session, Msg("bob", "in the gap", Start.AddMinutes(25)));
+        await AppendAsync(store, workspace, session, Msg("bob", "in the gap, dated inside the first window", Start.AddMinutes(12)));
+        clock.SetUtcNow(Start.AddMinutes(30));
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice"), Ct);
+        await AppendAsync(store, workspace, session, Msg("bob", "in the second window", Start.AddMinutes(35)));
+        await AppendAsync(store, workspace, never, Msg("bob", "never attended", Start.AddMinutes(35)));
+
+        var perspective = Request(workspace, new MessageSearchScope.PeerPerspective("alice"));
+        string[] visible = ["in the first window", "in the second window"];
+        (await ListAsync(store, perspective, All())).ShouldBe(visible);
+        (await ListAsync(store, perspective, All(newestFirst: true))).ShouldBe(Reversed(visible));
+        (await ListAsync(store, perspective, new MessageWindow.Time(Start.AddMinutes(11), Start.AddMinutes(13), false))).ShouldBeEmpty();
+        (await ListAsync(store, perspective, WholeSession(session))).ShouldBe(visible);
+        (await ListAsync(store, perspective, WholeSession(session, newestFirst: true))).ShouldBe(Reversed(visible));
+        (await ListAsync(store, perspective, new MessageWindow.SeqRange(session, 3, 4, false))).ShouldBeEmpty();
+        (await ListAsync(store, perspective, WholeSession(never))).ShouldBeEmpty();
+        (await ListAsync(store, Request(workspace, new MessageSearchScope.PeerPerspective(Unique("nobody"))), All())).ShouldBeEmpty();
+        (await ListAsync(store, Request(workspace), All())).Count.ShouldBe(6);
+    }
+
+    [Fact]
+    public async Task List_PeerPerspective_IncludesOwnMessages()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        clock.SetUtcNow(Start.AddMinutes(60));
+        await AppendAsync(store, workspace, session, Msg("bob", "bob before alice", Start.AddMinutes(5)));
+
+        // alice joins by sending: her own messages, a backdated one included, are hers; bob's earlier input is not.
+        NewMessage[] batch =
+        [
+            Msg("bob", "bob earlier in alice's batch", Start.AddMinutes(6)),
+            Msg("alice", "alice backdated", Start.AddMinutes(1)),
+            Msg("bob", "bob after alice joined", Start.AddMinutes(7)),
+        ];
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend(batch), Ct);
+        await AppendAsync(store, workspace, session, Msg("alice", "alice again", Start.AddMinutes(8)));
+        await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+        await AppendAsync(store, workspace, session, Msg("bob", "bob after alice left", Start.AddMinutes(9)));
+
+        var perspective = Request(workspace, new MessageSearchScope.PeerPerspective("alice"));
+        string[] visible = ["alice backdated", "bob after alice joined", "alice again"];
+        (await ListAsync(store, perspective, All())).ShouldBe(visible);
+        (await ListAsync(store, perspective, WholeSession(session))).ShouldBe(visible);
+        var mine = FilterParser.Parse(new JsonObject { ["peer_id"] = "alice" }, ResourceKind.Message);
+        (await ListAsync(store, perspective with { Filter = mine }, All(newestFirst: true))).ShouldBe(["alice again", "alice backdated"]);
+    }
+
+    [Fact]
+    public async Task List_FilterAndScopeCombine()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var other = Unique("sess");
+        await store.Sessions.GetOrCreateAsync(workspace, other, null, null, null, Ct);
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice"), Ct);
+        await AppendAsync(store, workspace, session, Msg("bob", "an APPLE here", Start.AddMinutes(1)));
+        await AppendAsync(store, workspace, session, Msg("bob", "a pear here", Start.AddMinutes(2)));
+        await AppendAsync(store, workspace, session, Msg("bob", "apple again", Start.AddMinutes(3)));
+        await AppendAsync(store, workspace, other, Msg("bob", "an apple elsewhere", Start.AddMinutes(4)));
+
+        var appleInSession = FilterParser.Parse(
+            new JsonObject { ["content"] = new JsonObject { ["icontains"] = "apple" }, ["session_id"] = session }, ResourceKind.Message);
+        var appleElsewhere = FilterParser.Parse(
+            new JsonObject { ["content"] = new JsonObject { ["icontains"] = "Apple" }, ["session_id"] = other }, ResourceKind.Message);
+        var anyApple = FilterParser.Parse(
+            new JsonObject { ["content"] = new JsonObject { ["icontains"] = "apple" } }, ResourceKind.Message);
+        string[] inSession = ["an APPLE here", "apple again"];
+
+        (await ListAsync(store, Request(workspace, filter: appleInSession), All())).ShouldBe(inSession);
+        (await ListAsync(store, Request(workspace, filter: anyApple), All(newestFirst: true))).ShouldBe(["an apple elsewhere", "apple again", "an APPLE here"]);
+        (await ListAsync(store, Request(workspace, filter: appleElsewhere), All())).ShouldBe(["an apple elsewhere"]);
+        (await ListAsync(store, Request(workspace, new MessageSearchScope.Session(session), appleElsewhere), All())).ShouldBeEmpty();
+        (await ListAsync(store, Request(workspace, new MessageSearchScope.PeerPerspective("alice"), anyApple), All())).ShouldBe(inSession);
+        (await ListAsync(store, Request(workspace, new MessageSearchScope.PeerPerspective("alice"), appleElsewhere), WholeSession(other))).ShouldBeEmpty();
+        (await ListAsync(store, Request(workspace, filter: appleInSession), WholeSession(session, newestFirst: true))).ShouldBe(Reversed(inSession));
+        (await ListAsync(store, Request(workspace, filter: appleInSession), WholeSession(other))).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task List_SeqWindowSessionOutsideScope_Empty()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var other = Unique("sess");
+        await store.Sessions.GetOrCreateAsync(workspace, other, null, null, null, Ct);
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice"), Ct);
+        await AppendAsync(store, workspace, session, Msg("bob", "in scope"));
+        await AppendAsync(store, workspace, other, Msg("bob", "out of scope"));
+
+        (await ListAsync(store, Request(workspace, new MessageSearchScope.Session(session)), WholeSession(other))).ShouldBeEmpty();
+        (await ListAsync(store, Request(workspace, new MessageSearchScope.PeerPerspective("alice")), WholeSession(other))).ShouldBeEmpty();
+        (await ListAsync(store, Request(workspace), WholeSession(Unique("missing")))).ShouldBeEmpty();
+        (await ListAsync(store, Request(workspace, new MessageSearchScope.Session(session)), WholeSession(session))).ShouldBe(["in scope"]);
+        (await ListAsync(store, Request(workspace, new MessageSearchScope.PeerPerspective("alice")), WholeSession(session))).ShouldBe(["in scope"]);
+    }
+
+    [Fact]
+    public async Task List_DeletingSession_Excluded()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, deleting) = await NewSessionAsync(store);
+        var kept = Unique("sess");
+        await store.Sessions.GetOrCreateAsync(workspace, kept, null, null, null, Ct);
+        await AppendAsync(store, workspace, deleting, Msg("bob", "in the deleted session", Start.AddMinutes(1)));
+        await AppendAsync(store, workspace, kept, Msg("bob", "in the kept session", Start.AddMinutes(2)));
+
+        await store.Deletion.BeginDeleteSessionAsync(workspace, deleting, Ct);
+
+        foreach (var scope in new MessageSearchScope[]
+        {
+            new MessageSearchScope.Workspace(), new MessageSearchScope.PeerPerspective("bob"), new MessageSearchScope.Session(deleting),
+        })
+        {
+            (await ListAsync(store, Request(workspace, scope), All())).ShouldAllBe(content => content == "in the kept session");
+            (await ListAsync(store, Request(workspace, scope), WholeSession(deleting))).ShouldBeEmpty();
+        }
+
+        (await ListAsync(store, Request(workspace), All())).ShouldBe(["in the kept session"]);
+
+        await store.Deletion.BeginDeleteSessionAsync(workspace, kept, Ct);
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+        (await ListAsync(store, Request(workspace), All())).ShouldBeEmpty();
+        (await ListAsync(store, Request(workspace), WholeSession(kept))).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task List_TakeBounds_Throw()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await AppendAsync(store, workspace, session, Msg("bob", "only"));
+
+        foreach (MessageWindow window in new MessageWindow[] { All(), WholeSession(session) })
+        {
+            foreach (var take in new[] { int.MinValue, -1, 0, 101, int.MaxValue })
+            {
+                await Should.ThrowAsync<ArgumentOutOfRangeException>(() => store.Search.ListAsync(Request(workspace), window, take, Ct));
+            }
+
+            (await ListAsync(store, Request(workspace), window, take: 1)).ShouldBe(["only"]);
+            (await ListAsync(store, Request(workspace), window, take: 100)).ShouldBe(["only"]);
+        }
+    }
+
+    [Fact]
+    public async Task List_SeqWindowNullSession_Throws()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await AppendAsync(store, workspace, session, Msg("bob", "only"));
+
+        // A window without a session cannot be built, so no store sees one.
+        await Should.ThrowAsync<ArgumentNullException>(async () =>
+            await store.Search.ListAsync(Request(workspace), new MessageWindow.SeqRange(null!, 1, 1, false), 1, Ct));
+        await Should.ThrowAsync<ArgumentNullException>(async () =>
+            await store.Search.ListAsync(Request(workspace), WholeSession(session) with { SessionName = null! }, 1, Ct));
+    }
+
+    [Fact]
+    public async Task List_MissingWorkspace_NotFound()
+    {
+        var (store, _) = await NewStoreAsync();
+        var missing = Request(Unique("ws"));
+
+        await Should.ThrowAsync<NotFoundException>(() => store.Search.ListAsync(missing, All(), 10, Ct));
+        await Should.ThrowAsync<NotFoundException>(() => store.Search.ListAsync(missing, WholeSession(Unique("sess")), 10, Ct));
+    }
+
+    /// <summary>A record with every field, metadata as JSON (a <see cref="JsonObject"/> compares by reference).</summary>
+    private static string Describe(MessageRecord message) =>
+        $"{message.PublicId}|{message.WorkspaceName}|{message.SessionName}|{message.PeerName}|{message.Seq}|{message.Content}|{message.TokenCount}|{message.Metadata.ToJsonString()}|{message.CreatedAt:O}";
+
+    private static string[] Reversed(IEnumerable<string> items) => [.. Enumerable.Reverse(items.ToArray())];
 }
