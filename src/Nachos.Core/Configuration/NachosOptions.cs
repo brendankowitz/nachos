@@ -120,7 +120,7 @@ public sealed class NachosOptions
 
     private void AddDialecticErrors(List<string> errors)
     {
-        if (Dialectic?.Levels is null)
+        if (Dialectic is null)
         {
             errors.Add("Dialectic and Dialectic.Levels are required.");
             return;
@@ -134,6 +134,12 @@ public sealed class NachosOptions
         if (Dialectic.MaxInputTokens is < 10_000 or > 1_000_000)
         {
             errors.Add("Dialectic.MaxInputTokens must be between 10,000 and 1,000,000.");
+        }
+
+        if (Dialectic.Levels is null)
+        {
+            errors.Add("Dialectic and Dialectic.Levels are required.");
+            return;
         }
 
         foreach (var level in Enum.GetValues<ReasoningLevel>())
@@ -165,7 +171,8 @@ public sealed class NachosOptions
             {
                 errors.Add($"{path}.Tools may name only {string.Join(", ", allowed)}.");
             }
-            else if (options.Tools.Distinct(StringComparer.Ordinal).Count() != options.Tools.Length)
+
+            if (options.Tools.Distinct(StringComparer.Ordinal).Count() != options.Tools.Length)
             {
                 errors.Add($"{path}.Tools must not name a tool twice.");
             }

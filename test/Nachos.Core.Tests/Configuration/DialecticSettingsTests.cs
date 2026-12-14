@@ -125,7 +125,8 @@ public sealed class DialecticSettingsTests
         var dialectic = options.Dialectic;
         dialectic.SessionHistoryTokens = 0;
         dialectic.MaxInputTokens = 5;
-        dialectic.Levels.Minimal.Tools = [DialecticToolNames.GrepMessages];
+        dialectic.Levels.Minimal.Tools =
+            [DialecticToolNames.SearchMessages, DialecticToolNames.SearchMessages, DialecticToolNames.GrepMessages];
         dialectic.Levels.Low.MaxToolIterations = 0;
         dialectic.Levels.Medium.MaxOutputTokens = 0;
         dialectic.Levels.High.Tools = [DialecticToolNames.SearchMessages, DialecticToolNames.SearchMessages];
@@ -133,10 +134,10 @@ public sealed class DialecticSettingsTests
 
         var errors = options.ValidationErrors();
 
-        errors.Count.ShouldBe(7);
+        errors.Count.ShouldBe(8);
         foreach (var setting in new[]
                  {
-                     "Dialectic.SessionHistoryTokens", "Dialectic.MaxInputTokens", "Dialectic.Levels.Minimal.Tools",
+                     "Dialectic.SessionHistoryTokens", "Dialectic.MaxInputTokens",
                      "Dialectic.Levels.Low.MaxToolIterations", "Dialectic.Levels.Medium.MaxOutputTokens",
                      "Dialectic.Levels.High.Tools", "Dialectic.Levels.Max.Tools",
                  })
@@ -144,7 +145,30 @@ public sealed class DialecticSettingsTests
             errors.Count(error => error.Contains(setting, StringComparison.Ordinal)).ShouldBe(1, setting);
         }
 
-        Should.Throw<OptionsValidationException>(options.Validate).Failures.Count().ShouldBe(7);
+        // One list can break both rules; each must be reported.
+        errors.Count(error => error.Contains("Dialectic.Levels.Minimal.Tools may name only", StringComparison.Ordinal))
+            .ShouldBe(1);
+        errors.Count(error => error.Contains("Dialectic.Levels.Minimal.Tools must not name a tool twice",
+            StringComparison.Ordinal)).ShouldBe(1);
+
+        Should.Throw<OptionsValidationException>(options.Validate).Failures.Count().ShouldBe(8);
+    }
+
+    [Fact]
+    public void MissingLevels_StillReportsScalarErrors()
+    {
+        var options = new NachosOptions();
+        options.Dialectic.SessionHistoryTokens = 0;
+        options.Dialectic.MaxInputTokens = 5;
+        options.Dialectic.Levels = null!;
+
+        var errors = options.ValidationErrors();
+
+        errors.Count.ShouldBe(3);
+        errors.ShouldContain(error => error.Contains("Dialectic.SessionHistoryTokens", StringComparison.Ordinal));
+        errors.ShouldContain(error => error.Contains("Dialectic.MaxInputTokens", StringComparison.Ordinal));
+        errors.ShouldContain(error => error.Contains("Dialectic.Levels", StringComparison.Ordinal)
+                                      && error.Contains("required", StringComparison.Ordinal));
     }
 
     [Fact]
