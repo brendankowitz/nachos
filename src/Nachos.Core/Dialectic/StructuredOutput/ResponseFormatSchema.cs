@@ -11,8 +11,10 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 /// A client-supplied <c>response_format</c> JSON schema, restricted to the subset Nachos can both send to a model and
 /// enforce on its output: typed scalars, objects with properties, arrays with items, enums, <c>const</c>, <c>anyOf</c>/<c>oneOf</c>,
 /// type lists, <c>required</c>, <c>default</c>, <c>description</c> and non-recursive local <c>$ref</c>s. Parsing
-/// rejects unknown keywords and unsupported assertions with a 422. Recognized annotations other than description
+/// rejects unknown keywords and unsupported assertions with a 422. Annotation-only keywords (including
+/// <c>discriminator</c>, <c>example</c>, <c>contentMediaType</c>, <c>contentEncoding</c> and <c>x-*</c>)
 /// and a boolean <c>additionalProperties</c> are ignored, not forwarded in <see cref="ModelSchema"/>.
+/// Discriminated unions are checked by their branches and <c>const</c> values, not the mapping.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -22,12 +24,15 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 /// are arbitrary JSON and count); the size is charged while inlining, before a repeated payload is copied again.
 /// Defaults are written normalized, and filling in their own defaults is charged before each copy, so it stops at the
 /// cap; a replaced or shadowed default is not written but must fit the cap alone once normalized.
-/// Each parse also allows at most 8,388,608 UTF-8 bytes of normalization copies and default insertions, including
-/// those discarded by failed union alternatives. Each parse, validation and candidate search also has one
-/// non-refundable work allowance for visits, comparisons, serialization and cloning.
 /// Following <c>$ref</c> chains of definitions that are themselves only references costs at most 50,000 steps, and
-/// each chain is walked once per parse. Any of these is a 422 at <c>["body", "response_format"]</c> or at the
-/// offending path.
+/// each chain is walked once per parse. A parse limit violation is a 422 at <c>["body", "response_format"]</c>
+/// or at the offending path.
+/// </para>
+/// <para>
+/// <b>Work.</b> Each parse, validation or candidate search shares 402,653,184 weighted work units across visits,
+/// comparisons, serialization and cloning. Separately, normalization copies and default insertions are limited
+/// to 8,388,608 serialized UTF-8 bytes per operation. Neither charge is refunded for discarded alternatives.
+/// These are accounting limits, not guarantees about memory, elapsed time or acceptance of every in-size input.
 /// </para>
 /// <para>
 /// <b>References.</b> Beside a <c>$ref</c> only <c>description</c>, <c>default</c> (which override the definition's) and
@@ -118,10 +123,10 @@ public sealed class ResponseFormatSchema
     }
 
     /// <summary>
-    /// Checks a model's text output: strips one surrounding code fence, parses it, applies defaults and validates it.
+    /// Rejects raw output over 8,388,608 UTF-8 bytes before trimming, stripping one surrounding code fence or parsing.
+    /// Checks the parsed output after applying defaults.
     /// The normalized output may take at most 1,048,576 UTF-8 bytes; filling in defaults stops as soon as it would pass
-    /// that, so a short output cannot expand into a huge one. Each call also limits normalization copies and default
-    /// insertions, including discarded alternatives, to 8,388,608 UTF-8 bytes.
+    /// that, so a short output cannot expand into a huge one.
     /// </summary>
     /// <returns>
     /// <see cref="StructuredOutputResult.Valid"/> with the exact normalized JSON that was validated (validating that
@@ -130,8 +135,14 @@ public sealed class ResponseFormatSchema
     /// </returns>
     public StructuredOutputResult Validate(string output) => Validate(output, new NormalizationWork(OutputOptions));
 
-    internal StructuredOutputResult Validate(string output, NormalizationWork work)
+    internal StructuredOutputResult Validate(string output, NormalizationWork work, int maxRawBytes = 8 * SchemaNode.MaxSerializedBytes)
     {
+        // UTF-8 takes at least one byte per UTF-16 code unit. Reject obvious excess before scanning the string.
+        if (output.Length > maxRawBytes || Encoding.UTF8.GetByteCount(output) > maxRawBytes)
+        {
+            return new StructuredOutputResult.Invalid($"$: raw output is larger than {maxRawBytes} UTF-8 bytes");
+        }
+
         try
         {
             return ValidateCore(output, work);
@@ -239,6 +250,7 @@ public sealed class ResponseFormatSchema
         {
             "$ref", "$defs", "definitions", "description", "default", "additionalProperties",
             "title", "examples", "$comment", "$schema", "$id", "deprecated", "readOnly", "writeOnly",
+            "discriminator", "example", "contentMediaType", "contentEncoding",
         };
 
         private readonly Dictionary<string, Resolution> _resolutions = new(StringComparer.Ordinal);
@@ -432,7 +444,7 @@ public sealed class ResponseFormatSchema
             foreach (var (key, _) in schema)
             {
                 _work.Visit(key);
-                if (!AllowedKeywords.Contains(key) && !ReferenceSiblings.Contains(key))
+                if (!AllowedKeywords.Contains(key) && !ReferenceSiblings.Contains(key) && !key.StartsWith("x-", StringComparison.Ordinal))
                 {
                     throw RequestValidationException.Unsupported(At(path, key));
                 }

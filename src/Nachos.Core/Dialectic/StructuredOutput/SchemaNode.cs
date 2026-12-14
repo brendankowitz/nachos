@@ -57,12 +57,13 @@ internal sealed class WorkLimitException : Exception
 }
 
 /// <summary>
-/// One ledger per operation, never rewound. Retain the separate, exact 8 MiB copy ceiling. The general allowance
-/// uses byte-equivalent units: 16 per visit, linear text/number work, and 128 per cloned node for JsonNode,
-/// backing storage and collection slots. Thus even tiny empty containers cost more than their two wire bytes.
-/// A dense array needs only two bytes per digit and separator. Allow 768 units per such element: about
-/// 520 for parsing a default with exact comparisons, copying, rechecking and rendering, plus headroom
-/// for a containing copy. This is a work bound, not a heap size estimate.
+/// One non-refundable ledger per operation. The 8 MiB ceiling counts only serialized normalization copies
+/// and inserted defaults. The separate weighted allowance charges 16 units per visit, linear text/number
+/// work and 128 per cloned non-null node for JsonNode, backing storage and collection slots.
+/// At 384 units per allowed output byte, a two-byte array entry gets 768 units. The highest observed
+/// marginal cost in the compact single-branch fixtures is about 520 units per entry (parse a default,
+/// compare, copy, recheck and render), projecting to about 272 million units at 1 MiB. This estimate
+/// is not a worst-case guarantee: nesting, repeated copies and alternatives can cost more.
 /// </summary>
 internal sealed class NormalizationWork(JsonSerializerOptions? options = null, long allowance = 384L * SchemaNode.MaxSerializedBytes)
 {
@@ -71,6 +72,8 @@ internal sealed class NormalizationWork(JsonSerializerOptions? options = null, l
     // Cache only schema defaults: retaining trial inputs here would keep discarded trees alive.
     private Dictionary<(string Name, JsonNode? Value), long>? _memberSizes;
     private long _remaining = MaxBytes;
+
+    public JsonSerializerOptions? Options { get; } = options;
 
     public long Remaining { get; private set; } = allowance;
 
@@ -123,7 +126,7 @@ internal sealed class NormalizationWork(JsonSerializerOptions? options = null, l
     public string Serialize(JsonNode? value)
     {
         ChargeTree(value);
-        var text = value?.ToJsonString(options) ?? "null";
+        var text = value?.ToJsonString(Options) ?? "null";
         Spend(text.Length);
         return text;
     }
@@ -146,7 +149,7 @@ internal sealed class NormalizationWork(JsonSerializerOptions? options = null, l
         _memberSizes ??= [];
         if (!_memberSizes.TryGetValue((name, value), out var bytes))
         {
-            bytes = JsonEncodedText.Encode(name, options?.Encoder).EncodedUtf8Bytes.Length + 3L + SizeOf(value);
+            bytes = JsonEncodedText.Encode(name, Options?.Encoder).EncodedUtf8Bytes.Length + 3L + SizeOf(value);
             _memberSizes.Add((name, value), bytes);
         }
 
@@ -766,8 +769,6 @@ internal sealed record SchemaNode
         public NormalizationWork Work { get; } = work;
 
         public Dictionary<SchemaNode, IReadOnlyList<JsonNode?>> Memo { get; } = new(ReferenceEqualityComparer.Instance);
-
-        public JsonObject? FirstRoot { get; set; }
     }
 
     // No trial, validation, or new work allowance after exhaustion. The expanded schema already bounds
@@ -775,11 +776,8 @@ internal sealed record SchemaNode
     // ":null" not present in the schema. If they don't fit, leave the remaining properties missing.
     public JsonObject FirstRootCandidate(Search search)
     {
-        if (search.FirstRoot is { } first)
-        {
-            return (JsonObject)first.DeepClone();
-        }
-
+        // The root is always an object: its first candidate is its default or combination zero
+        // of its required children. Once a combination exists all those children are memoized.
         var remaining = MaxSerializedBytes;
         return (JsonObject)FirstChoice(search, ref remaining)!;
     }
@@ -812,7 +810,7 @@ internal sealed record SchemaNode
             remaining -= 2;
             foreach (var name in RequiredInOrder())
             {
-                remaining -= JsonEncodedText.Encode(name).EncodedUtf8Bytes.Length + (result.Count == 0 ? 3 : 4);
+                remaining -= JsonEncodedText.Encode(name, search.Work.Options?.Encoder).EncodedUtf8Bytes.Length + (result.Count == 0 ? 3 : 4);
                 if (remaining < 0)
                 {
                     break;
@@ -845,7 +843,7 @@ internal sealed record SchemaNode
             };
         }
 
-        remaining -= choice is null ? 4 : Encoding.UTF8.GetByteCount(choice.ToJsonString());
+        remaining -= choice is null ? 4 : Encoding.UTF8.GetByteCount(choice.ToJsonString(search.Work.Options));
         return remaining < 0 ? null : choice?.DeepClone();
     }
 
@@ -886,11 +884,6 @@ internal sealed record SchemaNode
             if (!budget.TryCharge(Encoding.UTF8.GetByteCount(text)))
             {
                 continue;
-            }
-
-            if (root && seen.Count == 1)
-            {
-                search.FirstRoot = (JsonObject)candidate!;
             }
 
             var violation = Conform(candidate, budget, out _, diagnose: false);

@@ -37,6 +37,7 @@ public sealed class ResponseFormatSchemaTests
     [InlineData("maxItems")]
     [InlineData("maximum")]
     [InlineData("x0")]
+    [InlineData("X-note")]
     public void OutsideSubset_RejectedAtKeyword(string keyword)
     {
         var error = Rejected("{\"type\":\"object\",\"properties\":{\"a\":{\"" + keyword + "\":true}}}");
@@ -51,6 +52,20 @@ public sealed class ResponseFormatSchemaTests
              "$id":"example","deprecated":true,"readOnly":true,"writeOnly":false,"description":"kept"}
             """);
         schema.ModelSchema.GetRawText().ShouldBe("""{"type":"object","description":"kept"}""");
+    }
+
+    [Fact]
+    public void OpenApiAnnotations_IgnoredAtSchemaAndRefSitesButNotAsPropertyNames()
+    {
+        var schema = Parse("""
+            {"type":"object","example":{"contains":1},"x-note":{"$ref":"ignored"},"discriminator":{"propertyName":"absent"},
+             "properties":{"x-data":{"$ref":"#/$defs/Data","x-extra":true,"example":"other"}},
+             "$defs":{"Data":{"type":"string","contentMediaType":"application/json","contentEncoding":"base64"}}}
+            """);
+
+        schema.ModelSchema.GetRawText().ShouldBe("""{"type":"object","properties":{"x-data":{"type":"string"}}}""");
+        schema.Validate("""{"x-data":"plain text"}""").ShouldBeOfType<StructuredOutputResult.Valid>();
+        schema.Validate("""{"x-data":1}""").ShouldBeOfType<StructuredOutputResult.Invalid>();
     }
 
     [Theory]

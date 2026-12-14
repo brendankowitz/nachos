@@ -36,6 +36,68 @@ public sealed class StructuredOutputValidationTests
     }
 
     [Fact]
+    public void PydanticV2_DiscriminatedUnion_UsesConstNotDiscriminatorMetadata()
+    {
+        // Hand-written in the shape of a Pydantic v2 model with a discriminated Cat | Dog field.
+        var schema = Schema("""
+            {
+              "$defs": {
+                "Cat": {
+                  "properties": {
+                    "pet_type": {"const":"cat","title":"Pet Type","type":"string"},
+                    "meows": {"title":"Meows","type":"integer"}
+                  },
+                  "required":["pet_type","meows"],"title":"Cat","type":"object"
+                },
+                "Dog": {
+                  "properties": {
+                    "pet_type": {"const":"dog","title":"Pet Type","type":"string"},
+                    "barks": {"title":"Barks","type":"number"}
+                  },
+                  "required":["pet_type","barks"],"title":"Dog","type":"object"
+                }
+              },
+              "properties": {
+                "pet": {
+                  "discriminator": {
+                    "propertyName":"pet_type",
+                    "mapping":{"cat":"#/$defs/Cat","dog":"#/$defs/Dog"}
+                  },
+                  "oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}],"title":"Pet"
+                }
+              },
+              "required":["pet"],"title":"Model","type":"object"
+            }
+            """);
+
+        var model = schema.ModelSchema.GetRawText();
+        model.ShouldNotContain("discriminator");
+        model.ShouldNotContain("$ref");
+        schema.ModelSchema.GetProperty("properties").GetProperty("pet").GetProperty("oneOf")[1]
+            .GetProperty("properties").GetProperty("pet_type").GetProperty("const").GetString().ShouldBe("dog");
+        schema.MinimalInstance().ToJsonString().ShouldBe("""{"pet":{"pet_type":"cat","meows":0}}""");
+        Valid(schema, """{"pet":{"pet_type":"cat","meows":1}}""");
+        Valid(Schema(model), """{"pet":{"pet_type":"dog","barks":0.5}}""");
+        Invalid(schema, """{"pet":{"pet_type":"dog","meows":1}}""").ShouldContain("$.pet");
+    }
+
+    [Fact]
+    public void RawOutput_ByteLimitPrecedesParsingTrimmingAndFenceRemoval()
+    {
+        var schema = Props("{}");
+        StructuredOutputResult Check(string text, int limit) =>
+            schema.Validate(text, new NormalizationWork(), maxRawBytes: limit);
+
+        const string Fenced = "```json\n{\"a\":\"é\"}\n```";
+        var bytes = Encoding.UTF8.GetByteCount(Fenced);
+        Check(Fenced, bytes).ShouldBeOfType<StructuredOutputResult.Valid>();
+        Check(Fenced, bytes - 1).ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("raw output");
+        Check(" {} ", 3).ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("raw output");
+        Check("not JSON", 7).ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("raw output");
+        Check("not JSON", 8).ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("JSON");
+    }
+
+    [Fact]
     public void Const_AndEnum_BothApplyIncludingNullAndExactNumbers()
     {
         var schema = Props("""{"a":{"enum":[false,2,"2"],"const":20e-1},"b":{"const":null,"default":null}}""", """["a"]""");
@@ -119,6 +181,36 @@ public sealed class StructuredOutputValidationTests
         var extra = (SchemaNode.MaxSerializedBytes - one.Bytes + 1) / 2;
         var projected = one.Units + extra * (two.Units - one.Units);
         projected.ShouldBeLessThanOrEqualTo(new NormalizationWork().Remaining);
+    }
+
+    [Fact]
+    public void Work_ProductionAllowanceExhaustsWithoutSpendingCopyBytes()
+    {
+        var schema = Props("{}");
+        var work = new NormalizationWork();
+        // Leave enough for the raw text, but not the first tree visit. No large document is needed.
+        work.Spend(384L * SchemaNode.MaxSerializedBytes - 2);
+        schema.Validate("{}", work).ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("work");
+        work.Remaining.ShouldBe(0);
+        work.TryCharge(8L * SchemaNode.MaxSerializedBytes).ShouldBeTrue();
+        work.TryCharge(1).ShouldBeFalse();
+        Valid(schema, "{}").ShouldBe("{}");
+    }
+
+    [Fact]
+    public void MinimalInstance_LateExhaustionUsesFirstRootCombinationNotLaterMatch()
+    {
+        var schema = Schema("""
+            {"type":"object","properties":{"p":{"type":"integer"}},"required":["p"],
+             "oneOf":[{"properties":{"p":{"const":1}}}]}
+            """);
+        var work = new NormalizationWork();
+        var initial = work.Remaining;
+        schema.MinimalInstance(work).ToJsonString().ShouldBe("""{"p":1}""");
+        var shortByOne = new NormalizationWork(allowance: initial - work.Remaining - 1);
+        var first = schema.MinimalInstance(shortByOne).ToJsonString();
+        first.ShouldBe("""{"p":0}""");
+        Invalid(schema, first).ShouldContain("oneOf");
     }
 
     [Fact]
