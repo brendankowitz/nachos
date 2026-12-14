@@ -121,6 +121,13 @@ public sealed class DialecticContractTests
     }
 
     [Fact]
+    public void Frames_DoneIsRequiredUnderClientSettings()
+    {
+        Should.Throw<JsonException>(() => JsonSerializer.Deserialize<DialecticStreamFrame>("{}", ClientJson));
+        Should.Throw<JsonException>(() => JsonSerializer.Deserialize<DialecticStreamFrame>("""{"delta":{"content":"a"}}""", ClientJson));
+    }
+
+    [Fact]
     public void Evidence_EmptyListsAreWritten()
     {
         var node = JsonSerializer.SerializeToNode(EmptyEvidence)!.AsObject();
