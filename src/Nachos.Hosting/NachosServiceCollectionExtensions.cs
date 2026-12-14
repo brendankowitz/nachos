@@ -46,6 +46,7 @@ public static class NachosServiceCollectionExtensions
         services.AddNachosDialecticTools();
         services.TryAddScoped<INachosClient>(provider => provider.GetRequiredService<NachosService>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<Microsoft.Extensions.Hosting.IHostedService, MissingEmbeddingGeneratorWarning>());
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<Microsoft.Extensions.Hosting.IHostedService, DialecticInputFloorCheck>());
         configure(new NachosBuilder(services));
         return services;
     }
