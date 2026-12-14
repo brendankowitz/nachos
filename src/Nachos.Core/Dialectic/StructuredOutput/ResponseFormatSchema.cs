@@ -60,6 +60,7 @@ public sealed class ResponseFormatSchema
     private const int MaxResolutionSteps = 50_000;
 
     private static readonly object[] Location = ["body", "response_format"];
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     private static readonly JsonSerializerOptions OutputOptions = new()
     {
@@ -124,7 +125,8 @@ public sealed class ResponseFormatSchema
 
     /// <summary>
     /// Rejects raw output over 8,388,608 UTF-8 bytes before trimming, stripping one surrounding code fence or parsing.
-    /// Checks the parsed output after applying defaults.
+    /// Rejects JSON over 1,048,576 compact UTF-8 bytes before building a tree, ignoring only formatting whitespace.
+    /// Strict data checks such as duplicate-name detection apply to inputs that pass this preflight.
     /// The normalized output may take at most 1,048,576 UTF-8 bytes; filling in defaults stops as soon as it would pass
     /// that, so a short output cannot expand into a huge one.
     /// </summary>
@@ -155,23 +157,32 @@ public sealed class ResponseFormatSchema
 
     private StructuredOutputResult ValidateCore(string output, NormalizationWork work)
     {
-        work.Spend(output.Length);
+        const string NotAnObject = "output must be a JSON object";
+        var tooLarge = new StructuredOutputResult.Invalid($"output is larger than {SchemaNode.MaxSerializedBytes} bytes");
         JsonNode? parsed;
         try
         {
-            parsed = StrictJsonData.ToCanonical(JsonNode.Parse(StripFence(output)));
+            // The raw byte cap bounds the work of trimming, transcoding and both parser passes.
+            var text = StripFence(output.AsSpan());
+            var utf8 = new byte[StrictUtf8.GetByteCount(text)];
+            StrictUtf8.GetBytes(text, utf8);
+            if (CompactSizeExceedsLimit(utf8, out var root))
+            {
+                return root == JsonTokenType.StartObject ? tooLarge : new StructuredOutputResult.Invalid(NotAnObject);
+            }
+
+            parsed = StrictJsonData.ToCanonical(JsonNode.Parse(utf8));
         }
-        catch (Exception ex) when (ex is JsonException or NachosValidationException)
+        catch (Exception ex) when (ex is JsonException or NachosValidationException or EncoderFallbackException)
         {
             return new StructuredOutputResult.Invalid("output is not a valid JSON document");
         }
 
         if (parsed is not JsonObject)
         {
-            return new StructuredOutputResult.Invalid("output must be a JSON object");
+            return new StructuredOutputResult.Invalid(NotAnObject);
         }
 
-        var tooLarge = new StructuredOutputResult.Invalid($"output is larger than {SchemaNode.MaxSerializedBytes} bytes");
         var budget = new NormalizationBudget(SchemaNode.MaxSerializedBytes, work);
         if (!budget.TryCharge(work.SizeOf(parsed)))
         {
@@ -189,6 +200,37 @@ public sealed class ResponseFormatSchema
         return Encoding.UTF8.GetByteCount(content) > SchemaNode.MaxSerializedBytes
             ? tooLarge
             : new StructuredOutputResult.Valid(content);
+    }
+
+    private static bool CompactSizeExceedsLimit(ReadOnlySpan<byte> utf8, out JsonTokenType root)
+    {
+        var reader = new Utf8JsonReader(utf8);
+        reader.Read();
+        root = reader.TokenType;
+        var size = 0;
+        var previousEnd = 0;
+        do
+        {
+            // Between tokens the reader skips only whitespace and a possible comma.
+            // For a property name it also consumes the colon (and any space before it).
+            var start = (int)reader.TokenStartIndex;
+            if (utf8[previousEnd..start].Contains((byte)','))
+            {
+                size++;
+            }
+
+            size += reader.TokenType switch
+            {
+                JsonTokenType.PropertyName => reader.ValueSpan.Length + 3, // quotes and colon
+                JsonTokenType.String => reader.ValueSpan.Length + 2, // quotes
+                JsonTokenType.StartObject or JsonTokenType.EndObject or JsonTokenType.StartArray or JsonTokenType.EndArray => 1,
+                _ => reader.ValueSpan.Length,
+            };
+            previousEnd = (int)reader.BytesConsumed;
+        }
+        while (reader.Read()); // Finish reading even if oversized so a malformed tail still reports a JSON error.
+
+        return size > SchemaNode.MaxSerializedBytes;
     }
 
     /// <summary>
@@ -213,7 +255,7 @@ public sealed class ResponseFormatSchema
         }
     }
 
-    private static string StripFence(string output)
+    private static ReadOnlySpan<char> StripFence(ReadOnlySpan<char> output)
     {
         var text = output.Trim();
         if (text.Length < 6 || !text.StartsWith("```", StringComparison.Ordinal) || !text.EndsWith("```", StringComparison.Ordinal))
@@ -242,8 +284,6 @@ public sealed class ResponseFormatSchema
     /// <summary>Turns the (canonical) document into a <see cref="SchemaNode"/> tree, inlining references.</summary>
     private sealed class Parser(JsonObject document, NormalizationWork work)
     {
-        private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-
         private static readonly string[] ReferenceSiblings = ["type", "properties", "required", "items", "enum", "const", "anyOf", "oneOf", .. SchemaNode.HintKeywords];
 
         private static readonly HashSet<string> AllowedKeywords = new(StringComparer.Ordinal)

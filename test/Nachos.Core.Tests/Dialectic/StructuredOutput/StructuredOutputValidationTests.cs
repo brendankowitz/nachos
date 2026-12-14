@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nachos.Core.Dialectic.StructuredOutput;
 using Shouldly;
@@ -98,6 +100,20 @@ public sealed class StructuredOutputValidationTests
     }
 
     [Fact]
+    public void RawOutput_ProductionLimitCountsUtf8BeforeRemovingTheFence()
+    {
+        const int RawLimit = 8_388_608;
+        const string Fenced = "```json\n{}\n```";
+        const char Padding = '\u3000'; // Three UTF-8 bytes, trimmed as surrounding whitespace.
+        var schema = Props("{}");
+        var output = new string(Padding, (RawLimit - Fenced.Length) / 3)
+            + new string(' ', (RawLimit - Fenced.Length) % 3) + Fenced;
+
+        Valid(schema, output).ShouldBe("{}");
+        Invalid(schema, output + " ").ShouldContain("raw output is larger than 8388608 UTF-8 bytes");
+    }
+
+    [Fact]
     public void Const_AndEnum_BothApplyIncludingNullAndExactNumbers()
     {
         var schema = Props("""{"a":{"enum":[false,2,"2"],"const":20e-1},"b":{"const":null,"default":null}}""", """["a"]""");
@@ -188,7 +204,7 @@ public sealed class StructuredOutputValidationTests
     {
         var schema = Props("{}");
         var work = new NormalizationWork();
-        // Leave enough for the raw text, but not the first tree visit. No large document is needed.
+        // Leave too little for the first tree visit. No large document is needed.
         work.Spend(384L * SchemaNode.MaxSerializedBytes - 2);
         schema.Validate("{}", work).ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("work");
         work.Remaining.ShouldBe(0);
@@ -221,6 +237,23 @@ public sealed class StructuredOutputValidationTests
         fallback.ToJsonString().ShouldBe("""{"p":0}""");
         Invalid(schema, fallback.ToJsonString()).ShouldContain("$.p");
         schema.MinimalInstance().ToJsonString().ShouldBe("""{"p":1}""");
+    }
+
+    [Fact]
+    public void MinimalInstance_ExhaustionCountsNonAsciiPropertyNamesWithTheOutputEncoder()
+    {
+        // The default encoder expands é to six bytes, leaving too little room for all ten null
+        // members. The relaxed output encoder uses two bytes per é, so none should be dropped.
+        var name = new string('é', 174_750);
+        const string Tail = """["a","b","c","d","e","f","g","h","i","j"]""";
+        var schema = Props("{}", "[\"" + name + "\"," + Tail[1..]);
+        var options = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+        var fallback = schema.MinimalInstance(new NormalizationWork(options, allowance: 0));
+        var content = fallback.ToJsonString(options);
+        fallback.ContainsKey(name).ShouldBeTrue();
+        fallback.Count.ShouldBe(11);
+        Valid(schema, content).ShouldBe(content);
     }
 
     [Fact]
@@ -685,6 +718,15 @@ public sealed class StructuredOutputValidationTests
         Invalid(schema, output).ShouldNotBeNullOrWhiteSpace();
     }
 
+    [Fact]
+    public void LiteralUnpairedUtf16Surrogate_IsInvalidJson()
+    {
+        var schema = Props("{}");
+        var output = "{\"a\":\"" + '\uD800' + "\"}";
+
+        Invalid(schema, output).ShouldBe("output is not a valid JSON document");
+    }
+
     [Theory]
     [InlineData("```json\n{\"a\":1}\n```")]
     [InlineData("```\n{\"a\":1}\n```")]
@@ -816,6 +858,60 @@ public sealed class StructuredOutputValidationTests
         var schema = Props("""{"pad":{"type":"string"}}""");
 
         Invalid(schema, "{\"pad\":\"" + new string('p', OutputLimit) + "\"}").ShouldContain("1048576");
+    }
+
+    [Fact]
+    public void CompactOutput_JustPastProductionCap_IsRejectedWithoutBuildingADom()
+    {
+        const string Item = """{"x":"aaaaaaaaaaaaaaaa"}""";
+        var schema = Props("{}");
+        var output = "{\"a\":[" + string.Join(",", Enumerable.Repeat(Item, OutputLimit / (Item.Length + 1) + 1)) + "]}";
+        Utf8(output).ShouldBeInRange(OutputLimit + 1, OutputLimit + 32);
+        Valid(schema, "{}"); // Exclude one-time serializer initialization from the allocation check.
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var result = schema.Validate(output);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        result.ShouldBeOfType<StructuredOutputResult.Invalid>().Reason.ShouldContain("1048576");
+        allocated.ShouldBeLessThan(8L * OutputLimit);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompactOutput_ExactlyAtProductionCap_IsAccepted(bool formatted)
+    {
+        var schema = Props("{}");
+        const string Prefix = "{\"a b\":[\"";
+        const string Suffix = "\",0]}";
+        var spaces = new string(' ', OutputLimit - Prefix.Length - Suffix.Length);
+        var compact = Prefix + spaces + Suffix;
+        var output = formatted ? "{\r\n\t\"a b\"\t : \n [ \"" + spaces + "\" ,\t0 \n] }" : compact;
+
+        Valid(schema, output).ShouldBe(compact);
+    }
+
+    [Fact]
+    public void CompactOutput_CountsPunctuationAndWhitespaceInsideStringsBeforeNormalization()
+    {
+        var schema = Props("{}");
+        const string Prefix = "{\"a b\" : [\"\\u0061";
+        const string Suffix = "\", 0]}";
+        // Three formatting spaces do not count. The six-byte escape later serializes as
+        // one byte, so the normalized output alone would fit even when compact input does not.
+        var output = Prefix + new string(' ', OutputLimit + 4 - Prefix.Length - Suffix.Length) + Suffix;
+
+        Invalid(schema, output).ShouldContain("1048576");
+    }
+
+    [Fact]
+    public void CompactOutput_MalformedTailRetainsTheJsonError()
+    {
+        var schema = Props("{}");
+        var output = "{\"a\":\"" + new string('a', OutputLimit) + "\",}";
+
+        Invalid(schema, output).ShouldBe("output is not a valid JSON document");
     }
 
     [Theory]
