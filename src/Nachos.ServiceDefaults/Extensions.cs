@@ -19,10 +19,11 @@ public static class Extensions
 {
     private const string LiveTag = "live";
 
-    // ServiceDefaults is shared with hosts that do not reference Core, so these repeat NachosChatClients.TelemetrySourceName
-    // and WorkerMetrics.MeterName; an Architecture test pins them to the originals.
+    // ServiceDefaults is shared with hosts that do not reference Core, so these repeat NachosChatClients.TelemetrySourceName,
+    // WorkerMetrics.MeterName and DialecticTelemetry.SourceName; an Architecture test pins the first two to the originals.
     public const string LlmSourceName = "Nachos.Llm";
     public const string WorkerMeterName = "Nachos.Worker";
+    public const string DialecticSourceName = "Nachos.Dialectic";
 
     /// <summary>
     /// Adds OpenTelemetry (traces, metrics, logs), service discovery, standard HTTP resilience,
@@ -63,9 +64,9 @@ public static class Extensions
                 .AddAspNetCoreInstrumentation()
                 .AddHttpClientInstrumentation()
                 .AddRuntimeInstrumentation()
-                .AddMeter(LlmSourceName, WorkerMeterName))
+                .AddMeter(LlmSourceName, WorkerMeterName, DialecticSourceName))
             .WithTracing(tracing => tracing
-                .AddSource(builder.Environment.ApplicationName, LlmSourceName)
+                .AddSource(builder.Environment.ApplicationName, LlmSourceName, DialecticSourceName)
                 .AddAspNetCoreInstrumentation(options =>
                     // Health probes would otherwise dominate trace volume.
                     options.Filter = context =>

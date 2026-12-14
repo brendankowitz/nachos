@@ -4,6 +4,7 @@ using Nachos.Abstractions;
 using Nachos.Core;
 using Nachos.Core.Configuration;
 using Nachos.Core.Context;
+using Nachos.Core.Dialectic;
 using Nachos.Core.Jobs;
 using Nachos.Core.Keys;
 using Nachos.Core.Memory;
@@ -39,6 +40,8 @@ public static class NachosServiceCollectionExtensions
         services.TryAddScoped<HybridSearchService>();
         services.TryAddScoped<SessionContextService>();
         services.TryAddScoped<JobService>();
+        // Its chat clients, embedding generator, chunker and logger are optional: without a chat model a chat is a 503.
+        services.TryAddScoped<DialecticService>();
         services.TryAddScoped<NachosService>();
         services.AddNachosDialecticTools();
         services.TryAddScoped<INachosClient>(provider => provider.GetRequiredService<NachosService>());

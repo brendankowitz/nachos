@@ -1,6 +1,22 @@
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging.Abstractions;
 using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
+using Nachos.Core.Configuration;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dialectic.StructuredOutput;
+using Nachos.Core.Dialectic.Tools;
+using Nachos.Core.Keys;
+using Nachos.Core.Llm;
 using Nachos.Core.Memory;
 using Nachos.Core.Tests.Memory;
+using Nachos.Core.Tests.Worker;
+using Nachos.Core.Tokens;
+using Nachos.Core.Validation;
+using Nachos.Testing;
+using NSubstitute;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Dialectic;
@@ -21,5 +37,288 @@ public sealed class DialecticServiceTests
         // The semantic match ranks first, then the newest conclusion; the capped one is left out.
         ranked.Conclusions.Select(c => c.Content).ShouldBe(["old match", "newest"]);
         ranked.Conclusions.Count.ShouldBe(ranked.Count);
+    }
+
+    [Theory]
+    [InlineData("minimal", 10)]
+    [InlineData("low", 25)]
+    [InlineData("max", 25)]
+    public async Task PrefetchSizes_10AtMinimal_25Otherwise(string level, int expected)
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        for (var i = 0; i < 30; i++)
+        {
+            await f.Memory.AddAsync($"explicit fact {i}");
+            await f.Memory.InsertAsync($"deduced fact {i}");
+        }
+
+        f.Chat.EnqueueText("answer");
+
+        var answer = await f.AnswerAsync(DialecticFixture.Ask(level: level));
+
+        answer.Content.ShouldBe("answer");
+        var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
+        document["explicit_conclusions"]!.AsArray().Count.ShouldBe(expected);
+        document["higher_level_conclusions"]!.AsArray().Count.ShouldBe(expected);
+    }
+
+    [Fact]
+    public async Task Prefetch_NoEmbeddingGenerator_NewestFirst()
+    {
+        using var f = await new DialecticFixture { WithEmbeddings = false }.SeedAsync();
+        var oldest = await f.Memory.AddAsync("What does alice drink? tea");
+        var middle = await f.Memory.AddAsync("likes rain");
+        var newest = await f.Memory.AddAsync("lives in Paris");
+        f.Chat.EnqueueText("answer");
+
+        await f.AnswerAsync();
+
+        var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
+        DialecticFixture.Ids(document["explicit_conclusions"]).ShouldBe([newest.PublicId, middle.PublicId, oldest.PublicId]);
+    }
+
+    [Fact]
+    public async Task LevelProfile_UsesForProfile()
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        var deep = new ScriptedChatClient("deep-model").EnqueueText("deep answer");
+        f.Models["deep"] = deep;
+        f.Llm.Profiles["deep"] = new ModelProfile { Model = "deep" };
+        f.Nachos.Dialectic.Levels.High.Profile = "deep";
+
+        var answer = await f.AnswerAsync(DialecticFixture.Ask(level: "high"));
+
+        answer.Content.ShouldBe("deep answer");
+        deep.Requests.ShouldHaveSingleItem();
+        f.Chat.Requests.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task NoChatClient_503()
+    {
+        using var f = await new DialecticFixture { WithChat = false }.SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+
+        await Should.ThrowAsync<ServiceUnavailableException>(() => f.AnswerAsync());
+        await Should.ThrowAsync<ServiceUnavailableException>(() => f.StreamAsync());
+    }
+
+    [Fact]
+    public async Task Streaming_SynthesisDeltasInOrder()
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        f.Tools.Add(new StubTool(DialecticToolNames.SearchMessages));
+        f.Chat.EnqueueToolCall(DialecticToolNames.SearchMessages, new JsonObject { ["q"] = "tea" })
+            .EnqueueStream("alice ", "", "drinks ", "tea");
+
+        var frames = await f.StreamAsync(DialecticFixture.Ask(level: "minimal"));
+
+        frames.Select(frame => frame.Delta?.Content).ShouldBe(["alice ", "drinks ", "tea", null]);
+        frames[^1].Done.ShouldBeTrue();
+        frames[..^1].ShouldAllBe(frame => !frame.Done);
+        f.Chat.Requests[^1].Options!.Tools.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Cancellation_ReachesModelCall()
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        f.Chat.EnqueueBlockUntilCancelled();
+        using var cts = new CancellationTokenSource();
+
+        var answering = f.AnswerAsync(ct: cts.Token);
+        await f.Chat.CancellationObservedAfterCancelAsync(cts);
+
+        await Should.ThrowAsync<OperationCanceledException>(() => answering);
+    }
+
+    [Theory]
+    [InlineData("json")]
+    [InlineData("streamed")]
+    [InlineData("structured_invalid_once")]
+    [InlineData("empty_tool_list")]
+    public async Task PromptTags_LoopDialectic_SynthesisAndRetryDialecticSynthesis(string mode)
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        string[] expected;
+        switch (mode)
+        {
+            case "json":
+            case "streamed":
+                f.Tools.Add(new StubTool(DialecticToolNames.SearchMessages));
+                f.Chat.EnqueueToolCall(DialecticToolNames.SearchMessages, new JsonObject { ["q"] = "tea" }).EnqueueText("tea");
+                expected = ["dialectic@1", "dialectic-synthesis@1"];
+                break;
+            case "structured_invalid_once":
+                f.Tools.Add(new StubTool(DialecticToolNames.SearchMessages));
+                f.Chat.EnqueueText("early").EnqueueText("""{"other":1}""").EnqueueText("""{"drink":"tea"}""");
+                expected = ["dialectic@1", "dialectic-synthesis@1", "dialectic-synthesis@1"];
+                break;
+            default:
+                f.Chat.EnqueueText("tea");
+                expected = ["dialectic-synthesis@1"];
+                break;
+        }
+
+        var ask = DialecticFixture.Ask(level: "minimal",
+            responseFormat: mode == "structured_invalid_once" ? DialecticFixture.DrinkSchema() : null);
+        if (mode == "streamed")
+        {
+            await f.StreamAsync(ask);
+        }
+        else
+        {
+            await f.AnswerAsync(ask);
+        }
+
+        f.Chat.Requests.Select(DialecticFixture.PromptOf).ShouldBe(expected);
+    }
+}
+
+/// <summary>
+/// A dialectic service over the in-memory store (workspace W, bob observing alice in S1 and S2) with scripted chat, tool
+/// doubles and settings chosen by the test before the first request.
+/// </summary>
+internal sealed class DialecticFixture : IDisposable
+{
+    public const string Query = "What does alice drink?";
+
+    private NachosChatClients? _chatClients;
+
+    public DialecticFixture(ITokenCounter? counter = null)
+    {
+        Memory = new MemoryFixture(counter);
+        Counter = counter ?? Memory.TokenCounter;
+    }
+
+    public MemoryFixture Memory { get; }
+
+    public ITokenCounter Counter { get; }
+
+    /// <summary>Answers every profile whose model is not in <see cref="Models"/>.</summary>
+    public ScriptedChatClient Chat { get; } = new();
+
+    /// <summary>Scripted clients by the model of the profile they serve.</summary>
+    public Dictionary<string, IChatClient> Models { get; } = new(StringComparer.Ordinal);
+
+    public LlmOptions Llm { get; } = new() { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } };
+
+    public NachosOptions Nachos { get; } = new();
+
+    /// <summary>The registered tools; none by default.</summary>
+    public List<IDialecticTool> Tools { get; } = [];
+
+    public bool WithEmbeddings { get; init; } = true;
+
+    public bool WithChat { get; init; } = true;
+
+    public static DialecticOptions Ask(
+        string query = Query,
+        string level = "low",
+        JsonObject? responseFormat = null,
+        bool includeEvidence = true,
+        string? sessionId = null,
+        JsonObject? filters = null) =>
+        new(query, level, ResponseFormat: responseFormat, IncludeEvidence: includeEvidence, SessionId: sessionId,
+            Target: "alice", Filters: filters);
+
+    public static JsonObject DrinkSchema() => JsonNode.Parse(
+        """{"type":"object","properties":{"drink":{"type":"string"}},"required":["drink"]}""")!.AsObject();
+
+    public static JsonObject Allowlist(params string[] sessions) =>
+        new() { ["session_id"] = new JsonArray([.. sessions.Select(s => JsonValue.Create(s))]) };
+
+    /// <summary>The first user message of a recorded request, the input document.</summary>
+    public static JsonObject Document(ChatRequest request) =>
+        JsonNode.Parse(request.Messages.First(m => m.Role == ChatRole.User).Text)!.AsObject();
+
+    public static string[] Ids(JsonNode? rows) => [.. rows!.AsArray().Select(row => row!["id"]!.GetValue<string>())];
+
+    public static string? PromptOf(ChatRequest request) =>
+        request.Options?.AdditionalProperties?.TryGetValue(AgentCallTags.PromptTag, out var tag) == true ? tag as string : null;
+
+    public static string[] ToolNames(ChatRequest request) => [.. request.Options?.Tools?.Select(t => t.Name) ?? []];
+
+    public async Task<DialecticFixture> SeedAsync()
+    {
+        await Memory.SeedAsync();
+        return this;
+    }
+
+    public Task SetCardAsync(params string[] entries) =>
+        Memory.PeerContext.SetCardAsync(MemoryFixture.W, "bob", "alice", entries, CancellationToken.None);
+
+    public DialecticService CreateService()
+    {
+        var store = Memory.Store;
+        IEmbeddingGenerator<string, Embedding<float>>? embeddings = WithEmbeddings ? Memory.Embeddings : null;
+        var representations = new RepresentationBuilder(store, embeddings);
+        var options = Microsoft.Extensions.Options.Options.Create(Nachos);
+        if (WithChat)
+        {
+            _chatClients ??= new NachosChatClients(Llm,
+                profile => profile.Model is { } model && Models.TryGetValue(model, out var client) ? client : Chat,
+                NullLogger.Instance);
+        }
+
+        return new DialecticService(store, Counter, representations, new PeerContextService(store, representations),
+            new ConclusionService(store, null, embeddings), new DialecticToolset(Tools, Counter, embeddings),
+            new ConfigurationResolver(options, Counter), options, new RecordingLogger<DialecticService>(Memory.Logs),
+            _chatClients, embeddings);
+    }
+
+    public NachosService CreateNachosService() => NachosServiceFactory.Create(Memory.Store, Counter,
+        new RequestValidator(Microsoft.Extensions.Options.Options.Create(Nachos), Counter), Substitute.For<IKeyIssuer>(),
+        CreateService());
+
+    public Task<DialecticAnswer> AnswerAsync(DialecticOptions? ask = null, CancellationToken ct = default)
+    {
+        var (request, format) = Read(ask ?? Ask());
+        return CreateService().AnswerAsync(request, format, ct);
+    }
+
+    public async Task<List<DialecticStreamFrame>> StreamAsync(DialecticOptions? ask = null, CancellationToken ct = default)
+    {
+        var (request, format) = Read(ask ?? Ask());
+        var frames = new List<DialecticStreamFrame>();
+        await foreach (var frame in CreateService().StreamAsync(request, format, ct))
+        {
+            frames.Add(frame);
+        }
+
+        return frames;
+    }
+
+    public static (DialecticRequest Request, ResponseFormatSchema? Format) Read(DialecticOptions ask)
+    {
+        var request = DialecticRequestReader.Read(MemoryFixture.W, "bob", ask);
+        return (request, request.ResponseFormat is { } schema ? ResponseFormatSchema.Parse(schema) : null);
+    }
+
+    public void Dispose()
+    {
+        _chatClients?.Dispose();
+        Memory.Dispose();
+    }
+}
+
+internal static class ScriptedChatClientExtensions
+{
+    /// <summary>Cancels <paramref name="cts"/> once the client has received its first call, then waits for the call to see it.</summary>
+    public static async Task CancellationObservedAfterCancelAsync(this ScriptedChatClient chat, CancellationTokenSource cts)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (chat.Requests.Count == 0)
+        {
+            DateTime.UtcNow.ShouldBeLessThan(deadline, "the model was never called");
+            await Task.Delay(10);
+        }
+
+        await cts.CancelAsync();
+        await chat.CancellationObserved.WaitAsync(TimeSpan.FromSeconds(30));
     }
 }

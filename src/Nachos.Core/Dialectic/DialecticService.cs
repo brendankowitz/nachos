@@ -1,0 +1,778 @@
+using System.Runtime.CompilerServices;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Filtering;
+using Nachos.Abstractions.Stores;
+using Nachos.Core.Configuration;
+using Nachos.Core.Dialectic.StructuredOutput;
+using Nachos.Core.Dialectic.Tools;
+using Nachos.Core.Llm;
+using Nachos.Core.Memory;
+using Nachos.Core.Tokens;
+
+namespace Nachos.Core.Dialectic;
+
+/// <summary>
+/// Answers a chat request from what the observer may read (spec §11.7): a prefetch of conclusions and the peer card,
+/// a Nachos-owned tool loop (D1), then, when needed, a synthesis call with no tools, validated against the caller's
+/// schema and retried once (D3, D5, D20). Evidence is what was supplied to the model and run (D13).
+/// </summary>
+/// <remarks>
+/// <para>
+/// Every model call of a request is bounded by one <see cref="InputBudget"/> of <see cref="DialecticSettings.MaxInputTokens"/>
+/// (D22), spent in order: the fixed part (prompt, instructions, the document's envelopes, the offered declarations and
+/// the synthesis instruction), then the card and prefetched rows within half of what remains, then each tool round,
+/// admitted whole or dropped. A request that reads nothing answers <c>content: null</c> without a synthesis (D7).
+/// </para>
+/// <para>
+/// One <see cref="FallbackPin"/> per request keeps every call after the first success on the provider that answered it
+/// (D12). The pipeline is shared across requests; the service never wraps or disposes it.
+/// </para>
+/// <para>Scoped, like the memory services and tools it reads through.</para>
+/// </remarks>
+public sealed partial class DialecticService
+{
+    public const string AgentName = "dialectic";
+
+    /// <summary>
+    /// The <see cref="ChatOptions.AdditionalProperties"/> key under which a structured synthesis carries the normalized
+    /// schema (a <see cref="JsonElement"/>), for clients such as the fake AI that answer from it (D14).
+    /// </summary>
+    public const string ResponseSchemaKey = "nachos.response_schema";
+
+    private const int MinimalPrefetch = 10;
+    private const int Prefetch = 25;
+
+    /// <summary>What the startup floor allows for the request's own text: its query, peer names and session id (D22).</summary>
+    private const int RequestTextReserve = 1_000;
+
+    private const string InvalidArguments = "the arguments are not valid JSON";
+    private const string UnknownTool = "unknown tool";
+    private const string PromptResource = "Nachos.Core.Dialectic.Prompts.dialectic.v1.md";
+    private const string SynthesisResource = "Nachos.Core.Dialectic.Prompts.dialectic-synthesis.v1.md";
+
+    private static readonly PromptTemplate Prompt = PromptTemplate.LoadEmbedded(typeof(DialecticService).Assembly, PromptResource);
+    private static readonly string SystemPrompt = Prompt.Render(new Dictionary<string, string>());
+    private static readonly (PromptTemplate Instruction, PromptTemplate Retry) SynthesisPrompts = LoadSynthesisPrompts();
+    private static readonly string LoopPromptTag = Tag(Prompt);
+    private static readonly string SynthesisPromptTag = Tag(SynthesisPrompts.Instruction);
+
+    // Model-bound text, as the Deriver writes it: an escape spends budget on no information.
+    private static readonly JsonSerializerOptions ModelText = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    private readonly IMemoryStore _store;
+    private readonly ITokenCounter _tokenCounter;
+    private readonly RepresentationBuilder _representations;
+    private readonly PeerContextService _peerContext;
+    private readonly ConclusionService _conclusions;
+    private readonly DialecticToolset _toolset;
+    private readonly IConfigurationResolver _configurationResolver;
+    private readonly DialecticSettings _settings;
+    private readonly int _maxInstructionTokens;
+    private readonly ILogger _logger;
+    private readonly NachosChatClients? _chatClients;
+    private readonly IEmbeddingGenerator<string, Embedding<float>>? _embeddings;
+    private readonly MessageChunker? _chunker;
+
+    /// <summary>
+    /// Without <paramref name="chatClients"/> every chat is a 503; without <paramref name="embeddings"/> the prefetch is
+    /// newest first rather than ranked by the query, which <paramref name="chunker"/> cuts to its first embeddable chunk.
+    /// </summary>
+    public DialecticService(
+        IMemoryStore store,
+        ITokenCounter tokenCounter,
+        RepresentationBuilder representations,
+        PeerContextService peerContext,
+        ConclusionService conclusions,
+        DialecticToolset toolset,
+        IConfigurationResolver configurationResolver,
+        IOptions<NachosOptions> options,
+        ILogger<DialecticService>? logger = null,
+        NachosChatClients? chatClients = null,
+        IEmbeddingGenerator<string, Embedding<float>>? embeddings = null,
+        MessageChunker? chunker = null)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(tokenCounter);
+        ArgumentNullException.ThrowIfNull(representations);
+        ArgumentNullException.ThrowIfNull(peerContext);
+        ArgumentNullException.ThrowIfNull(conclusions);
+        ArgumentNullException.ThrowIfNull(toolset);
+        ArgumentNullException.ThrowIfNull(configurationResolver);
+        ArgumentNullException.ThrowIfNull(options);
+        _store = store;
+        _tokenCounter = tokenCounter;
+        _representations = representations;
+        _peerContext = peerContext;
+        _conclusions = conclusions;
+        _toolset = toolset;
+        _configurationResolver = configurationResolver;
+        _settings = options.Value.Dialectic;
+        _maxInstructionTokens = options.Value.Deriver.MaxCustomInstructionsTokens;
+        _logger = logger ?? NullLogger<DialecticService>.Instance;
+        _chatClients = chatClients;
+        _embeddings = embeddings;
+        _chunker = chunker;
+    }
+
+    /// <summary>Answers <paramref name="request"/>; <paramref name="format"/> is its parsed <c>response_format</c>, if any.</summary>
+    /// <exception cref="NotFoundException">The workspace or the named session does not exist.</exception>
+    /// <exception cref="ServiceUnavailableException">This host has no chat model, or the query could not be embedded.</exception>
+    /// <exception cref="RequestValidationException">The query or the schema does not fit the model input budget; no model was called.</exception>
+    /// <exception cref="NachosValidationException">The model's answer did not match <paramref name="format"/>.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// A stored custom instruction is over today's limit and the request does not fit with it (no model was called), or a
+    /// tool failed unexpectedly.
+    /// </exception>
+    public async Task<DialecticAnswer> AnswerAsync(DialecticRequest request, ResponseFormatSchema? format, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        using var chat = DialecticTelemetry.StartChat(request.WorkspaceName, request.Level, LoopPromptTag);
+        var gathered = await GatherAsync(request, format, chat, ct).ConfigureAwait(false);
+        if (gathered.Evidence.ReadNothing || gathered.Synthesis is not { } synthesis)
+        {
+            chat.Outcome = DialecticTelemetry.NothingRead;
+            return new DialecticAnswer(null, gathered.Evidence.ToEvidence());
+        }
+
+        string content;
+        if (format is not null)
+        {
+            content = await SynthesizeStructuredAsync(synthesis, format, chat, ct).ConfigureAwait(false);
+        }
+        else if (gathered.EarlyAnswer is { } early)
+        {
+            content = early;
+        }
+        else
+        {
+            content = (await synthesis.Pipeline.GetResponseAsync(synthesis.Input, synthesis.Options, ct).ConfigureAwait(false)).Text;
+        }
+
+        chat.Outcome = DialecticTelemetry.Answered;
+        return new DialecticAnswer(content, gathered.Evidence.ToEvidence());
+    }
+
+    /// <summary>
+    /// As <see cref="AnswerAsync"/>, as frames: the answer's deltas, then a terminal frame carrying the evidence. A
+    /// synthesis without a schema streams token deltas; any other answer is one delta, a structured one sent only once
+    /// it is validated. Every exception <see cref="AnswerAsync"/> documents is thrown before the first frame, except a
+    /// failure of the streamed synthesis itself.
+    /// </summary>
+    public async IAsyncEnumerable<DialecticStreamFrame> StreamAsync(
+        DialecticRequest request, ResponseFormatSchema? format, [EnumeratorCancellation] CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        using var chat = DialecticTelemetry.StartChat(request.WorkspaceName, request.Level, LoopPromptTag);
+        var gathered = await GatherAsync(request, format, chat, ct).ConfigureAwait(false);
+        if (gathered.Evidence.ReadNothing || gathered.Synthesis is not { } synthesis)
+        {
+            chat.Outcome = DialecticTelemetry.NothingRead;
+            yield return Terminal(gathered.Evidence);
+            yield break;
+        }
+
+        if (format is not null)
+        {
+            yield return Delta(await SynthesizeStructuredAsync(synthesis, format, chat, ct).ConfigureAwait(false));
+        }
+        else if (gathered.EarlyAnswer is { } early)
+        {
+            if (early.Length > 0)
+            {
+                yield return Delta(early);
+            }
+        }
+        else
+        {
+            await foreach (var update in synthesis.Pipeline.GetStreamingResponseAsync(synthesis.Input, synthesis.Options, ct)
+                               .ConfigureAwait(false))
+            {
+                if (update.Text is { Length: > 0 } text)
+                {
+                    yield return Delta(text);
+                }
+            }
+        }
+
+        chat.Outcome = DialecticTelemetry.Answered;
+        yield return Terminal(gathered.Evidence);
+    }
+
+    /// <summary>
+    /// The startup floor of <see cref="DialecticSettings.MaxInputTokens"/> (D22): the largest complete fixed request over
+    /// every level, with and without a session envelope, rendered with an empty query, empty names, no schema, no
+    /// custom instructions and the level's configured tools among <paramref name="tools"/>; plus both custom
+    /// instructions at <c>Nachos:Deriver:MaxCustomInstructionsTokens</c> and the request-text reserve.
+    /// </summary>
+    /// <exception cref="OverflowException">The settings are so large that the floor does not fit an <see cref="int"/>.</exception>
+    public static int MinimumInputTokens(ITokenCounter counter, IReadOnlyList<IDialecticTool> tools, NachosOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(counter);
+        ArgumentNullException.ThrowIfNull(tools);
+        ArgumentNullException.ThrowIfNull(options);
+        ChatMessage[] fixedMessages = [SystemMessage([]), SynthesisInstruction(null)];
+        var fixedTokens = ModelInputRendering.Count(counter, fixedMessages, null);
+        var baseline = 0;
+        foreach (var level in Enum.GetValues<ReasoningLevel>())
+        {
+            var declarations = ToolNames(level, options.Dialectic.Levels.For(level))
+                .Distinct(StringComparer.Ordinal)
+                .Select(name => tools.FirstOrDefault(tool => tool.Name == name))
+                .OfType<IDialecticTool>()
+                .Sum(tool => ModelInputRendering.Declaration(tool.Name, tool.Description, tool.ParametersSchema).Sum(counter.Count));
+            foreach (var session in new[] { null, string.Empty })
+            {
+                var document = new InputDocument(string.Empty, string.Empty, string.Empty, level, session);
+                var documentTokens = ModelInputRendering.Count(counter, [new ChatMessage(ChatRole.User, document.Render())], null);
+                baseline = Math.Max(baseline, checked(fixedTokens + documentTokens + declarations));
+            }
+        }
+
+        return checked(baseline + 2 * options.Deriver.MaxCustomInstructionsTokens + RequestTextReserve);
+    }
+
+    /// <summary>Steps 1 to 6 of the flow: everything up to the answer, with the synthesis request ready.</summary>
+    private async Task<Gathered> GatherAsync(
+        DialecticRequest request, ResponseFormatSchema? format, DialecticTelemetry.ChatScope chat, CancellationToken ct)
+    {
+        var workspace = await _store.Workspaces.GetAsync(request.WorkspaceName, ct).ConfigureAwait(false)
+            ?? throw new NotFoundException("Workspace not found.");
+        var evidence = new EvidenceCollector(chat.TraceId);
+        if (request.Policy.SessionAllowlist is { Count: 0 })
+        {
+            return new Gathered(evidence, null, null);
+        }
+
+        var chatClients = _chatClients ?? throw new ServiceUnavailableException(
+            "Chat is unavailable: this host has no chat model. Configure AzureOpenAI:Endpoint and AzureOpenAI:ChatDeployment, " +
+            "or register one with UseChatClient, UseAzureOpenAI or UseFakeAI.");
+        JsonObject? sessionConfiguration = null;
+        if (request.SessionName is { } sessionName)
+        {
+            var session = await _store.Sessions.GetAsync(request.WorkspaceName, sessionName, ct).ConfigureAwait(false)
+                ?? throw new NotFoundException("Session not found.");
+            sessionConfiguration = session.Configuration;
+        }
+
+        var configuration = _configurationResolver.Resolve(workspace.Configuration, sessionConfiguration);
+        var budget = new InputBudget(_settings.MaxInputTokens);
+        var context = new DialecticToolContext(
+            request.WorkspaceName, request.ObserverName, request.ObservedName, request.Policy, evidence, budget);
+        var level = _settings.Levels.For(request.Level);
+        var tools = _toolset.For(ToolNames(request.Level, level), context);
+
+        var instructions = Instructions(configuration);
+        var system = SystemMessage(instructions.Select(i => i.Text));
+        var document = new InputDocument(
+            request.Query, request.ObserverName, request.ObservedName, request.Level, request.SessionName);
+        var synthesisInstruction = SynthesisInstruction(format);
+        var documentTokens = ChargeFixedPart(budget, system, document, synthesisInstruction, tools, instructions, format);
+
+        var entryTokens = await PrefetchAsync(request, context, document, ct).ConfigureAwait(false);
+        List<ChatMessage> transcript = [system, CountWhole(budget, document, documentTokens + entryTokens)];
+        evidence.RecordConclusions([.. document.Explicit, .. document.HigherLevel]);
+        if (document.Card is not null)
+        {
+            evidence.RecordPeerCard();
+        }
+
+        var options = AgentCallTags.CreateOptions(AgentName, request.WorkspaceName, Prompt);
+        options.AdditionalProperties![FallbackPin.PropertyKey] = new FallbackPin();
+        options.MaxOutputTokens = level.MaxOutputTokens;
+        var pipeline = level.Profile is { } profile ? chatClients.ForProfile(profile) : chatClients.ForAgent(AgentName);
+        string? earlyAnswer = null;
+        if (tools.Count > 0)
+        {
+            options.Tools = [.. tools];
+            options.ToolMode = ChatToolMode.Auto;
+            earlyAnswer = await RunToolLoopAsync(pipeline, transcript, options, tools, level.MaxToolIterations, context, chat, ct)
+                .ConfigureAwait(false);
+        }
+
+        return new Gathered(evidence, earlyAnswer,
+            new Synthesis(pipeline, [.. transcript, synthesisInstruction], SynthesisOptions(options, format)));
+    }
+
+    /// <summary>
+    /// Charges budget item 1. A fixed part that does not fit is the caller's (422) when it does not fit even with each
+    /// stored custom instruction counted at today's limit, else a stored instruction's (500, logged).
+    /// </summary>
+    /// <returns>The tokens of the document with no entry, which the fixed part includes.</returns>
+    private int ChargeFixedPart(
+        InputBudget budget,
+        ChatMessage system,
+        InputDocument document,
+        ChatMessage synthesisInstruction,
+        IReadOnlyList<AIFunction> tools,
+        IReadOnlyList<Instruction> instructions,
+        ResponseFormatSchema? format)
+    {
+        var emptyDocument = new ChatMessage(ChatRole.User, document.Render());
+        var fixedTokens = Count([system, emptyDocument, synthesisInstruction], tools);
+        if (budget.TryCharge(fixedTokens))
+        {
+            return Count([emptyDocument]);
+        }
+
+        var limit = _settings.MaxInputTokens;
+        var capped = fixedTokens - instructions.Sum(i => Math.Max(0, i.Tokens - _maxInstructionTokens));
+        if (capped > limit)
+        {
+            var schemaTokens = format is null ? 0 : Count([synthesisInstruction]) - Count([SynthesisInstruction(null)]);
+            var (location, field) = format is not null && capped - schemaTokens <= limit
+                ? (new object[] { "body", "response_format" }, "The response_format schema")
+                : (new object[] { "body", "query" }, "The query");
+            throw new RequestValidationException([new ValidationError(location,
+                $"{field} is too large for this deployment's model input limit (Nachos:Dialectic:MaxInputTokens).",
+                "value_error")]);
+        }
+
+        foreach (var instruction in instructions.Where(i => i.Tokens > _maxInstructionTokens))
+        {
+            LogStoredInstructionOverLimit(instruction.Setting, instruction.Source, instruction.Tokens, _maxInstructionTokens);
+        }
+
+        throw new InvalidOperationException(
+            "A stored custom instruction is longer than Nachos:Deriver:MaxCustomInstructionsTokens allows today, and the " +
+            "dialectic request does not fit Nachos:Dialectic:MaxInputTokens with it. Shorten the instruction.");
+    }
+
+    /// <summary>
+    /// Budget item 2 (D10): the card, then the explicit rows, then the higher-level rows, best-ranked first, each admitted
+    /// by its own count within half of what remains after the fixed part.
+    /// </summary>
+    /// <returns>The tokens charged for the admitted entries.</returns>
+    private async Task<int> PrefetchAsync(
+        DialecticRequest request, DialecticToolContext context, InputDocument document, CancellationToken ct)
+    {
+        var take = request.Level == ReasoningLevel.Minimal ? MinimalPrefetch : Prefetch;
+        // Without a generator the reads are newest first; with one, the query's first chunk ranks them, as in S/context.
+        var search = _embeddings is null ? null : _chunker?.Chunk(request.Query) is [var first, ..] ? first : request.Query;
+        var explicitRows = await RankAsync(request, LevelIs(ConclusionLevelNames.Explicit), take, search, ct).ConfigureAwait(false);
+        IReadOnlyList<ConclusionRecord> higherRows = request.Policy.SessionAllowlist is null
+            ? await RankAsync(request, LevelIn(ConclusionLevelNames.Deductive, ConclusionLevelNames.Inductive,
+                ConclusionLevelNames.Contradiction), take, search, ct).ConfigureAwait(false)
+            : [];
+        var projected = await ToolProjection.ProjectAsync(_conclusions, context, [.. explicitRows, .. higherRows], ct)
+            .ConfigureAwait(false);
+        var card = await _peerContext.GetCardAsync(
+            request.WorkspaceName, request.ObserverName, request.ObservedName, request.Policy, ct).ConfigureAwait(false);
+
+        var budget = context.Budget;
+        var share = budget.Remaining / 2;
+        var charged = 0;
+        bool Admit(string json)
+        {
+            var tokens = _tokenCounter.Count(json);
+            if (tokens > share || !budget.TryCharge(tokens))
+            {
+                return false;
+            }
+
+            share -= tokens;
+            charged += tokens;
+            return true;
+        }
+
+        if (card is { Count: > 0 } && Admit(InputDocument.CardJson(card)))
+        {
+            document.SetCard(card);
+        }
+
+        foreach (var row in projected.Take(explicitRows.Count))
+        {
+            if (Admit(InputDocument.RowJson(row, includeSourceIds: false)))
+            {
+                document.AddExplicit(row);
+            }
+        }
+
+        foreach (var row in projected.Skip(explicitRows.Count))
+        {
+            if (Admit(InputDocument.RowJson(row, includeSourceIds: true)))
+            {
+                document.AddHigherLevel(row);
+            }
+        }
+
+        return charged;
+    }
+
+    private async Task<IReadOnlyList<ConclusionRecord>> RankAsync(
+        DialecticRequest request, FilterNode level, int take, string? search, CancellationToken ct)
+    {
+        var ranked = await _representations.RankAsync(request.WorkspaceName, request.ObserverName, request.ObservedName,
+            request.Policy, new RepresentationQuery(MaxConclusions: take, SearchQuery: search, SearchTopK: take, Filter: level), ct)
+            .ConfigureAwait(false);
+        return ranked.Conclusions;
+    }
+
+    /// <summary>
+    /// Budget item 3: the entries were charged one by one, and <paramref name="charged"/> is what the document holds of
+    /// the budget (its empty form and each admitted entry). The document is one text part, so it is counted whole and the
+    /// budget corrected to that count, removing the last-admitted entry while it does not fit. With every entry removed it
+    /// is the fixed part's document, which fits.
+    /// </summary>
+    private ChatMessage CountWhole(InputBudget budget, InputDocument document, int charged)
+    {
+        budget.Refund(charged);
+        while (true)
+        {
+            var message = new ChatMessage(ChatRole.User, document.Render());
+            if (budget.TryCharge(Count([message])))
+            {
+                return message;
+            }
+
+            document.RemoveLast();
+        }
+    }
+
+    /// <summary>Step 6: one model call per round until an answer without calls, the level's cap, or a round that does not fit.</summary>
+    /// <returns>The early answer, or null when the last call asked for tools.</returns>
+    private async Task<string?> RunToolLoopAsync(
+        IChatClient pipeline,
+        List<ChatMessage> transcript,
+        ChatOptions options,
+        IReadOnlyList<AIFunction> tools,
+        int rounds,
+        DialecticToolContext context,
+        DialecticTelemetry.ChatScope chat,
+        CancellationToken ct)
+    {
+        var offered = tools.ToDictionary(tool => tool.Name, StringComparer.Ordinal);
+        for (var round = 0; round < rounds; round++)
+        {
+            var response = await pipeline.GetResponseAsync(transcript, options, ct).ConfigureAwait(false);
+            var reply = LastAssistantMessage(response);
+            var calls = reply.Contents.OfType<FunctionCallContent>().ToList();
+            if (calls.Count == 0)
+            {
+                // An answer that does not fit is not sent to a synthesis; without a schema it still answers.
+                if (context.Budget.TryCharge(Count([reply])))
+                {
+                    transcript.Add(reply);
+                }
+
+                return reply.Text;
+            }
+
+            var toolMessage = await RunRoundAsync(reply, calls, offered, context, chat, ct).ConfigureAwait(false);
+            if (toolMessage is null)
+            {
+                break;
+            }
+
+            transcript.Add(reply);
+            transcript.Add(toolMessage);
+            if (context.Budget.ToolResultCut || context.Budget.Remaining == 0)
+            {
+                break;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Budget item 4: answers every call of <paramref name="reply"/> in order, inside one evidence round, admitting the
+    /// round whole or not at all.
+    /// </summary>
+    /// <returns>The tool message answering every call, or null when the round was dropped.</returns>
+    private async Task<ChatMessage?> RunRoundAsync(
+        ChatMessage reply,
+        List<FunctionCallContent> calls,
+        Dictionary<string, AIFunction> offered,
+        DialecticToolContext context,
+        DialecticTelemetry.ChatScope chat,
+        CancellationToken ct)
+    {
+        var budget = context.Budget;
+        var before = budget.Remaining;
+        var planned = calls.Select(call =>
+        {
+            // A call that will not run is answered with a fixed error; one that will is held at the empty result until it runs.
+            var tool = call.Exception is null ? offered.GetValueOrDefault(call.Name) : null;
+            var held = tool is not null
+                ? BoundDialecticTool.EmptyResult
+                : BoundDialecticTool.ErrorResult(call.Exception is not null ? InvalidArguments : UnknownTool);
+            return (Call: call, Tool: tool, Held: held);
+        }).ToList();
+        var reserve = new ChatMessage(ChatRole.Tool, [.. planned.Select(p => new FunctionResultContent(p.Call.CallId, p.Held))]);
+        if (!budget.TryCharge(Count([reply, reserve])))
+        {
+            return null;
+        }
+
+        context.Evidence.BeginRound();
+        var results = new List<AIContent>(planned.Count);
+        foreach (var (call, tool, held) in planned)
+        {
+            chat.ToolCalls++;
+            var result = held;
+            if (tool is not null)
+            {
+                budget.Refund(_tokenCounter.Count(held));
+                result = ModelInputRendering.ResultJson(
+                    await tool.InvokeAsync(new AIFunctionArguments(call.Arguments), ct).ConfigureAwait(false));
+                // A normal result was charged by the tool on its exact text; an argument error is the loop's to charge.
+                if (IsError(result) && !budget.TryCharge(_tokenCounter.Count(result)))
+                {
+                    return Drop(budget, before, context.Evidence);
+                }
+            }
+
+            results.Add(new FunctionResultContent(call.CallId, result));
+        }
+
+        var toolMessage = new ChatMessage(ChatRole.Tool, results);
+        var roundTokens = Count([reply, toolMessage]);
+        if (roundTokens > before)
+        {
+            return Drop(budget, before, context.Evidence);
+        }
+
+        // The running charges already sum to the round's count; setting it exactly keeps the budget the one measure.
+        budget.Refund(before - budget.Remaining);
+        budget.TryCharge(roundTokens);
+        context.Evidence.CommitRound();
+        return toolMessage;
+    }
+
+    /// <summary>Returns the round's charges and drops its rows; its executed calls stay evidence (D13).</summary>
+    private static ChatMessage? Drop(InputBudget budget, int before, EvidenceCollector evidence)
+    {
+        budget.Refund(before - budget.Remaining);
+        evidence.DiscardRound();
+        return null;
+    }
+
+    /// <summary>Budget item 5: the structured synthesis, and one retry when its complete request fits (D3).</summary>
+    private async Task<string> SynthesizeStructuredAsync(
+        Synthesis synthesis, ResponseFormatSchema format, DialecticTelemetry.ChatScope chat, CancellationToken ct)
+    {
+        var answer = (await synthesis.Pipeline.GetResponseAsync(synthesis.Input, synthesis.Options, ct).ConfigureAwait(false)).Text;
+        var verdict = format.Validate(answer);
+        if (verdict is StructuredOutputResult.Invalid invalid)
+        {
+            List<ChatMessage> retry =
+            [
+                .. synthesis.Input,
+                new ChatMessage(ChatRole.Assistant, answer),
+                new ChatMessage(ChatRole.User, Render(SynthesisPrompts.Retry, "validation_error", invalid.Reason)),
+            ];
+            // Decided on the complete request, never on the running balance, which still holds the declarations' charge.
+            if (Count(retry) <= _settings.MaxInputTokens)
+            {
+                answer = (await synthesis.Pipeline.GetResponseAsync(retry, synthesis.Options, ct).ConfigureAwait(false)).Text;
+                verdict = format.Validate(answer);
+            }
+        }
+
+        if (verdict is StructuredOutputResult.Valid valid)
+        {
+            return valid.Content;
+        }
+
+        chat.Outcome = DialecticTelemetry.StructuredInvalid;
+        throw new NachosValidationException("The model's answer did not match response_format.");
+    }
+
+    /// <summary>
+    /// A clone of the loop's options (sharing its pin) with no tools, attributed to the synthesis prompt; with a schema,
+    /// JSON-object mode and the normalized schema for the fake AI (D20).
+    /// </summary>
+    private static ChatOptions SynthesisOptions(ChatOptions loop, ResponseFormatSchema? format)
+    {
+        var options = loop.Clone();
+        options.Tools = null;
+        options.ToolMode = null;
+        options.AdditionalProperties![AgentCallTags.PromptTag] = SynthesisPromptTag;
+        if (format is not null)
+        {
+            options.ResponseFormat = ChatResponseFormat.Json;
+            options.AdditionalProperties[ResponseSchemaKey] = format.ModelSchema;
+        }
+
+        return options;
+    }
+
+    private static ChatMessage SystemMessage(IEnumerable<string> instructions) =>
+        new(ChatRole.System, [new TextContent(SystemPrompt), .. instructions.Select(text => new TextContent(text))]);
+
+    /// <summary>The synthesis instruction, with the normalized schema as a fenced JSON block when there is one.</summary>
+    private static ChatMessage SynthesisInstruction(ResponseFormatSchema? format)
+    {
+        var schema = string.Empty;
+        if (format is not null)
+        {
+            var json = JsonSerializer.Serialize(format.ModelSchema, ModelText);
+            // Longer than any run of backticks in the schema's own text, so a description cannot close the block.
+            var fence = new string('`', Math.Max(3, LongestBacktickRun(json) + 1));
+            schema = $"\n{fence}json\n{json}\n{fence}\n";
+        }
+
+        return new ChatMessage(ChatRole.User, Render(SynthesisPrompts.Instruction, "response_schema", schema));
+    }
+
+    private static string Render(PromptTemplate template, string placeholder, string value) =>
+        template.Render(new Dictionary<string, string> { [placeholder] = value }).TrimEnd();
+
+    private static int LongestBacktickRun(string text)
+    {
+        var (longest, run) = (0, 0);
+        foreach (var character in text)
+        {
+            run = character == '`' ? run + 1 : 0;
+            longest = Math.Max(longest, run);
+        }
+
+        return longest;
+    }
+
+    /// <summary>The general and the dialectic custom instructions that are set, each its own part of the system message.</summary>
+    private List<Instruction> Instructions(ResolvedConfiguration configuration) =>
+    [
+        .. new[]
+            {
+                (Setting: "custom_instructions", Value: configuration.CustomInstructions),
+                (Setting: "dialectic.custom_instructions", Value: configuration.Dialectic.CustomInstructions),
+            }
+            .Where(instruction => !string.IsNullOrWhiteSpace(instruction.Value.Value))
+            .Select(instruction => new Instruction(instruction.Setting, instruction.Value.Source, instruction.Value.Value!,
+                _tokenCounter.Count(instruction.Value.Value!))),
+    ];
+
+    private static IReadOnlyCollection<string> ToolNames(ReasoningLevel level, DialecticLevelOptions options) =>
+        options.Tools ?? (level == ReasoningLevel.Minimal ? DialecticToolNames.Minimal : DialecticToolNames.All);
+
+    /// <summary>The response's last assistant message, keeping only the content kinds the budget measures.</summary>
+    private static ChatMessage LastAssistantMessage(ChatResponse response)
+    {
+        var last = response.Messages.LastOrDefault(message => message.Role == ChatRole.Assistant);
+        return new ChatMessage(ChatRole.Assistant,
+            [.. last?.Contents.Where(content => content is TextContent or FunctionCallContent) ?? []]);
+    }
+
+    private static bool IsError(string result) => JsonNode.Parse(result) is JsonObject json && json.ContainsKey("error");
+
+    private static FilterNode.Field LevelIs(string level) =>
+        new(FilterColumns.Level, FilterOp.Eq, JsonValue.Create(level));
+
+    private static FilterNode.Field LevelIn(params string[] levels) =>
+        new(FilterColumns.Level, FilterOp.In, new JsonArray([.. levels.Select(level => JsonValue.Create(level))]));
+
+    private static DialecticStreamFrame Delta(string content) => new(new DialecticDelta(content));
+
+    private static DialecticStreamFrame Terminal(EvidenceCollector evidence) => new(Done: true, Evidence: evidence.ToEvidence());
+
+    private int Count(IEnumerable<ChatMessage> messages, IEnumerable<AITool>? tools = null) =>
+        ModelInputRendering.Count(_tokenCounter, messages, tools);
+
+    private static string Tag(PromptTemplate template) => $"{template.Id}@{template.Version}";
+
+    /// <summary>
+    /// The synthesis prompt's two sections: the instruction, and from its <c>## Retry</c> heading on, the retry message;
+    /// each is parsed with the document's front matter, so both carry its id and version.
+    /// </summary>
+    private static (PromptTemplate Instruction, PromptTemplate Retry) LoadSynthesisPrompts()
+    {
+        using var stream = typeof(DialecticService).Assembly.GetManifestResourceStream(SynthesisResource)
+            ?? throw new InvalidOperationException($"Embedded prompt resource '{SynthesisResource}' was not found.");
+        using var reader = new StreamReader(stream);
+        var document = reader.ReadToEnd();
+        var frontMatter = FrontMatter().Match(document);
+        var retry = RetrySection().Match(document);
+        if (!frontMatter.Success || !retry.Success)
+        {
+            throw new InvalidOperationException($"Prompt '{SynthesisResource}' needs front matter and a '## Retry' section.");
+        }
+
+        return (PromptTemplate.Parse(document[..retry.Index]), PromptTemplate.Parse(frontMatter.Value + document[retry.Index..]));
+    }
+
+    [GeneratedRegex(@"\A---\r?\n.*?\r?\n---\r?\n", RegexOptions.Singleline)]
+    private static partial Regex FrontMatter();
+
+    [GeneratedRegex(@"^## Retry\r?$", RegexOptions.Multiline)]
+    private static partial Regex RetrySection();
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "The stored {Setting} at the {Level} level is {Tokens} tokens, over today's Nachos:Deriver:MaxCustomInstructionsTokens of {Limit}; a dialectic request did not fit Nachos:Dialectic:MaxInputTokens with it.")]
+    private partial void LogStoredInstructionOverLimit(string setting, string level, int tokens, int limit);
+
+    private sealed record Instruction(string Setting, string Source, string Text, int Tokens);
+
+    private sealed record Synthesis(IChatClient Pipeline, IReadOnlyList<ChatMessage> Input, ChatOptions Options);
+
+    /// <summary>What the flow gathered before the answer; the synthesis is null only when an empty allowlist ended it before any read.</summary>
+    private sealed record Gathered(EvidenceCollector Evidence, string? EarlyAnswer, Synthesis? Synthesis);
+
+    /// <summary>
+    /// The first user message (step 5): the query, the peers, the level and the admitted entries, always rendering every
+    /// envelope, so with no entry it is exactly the document the fixed part counted.
+    /// </summary>
+    private sealed class InputDocument(string query, string observer, string observed, ReasoningLevel level, string? sessionName)
+    {
+        private readonly List<ProjectedConclusion> _explicit = [];
+        private readonly List<ProjectedConclusion> _higherLevel = [];
+        private readonly Stack<Action> _admitted = new();
+
+        public IReadOnlyList<string>? Card { get; private set; }
+
+        public IReadOnlyList<ProjectedConclusion> Explicit => _explicit;
+
+        public IReadOnlyList<ProjectedConclusion> HigherLevel => _higherLevel;
+
+        public static string RowJson(ProjectedConclusion row, bool includeSourceIds) =>
+            ToolProjection.Conclusion(row, includeSourceIds).ToJsonString(ModelText);
+
+        public static string CardJson(IReadOnlyList<string> card) => CardNode(card).ToJsonString(ModelText);
+
+        public void SetCard(IReadOnlyList<string> card)
+        {
+            Card = card;
+            _admitted.Push(() => Card = null);
+        }
+
+        public void AddExplicit(ProjectedConclusion row)
+        {
+            _explicit.Add(row);
+            _admitted.Push(() => _explicit.RemoveAt(_explicit.Count - 1));
+        }
+
+        public void AddHigherLevel(ProjectedConclusion row)
+        {
+            _higherLevel.Add(row);
+            _admitted.Push(() => _higherLevel.RemoveAt(_higherLevel.Count - 1));
+        }
+
+        /// <summary>Removes the entry admitted last.</summary>
+        /// <exception cref="InvalidOperationException">No entry is left.</exception>
+        public void RemoveLast() => _admitted.Pop()();
+
+        public string Render() =>
+            new JsonObject
+            {
+                ["query"] = query,
+                ["observer"] = observer,
+                ["observed"] = observed,
+                ["reasoning_level"] = ReasoningLevels.Name(level),
+                ["explicit_conclusions"] = new JsonArray([.. _explicit.Select(row => ToolProjection.Conclusion(row, false))]),
+                ["higher_level_conclusions"] = new JsonArray([.. _higherLevel.Select(row => ToolProjection.Conclusion(row, true))]),
+                ["peer_card"] = Card is null ? null : CardNode(Card),
+                ["session"] = sessionName is null ? null : new JsonObject { ["id"] = sessionName, ["messages"] = new JsonArray() },
+            }.ToJsonString(ModelText);
+
+        private static JsonArray CardNode(IReadOnlyList<string> card) => new([.. card.Select(entry => JsonValue.Create(entry))]);
+    }
+}
