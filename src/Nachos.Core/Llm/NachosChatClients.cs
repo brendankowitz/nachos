@@ -4,8 +4,8 @@ using Microsoft.Extensions.Logging;
 namespace Nachos.Core.Llm;
 
 /// <summary>
-/// Resolves the chat pipeline for an agent: OpenTelemetry, then span tagging, then the fallback chain of its profile,
-/// then the provider client. Pipelines are built once per profile and live for the lifetime of the host.
+/// Resolves the chat pipeline for an agent or for a named profile: OpenTelemetry, then span tagging, then the fallback chain
+/// of the profile, then the provider client. Pipelines are built once per profile and live for the lifetime of the host.
 /// </summary>
 public sealed class NachosChatClients : IDisposable
 {

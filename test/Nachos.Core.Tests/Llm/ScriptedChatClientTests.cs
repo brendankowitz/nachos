@@ -104,6 +104,7 @@ public sealed class ScriptedChatClientTests
             .EnqueueText("answer", given)
             .EnqueueToolCall("lookup", new JsonObject { ["q"] = "x" })
             .EnqueueStream("ab", "cde")
+            .EnqueueStream()
             .EnqueueStream();
         var other = new ScriptedChatClient("other-model").EnqueueText("hi");
 
@@ -113,6 +114,7 @@ public sealed class ScriptedChatClientTests
         var streamed = await Collect(client.GetStreamingResponseAsync(Prompt, cancellationToken: CancellationToken.None));
         var aggregated = streamed.ToChatResponse();
         var empty = await Collect(client.GetStreamingResponseAsync(Prompt, cancellationToken: CancellationToken.None));
+        var emptyAggregated = await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
 
         text.ModelId.ShouldBe("scripted-model");
         text.Usage!.InputTokenCount.ShouldBe(5);
@@ -128,6 +130,9 @@ public sealed class ScriptedChatClientTests
         aggregated.Usage!.InputTokenCount.ShouldBe(5);
         aggregated.Usage.OutputTokenCount.ShouldBe(5);
         empty.ShouldBeEmpty();
+        emptyAggregated.ModelId.ShouldBe("scripted-model");
+        emptyAggregated.Usage!.InputTokenCount.ShouldBe(5);
+        emptyAggregated.Usage.OutputTokenCount.ShouldBe(0);
         (await other.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None)).ModelId.ShouldBe("other-model");
     }
 

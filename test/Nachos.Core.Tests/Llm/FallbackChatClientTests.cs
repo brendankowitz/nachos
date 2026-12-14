@@ -332,6 +332,25 @@ public sealed class FallbackChatClientTests
         primary.Requests.ShouldHaveSingleItem();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PinBeyondTheChain_Throws(bool streaming)
+    {
+        var primary = new ScriptedChatClient().EnqueueText("unused");
+        var secondary = new ScriptedChatClient().EnqueueText("unused");
+        using var client = Create(primary, secondary);
+        var pin = new FallbackPin();
+        pin.Set(2);
+
+        var error = await Should.ThrowAsync<InvalidOperationException>(() => Call(client, streaming, PinOptions(pin)));
+
+        error.Message.ShouldContain("link 2");
+        error.Message.ShouldContain("primary, secondary");
+        primary.Requests.ShouldBeEmpty();
+        secondary.Requests.ShouldBeEmpty();
+    }
+
     [Fact]
     public void PinSetTwiceDifferently_Throws()
     {

@@ -8,8 +8,9 @@ namespace Nachos.Core.Llm;
 /// <summary>
 /// Sends each request to the primary client and, on a retryable failure (408, 429, 5xx, timeouts, connection errors),
 /// to each fallback in order. Streaming falls back only if the failure happens before the first update.
-/// A request carrying a <see cref="FallbackPin"/> goes to the link that answered its first call and never falls back
-/// after that. The profile name of the link that answered is tagged on the current span as <see cref="AgentCallTags.ProfileTag"/>.
+/// A request carrying a <see cref="FallbackPin"/> goes to the link that answered its first successful call and never falls
+/// back after that; the pin belongs to one request, whose calls run one at a time, and to this chain.
+/// The profile name of the link that answered is tagged on the current span as <see cref="AgentCallTags.ProfileTag"/>.
 /// </summary>
 public sealed partial class NachosFallbackChatClient : DelegatingChatClient
 {
@@ -40,7 +41,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
     {
         var chat = messages.ToList();
         var pin = PinOf(options);
-        var attempt = pin?.Link ?? 0;
+        var attempt = StartLink(pin);
         while (true)
         {
             try
@@ -63,7 +64,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
     {
         var chat = messages.ToList();
         var pin = PinOf(options);
-        var attempt = pin?.Link ?? 0;
+        var attempt = StartLink(pin);
         while (true)
         {
             await using var updates = LinkAt(attempt).GetStreamingResponseAsync(chat, options, cancellationToken)
@@ -112,6 +113,21 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
             : null;
 
     private IChatClient LinkAt(int attempt) => attempt == 0 ? InnerClient : _fallbacks[attempt - 1];
+
+    /// <summary>The link a request starts at: its pinned link, or the primary while it has none.</summary>
+    /// <exception cref="InvalidOperationException">The pin points past this chain, so it came from another chain.</exception>
+    private int StartLink(FallbackPin? pin)
+    {
+        if (pin?.Link is not { } link)
+        {
+            return 0;
+        }
+
+        return link <= _fallbacks.Count
+            ? link
+            : throw new InvalidOperationException(
+                $"The request is pinned to chain link {link}, but this chain has only {_profileNames.Count} links ({string.Join(", ", _profileNames)}).");
+    }
 
     /// <summary>A request whose pin is set has a provider already, so it never moves to another one.</summary>
     private bool CanFallBack(int attempt, FallbackPin? pin, Exception exception, CancellationToken cancellationToken) =>

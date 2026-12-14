@@ -60,7 +60,9 @@ public sealed class ScriptedChatClient : IChatClient
     /// without an update. Taken by a call that does not stream, it is the aggregated response.
     /// </summary>
     public ScriptedChatClient EnqueueStream(params string[] chunks) =>
-        Enqueue(new Step(request => StreamUpdates(chunks, request).ToChatResponse(), request => StreamUpdates(chunks, request)));
+        Enqueue(new Step(
+            request => Complete(StreamUpdates(chunks, request).ToChatResponse(), request, null, chunks.Sum(chunk => chunk.Length)),
+            request => StreamUpdates(chunks, request)));
 
     /// <summary>Queues a call that waits until its cancellation token is cancelled, then throws; see <see cref="CancellationObserved"/>.</summary>
     public ScriptedChatClient EnqueueBlockUntilCancelled() =>

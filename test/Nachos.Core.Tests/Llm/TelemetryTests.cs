@@ -45,7 +45,7 @@ public sealed class TelemetryTests
     public async Task SingleProfile_TaggedOnSpan()
     {
         var workspaceName = $"ws-{Guid.NewGuid():N}";
-        var spans = Listen();
+        using var spans = Listen();
         var options = new LlmOptions
         {
             Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile(), ["solo"] = new ModelProfile() },
@@ -61,11 +61,13 @@ public sealed class TelemetryTests
         SpanOf(spans, workspaceName).GetTagItem(AgentCallTags.ProfileTag).ShouldBe("solo");
     }
 
-    [Fact]
-    public async Task FallbackChain_TagsTheAnsweringProfileOnTheSpan()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FallbackChain_TagsTheAnsweringProfileOnTheSpan(bool streaming)
     {
         var workspaceName = $"ws-{Guid.NewGuid():N}";
-        var spans = Listen();
+        using var spans = Listen();
         var options = new LlmOptions
         {
             Profiles =
@@ -76,12 +78,21 @@ public sealed class TelemetryTests
         };
         using var clients = new NachosChatClients(options, profile => profile.Model == "a"
             ? new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, System.Net.HttpStatusCode.TooManyRequests))
-            : new ScriptedChatClient().EnqueueText("ok"), NullLogger.Instance);
+            : new ScriptedChatClient().EnqueueStream("o", "k"), NullLogger.Instance);
+        var callOptions = AgentCallTags.CreateOptions("deriver", workspaceName);
 
-        await clients.ForProfile("fast").GetResponseAsync(
-            [new ChatMessage(ChatRole.User, "hi")],
-            AgentCallTags.CreateOptions("deriver", workspaceName),
-            CancellationToken.None);
+        if (streaming)
+        {
+            await foreach (var _ in clients.ForProfile("fast").GetStreamingResponseAsync(
+                [new ChatMessage(ChatRole.User, "hi")], callOptions, CancellationToken.None))
+            {
+            }
+        }
+        else
+        {
+            await clients.ForProfile("fast").GetResponseAsync(
+                [new ChatMessage(ChatRole.User, "hi")], callOptions, CancellationToken.None);
+        }
 
         SpanOf(spans, workspaceName).GetTagItem(AgentCallTags.ProfileTag).ShouldBe("big");
     }
@@ -90,7 +101,7 @@ public sealed class TelemetryTests
     public async Task PromptTag_OnSpan()
     {
         var workspaceName = $"ws-{Guid.NewGuid():N}";
-        var spans = Listen();
+        using var spans = Listen();
         var prompt = PromptTemplate.Parse("---\nid: dialectic\nversion: 1\n---\nBody.\n");
         var options = new LlmOptions { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } };
         using var clients = new NachosChatClients(options, _ => new ScriptedChatClient().EnqueueText("ok"), NullLogger.Instance);
@@ -105,20 +116,29 @@ public sealed class TelemetryTests
         span.GetTagItem(AgentCallTags.AgentTag).ShouldBe("deriver");
     }
 
-    private static ConcurrentQueue<Activity> Listen()
-    {
-        var spans = new ConcurrentQueue<Activity>();
-        var listener = new ActivityListener
-        {
-            ShouldListenTo = source => source.Name == NachosChatClients.TelemetrySourceName,
-            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
-            ActivityStopped = spans.Enqueue,
-        };
-        ActivitySource.AddActivityListener(listener);
-        return spans;
-    }
+    private static SpanListener Listen() => new();
 
-    private static Activity SpanOf(ConcurrentQueue<Activity> spans, string workspaceName) => spans
+    private static Activity SpanOf(SpanListener listener, string workspaceName) => listener.Spans
         .Where(activity => activity.GetTagItem(AgentCallTags.WorkspaceTag) as string == workspaceName)
         .ShouldHaveSingleItem();
+
+    private sealed class SpanListener : IDisposable
+    {
+        private readonly ActivityListener _listener;
+
+        public SpanListener()
+        {
+            _listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == NachosChatClients.TelemetrySourceName,
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+                ActivityStopped = Spans.Enqueue,
+            };
+            ActivitySource.AddActivityListener(_listener);
+        }
+
+        public ConcurrentQueue<Activity> Spans { get; } = new();
+
+        public void Dispose() => _listener.Dispose();
+    }
 }
