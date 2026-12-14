@@ -66,6 +66,60 @@ public sealed class DialecticContractTests
             .ShouldBe("""{"done":true,"evidence":{"conclusions":[],"messages":[],"tool_calls":[],"reasoning_trace_id":null}}""");
     }
 
+    // Mirrors NachosHttpClient's private serializer settings, which make constructor parameters without defaults required.
+    private static readonly JsonSerializerOptions ClientJson = new()
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+        RespectNullableAnnotations = true,
+        RespectRequiredConstructorParameters = true,
+    };
+
+    // As the server writes it (DefaultIgnoreCondition.Never): nullable members are written as null, not omitted.
+    private const string EvidenceJson =
+        """{"conclusions":[{"id":"c","content":"x","observer_id":"p","observed_id":"q","session_id":null,"level":"explicit","source_ids":[],"created_at":"2026-01-02T03:04:05+00:00"}],"messages":[{"id":"m","session_id":"s","peer_id":"p","created_at":"2026-01-02T03:04:05+00:00"}],"tool_calls":[{"tool_name":"search_messages","tool_input":{"query":"q"}}],"reasoning_trace_id":null}""";
+
+    private static void ShouldBeServerEvidence(Evidence? evidence) =>
+        evidence.ShouldNotBeNull().ShouldSatisfyAllConditions(
+            e => e.Conclusions.ShouldHaveSingleItem().SessionId.ShouldBeNull(),
+            e => e.Messages.ShouldHaveSingleItem().Id.ShouldBe("m"),
+            e => e.ToolCalls.ShouldHaveSingleItem().ToolName.ShouldBe("search_messages"),
+            e => e.ReasoningTraceId.ShouldBeNull());
+
+    [Fact]
+    public void Response_ServerPayloadsReadUnderClientSettings()
+    {
+        var nullContent = JsonSerializer.Deserialize<DialecticResponse>("""{"content":null}""", ClientJson)!;
+        nullContent.Content.ShouldBeNull();
+        nullContent.Evidence.ShouldBeNull();
+
+        var content = JsonSerializer.Deserialize<DialecticResponse>("""{"content":"x"}""", ClientJson)!;
+        content.Content.ShouldBe("x");
+        content.Evidence.ShouldBeNull();
+
+        var withEvidence = JsonSerializer.Deserialize<DialecticResponse>($$"""{"content":"x","evidence":{{EvidenceJson}}}""", ClientJson)!;
+        withEvidence.Content.ShouldBe("x");
+        ShouldBeServerEvidence(withEvidence.Evidence);
+    }
+
+    [Fact]
+    public void Frames_ServerPayloadsReadUnderClientSettings()
+    {
+        var delta = JsonSerializer.Deserialize<DialecticStreamFrame>("""{"delta":{"content":"a"},"done":false}""", ClientJson)!;
+        delta.Delta.ShouldNotBeNull().Content.ShouldBe("a");
+        delta.Done.ShouldBeFalse();
+        delta.Evidence.ShouldBeNull();
+
+        var done = JsonSerializer.Deserialize<DialecticStreamFrame>("""{"done":true}""", ClientJson)!;
+        done.Delta.ShouldBeNull();
+        done.Done.ShouldBeTrue();
+        done.Evidence.ShouldBeNull();
+
+        var doneWithEvidence = JsonSerializer.Deserialize<DialecticStreamFrame>($$"""{"done":true,"evidence":{{EvidenceJson}}}""", ClientJson)!;
+        doneWithEvidence.Done.ShouldBeTrue();
+        doneWithEvidence.Delta.ShouldBeNull();
+        ShouldBeServerEvidence(doneWithEvidence.Evidence);
+    }
+
     [Fact]
     public void Evidence_EmptyListsAreWritten()
     {

@@ -7,4 +7,4 @@ namespace Nachos.Abstractions.Contracts;
 /// <param name="Evidence">What was read and run; absent unless it was asked for.</param>
 public sealed record DialecticResponse(
     [property: JsonPropertyName("content")] string? Content,
-    [property: JsonPropertyName("evidence"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Evidence? Evidence);
+    [property: JsonPropertyName("evidence"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Evidence? Evidence = null);

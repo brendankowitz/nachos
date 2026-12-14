@@ -7,6 +7,6 @@ namespace Nachos.Abstractions.Contracts;
 /// <param name="Done">True on the terminal frame.</param>
 /// <param name="Evidence">What was read and run; only on the terminal frame, and only when asked for.</param>
 public sealed record DialecticStreamFrame(
-    [property: JsonPropertyName("delta"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DialecticDelta? Delta,
-    [property: JsonPropertyName("done")] bool Done,
-    [property: JsonPropertyName("evidence"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Evidence? Evidence);
+    [property: JsonPropertyName("delta"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]     DialecticDelta? Delta = null,
+        [property: JsonPropertyName("done")] bool Done = false,
+        [property: JsonPropertyName("evidence"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Evidence? Evidence = null);
