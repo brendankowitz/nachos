@@ -1,11 +1,13 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 
 namespace Nachos.Core.Llm;
 
 /// <summary>
-/// Resolves the chat pipeline for an agent or for a named profile: OpenTelemetry, then span tagging, then the fallback chain
-/// of the profile, then the provider client. Pipelines are built once per profile and live for the lifetime of the host.
+/// Resolves the chat pipeline for an agent or for a named profile: the invocation scope, OpenTelemetry, then span tagging,
+/// then the fallback chain of the profile, then the provider client. Pipelines are built once per profile and live for the
+/// lifetime of the host.
 /// </summary>
 public sealed class NachosChatClients : IDisposable
 {
@@ -83,6 +85,7 @@ public sealed class NachosChatClients : IDisposable
                 ? created[0]
                 : new NachosFallbackChatClient(created[0], created.Skip(1).ToList(), chain.Select(link => link.Name).ToList(), _logger);
             return new ChatClientBuilder(client)
+                .Use(inner => new InvocationChatClient(inner))
                 .UseOpenTelemetry(sourceName: TelemetrySourceName)
                 .Use(inner => new AgentTagChatClient(inner, created.Count == 1 ? chain[0].Name : null))
                 .Build();
@@ -132,4 +135,43 @@ public sealed class NachosChatClients : IDisposable
                 options.Temperature ??= profile.Temperature;
             })
             .Build();
+
+    /// <summary>
+    /// The outermost stage: begins an <see cref="AgentCallTags.Invocation"/> immediately outside the OpenTelemetry client, so
+    /// the stages inside it tag only the span that client starts for this call.
+    /// </summary>
+    private sealed class InvocationChatClient(IChatClient inner) : DelegatingChatClient(inner)
+    {
+        public override async Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            using var invocation = AgentCallTags.BeginInvocation();
+            return await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
+        }
+
+        public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            // Captured at the first MoveNext, as the OpenTelemetry client's own iterator starts its span then.
+            var invocation = new AgentCallTags.Invocation();
+            await using var updates = base.GetStreamingResponseAsync(messages, options, cancellationToken)
+                .GetAsyncEnumerator(cancellationToken);
+            while (true)
+            {
+                bool hasNext;
+                using (invocation.Enter())
+                {
+                    hasNext = await updates.MoveNextAsync().ConfigureAwait(false);
+                }
+
+                if (!hasNext)
+                {
+                    yield break;
+                }
+
+                yield return updates.Current;
+            }
+        }
+    }
 }

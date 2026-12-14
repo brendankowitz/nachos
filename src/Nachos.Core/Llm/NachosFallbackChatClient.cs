@@ -10,7 +10,9 @@ namespace Nachos.Core.Llm;
 /// to each fallback in order. Streaming falls back only if the failure happens before the first update.
 /// A request carrying a <see cref="FallbackPin"/> goes to the link that answered its first successful call and never falls
 /// back after that; the pin belongs to one request, whose calls run one at a time, and to this chain.
-/// The profile name of the link that answered is tagged on the OpenTelemetry chat span as <see cref="AgentCallTags.ProfileTag"/>.
+/// The profile name of the link that answered is tagged on the OpenTelemetry chat span as <see cref="AgentCallTags.ProfileTag"/>,
+/// and each fallback is recorded on it as an event; outside a <see cref="NachosChatClients"/> pipeline there is no such span
+/// (see <see cref="AgentCallTags.ChatActivity"/>).
 /// </summary>
 public sealed partial class NachosFallbackChatClient : DelegatingChatClient
 {
