@@ -24,8 +24,8 @@ public sealed class SearchMessagesTemporalTool(HybridSearchService search) : IDi
 
     public string Description =>
         "Searches the messages the observer saw that were created in a time window, at or after 'after' and before "
-        + "'before', for those that best match the query by meaning and by words, best first. Give at least one of after "
-        + "and before. Each result has its id, session, sender, creation time and content.";
+        + "'before', for those that best match the query, best first. Give at least one of after and before. Each result "
+        + "has its id, session, sender, creation time and content.";
 
     public JsonElement ParametersSchema { get; } = JsonElement.Parse(
         """

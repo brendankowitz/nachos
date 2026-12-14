@@ -81,8 +81,9 @@ public sealed class HybridSearchService(
     /// <summary>
     /// The first <paramref name="take"/> visible messages of <paramref name="request"/> inside <paramref name="window"/>,
     /// in the window's order. The store reads them narrowed to what <paramref name="policy"/> shows, and every returned
-    /// message passes <see cref="VisibilityPolicy.Allows(MessageRecord)"/> again, so a page can hold fewer than
-    /// <paramref name="take"/> messages only when the store returned a row the policy hides.
+    /// message passes <see cref="VisibilityPolicy.Allows(MessageRecord)"/> again, so a page holds fewer messages than the
+    /// store returned only when the policy hides a row. A page can also be short because the window holds fewer than
+    /// <paramref name="take"/> candidates.
     /// </summary>
     /// <exception cref="NotFoundException">The workspace does not exist.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="take"/> is less than 1 or more than 100.</exception>

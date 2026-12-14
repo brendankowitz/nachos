@@ -6,7 +6,7 @@ using Nachos.Core.Search;
 namespace Nachos.Core.Dialectic.Tools;
 
 /// <summary>
-/// <c>search_messages</c>: the messages the observer saw that best match a query, by meaning and by words (D8), best first.
+/// <c>search_messages</c>: the messages the observer saw that best match a query by hybrid search (D8), best first.
 /// </summary>
 /// <remarks>
 /// Messages are read in the observer's perspective (<see cref="MessageSearchScope.PeerPerspective"/>) under the request
@@ -21,8 +21,8 @@ public sealed class SearchMessagesTool(HybridSearchService search) : IDialecticT
     public string Name => DialecticToolNames.SearchMessages;
 
     public string Description =>
-        "Searches the messages the observer saw, in any session, for those that best match the query by meaning and by "
-        + "words, best first. Each result has its id, session, sender, creation time and content.";
+        "Searches the messages the observer saw, in any session, for those that best match the query, best first. Each "
+        + "result has its id, session, sender, creation time and content.";
 
     public JsonElement ParametersSchema { get; } = JsonElement.Parse(
         """
