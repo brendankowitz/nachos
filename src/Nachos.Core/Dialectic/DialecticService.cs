@@ -285,7 +285,7 @@ public sealed partial class DialecticService
         var synthesisInstruction = SynthesisInstruction(format);
         var documentTokens = ChargeFixedPart(budget, system, document, synthesisInstruction, tools, instructions, format);
 
-        var entryTokens = await PrefetchAsync(request, context, document, ct).ConfigureAwait(false);
+        var entryTokens = await PrefetchAsync(request, context, document, documentTokens, ct).ConfigureAwait(false);
         List<ChatMessage> transcript = [system, CountWhole(budget, document, documentTokens + entryTokens)];
         evidence.RecordConclusions([.. document.Explicit, .. document.HigherLevel]);
         if (document.Card is not null)
@@ -356,11 +356,18 @@ public sealed partial class DialecticService
 
     /// <summary>
     /// Budget item 2 (D10): the card, then the explicit rows, then the higher-level rows, best-ranked first, each admitted
-    /// by its own count within half of what remains after the fixed part.
+    /// by its own count within half of what remains after the fixed part. The half bounds the rendered share too: the
+    /// document's count less <paramref name="emptyDocumentTokens"/> (its count with no entry), which separators and
+    /// tokenization across entries can raise above the sum of their own counts; while it is over, the last-admitted
+    /// entry is removed (higher-level rows from the worst-ranked end, then explicit rows, then the card).
     /// </summary>
-    /// <returns>The tokens charged for the admitted entries.</returns>
+    /// <returns>The tokens charged for the entries admitted one by one, including any removed afterwards.</returns>
     private async Task<int> PrefetchAsync(
-        DialecticRequest request, DialecticToolContext context, InputDocument document, CancellationToken ct)
+        DialecticRequest request,
+        DialecticToolContext context,
+        InputDocument document,
+        int emptyDocumentTokens,
+        CancellationToken ct)
     {
         var take = request.Level == ReasoningLevel.Minimal ? MinimalPrefetch : Prefetch;
         // Without a generator the reads are newest first; with one, the query's first chunk ranks them, as in S/context.
@@ -376,7 +383,8 @@ public sealed partial class DialecticService
             request.WorkspaceName, request.ObserverName, request.ObservedName, request.Policy, ct).ConfigureAwait(false);
 
         var budget = context.Budget;
-        var share = budget.Remaining / 2;
+        var halfShare = budget.Remaining / 2;
+        var share = halfShare;
         var charged = 0;
         bool Admit(string json)
         {
@@ -410,6 +418,12 @@ public sealed partial class DialecticService
             {
                 document.AddHigherLevel(row);
             }
+        }
+
+        // With every entry removed the rendered share is zero, so this ends.
+        while (Count([new ChatMessage(ChatRole.User, document.Render())]) - emptyDocumentTokens > halfShare)
+        {
+            document.RemoveLast();
         }
 
         return charged;

@@ -187,6 +187,53 @@ public sealed class DialecticBudgetTests
     }
 
     [Fact]
+    public async Task DroppedRound_NoPrefetch_ToolCallsInCallOrder_ContentNull()
+    {
+        var counter = new CharTokenCounter();
+        var prompts = await DialecticPrompts.CaptureAsync();
+        using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
+        MessageRecord[] searchRows = [ToolKit.Message("m0", "likes tea")];
+        MessageRecord[] rangeRows = [ToolKit.Message("m1", "drinks tea")];
+        var errorMessage = new string('e', 500);
+        var search = new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult([], searchRows));
+        var range = new StubTool(DialecticToolNames.GetMessagesByDateRange, (_, _) => new ToolResult([], rangeRows));
+        var grep = new StubTool(DialecticToolNames.GrepMessages, (_, _) => throw new ToolArgumentException(errorMessage));
+        f.Tools.AddRange([search, range, grep]);
+        var arguments = new JsonObject { ["q"] = new string('a', 300) };
+        (string, JsonObject)[] calls =
+        [
+            (DialecticToolNames.SearchMessages, arguments),
+            (DialecticToolNames.GetMessagesByDateRange, arguments),
+            (DialecticToolNames.GrepMessages, arguments),
+        ];
+        var reserve = DialecticPrompts.Measure(counter, DialecticPrompts.Round(calls, BoundDialecticTool.EmptyResult));
+        var empty = counter.Count(BoundDialecticTool.EmptyResult);
+        int Growth(MessageRecord[] rows) => counter.Count(new JsonObject
+        {
+            ["conclusions"] = new JsonArray(),
+            ["messages"] = new JsonArray([.. rows.Select(JsonNode (m) => ToolProjection.Message(m))]),
+        }.ToJsonString(DialecticPrompts.ModelText)) - empty;
+        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - empty;
+        // Both successful calls return every row; the third call's argument error is one token over what is left.
+        f.Nachos.Dialectic.MaxInputTokens =
+            prompts.Fixed(counter, DialecticPrompts.Document(DialecticFixture.Query, "low", null), f.Tools, PadFixedPart(f))
+            + reserve + Growth(searchRows) + Growth(rangeRows) + errorGrowth - 1;
+        f.Chat.EnqueueToolCalls(calls);
+
+        var answer = await f.AnswerAsync();
+
+        answer.Content.ShouldBeNull();
+        f.Chat.Requests.ShouldHaveSingleItem();
+        search.Received.ShouldHaveSingleItem();
+        range.Received.ShouldHaveSingleItem();
+        grep.Received.ShouldHaveSingleItem();
+        answer.Evidence.ToolCalls.Select(c => c.ToolName)
+            .ShouldBe([DialecticToolNames.SearchMessages, DialecticToolNames.GetMessagesByDateRange]);
+        answer.Evidence.Messages.ShouldBeEmpty();
+        answer.Evidence.Conclusions.ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task RoundFitsAsJsonNotAsMessages_DroppedWhole()
     {
         var counter = new CharTokenCounter();
@@ -403,18 +450,62 @@ public sealed class DialecticBudgetTests
         var middle = await f.Memory.AddAsync("lives in Paris");
         var newest = await f.Memory.AddAsync("has a cat");
         // Each row fits by its own count and together they fill the prefetch share exactly; the whole document, which
-        // this counter weighs double, does not fit until the last-admitted row is removed.
+        // this counter weighs double, exceeds the share until the last-admitted rows are removed.
         var rows = new[] { oldest, middle, newest }.Sum(row => DialecticPrompts.RowTokens(counter, row));
-        f.Nachos.Dialectic.MaxInputTokens =
-            prompts.Fixed(counter, DialecticPrompts.Document(DialecticFixture.Query, "low", null), [], PadFixedPart(f)) + 2 * rows;
+        var emptyDocument = DialecticPrompts.Document(DialecticFixture.Query, "low", null);
+        var fixedTokens = prompts.Fixed(counter, emptyDocument, [], PadFixedPart(f));
+        f.Nachos.Dialectic.MaxInputTokens = fixedTokens + 2 * rows;
         f.Chat.EnqueueText("answer");
 
         var answer = await f.AnswerAsync();
 
         var request = f.Chat.Requests.ShouldHaveSingleItem();
-        DialecticPrompts.Measure(counter, request).ShouldBeLessThanOrEqualTo(f.Nachos.Dialectic.MaxInputTokens);
-        DialecticFixture.Ids(DialecticFixture.Document(request)["explicit_conclusions"]).ShouldBe([newest.PublicId, middle.PublicId]);
-        answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([newest.PublicId, middle.PublicId]);
+        var limit = f.Nachos.Dialectic.MaxInputTokens;
+        DialecticPrompts.Measure(counter, request).ShouldBeLessThanOrEqualTo(limit);
+        var share = (limit - fixedTokens) / 2;
+        share.ShouldBe(rows);
+        DialecticPrompts.RenderedShare(counter, request, emptyDocument).ShouldBeLessThanOrEqualTo(share);
+        // The request is the synthesis (no tools are registered), so what it leaves is the room history and tools keep.
+        (limit - DialecticPrompts.Measure(counter, request)).ShouldBeGreaterThanOrEqualTo(limit - fixedTokens - share);
+        DialecticFixture.Ids(DialecticFixture.Document(request)["explicit_conclusions"]).ShouldBe([newest.PublicId]);
+        answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([newest.PublicId]);
+    }
+
+    [Fact]
+    public async Task RenderedShareOverHalf_TrimsHigherLevelThenExplicitFromTheEnd_KeepsCard()
+    {
+        var counter = new DocumentWeightingCounter();
+        var prompts = await DialecticPrompts.CaptureAsync();
+        using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
+        var older = await f.Memory.AddAsync(new string('o', 800));
+        var newer = await f.Memory.AddAsync(new string('n', 800));
+        var deduced = await f.Memory.AddAsync(new string('h', 800), level: ConclusionLevel.Deductive);
+        var card = new string('c', 300);
+        await f.SetCardAsync(card);
+        // Every entry fits the share by its own count, so the provisional pass admits all four; this counter weighs the
+        // assembled document double, so its rendered share stays over half of what remains until the higher-level row
+        // and then the worse-ranked explicit row are removed; the card and the best explicit row then fit.
+        var entries = counter.Count(DialecticPrompts.CardJson(card))
+                      + DialecticPrompts.RowTokens(counter, older) + DialecticPrompts.RowTokens(counter, newer)
+                      + DialecticPrompts.RowTokens(counter, deduced, includeSourceIds: true);
+        var emptyDocument = DialecticPrompts.Document(DialecticFixture.Query, "low", null);
+        var fixedTokens = prompts.Fixed(counter, emptyDocument, [], PadFixedPart(f));
+        f.Nachos.Dialectic.MaxInputTokens = fixedTokens + 2 * entries;
+        f.Chat.EnqueueText("answer");
+
+        var answer = await f.AnswerAsync();
+
+        answer.Content.ShouldBe("answer");
+        var request = f.Chat.Requests.ShouldHaveSingleItem();
+        var limit = f.Nachos.Dialectic.MaxInputTokens;
+        var share = (limit - fixedTokens) / 2;
+        DialecticPrompts.RenderedShare(counter, request, emptyDocument).ShouldBeLessThanOrEqualTo(share);
+        (limit - DialecticPrompts.Measure(counter, request)).ShouldBeGreaterThanOrEqualTo(limit - fixedTokens - share);
+        var document = DialecticFixture.Document(request);
+        document["peer_card"]!.AsArray().Select(e => e!.GetValue<string>()).ShouldBe([card]);
+        DialecticFixture.Ids(document["explicit_conclusions"]).ShouldBe([newer.PublicId]);
+        document["higher_level_conclusions"]!.AsArray().ShouldBeEmpty();
+        answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([newer.PublicId]);
     }
 
     /// <summary>
@@ -552,9 +643,21 @@ internal sealed record DialecticPrompts(string System, string Synthesis)
         return [.. names.Select(name => registered.FirstOrDefault(t => t.Name == name)).OfType<IDialecticTool>()];
     }
 
-    /// <summary>A prefetched explicit row as the document renders it.</summary>
-    public static int RowTokens(ITokenCounter counter, ConclusionRecord row) =>
-        counter.Count(ToolProjection.Conclusion(new ProjectedConclusion(row, []), false).ToJsonString(ModelText));
+    /// <summary>A prefetched row without premises as the document renders it: explicit, or higher-level with <paramref name="includeSourceIds"/>.</summary>
+    public static int RowTokens(ITokenCounter counter, ConclusionRecord row, bool includeSourceIds = false) =>
+        counter.Count(ToolProjection.Conclusion(new ProjectedConclusion(row, []), includeSourceIds).ToJsonString(ModelText));
+
+    /// <summary>A peer card as the document renders it.</summary>
+    public static string CardJson(params string[] entries) =>
+        new JsonArray([.. entries.Select(e => JsonValue.Create(e))]).ToJsonString(ModelText);
+
+    /// <summary>
+    /// Budget item 2's rendered share: the request's input document counted as a message, less
+    /// <paramref name="emptyDocument"/> (the same document with no entry) counted the same way.
+    /// </summary>
+    public static int RenderedShare(ITokenCounter counter, ChatRequest request, string emptyDocument) =>
+        Measure(counter, [request.Messages.First(m => m.Role == ChatRole.User)])
+        - Measure(counter, [new ChatMessage(ChatRole.User, emptyDocument)]);
 
     /// <summary>A recorded request as the service measures it: its messages and the tools it offers.</summary>
     public static int Measure(ITokenCounter counter, ChatRequest request) =>
