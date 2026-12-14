@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Filtering;
 using Nachos.Abstractions.Stores;
 using Nachos.DataLayer.InMemory;
 using Nachos.DataLayer.SqlServer.Search;
@@ -199,9 +201,71 @@ public abstract class SqlMessageSearchTests
             .Count.ShouldBeGreaterThan(1);
     }
 
+    [Fact]
+    public async Task ListTime_PeerPerspective_MatchesInMemory()
+    {
+        var corpus = await CorpusAsync(SeedVectorsAsync);
+        MessageWindow[] windows =
+        [
+            new MessageWindow.Time(null, null, false),
+            new MessageWindow.Time(null, null, true),
+            new MessageWindow.Time(Start.AddMinutes(10), Start.AddMinutes(20), false),
+            new MessageWindow.Time(Start.AddMinutes(10), Start.AddMinutes(20), true),
+            new MessageWindow.Time(Start.AddMinutes(15), null, true),
+            new MessageWindow.SeqRange(Session, 1, long.MaxValue, false),
+            new MessageWindow.SeqRange(Session, 2, 4, true),
+            new MessageWindow.SeqRange(Other, 1, long.MaxValue, true),
+        ];
+
+        foreach (var peer in new[] { "alice", "bob", "carol", "nobody" })
+        {
+            var request = new MessageSearchRequest(Workspace, new MessageSearchScope.PeerPerspective(peer), null);
+            foreach (var window in windows)
+            {
+                var expected = Describe(await corpus.Reference.Search.ListAsync(request, window, 100, Ct));
+                Describe(await corpus.Ready.Search.ListAsync(request, window, 100, Ct)).ShouldBe(expected, $"{peer} {window}");
+                Describe(await corpus.Ready.Search.ListAsync(request, window, 2, Ct)).ShouldBe(expected.Take(2), $"{peer} {window}");
+            }
+        }
+
+        (await corpus.Reference.Search.ListAsync(
+            new MessageSearchRequest(Workspace, new MessageSearchScope.PeerPerspective("alice"), null), windows[0], 100, Ct))
+            .Count.ShouldBeGreaterThan(1);
+    }
+
+    [Fact]
+    public async Task ListContentFilter_WildcardsAreLiteral()
+    {
+        var corpus = await CorpusAsync(SeedWordsAsync);
+
+        foreach (var (op, operand, matches) in new (string, string, string[])[]
+        {
+            ("contains", "100%", ["100% sure"]),
+            ("icontains", "100%", ["100% sure"]),
+            ("contains", "a_b", ["a_b literal"]),
+            ("icontains", "A_B", ["a_b literal"]),
+            ("contains", "[x]", ["[x] marks"]),
+            ("icontains", "[X]", ["[x] marks"]),
+        })
+        {
+            var filter = FilterParser.Parse(
+                new JsonObject { ["content"] = new JsonObject { [op] = operand } }, ResourceKind.Message);
+            var request = new MessageSearchRequest(Workspace, new MessageSearchScope.Workspace(), filter);
+            foreach (var window in new MessageWindow[] { new MessageWindow.Time(null, null, false), new MessageWindow.SeqRange(Session, 1, long.MaxValue, true) })
+            {
+                Describe(await corpus.Reference.Search.ListAsync(request, window, 100, Ct)).Select(Content).ShouldBe(matches);
+                Describe(await corpus.Ready.Search.ListAsync(request, window, 100, Ct)).Select(Content).ShouldBe(matches);
+            }
+        }
+    }
+
     /// <summary>A hit as the tests compare it: rank, content, session, sender and seq (public ids differ between stores).</summary>
     private static List<string> Describe(IReadOnlyList<MessageHit> hits) =>
         [.. hits.Select(hit => $"{hit.Rank}|{hit.Message.Content}|{hit.Message.SessionName}|{hit.Message.PeerName}|{hit.Message.Seq}")];
+
+    /// <summary>Messages as the tests compare them, with their position as the rank.</summary>
+    private static List<string> Describe(IReadOnlyList<MessageRecord> messages) =>
+        Describe(messages.Select((message, index) => new MessageHit(message, index + 1)).ToList());
 
     private static string Content(string described) => described.Split('|')[1];
 

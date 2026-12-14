@@ -35,6 +35,11 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// number of terms matched, never by full-text <c>RANK</c>, so they order alike and as the in-memory provider does.
 /// </para>
 /// <para>Ties go to the newest message: <c>CreatedAt</c>, then <c>Seq</c>, descending, then public id.</para>
+/// <para>
+/// <b>Range reads</b> (<see cref="ListAsync"/>) take the same candidates inside the window, with no index of their own:
+/// a <see cref="MessageWindow.SeqRange"/> seeks <c>UQ_Messages_Session_Seq</c> in its one session, and a
+/// <see cref="MessageWindow.Time"/> window sorts the candidates (under a peer perspective, the peer's sessions' messages).
+/// </para>
 /// </remarks>
 internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexState fullTextIndex) : IMessageSearch
 {
@@ -52,6 +57,8 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
         """;
 
     private const string NewestFirst = "m.CreatedAt DESC, m.Seq DESC, m.PublicId";
+
+    private const int MaxListTake = 100;
 
     public async Task<IReadOnlyList<MessageHit>> VectorAsync(
         MessageSearchRequest request, ReadOnlyMemory<float> query, int take, int? maxCandidates, CancellationToken ct)
@@ -124,6 +131,65 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
             ct);
     }
 
+    public async Task<IReadOnlyList<MessageRecord>> ListAsync(
+        MessageSearchRequest request, MessageWindow window, int take, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(window);
+        ArgumentOutOfRangeException.ThrowIfLessThan(take, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(take, MaxListTake);
+        var (bounds, order, parameters) = Window(window);
+        return await ReadAsync(
+            request,
+            take,
+            candidates => (
+                Lines(SelectHits, "FROM dbo.Messages AS m", HitsFrom, "WHERE " + candidates, bounds, "ORDER BY " + order),
+                parameters),
+            ct);
+    }
+
+    /// <summary>The window as a predicate over <c>m</c> and <c>s</c> (each line starting <c>AND</c>) and its order.</summary>
+    private static (string Bounds, string Order, SqlParameter[] Parameters) Window(MessageWindow window) => window switch
+    {
+        MessageWindow.Time time => TimeWindow(time),
+
+        // The session is resolved by its (WorkspaceId, Name) key, so the range seeks UQ_Messages_Session_Seq in Seq order.
+        MessageWindow.SeqRange range => (
+            """
+            AND s.WorkspaceId = @workspace
+            AND s.Name = @windowSession AND DATALENGTH(s.Name) = DATALENGTH(@windowSession)
+            AND m.Seq >= @fromSeq AND m.Seq <= @toSeq
+            """,
+            range.NewestFirst ? "m.Seq DESC" : "m.Seq",
+            [
+                SqlParameters.Text("@windowSession", range.SessionName),
+                SqlParameters.Long("@fromSeq", range.FromSeq),
+                SqlParameters.Long("@toSeq", range.ToSeq),
+            ]),
+        _ => throw new ArgumentOutOfRangeException(nameof(window), window, "Unknown message window."),
+    };
+
+    private static (string Bounds, string Order, SqlParameter[] Parameters) TimeWindow(MessageWindow.Time window)
+    {
+        var bounds = new List<string>(2);
+        var parameters = new List<SqlParameter>(2);
+        if (window.From is { } from)
+        {
+            bounds.Add("AND m.CreatedAt >= @from");
+            parameters.Add(SqlParameters.Time("@from", from));
+        }
+
+        if (window.Before is { } before)
+        {
+            bounds.Add("AND m.CreatedAt < @before");
+            parameters.Add(SqlParameters.Time("@before", before));
+        }
+
+        var order = window.NewestFirst ? "m.CreatedAt DESC, m.Seq DESC, m.PublicId DESC" : "m.CreatedAt, m.Seq, m.PublicId";
+        return (Lines([.. bounds]), order, [.. parameters]);
+    }
+
     private static (string Sql, SqlParameter[] Parameters) FullTextQuery(string candidates, string condition, string[] terms)
     {
         // Sized, never nvarchar(max), which CONTAINSTABLE and CONTAINS refuse; FullTextCondition keeps each within it.
@@ -177,10 +243,22 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
     private static string Lines(params string[] fragments) => string.Join('\n', fragments);
 
     /// <summary>
-    /// Runs the query <paramref name="build"/> makes from the candidate predicate over <c>m</c> and <c>s</c>; null runs nothing.
+    /// Runs the query <paramref name="build"/> makes from the candidate predicate over <c>m</c> and <c>s</c>, ranking its
+    /// rows in the order returned; null runs nothing.
     /// </summary>
     /// <exception cref="NotFoundException">The workspace does not exist.</exception>
     private async Task<IReadOnlyList<MessageHit>> SearchAsync(
+        MessageSearchRequest request,
+        int take,
+        Func<string, (string Sql, SqlParameter[] Parameters)?> build,
+        CancellationToken ct) =>
+        [.. (await ReadAsync(request, take, build, ct)).Select((message, index) => new MessageHit(message, index + 1))];
+
+    /// <summary>
+    /// Runs the query <paramref name="build"/> makes from the candidate predicate over <c>m</c> and <c>s</c>; null runs nothing.
+    /// </summary>
+    /// <exception cref="NotFoundException">The workspace does not exist.</exception>
+    private async Task<IReadOnlyList<MessageRecord>> ReadAsync(
         MessageSearchRequest request,
         int take,
         Func<string, (string Sql, SqlParameter[] Parameters)?> build,
@@ -226,18 +304,16 @@ internal sealed class SqlMessageSearch(SqlStoreRuntime runtime, FullTextIndexSta
 
         return
         [
-            .. rows.Select((row, index) => new MessageHit(
-                new MessageRecord(
-                    row.PublicId,
-                    request.WorkspaceName,
-                    row.SessionName,
-                    row.PeerName,
-                    row.Seq,
-                    row.Content,
-                    row.TokenCount,
-                    SqlJson.FromStorage(row.Metadata),
-                    row.CreatedAt),
-                index + 1)),
+            .. rows.Select(row => new MessageRecord(
+                row.PublicId,
+                request.WorkspaceName,
+                row.SessionName,
+                row.PeerName,
+                row.Seq,
+                row.Content,
+                row.TokenCount,
+                SqlJson.FromStorage(row.Metadata),
+                row.CreatedAt)),
         ];
     }
 
