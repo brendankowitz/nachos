@@ -541,6 +541,68 @@ public sealed partial class SqlMembershipWindowTests(SqlServerFixture fixture)
         observers[later].ShouldBe(["bob"]);
     }
 
+    /// <summary>
+    /// <c>SetPeersAsync</c> omits an inactive peer whose open window an earlier build's leave left stale. Like a native
+    /// leave, the omission discards the stale window (its true end is unknown) and keeps the peer's closed window and the
+    /// earlier build's <c>LeftAt</c>. The peer's search visibility is the same before and after the write, and an earlier
+    /// build's rejoin afterwards cannot bring the discarded window back.
+    /// </summary>
+    [Fact]
+    public async Task SetPeers_OmittingAnInactivePeerWithAStaleWindow_DiscardsIt_AndALaterOldStyleRejoinResurrectsNothing()
+    {
+        var (database, store, clock) = await NewStoreAsync();
+        await database.ResetQueueAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, Members("alice", observeOthers: true), Ct);
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "heron legacy inside", At(15))]), Ct);
+        await AsAnEarlierBuildLeftItAsync(database, workspace, session, ("alice", At(10), null), ("bob", T0, null));
+
+        // Fenced at 2: a closed window [2, 3), then an open one from 4.
+        clock.SetUtcNow(At(20));
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "heron first window")]), Ct);
+        clock.SetUtcNow(At(25));
+        await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+        await store.Messages.AppendAsync(workspace, session, new MessageAppend([Msg("bob", "heron gap")]), Ct);
+        clock.SetUtcNow(At(30));
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice", observeOthers: true), Ct);
+        var inOpenWindow = await SayAsync(store, workspace, session, "bob", "heron second window");
+
+        // An earlier build's leave strands the open window; alice is inactive and sees only her closed and frozen history.
+        await OldStyleLeaveAsync(database, workspace, session, "alice", At(35));
+        clock.SetUtcNow(At(36));
+        var afterOldLeave = await SayAsync(store, workspace, session, "bob", "heron after the old-style leave");
+        string[] history = ["heron first window", "heron legacy inside"];
+        (await SeenByAsync(store, workspace, "alice", "heron")).ShouldBe(history);
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (2, 3), (4, null) });
+
+        // The native SetPeers omits her: the stale window goes, nothing else changes for her.
+        clock.SetUtcNow(At(40));
+        await store.Sessions.SetPeersAsync(workspace, session, Members("bob"), Ct);
+        var afterSet = await SayAsync(store, workspace, session, "bob", "heron after the native set");
+
+        (await SeenByAsync(store, workspace, "alice", "heron")).ShouldBe(history);
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (2, 3) });
+        (await ProjectionAsync(database, workspace, session, "alice")).LeftAt.ShouldBe(At(35));
+        (await FrozenAsync(database, workspace, session, "alice")).ShouldBe(((DateTimeOffset?)At(10), (DateTimeOffset?)null));
+
+        // The earlier build brings her back: no window to resurrect, so she stays out of every later message.
+        await OldStyleRejoinAsync(database, workspace, session, "alice", At(45));
+        clock.SetUtcNow(At(46));
+        var afterRejoin = await SayAsync(store, workspace, session, "bob", "heron after the old-style rejoin");
+
+        (await SeenByAsync(store, workspace, "alice", "heron")).ShouldBe(history);
+        (await WindowsAsync(database, workspace, session, "alice")).ShouldBe(new (long, long?)[] { (2, 3) });
+        (await ProjectionAsync(database, workspace, session, "alice")).ShouldBe((At(45), (DateTimeOffset?)null));
+        var observers = await DrainObserversAsync(store);
+        observers.Count.ShouldBe(4);
+        observers[inOpenWindow].ShouldBe(["alice", "bob"]);
+        observers[afterOldLeave].ShouldBe(["bob"]);
+        observers[afterSet].ShouldBe(["bob"]);
+        observers[afterRejoin].ShouldBe(["bob"]);
+    }
+
     [Fact]
     public async Task AddPeers_AsTheFirstFencingWrite_FreezesTheTimestampMembership_AndGrantsTheNewPeerOnlyItsFreshWindow()
     {
