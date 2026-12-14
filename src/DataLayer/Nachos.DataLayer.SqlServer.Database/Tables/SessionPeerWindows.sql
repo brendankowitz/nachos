@@ -2,8 +2,9 @@
 -- [FromSeq, ToSeq). ToSeq NULL is the open window of a membership; a membership has at most one, and it may hold no
 -- message yet. Windows are disjoint. A closed window holds at least one Seq: a leave at the open window's own FromSeq
 -- deletes the window instead of closing it. An open window counts only while its membership is active; one left
--- behind an inactive membership by an earlier build's leave is stale, ignored by readers and deleted when the peer
--- rejoins. Rows are otherwise never rewritten except to close the open window, and go with the session (deletion purge).
+-- behind an inactive membership by an earlier build's leave is stale, ignored by readers and discarded by the peer's
+-- next native leave or rejoin. Rows are otherwise never rewritten except to close the open window, and go with the
+-- session (deletion purge).
 CREATE TABLE [dbo].[SessionPeerWindows]
 (
     [WorkspaceId] BIGINT NOT NULL,
