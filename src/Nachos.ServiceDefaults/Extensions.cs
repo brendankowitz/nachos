@@ -20,7 +20,8 @@ public static class Extensions
     private const string LiveTag = "live";
 
     // ServiceDefaults is shared with hosts that do not reference Core, so these repeat NachosChatClients.TelemetrySourceName,
-    // WorkerMetrics.MeterName and DialecticTelemetry.SourceName; an Architecture test pins the first two to the originals.
+    // WorkerMetrics.MeterName and DialecticTelemetry.SourceName (its source and meter); an Architecture test pins each
+    // to its original.
     public const string LlmSourceName = "Nachos.Llm";
     public const string WorkerMeterName = "Nachos.Worker";
     public const string DialecticSourceName = "Nachos.Dialectic";

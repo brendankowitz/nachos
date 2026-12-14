@@ -95,4 +95,19 @@ public sealed class DialecticPromptTests
         request.Messages.Where(m => m.Role == ChatRole.User).Skip(1).ShouldAllBe(m => !m.Text.Contains("PWNED"));
         JsonNode.Parse(request.Messages[1].Text).ShouldNotBeNull();
     }
+
+    [Fact]
+    public async Task ProseByDefault_StructuredSynthesisExempt()
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        f.Chat.EnqueueText("""{"drink":"tea"}""");
+
+        await f.AnswerAsync(DialecticFixture.Ask(level: "minimal", responseFormat: DialecticFixture.DrinkSchema()));
+
+        // The system message must not forbid the JSON answer the synthesis instruction asks for.
+        var request = f.Chat.Requests.ShouldHaveSingleItem();
+        request.Messages[0].Text.ShouldContain("Answer in plain prose by default. When a later instruction gives you a JSON schema for the final answer, it replaces this");
+        request.Messages[^1].Text.ShouldContain("reply with only one JSON object that matches it");
+    }
 }

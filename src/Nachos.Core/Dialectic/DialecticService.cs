@@ -130,8 +130,9 @@ public sealed partial class DialecticService
     /// <exception cref="RequestValidationException">The query or the schema does not fit the model input budget; no model was called.</exception>
     /// <exception cref="NachosValidationException">The model's answer did not match <paramref name="format"/>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// A stored custom instruction is over today's limit and the request does not fit with it (no model was called), or a
-    /// tool failed unexpectedly.
+    /// A stored custom instruction is over today's limit and the request does not fit with it (no model was called), the
+    /// synthesis request does not fit the budget reserved for it (logged; no synthesis was sent), or a tool failed
+    /// unexpectedly.
     /// </exception>
     public async Task<DialecticAnswer> AnswerAsync(DialecticRequest request, ResponseFormatSchema? format, CancellationToken ct)
     {
@@ -155,6 +156,7 @@ public sealed partial class DialecticService
         }
         else
         {
+            RequireFits(synthesis);
             content = (await synthesis.Pipeline.GetResponseAsync(synthesis.Input, synthesis.Options, ct).ConfigureAwait(false)).Text;
         }
 
@@ -194,6 +196,7 @@ public sealed partial class DialecticService
         }
         else
         {
+            RequireFits(synthesis);
             await foreach (var update in synthesis.Pipeline.GetStreamingResponseAsync(synthesis.Input, synthesis.Options, ct)
                                .ConfigureAwait(false))
             {
@@ -561,6 +564,7 @@ public sealed partial class DialecticService
     private async Task<string> SynthesizeStructuredAsync(
         Synthesis synthesis, ResponseFormatSchema format, DialecticTelemetry.ChatScope chat, CancellationToken ct)
     {
+        RequireFits(synthesis);
         var answer = (await synthesis.Pipeline.GetResponseAsync(synthesis.Input, synthesis.Options, ct).ConfigureAwait(false)).Text;
         var verdict = format.Validate(answer);
         if (verdict is StructuredOutputResult.Invalid invalid)
@@ -571,8 +575,7 @@ public sealed partial class DialecticService
                 new ChatMessage(ChatRole.Assistant, answer),
                 new ChatMessage(ChatRole.User, Render(SynthesisPrompts.Retry, "validation_error", invalid.Reason)),
             ];
-            // Decided on the complete request, never on the running balance, which still holds the declarations' charge.
-            if (Count(retry) <= _settings.MaxInputTokens)
+            if (Fits(retry, out _))
             {
                 answer = (await synthesis.Pipeline.GetResponseAsync(retry, synthesis.Options, ct).ConfigureAwait(false)).Text;
                 verdict = format.Validate(answer);
@@ -586,6 +589,33 @@ public sealed partial class DialecticService
 
         chat.Outcome = DialecticTelemetry.StructuredInvalid;
         throw new NachosValidationException("The model's answer did not match response_format.");
+    }
+
+    /// <summary>
+    /// Budget item 5: the synthesis and its retry offer no tools, so each is decided by recounting the complete request
+    /// it sends, never by the running balance, which still holds the declarations' charge.
+    /// </summary>
+    private bool Fits(IReadOnlyList<ChatMessage> request, out int tokens)
+    {
+        tokens = Count(request);
+        return tokens <= _settings.MaxInputTokens;
+    }
+
+    /// <summary>
+    /// The first synthesis request always fits, because the fixed part reserved its instruction and the declarations it
+    /// no longer sends; one that does not is a broken invariant, logged and failed before any synthesis call.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The synthesis request is over the budget.</exception>
+    private void RequireFits(Synthesis synthesis)
+    {
+        if (Fits(synthesis.Input, out var tokens))
+        {
+            return;
+        }
+
+        LogSynthesisOverBudget(tokens, _settings.MaxInputTokens);
+        throw new InvalidOperationException(
+            "The dialectic synthesis request does not fit Nachos:Dialectic:MaxInputTokens although its budget was reserved.");
     }
 
     /// <summary>
@@ -709,6 +739,9 @@ public sealed partial class DialecticService
 
     [LoggerMessage(Level = LogLevel.Error, Message = "The stored {Setting} at the {Level} level is {Tokens} tokens, over today's Nachos:Deriver:MaxCustomInstructionsTokens of {Limit}; a dialectic request did not fit Nachos:Dialectic:MaxInputTokens with it.")]
     private partial void LogStoredInstructionOverLimit(string setting, string level, int tokens, int limit);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "A dialectic synthesis request is {Tokens} tokens, over Nachos:Dialectic:MaxInputTokens of {Limit}, although the fixed part reserved it; no synthesis was sent.")]
+    private partial void LogSynthesisOverBudget(int tokens, int limit);
 
     private sealed record Instruction(string Setting, string Source, string Text, int Tokens);
 

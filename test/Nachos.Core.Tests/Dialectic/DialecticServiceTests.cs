@@ -1,9 +1,11 @@
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
 using Nachos.Core.Configuration;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.StructuredOutput;
@@ -177,6 +179,40 @@ public sealed class DialecticServiceTests
 
         f.Chat.Requests.Select(DialecticFixture.PromptOf).ShouldBe(expected);
     }
+
+    /// <summary>
+    /// D22 budget item 5: the first synthesis call is decided by recounting its complete request, not by the reservation.
+    /// A counter that charges the synthesis instruction more on its second count than on its first breaks the
+    /// reservation, which only that recount can see.
+    /// </summary>
+    [Theory]
+    [InlineData("json")]
+    [InlineData("streamed")]
+    [InlineData("structured")]
+    public async Task Synthesis_RecountedAsCompleteRequest_OverBudget500_NoSynthesisCall(string mode)
+    {
+        using var f = await new DialecticFixture(new GrowingSynthesisCounter()).SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        f.Chat.EnqueueText("""{"drink":"tea"}""");
+        var ask = DialecticFixture.Ask(level: "minimal", responseFormat: mode == "structured" ? DialecticFixture.DrinkSchema() : null);
+
+        await Should.ThrowAsync<InvalidOperationException>(() => mode == "streamed" ? f.StreamAsync(ask) : f.AnswerAsync(ask));
+
+        f.Chat.Requests.ShouldBeEmpty();
+        f.Memory.Logs.At(LogLevel.Error).ShouldHaveSingleItem().ShouldContain("Nachos:Dialectic:MaxInputTokens");
+    }
+
+    /// <summary>Counts as tiktoken does, except that every count of the synthesis instruction after the first is huge.</summary>
+    private sealed class GrowingSynthesisCounter : ITokenCounter
+    {
+        private readonly TiktokenTokenCounter _inner = new();
+        private int _synthesisCounts;
+
+        public int Count(string text) =>
+            text.StartsWith("Write the final answer to the query now", StringComparison.Ordinal) && _synthesisCounts++ > 0
+                ? 1_000_000
+                : _inner.Count(text);
+    }
 }
 
 /// <summary>
@@ -216,6 +252,9 @@ internal sealed class DialecticFixture : IDisposable
 
     public bool WithChat { get; init; } = true;
 
+    /// <summary>Wraps the store every service of the fixture reads through, for tests that observe the reads.</summary>
+    public Func<IMemoryStore, IMemoryStore> DecorateStore { get; init; } = store => store;
+
     public static DialecticOptions Ask(
         string query = Query,
         string level = "low",
@@ -254,7 +293,7 @@ internal sealed class DialecticFixture : IDisposable
 
     public DialecticService CreateService()
     {
-        var store = Memory.Store;
+        var store = DecorateStore(Memory.Store);
         IEmbeddingGenerator<string, Embedding<float>>? embeddings = WithEmbeddings ? Memory.Embeddings : null;
         var representations = new RepresentationBuilder(store, embeddings);
         var options = Microsoft.Extensions.Options.Options.Create(Nachos);
