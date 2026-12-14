@@ -144,8 +144,228 @@ public sealed class FallbackChatClientTests
         text.ShouldBe("streamed");
     }
 
+    [Fact]
+    public async Task FirstSuccess_SetsPin()
+    {
+        var primary = new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
+        var secondary = new ScriptedChatClient().EnqueueText("from fallback");
+        using var client = Create(primary, secondary);
+        var pin = new FallbackPin();
+
+        await client.GetResponseAsync(Prompt, PinOptions(pin), CancellationToken.None);
+
+        pin.Link.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Pinned_NeverFallsBack()
+    {
+        var first = new ScriptedChatClient().EnqueueText("unused");
+        var second = new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
+        var third = new ScriptedChatClient().EnqueueText("unused");
+        using var client = Create(first, second, third);
+        var pin = new FallbackPin();
+        pin.Set(1);
+
+        await Should.ThrowAsync<HttpRequestException>(
+            () => client.GetResponseAsync(Prompt, PinOptions(pin), CancellationToken.None));
+
+        first.Requests.ShouldBeEmpty();
+        second.Requests.ShouldHaveSingleItem();
+        third.Requests.ShouldBeEmpty();
+        pin.Link.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Pinned_CallsOnlyThePinnedLink()
+    {
+        var first = new ScriptedChatClient().EnqueueText("unused");
+        var second = new ScriptedChatClient().EnqueueText("pinned answer");
+        using var client = Create(first, second);
+        var pin = new FallbackPin();
+        pin.Set(1);
+
+        var response = await client.GetResponseAsync(Prompt, PinOptions(pin), CancellationToken.None);
+
+        response.Text.ShouldBe("pinned answer");
+        first.Requests.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Pin_SurvivesOptionsClone()
+    {
+        var primary = new ScriptedChatClient()
+            .EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
+        var secondary = new ScriptedChatClient().EnqueueText("one").EnqueueText("two");
+        using var client = Create(primary, secondary);
+        var pin = new FallbackPin();
+        var options = PinOptions(pin);
+
+        await client.GetResponseAsync(Prompt, options.Clone(), CancellationToken.None);
+        var next = await client.GetResponseAsync(Prompt, options, CancellationToken.None);
+
+        pin.Link.ShouldBe(1);
+        next.Text.ShouldBe("two");
+        primary.Requests.ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task PinnedStreaming_UsesPinnedLinkOnly()
+    {
+        var first = new ScriptedChatClient().EnqueueStream("unused");
+        var second = new ScriptedChatClient()
+            .EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests))
+            .EnqueueStream("pinned ", "stream");
+        var third = new ScriptedChatClient().EnqueueStream("unused");
+        using var client = Create(first, second, third);
+        var pin = new FallbackPin();
+        pin.Set(1);
+
+        await Should.ThrowAsync<HttpRequestException>(async () =>
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync(Prompt, PinOptions(pin), CancellationToken.None))
+            {
+            }
+        });
+        var text = "";
+        await foreach (var update in client.GetStreamingResponseAsync(Prompt, PinOptions(pin), CancellationToken.None))
+        {
+            text += update.Text;
+        }
+
+        text.ShouldBe("pinned stream");
+        first.Requests.ShouldBeEmpty();
+        third.Requests.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Streaming_FirstUpdate_SetsPin()
+    {
+        var primary = new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
+        var secondary = new ScriptedChatClient().EnqueueStream("a", "b");
+        using var client = Create(primary, secondary);
+        var pin = new FallbackPin();
+
+        await using var updates = client.GetStreamingResponseAsync(Prompt, PinOptions(pin), CancellationToken.None)
+            .GetAsyncEnumerator(CancellationToken.None);
+        (await updates.MoveNextAsync()).ShouldBeTrue();
+
+        pin.Link.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task EmptyStream_IsSuccess_SetsPin()
+    {
+        var primary = new ScriptedChatClient().EnqueueStream();
+        var secondary = new ScriptedChatClient().EnqueueText("unused");
+        using var client = Create(primary, secondary);
+        var pin = new FallbackPin();
+
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync(Prompt, PinOptions(pin), CancellationToken.None))
+        {
+            updates.Add(update);
+        }
+
+        updates.ShouldBeEmpty();
+        pin.Link.ShouldBe(0);
+        secondary.Requests.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnsweringProfile_TaggedOnSpan(bool streaming)
+    {
+        var primary = new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
+        var secondary = new ScriptedChatClient().EnqueueText("from fallback").EnqueueText("again");
+        using var client = Create(primary, secondary);
+        using var source = new ActivitySource("fallback-tag-test");
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = s => s.Name == "fallback-tag-test",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+        };
+        ActivitySource.AddActivityListener(listener);
+        var pin = new FallbackPin();
+
+        using var fallbackSpan = source.StartActivity("fallback");
+        await Call(client, streaming, PinOptions(pin));
+        using var pinnedSpan = source.StartActivity("pinned");
+        await Call(client, streaming, PinOptions(pin));
+
+        fallbackSpan!.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("secondary");
+        pinnedSpan!.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("secondary");
+    }
+
+    [Fact]
+    public async Task AnsweringProfile_TaggedWithoutPin_PrimaryWins()
+    {
+        var primary = new ScriptedChatClient().EnqueueText("ok");
+        var secondary = new ScriptedChatClient();
+        using var client = Create(primary, secondary);
+        using var source = new ActivitySource("fallback-tag-test-2");
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = s => s.Name == "fallback-tag-test-2",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var span = source.StartActivity("call");
+
+        await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
+
+        span!.GetTagItem(AgentCallTags.ProfileTag).ShouldBe("primary");
+    }
+
+    [Fact]
+    public async Task NoPin_BehavesAsBefore()
+    {
+        var primary = new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
+        var secondary = new ScriptedChatClient().EnqueueText("from fallback");
+        using var client = Create(primary, secondary);
+        var options = new ChatOptions { AdditionalProperties = new AdditionalPropertiesDictionary { ["unrelated"] = "value" } };
+
+        var response = await client.GetResponseAsync(Prompt, options, CancellationToken.None);
+
+        response.Text.ShouldBe("from fallback");
+        primary.Requests.ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public void PinSetTwiceDifferently_Throws()
+    {
+        var pin = new FallbackPin();
+        pin.Link.ShouldBeNull();
+
+        pin.Set(1);
+        pin.Set(1);
+
+        Should.Throw<InvalidOperationException>(() => pin.Set(0));
+        pin.Link.ShouldBe(1);
+    }
+
+    private static ChatOptions PinOptions(FallbackPin pin) =>
+        new() { AdditionalProperties = new AdditionalPropertiesDictionary { [FallbackPin.PropertyKey] = pin } };
+
+    private static async Task Call(NachosFallbackChatClient client, bool streaming, ChatOptions options)
+    {
+        if (!streaming)
+        {
+            await client.GetResponseAsync(Prompt, options, CancellationToken.None);
+            return;
+        }
+
+        await foreach (var _ in client.GetStreamingResponseAsync(Prompt, options, CancellationToken.None))
+        {
+        }
+    }
+
     private static NachosFallbackChatClient Create(IChatClient primary, IChatClient secondary) =>
         new(primary, [secondary], ["primary", "secondary"], new ListLogger());
+
+    private static NachosFallbackChatClient Create(IChatClient first, IChatClient second, IChatClient third) =>
+        new(first, [second, third], ["first", "second", "third"], new ListLogger());
 
     private sealed class ListLogger : ILogger
     {

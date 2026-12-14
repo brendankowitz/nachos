@@ -8,6 +8,8 @@ namespace Nachos.Core.Llm;
 /// <summary>
 /// Sends each request to the primary client and, on a retryable failure (408, 429, 5xx, timeouts, connection errors),
 /// to each fallback in order. Streaming falls back only if the failure happens before the first update.
+/// A request carrying a <see cref="FallbackPin"/> goes to the link that answered its first call and never falls back
+/// after that. The profile name of the link that answered is tagged on the current span as <see cref="AgentCallTags.ProfileTag"/>.
 /// </summary>
 public sealed partial class NachosFallbackChatClient : DelegatingChatClient
 {
@@ -37,15 +39,17 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
         var chat = messages.ToList();
-        var attempt = 0;
+        var pin = PinOf(options);
+        var attempt = pin?.Link ?? 0;
         while (true)
         {
-            var client = attempt == 0 ? InnerClient : _fallbacks[attempt - 1];
             try
             {
-                return await client.GetResponseAsync(chat, options, cancellationToken).ConfigureAwait(false);
+                var response = await LinkAt(attempt).GetResponseAsync(chat, options, cancellationToken).ConfigureAwait(false);
+                Answered(attempt, pin);
+                return response;
             }
-            catch (Exception ex) when (attempt < _fallbacks.Count && ProviderFailure.IsTransient(ex, cancellationToken))
+            catch (Exception ex) when (CanFallBack(attempt, pin, ex, cancellationToken))
             {
                 ReportFallback(attempt, ex);
                 attempt++;
@@ -58,11 +62,11 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var chat = messages.ToList();
-        var attempt = 0;
+        var pin = PinOf(options);
+        var attempt = pin?.Link ?? 0;
         while (true)
         {
-            var client = attempt == 0 ? InnerClient : _fallbacks[attempt - 1];
-            await using var updates = client.GetStreamingResponseAsync(chat, options, cancellationToken)
+            await using var updates = LinkAt(attempt).GetStreamingResponseAsync(chat, options, cancellationToken)
                 .GetAsyncEnumerator(cancellationToken);
 
             bool hasFirst;
@@ -70,13 +74,15 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
             {
                 hasFirst = await updates.MoveNextAsync().ConfigureAwait(false);
             }
-            catch (Exception ex) when (attempt < _fallbacks.Count && ProviderFailure.IsTransient(ex, cancellationToken))
+            catch (Exception ex) when (CanFallBack(attempt, pin, ex, cancellationToken))
             {
                 ReportFallback(attempt, ex);
                 attempt++;
                 continue;
             }
 
+            // The link answered once its first update arrived, or once it completed without one: an empty stream is a success.
+            Answered(attempt, pin);
             while (hasFirst)
             {
                 yield return updates.Current;
@@ -98,6 +104,23 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
         }
 
         base.Dispose(disposing);
+    }
+
+    private static FallbackPin? PinOf(ChatOptions? options) =>
+        options?.AdditionalProperties is { } properties && properties.TryGetValue(FallbackPin.PropertyKey, out var value)
+            ? value as FallbackPin
+            : null;
+
+    private IChatClient LinkAt(int attempt) => attempt == 0 ? InnerClient : _fallbacks[attempt - 1];
+
+    /// <summary>A request whose pin is set has a provider already, so it never moves to another one.</summary>
+    private bool CanFallBack(int attempt, FallbackPin? pin, Exception exception, CancellationToken cancellationToken) =>
+        pin?.Link is null && attempt < _fallbacks.Count && ProviderFailure.IsTransient(exception, cancellationToken);
+
+    private void Answered(int link, FallbackPin? pin)
+    {
+        pin?.Set(link);
+        Activity.Current?.SetTag(AgentCallTags.ProfileTag, _profileNames[link]);
     }
 
     private void ReportFallback(int failedAttempt, Exception exception)

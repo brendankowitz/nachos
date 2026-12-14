@@ -31,9 +31,17 @@ public sealed class NachosChatClients : IDisposable
     public IChatClient ForAgent(string agent)
     {
         ArgumentException.ThrowIfNullOrEmpty(agent);
-        var profileName = _options.Agents.TryGetValue(agent, out var configured)
-            ? configured
-            : LlmOptions.DefaultProfileName;
+        return ForProfile(_options.Agents.TryGetValue(agent, out var configured) ? configured : LlmOptions.DefaultProfileName);
+    }
+
+    /// <summary>
+    /// Returns the client for the named profile and its fallback chain, the same instance <see cref="ForAgent"/> returns
+    /// for an agent mapped to it.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The profile, or a profile in its fallback chain, is not configured.</exception>
+    public IChatClient ForProfile(string profileName)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(profileName);
         lock (_gate)
         {
             if (!_pipelines.TryGetValue(profileName, out var pipeline))
@@ -76,7 +84,7 @@ public sealed class NachosChatClients : IDisposable
                 : new NachosFallbackChatClient(created[0], created.Skip(1).ToList(), chain.Select(link => link.Name).ToList(), _logger);
             return new ChatClientBuilder(client)
                 .UseOpenTelemetry(sourceName: TelemetrySourceName)
-                .Use(inner => new AgentTagChatClient(inner))
+                .Use(inner => new AgentTagChatClient(inner, created.Count == 1 ? chain[0].Name : null))
                 .Build();
         }
         catch
