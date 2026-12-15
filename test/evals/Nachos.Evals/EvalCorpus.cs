@@ -143,11 +143,24 @@ internal sealed record EvalCorpus(
             }
         }
 
+        // Who can observe whom: the runner makes every speaker of a session a member that observes the others.
+        var sharesASession = Sessions
+            .SelectMany(session => session.Messages.Select(m => m.Peer).SelectMany(a => session.Messages.Select(b => (a, b.Peer))))
+            .ToHashSet();
         foreach (var fact in Facts)
         {
             if (!peers.Contains(fact.Observer) || !peers.Contains(fact.Observed))
             {
                 problems.Add($"fact '{fact.Text}' names an unknown peer ('{fact.Observer}' about '{fact.Observed}').");
+            }
+            else if (!sharesASession.Contains((fact.Observer, fact.Observed)))
+            {
+                problems.Add($"fact '{fact.Text}': '{fact.Observer}' never shares a session with '{fact.Observed}', so it observes nothing of it.");
+            }
+
+            if (string.IsNullOrWhiteSpace(fact.Text))
+            {
+                problems.Add($"a fact of '{fact.Observer}' about '{fact.Observed}' has no text.");
             }
         }
 
@@ -229,7 +242,12 @@ internal sealed record EvalSession(string Id, IReadOnlyList<EvalMessage> Message
 
 internal sealed record EvalMessage(string Peer, string Content, DateTimeOffset CreatedAt);
 
-/// <summary>A gold explicit conclusion: what <see cref="Observer"/> should come to hold about <see cref="Observed"/>.</summary>
+/// <summary>
+/// A gold explicit conclusion: what <see cref="Observer"/> should come to hold about <see cref="Observed"/>. The gold set
+/// follows the Deriver's rules (spec §11.2): one durable fact a peer states about itself in its own message, or details it
+/// explicitly agrees to, held by every member of that session, since the runner makes each speaker a member that
+/// observes the others. It lists every such fact, so a correctly derived conclusion is never judged unsupported.
+/// </summary>
 internal sealed record EvalFact(string Observer, string Observed, string Text);
 
 /// <param name="Target">The peer asked about; the observer itself when null.</param>

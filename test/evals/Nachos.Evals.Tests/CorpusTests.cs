@@ -68,6 +68,31 @@ public sealed class CorpusTests
     }
 
     [Fact]
+    public void Corpora_GoldFactsCoverEveryObserverOfEverySpeaker()
+    {
+        foreach (var corpus in EvalCorpus.LoadDirectory(CorporaDirectory))
+        {
+            // The runner makes every speaker of a session a member that observes the others, so each member of a session
+            // where a peer states something about itself should hold a conclusion about that peer.
+            var observed = corpus.Sessions
+                .SelectMany(session => session.Messages.Select(m => m.Peer).Distinct()
+                    .SelectMany(observer => session.Messages.Select(m => (Observer: observer, Observed: m.Peer))))
+                .Distinct()
+                .Order();
+            var gold = corpus.Facts.Select(f => (f.Observer, f.Observed)).Distinct().Order();
+
+            gold.ShouldBe(observed, corpus.Id);
+        }
+
+        var teamProject = EvalCorpus.LoadDirectory(CorporaDirectory).Single(c => c.Id == "team-project");
+        foreach (var observer in new[] { "lena", "bram" })
+        {
+            teamProject.Facts.ShouldContain(
+                f => f.Observer == observer && f.Observed == "lena" && f.Text.Contains("written feedback", StringComparison.Ordinal), observer);
+        }
+    }
+
+    [Fact]
     public void Corpora_HaveAuthorshipNote()
     {
         foreach (var path in Directory.GetFiles(CorporaDirectory, "*.json"))
@@ -152,6 +177,8 @@ public sealed class CorpusTests
         { "peer id the API rejects", c => c["peers"]!.AsArray().Add("no spaces"), "no spaces" },
         { "message from an unknown peer", c => Sessions(c)[0]!["messages"]![0]!["peer"] = "zed", "zed" },
         { "fact naming an unknown peer", c => c["facts"]![0]!["observed"] = "zed", "zed" },
+        { "fact between peers who never share a session", c => { c["facts"]![0]!["observer"] = "tomas"; c["facts"]![0]!["observed"] = "juno"; }, "'tomas' never shares a session with 'juno'" },
+        { "fact without text", c => c["facts"]![0]!["text"] = " ", "a fact of 'mara' about 'mara' has no text" },
         { "unknown observer", c => Question(c, "hp-milk")["observer"] = "zed", "zed" },
         { "unknown target", c => Question(c, "hp-allergy")["target"] = "zed", "zed" },
         { "unknown session", c => Question(c, "hp-cooking-oil")["session_id"] = "attic", "attic" },
