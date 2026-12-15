@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -83,13 +84,19 @@ public sealed class ChatEndpointTests : ChatApiTest
         await SeedPeers();
         const string chat = """{"query":"q"}""";
         var atLimit = chat.PadRight(2 * 1024 * 1024);
-        (await ChatRaw(atLimit)).Status.ShouldBe(HttpStatusCode.OK);
 
-        using HttpContent content = knownLength
-            ? new StringContent(atLimit + " ", Encoding.UTF8, "application/json")
-            : new UnknownLengthJson(atLimit + " ");
-        using var response = await Client.PostAsync(Chat, content);
-        response.StatusCode.ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+        (await Post(atLimit)).ShouldBe(HttpStatusCode.OK);
+        (await Post(atLimit + " ")).ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+
+        async Task<HttpStatusCode> Post(string body)
+        {
+            using HttpContent content = knownLength
+                ? new StringContent(body, Encoding.UTF8, "application/json")
+                : new UnknownLengthJson(body);
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            using var response = await Client.PostAsync(Chat, content);
+            return response.StatusCode;
+        }
     }
 
     private sealed class UnknownLengthJson(string text) : HttpContent

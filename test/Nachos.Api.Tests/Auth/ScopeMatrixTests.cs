@@ -347,6 +347,25 @@ public sealed partial class ScopeMatrixTests
     }
 
     [Theory]
+    [InlineData(0, 200, 1)]
+    [InlineData(1, 422, 0)]
+    public async Task Chat_PeerKey_CountsWhitespaceInFilterSource(int extraBytes, int status, int membershipCalls)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        const string filter = """{"session_id":"s1"}""";
+        var padded = filter.Insert(1, new string(' ', 1024 * 1024 - filter.Length + extraBytes));
+
+        var response = await host.Send("POST", Chat, """{"query":"q","filters":""" + padded + "}", AuthHost.Key("peer"), status);
+
+        calls.Count.ShouldBe(membershipCalls);
+        if (status == 422)
+        {
+            Location(response).ShouldBe(["body", "filters"]);
+        }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Chat_PeerKey_ExecutesTheSchemaPreparedBeforeMembership(bool stream)

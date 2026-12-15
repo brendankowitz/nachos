@@ -50,8 +50,8 @@ public static class SessionAllowlist
         JsonObject canonical;
         try
         {
-            CheckEntries(filters);
             CheckSize(ChatJsonSize.Measure(filters));
+            CheckEntries(filters);
             canonical = StrictJsonData.ToCanonical(filters)!.AsObject();
         }
         catch (NachosValidationException error)
