@@ -30,10 +30,13 @@ A corpus is `{ id, version, description, authorship, peers, sessions, facts, que
   come to hold about each peer.
 - `questions[]` are `{ id, observer, target?, session_id?, question, answer, kind, response_format?, answer_values?, offline }`.
   `kind` is `fact`, `temporal`, `cross-session`, `cross-peer`, `structured` (with a `response_format` and gold
-  `answer_values`) or `abstention` (the answer is not in the observer's memory).
+  `answer_values`) or `abstention` (the answer is not in the observer's memory). `answer` is the complete reference answer,
+  giving everything the question asks for (for an abstention, why it is not in memory): the live judge grades against it.
 - `offline` is the question's deterministic script for the scripted run: `steps[]`, one per model call at the `low` level,
   each `{ role: loop|synthesis|retry, calls?: [{ tool, arguments }], answer? }`, and the `expected` outcome
-  (`answer_contains`, the ordered `tool_calls`, and `content: null` for an abstention).
+  (`answer_contains`, the ordered `tool_calls`, and `content: null` for an abstention). `answer_contains` is the offline
+  containment string: the scripted answer must contain it, offline scoring checks it, and, except for a structured question,
+  the reference `answer` contains it too.
 
 ## Running offline
 
@@ -132,8 +135,8 @@ overwritten. The JSON (snake_case) holds:
   calls carried, such as `dialectic@1`), and `model_deployments` (`chat` and `embedding`; null offline).
 - `metrics`:
   - `accuracy`: `by_level` and `by_kind`, each row `{ key, correct, total, accuracy }`. Offline, an answer is correct by
-    normalized containment of the gold answer (every gold value for a structured answer), and an abstention is correct
-    exactly when the answer is `content: null`. Live, the judge grades it.
+    normalized containment of its `answer_contains` (every gold value for a structured answer), and an abstention is correct
+    exactly when the answer is `content: null`. Live, the judge grades it against the complete reference `answer`.
   - `conclusion_precision`: `{ supported, total, precision }`, the share of derived explicit conclusions the judge found
     supported by the corpus `facts`; null offline.
   - `dedup_ratio_mean`: the mean of the worker's `nachos.dedup.ratio` over the run; null when nothing was committed.

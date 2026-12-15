@@ -44,10 +44,11 @@ internal static class AnswerScorer
     }
 
     /// <summary>
-    /// The verdict on <paramref name="content"/> as the answer to <paramref name="question"/>. An abstention is correct
-    /// exactly when the content is null. Any other kind is abstained on a null content. A structured answer is correct
-    /// when it holds every gold value (<see cref="MatchesValues"/>), and any other when it contains the gold answer
-    /// (<see cref="Contains"/>).
+    /// The offline verdict on <paramref name="content"/> as the answer to <paramref name="question"/>. An abstention is
+    /// correct exactly when the content is null. Any other kind is abstained on a null content. A structured answer is
+    /// correct when it holds every gold value (<see cref="MatchesValues"/>), and any other when it contains the question's
+    /// offline containment string, <c>answer_contains</c> (<see cref="Contains"/>). The complete reference answer
+    /// (<see cref="EvalQuestion.Answer"/>) is the live judge's.
     /// </summary>
     public static AnswerVerdict Score(EvalQuestion question, string? content) => (question.Kind, content) switch
     {
@@ -55,7 +56,7 @@ internal static class AnswerScorer
         (QuestionKind.Abstention, _) => AnswerVerdict.Incorrect,
         (_, null) => AnswerVerdict.Abstained,
         (QuestionKind.Structured, _) => Verdict(MatchesValues(question.AnswerValues!, content)),
-        _ => Verdict(Contains(content, question.Answer)),
+        _ => Verdict(Contains(content, question.Offline.Expected.AnswerContains!)),
     };
 
     /// <summary>Whether the normalized <paramref name="content"/> contains the normalized <paramref name="expected"/>.</summary>

@@ -113,11 +113,32 @@ public sealed class ScoringTests
         (await judge.IsSupportedAsync("ws", "mara", "tomas", "Tomas is allergic to peanuts.",
             [new EvalFact("mara", "tomas", "Tomas is allergic to peanuts.")], CancellationToken.None)).ShouldBeTrue();
 
-        // Every call is a JSON-schema request carrying the judge prompt, and the graded document names the gold answer.
+        // Every call is a JSON-schema request carrying the judge prompt, and the graded document names the reference answer.
         model.Requests.ShouldAllBe(request => request.Options!.ResponseFormat is ChatResponseFormatJson);
         model.Requests[0].Options!.AdditionalProperties![AgentCallTags.PromptTag].ShouldBe("eval-judge@1");
         model.Requests[0].Options!.AdditionalProperties![AgentCallTags.AgentTag].ShouldBe(LlmJudge.AgentName);
-        model.Requests[0].Messages[^1].Text.ShouldContain("oat milk");
+        model.Requests[0].Messages[^1].Text.ShouldContain(fact.Answer);
+    }
+
+    [Theory]
+    [InlineData("team-project", "tp-api-storage", "Ravi", "append-only log")]
+    [InlineData("travel-timeline", "tt-stay-and-day-trip", "by the harbour", "Lake Ostra")]
+    public async Task Judge_GetsTheCompleteReference(string corpusId, string questionId, string firstPart, string secondPart)
+    {
+        var question = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory).Single(c => c.Id == corpusId)
+            .Questions.Single(q => q.Id == questionId);
+        var model = new ScriptedChatClient().EnqueueText("""{"verdict":"correct"}""");
+
+        await new LlmJudge(model).GradeAnswerAsync("ws", question, "an answer", CancellationToken.None);
+
+        // The question asks for two things, and the judge grades against a reference giving both: the corpus answer,
+        // never the offline containment string, which checks only part of a scripted answer.
+        var document = JsonNode.Parse(model.Requests.ShouldHaveSingleItem().Messages[^1].Text)!.AsObject();
+        var gold = document["gold_answer"]!.GetValue<string>();
+        gold.ShouldBe(question.Answer);
+        AnswerScorer.Contains(gold, firstPart).ShouldBeTrue(gold);
+        AnswerScorer.Contains(gold, secondPart).ShouldBeTrue(gold);
+        gold.ShouldNotBe(question.Offline.Expected.AnswerContains);
     }
 
     [Theory]
@@ -139,6 +160,8 @@ public sealed class ScoringTests
     private static QuestionResult Result(string level, QuestionKind kind, AnswerVerdict verdict) =>
         new("corpus", $"{level}-{kind}", kind, level, verdict, "content", new EvidenceCounts(0, 0, 0), 0, 0);
 
-    private static EvalQuestion Question(QuestionKind kind, string answer, JsonObject? answerValues = null) =>
-        new("q", "mara", "A question?", answer, kind, new OfflineScript([], new ExpectedOutcome([])), AnswerValues: answerValues);
+    /// <summary>A question whose offline containment string is <paramref name="answerContains"/>; its reference answer is unrelated.</summary>
+    private static EvalQuestion Question(QuestionKind kind, string? answerContains, JsonObject? answerValues = null) =>
+        new("q", "mara", "A question?", "The complete reference answer.", kind,
+            new OfflineScript([], new ExpectedOutcome([], answerContains)), AnswerValues: answerValues);
 }

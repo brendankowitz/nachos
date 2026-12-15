@@ -253,8 +253,9 @@ internal sealed record EvalFact(string Observer, string Observed, string Text);
 /// <param name="Target">The peer asked about; the observer itself when null.</param>
 /// <param name="SessionId">The session the question is restricted to, if any.</param>
 /// <param name="Answer">
-/// The gold answer, naming every value asked for: matched by normalized containment, except for a structured question
-/// (scored on <paramref name="AnswerValues"/>); for an abstention, a note on why it is not in memory.
+/// The complete reference answer the live judge grades against, giving everything the question asks for; for an
+/// abstention, a note on why it is not in memory. Offline scoring uses <see cref="ExpectedOutcome.AnswerContains"/>
+/// instead (structured answers, <paramref name="AnswerValues"/>), which an unstructured reference must contain.
 /// </param>
 /// <param name="ResponseFormat">The JSON schema of a structured question; null for every other kind.</param>
 /// <param name="AnswerValues">
@@ -450,21 +451,28 @@ internal sealed record EvalQuestion(
             yield break;
         }
 
-        var content = ScriptedContent()!;
-        if (AnswerScorer.Score(this, content) != AnswerVerdict.Correct)
-        {
-            yield return Kind == QuestionKind.Structured
-                ? "the scripted answer does not match answer_values."
-                : $"the scripted answer does not contain the gold answer '{Answer}'.";
-        }
-
         if (string.IsNullOrWhiteSpace(expected.AnswerContains))
         {
             yield return "a question other than an abstention expects a non-blank answer_contains.";
+            yield break;
         }
-        else if (!AnswerScorer.Contains(content, expected.AnswerContains))
+
+        var content = ScriptedContent()!;
+        if (Kind == QuestionKind.Structured && !AnswerScorer.MatchesValues(AnswerValues!, content))
+        {
+            yield return "the scripted answer does not match answer_values.";
+        }
+
+        if (!AnswerScorer.Contains(content, expected.AnswerContains))
         {
             yield return $"the scripted answer does not contain answer_contains '{expected.AnswerContains}'.";
+        }
+
+        // So the offline check never passes on something the reference does not say. A structured reference is prose,
+        // and its answer_contains a piece of the JSON answer.
+        if (Kind != QuestionKind.Structured && !AnswerScorer.Contains(Answer, expected.AnswerContains))
+        {
+            yield return $"the reference answer does not contain answer_contains '{expected.AnswerContains}'.";
         }
     }
 }

@@ -78,7 +78,7 @@
       "observer": "odile",
       "target": "ravi",
       "question": "Which part of Lantern does Ravi own?",
-      "answer": "API",
+      "answer": "Ravi owns the Lantern API: its endpoints, its storage and its load tests.",
       "kind": "cross-peer",
       "offline": {
         "steps": [
@@ -92,7 +92,7 @@
       "id": "tp-ship-date",
       "observer": "odile",
       "question": "What is Lantern's ship date now?",
-      "answer": "6 June",
+      "answer": "The ship date is 6 June now; it moved from 30 May because the load tests need another week.",
       "kind": "temporal",
       "offline": {
         "steps": [
@@ -106,7 +106,7 @@
       "id": "tp-api-storage",
       "observer": "odile",
       "question": "Who owns the Lantern API, and what did they choose for the event store?",
-      "answer": "append-only log",
+      "answer": "Ravi owns the API, and he chose an append-only log for the event store.",
       "kind": "cross-session",
       "offline": {
         "steps": [
@@ -146,7 +146,7 @@
       "observer": "ravi",
       "session_id": "kickoff",
       "question": "When is the weekly standup?",
-      "answer": "Tuesdays at 10:00",
+      "answer": "The weekly standup is on Tuesdays at 10:00.",
       "kind": "fact",
       "offline": {
         "steps": [
@@ -161,7 +161,7 @@
       "observer": "lena",
       "target": "bram",
       "question": "How does Bram prefer to receive feedback?",
-      "answer": "written",
+      "answer": "Bram prefers written feedback over calls.",
       "kind": "cross-peer",
       "offline": {
         "steps": [

@@ -74,7 +74,7 @@
       "id": "tt-departure",
       "observer": "sol",
       "question": "On what date does the train to Avelport leave?",
-      "answer": "9 July",
+      "answer": "The train to Avelport leaves on 9 July at 08:40.",
       "kind": "temporal",
       "offline": {
         "steps": [
@@ -88,7 +88,7 @@
       "id": "tt-return",
       "observer": "sol",
       "question": "On what date do Sol and Kai come back from Avelport now?",
-      "answer": "13 July",
+      "answer": "Sol and Kai now come back on 13 July; the return moved from 12 July.",
       "kind": "temporal",
       "offline": {
         "steps": [
@@ -102,7 +102,7 @@
       "id": "tt-stay-and-day-trip",
       "observer": "kai",
       "question": "Where is the hotel, and which day trip was added to the stay?",
-      "answer": "Lake Ostra",
+      "answer": "The hotel is by the harbour in Avelport, and a day trip to Lake Ostra on 11 July was added.",
       "kind": "cross-session",
       "offline": {
         "steps": [
@@ -118,7 +118,7 @@
       "observer": "sol",
       "target": "kai",
       "question": "What should Sol remember about Kai when picking restaurants?",
-      "answer": "vegetarian",
+      "answer": "Kai is vegetarian.",
       "kind": "cross-peer",
       "offline": {
         "steps": [
@@ -132,7 +132,7 @@
       "id": "tt-seat",
       "observer": "sol",
       "question": "Which seat does Sol want on the train?",
-      "answer": "window seat",
+      "answer": "Sol wants a window seat, for the coast views.",
       "kind": "fact",
       "offline": {
         "steps": [
