@@ -86,6 +86,14 @@ internal sealed record EvalCorpus(
 
     private List<string> Problems()
     {
+        // The deserializer does not check collection elements against nullable annotations, so null elements are found
+        // here first, and the rules below may assume none.
+        var nulls = NullElements();
+        if (nulls.Count > 0)
+        {
+            return nulls;
+        }
+
         var problems = new List<string>();
         RequireName(problems, "id", Id);
         if (Version < 1)
@@ -156,6 +164,56 @@ internal sealed record EvalCorpus(
         }
 
         return problems;
+    }
+
+    private List<string> NullElements()
+    {
+        var problems = new List<string>();
+        RequireElements(problems, "peers", Peers);
+        RequireElements(problems, "sessions", Sessions);
+        for (var i = 0; i < Sessions.Count; i++)
+        {
+            if (Sessions[i] is { } session)
+            {
+                RequireElements(problems, $"sessions[{i}].messages", session.Messages);
+            }
+        }
+
+        RequireElements(problems, "facts", Facts);
+        RequireElements(problems, "questions", Questions);
+        for (var i = 0; i < Questions.Count; i++)
+        {
+            if (Questions[i] is not { } question)
+            {
+                continue;
+            }
+
+            var offline = $"questions[{i}].offline";
+            RequireElements(problems, $"{offline}.steps", question.Offline.Steps);
+            for (var j = 0; j < question.Offline.Steps.Count; j++)
+            {
+                if (question.Offline.Steps[j] is { Calls: { } calls })
+                {
+                    RequireElements(problems, $"{offline}.steps[{j}].calls", calls);
+                }
+            }
+
+            RequireElements(problems, $"{offline}.expected.tool_calls", question.Offline.Expected.ToolCalls);
+        }
+
+        return problems;
+    }
+
+    private static void RequireElements<T>(List<string> problems, string path, IReadOnlyList<T?> items)
+        where T : class
+    {
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (items[i] is null)
+            {
+                problems.Add($"{path}[{i}] is null.");
+            }
+        }
     }
 
     /// <summary>Ids are created through the API, which accepts <c>^[a-zA-Z0-9_-]+$</c> up to 512 characters.</summary>

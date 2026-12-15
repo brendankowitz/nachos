@@ -143,6 +143,14 @@ public sealed class CorpusTests
         { "no answer_contains", c => Expected(c, "hp-milk").Remove("answer_contains"), "expects a non-blank answer_contains" },
         { "blank answer_contains", c => Expected(c, "hp-allergy")["answer_contains"] = " \t", "expects a non-blank answer_contains" },
         { "structured question without answer_contains", c => Expected(c, "hp-food-constraints").Remove("answer_contains"), "expects a non-blank answer_contains" },
+        { "null peer", c => c["peers"]!.AsArray().Add(null), "peers[3] is null" },
+        { "null session", c => Sessions(c).Insert(1, null), "sessions[1] is null" },
+        { "null message", c => Sessions(c)[2]!["messages"]!.AsArray().Add(null), "sessions[2].messages[4] is null" },
+        { "null fact", c => c["facts"]!.AsArray().Insert(0, null), "facts[0] is null" },
+        { "null question", c => c["questions"]!.AsArray().Add(null), "questions[7] is null" },
+        { "null step", c => Steps(c, "hp-milk").Insert(0, null), "questions[0].offline.steps[0] is null" },
+        { "null call", c => Steps(c, "hp-allergy")[0]!["calls"]!.AsArray().Add(null), "questions[2].offline.steps[0].calls[1] is null" },
+        { "null expected tool call", c => Expected(c, "hp-never-met")["tool_calls"]!.AsArray().Add(null), "questions[6].offline.expected.tool_calls[1] is null" },
     };
 
     private static JsonArray Sessions(JsonObject corpus) => corpus["sessions"]!.AsArray();
