@@ -1,4 +1,7 @@
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.AI;
+using Nachos.Core.Llm;
+using Nachos.Testing;
 using Shouldly;
 
 namespace Nachos.Evals.Tests;
@@ -89,6 +92,48 @@ public sealed class ScoringTests
         precision.ShouldBe(new PrecisionMetric(3, 4));
         precision.Precision.ShouldBe(0.75);
         AnswerScorer.Precision([]).Precision.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Judge_GradesAnswersAndConclusionsStrictly()
+    {
+        var model = new ScriptedChatClient()
+            .EnqueueText("""{"verdict":"correct"}""")
+            .EnqueueText("""{"verdict":"abstained"}""")
+            .EnqueueText("""{"verdict":"abstained"}""")
+            .EnqueueText("""{"supported":true}""");
+        var judge = new LlmJudge(model);
+        var fact = Question(QuestionKind.Fact, "oat milk");
+
+        (await judge.GradeAnswerAsync("ws", fact, "Mara drinks oat milk.", CancellationToken.None)).ShouldBe(AnswerVerdict.Correct);
+        (await judge.GradeAnswerAsync("ws", fact, "Memory does not say.", CancellationToken.None)).ShouldBe(AnswerVerdict.Abstained);
+        // For an abstention question, declining to answer is the correct answer.
+        (await judge.GradeAnswerAsync("ws", Question(QuestionKind.Abstention, "Not in memory."), "I do not know.", CancellationToken.None))
+            .ShouldBe(AnswerVerdict.Correct);
+        (await judge.IsSupportedAsync("ws", "mara", "tomas", "Tomas is allergic to peanuts.",
+            [new EvalFact("mara", "tomas", "Tomas is allergic to peanuts.")], CancellationToken.None)).ShouldBeTrue();
+
+        // Every call is a JSON-schema request carrying the judge prompt, and the graded document names the gold answer.
+        model.Requests.ShouldAllBe(request => request.Options!.ResponseFormat is ChatResponseFormatJson);
+        model.Requests[0].Options!.AdditionalProperties![AgentCallTags.PromptTag].ShouldBe("eval-judge@1");
+        model.Requests[0].Options!.AdditionalProperties![AgentCallTags.AgentTag].ShouldBe(LlmJudge.AgentName);
+        model.Requests[0].Messages[^1].Text.ShouldContain("oat milk");
+    }
+
+    [Theory]
+    [InlineData("""{"verdict":"right"}""")]
+    [InlineData("""{"verdict":"correct","why":"it matches"}""")]
+    [InlineData("""{"verdict":true}""")]
+    [InlineData("""Correct.""")]
+    [InlineData("""```json\n{"verdict":"correct"}\n```""")]
+    [InlineData("""[{"verdict":"correct"}]""")]
+    public async Task Judge_RejectsAnythingButTheVerdictObject(string answer)
+    {
+        var judge = new LlmJudge(new ScriptedChatClient().EnqueueText(answer));
+
+        var error = await Should.ThrowAsync<InvalidDataException>(() =>
+            judge.GradeAnswerAsync("ws", Question(QuestionKind.Fact, "oat milk"), "oat milk", CancellationToken.None));
+        error.Message.ShouldContain("judge");
     }
 
     private static QuestionResult Result(string level, QuestionKind kind, AnswerVerdict verdict) =>

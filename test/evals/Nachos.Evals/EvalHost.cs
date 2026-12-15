@@ -1,0 +1,281 @@
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+using Azure.Identity;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Stores;
+using Nachos.Core;
+using Nachos.Core.Configuration;
+using Nachos.Core.Llm;
+using Nachos.Core.Worker;
+using Nachos.Hosting;
+
+namespace Nachos.Evals;
+
+/// <summary>
+/// Nachos hosted in-process for an eval run: the in-memory store, the worker and the run's AI, built as the API host builds
+/// them (<c>AddNachos</c>, <c>AddNachosWorker</c>). Each corpus gets a fresh workspace named for the corpus and the run, so
+/// runs sharing a process never read each other's memory or usage.
+/// </summary>
+/// <remarks>
+/// Every message of every corpus is appended before the worker starts, and the worker then takes one unit at a time with
+/// every unit due at once, so the Deriver's batches, and with them its token use and dedup ratio, do not depend on timing.
+/// Questions are asked only once the memory is complete (<see cref="IngestAsync"/>). Not thread-safe.
+/// </remarks>
+internal sealed class EvalHost : IAsyncDisposable
+{
+    private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>Settings under the caller's configuration, which may override any of them.</summary>
+    private static readonly Dictionary<string, string?> Defaults = new()
+    {
+        // The corpora are far below the Deriver's 512-token threshold, and a run cannot wait its 30 minutes.
+        ["Nachos:Deriver:EligibilityTokens"] = "1",
+        ["Nachos:Deriver:MaxAge"] = "00:00:00",
+        ["Worker:MaxConcurrency"] = "1",
+        ["Worker:IdleDelay"] = "00:00:00.050",
+        ["Worker:MaxIdleDelay"] = "00:00:00.250",
+        ["Reconciler:Interval"] = "00:00:00.100",
+        ["Reconciler:MaxInterval"] = "00:00:00.500",
+    };
+
+    private readonly ServiceProvider _services;
+    private readonly string _runId;
+    private readonly List<IHostedService> _started = [];
+
+    private EvalHost(ServiceProvider services, string runId)
+    {
+        _services = services;
+        _runId = runId;
+    }
+
+    /// <summary>The offline AI: the fake chat client and the <see cref="DeterministicEmbeddingGenerator"/>.</summary>
+    public static Action<NachosBuilder> FakeAI { get; } = nachos => nachos.UseFakeAI();
+
+    public IMemoryStore Store => _services.GetRequiredService<IMemoryStore>();
+
+    public LlmOptions Llm => _services.GetRequiredService<IOptions<LlmOptions>>().Value;
+
+    public WorkerMetrics WorkerMetrics => _services.GetRequiredService<WorkerMetrics>();
+
+    public NachosChatClients ChatClients => _services.GetRequiredService<NachosChatClients>();
+
+    /// <summary>
+    /// Azure OpenAI through <c>DefaultAzureCredential</c> and the <c>AzureOpenAI</c> settings. A profile without a
+    /// <see cref="ModelProfile.Model"/> is given <paramref name="chatDeployment"/>, the deployment it calls anyway, so a call
+    /// whose response names no model is still attributed to one.
+    /// </summary>
+    public static Action<NachosBuilder> AzureOpenAI(string chatDeployment) => nachos =>
+    {
+        nachos.UseAzureOpenAI(new DefaultAzureCredential(), _ => { });
+        nachos.Services.PostConfigure<LlmOptions>(llm =>
+        {
+            foreach (var profile in llm.Profiles.Values)
+            {
+                profile.Model ??= chatDeployment;
+            }
+        });
+    };
+
+    /// <param name="runId">Names the run's workspaces; hosts given the same id address the same workspaces.</param>
+    /// <param name="useAI">Selects the chat client and embedding generator, such as <see cref="FakeAI"/>.</param>
+    /// <param name="store">An existing store to read instead of a new in-memory one; the host does not own it.</param>
+    public static EvalHost Create(IConfiguration configuration, string runId, Action<NachosBuilder> useAI, IMemoryStore? store = null)
+    {
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(Defaults).AddConfiguration(configuration).Build();
+        var services = new ServiceCollection();
+        services.AddSingleton<IConfiguration>(settings);
+        services.AddSingleton<TimeProvider>(new WholeSecondClock());
+        services.AddSingleton(typeof(ILogger<>), typeof(StderrLogger<>));
+        services.AddNachos(nachos =>
+        {
+            nachos.UseInMemory();
+            useAI(nachos);
+            nachos.AddNachosWorker();
+        });
+        services.Configure<NachosOptions>(settings.GetSection("Nachos"));
+        if (store is not null)
+        {
+            services.Replace(ServiceDescriptor.Singleton(store));
+        }
+
+        return new EvalHost(
+            services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true }), runId);
+    }
+
+    public string Workspace(EvalCorpus corpus) => $"{corpus.Id}-{_runId}";
+
+    /// <summary>
+    /// Builds every corpus's memory: its peers, its sessions with every speaker a member observing the others, then every
+    /// message with its <c>created_at</c>; then starts the hosted services and waits until the work queue is idle and
+    /// nothing is left to embed.
+    /// </summary>
+    /// <exception cref="TimeoutException">The memory was not complete within <paramref name="timeout"/>.</exception>
+    /// <exception cref="InvalidOperationException">The host already ingested, or a work item was dead-lettered.</exception>
+    public async Task IngestAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
+    {
+        if (_started.Count > 0)
+        {
+            throw new InvalidOperationException("This host has already ingested its corpora.");
+        }
+
+        await using (var scope = _services.CreateAsyncScope())
+        {
+            var nachos = scope.ServiceProvider.GetRequiredService<NachosService>();
+            foreach (var corpus in corpora)
+            {
+                var workspace = Workspace(corpus);
+                await nachos.GetOrCreateWorkspaceAsync(workspace, ct: ct).ConfigureAwait(false);
+                foreach (var peer in corpus.Peers)
+                {
+                    await nachos.GetOrCreatePeerAsync(workspace, peer, ct: ct).ConfigureAwait(false);
+                }
+
+                // Members before messages: a message is observed by the members it was sent to, and the gold facts
+                // assume every speaker of a session observes every other.
+                foreach (var session in corpus.Sessions)
+                {
+                    var members = session.Messages.Select(message => message.Peer).Distinct(StringComparer.Ordinal)
+                        .ToDictionary(peer => peer, _ => new SessionPeerConfig(ObserveOthers: true), StringComparer.Ordinal);
+                    await nachos.GetOrCreateSessionAsync(workspace, session.Id, peers: members, ct: ct).ConfigureAwait(false);
+                }
+            }
+
+            foreach (var corpus in corpora)
+            {
+                foreach (var session in corpus.Sessions)
+                {
+                    await nachos.CreateMessagesAsync(Workspace(corpus), session.Id,
+                        [.. session.Messages.Select(message => new MessageCreate(message.Content, message.Peer, CreatedAt: message.CreatedAt))],
+                        ct: ct).ConfigureAwait(false);
+                }
+            }
+        }
+
+        foreach (var service in _services.GetServices<IHostedService>())
+        {
+            await service.StartAsync(ct).ConfigureAwait(false);
+            _started.Add(service);
+        }
+
+        await WaitUntilCompleteAsync(corpora, timeout, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Asks <paramref name="question"/> at <paramref name="level"/>, with evidence, as the API's <c>P/chat</c> would.</summary>
+    public async Task<DialecticResponse> AskAsync(EvalCorpus corpus, EvalQuestion question, string level, CancellationToken ct)
+    {
+        await using var scope = _services.CreateAsyncScope();
+        // Each request gets its own copy: the corpus is shared by every level and host.
+        var options = new DialecticOptions(question.Question, level,
+            ResponseFormat: (JsonObject?)question.ResponseFormat?.DeepClone(),
+            IncludeEvidence: true,
+            SessionId: question.SessionId,
+            Target: question.Target);
+        return await scope.ServiceProvider.GetRequiredService<NachosService>()
+            .ChatAsync(Workspace(corpus), question.Observer, options, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Every explicit conclusion the run derived for <paramref name="corpus"/>.</summary>
+    public async Task<IReadOnlyList<Conclusion>> ExplicitConclusionsAsync(EvalCorpus corpus, CancellationToken ct)
+    {
+        await using var scope = _services.CreateAsyncScope();
+        var nachos = scope.ServiceProvider.GetRequiredService<NachosService>();
+        var conclusions = new List<Conclusion>();
+        for (var page = 1; ; page++)
+        {
+            var result = await nachos.ListConclusionsAsync(Workspace(corpus), new JsonObject { ["level"] = "explicit" },
+                new PageRequest(page, PageRequest.MaxSize), ct).ConfigureAwait(false);
+            conclusions.AddRange(result.Items);
+            if (page >= result.Pages)
+            {
+                return conclusions;
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            foreach (var service in Enumerable.Reverse(_started))
+            {
+                await service.StopAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            await _services.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Waits until <c>W/queue/status</c> shows no pending or in-progress work for any corpus and the store has nothing left
+    /// to embed: the reconciler embeds the messages' chunks and any conclusion stored without a vector, and the dialectic
+    /// reads rank by them.
+    /// </summary>
+    private async Task WaitUntilCompleteAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
+    {
+        var clock = Stopwatch.StartNew();
+        while (true)
+        {
+            var (pending, inProgress) = (0L, 0L);
+            await using (var scope = _services.CreateAsyncScope())
+            {
+                var nachos = scope.ServiceProvider.GetRequiredService<NachosService>();
+                foreach (var corpus in corpora)
+                {
+                    var status = await nachos.GetQueueStatusAsync(Workspace(corpus), ct: ct).ConfigureAwait(false);
+                    pending += status.PendingWorkUnits;
+                    inProgress += status.InProgressWorkUnits;
+                }
+            }
+
+            var unembedded = await Store.Embeddings.CountPendingAsync(ct).ConfigureAwait(false);
+            if (pending == 0 && inProgress == 0 && unembedded == 0)
+            {
+                break;
+            }
+
+            if (clock.Elapsed > timeout)
+            {
+                throw new TimeoutException(
+                    $"The corpora's memory was not complete after {timeout}: {pending} work units pending, {inProgress} in progress "
+                    + $"and {unembedded} items not yet embedded. See the worker's warnings above.");
+            }
+
+            await Task.Delay(PollInterval, ct).ConfigureAwait(false);
+        }
+
+        // W/queue/status counts a dead-lettered item as completed; for an eval it is memory that was never built.
+        foreach (var corpus in corpora)
+        {
+            var status = await Store.WorkQueue.GetStatusAsync(Workspace(corpus), null, null, null, ct).ConfigureAwait(false);
+            if (status.Totals.DeadLettered > 0)
+            {
+                throw new InvalidOperationException(
+                    $"{status.Totals.DeadLettered} work items of corpus '{corpus.Id}' were dead-lettered, so its memory is incomplete. "
+                    + "See the worker's warnings above.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The system clock without fractions of a second. Times the run stores (a conclusion's <c>created_at</c>) reach the
+    /// model's input as JSON, which drops a fraction's trailing zeros, so a full-precision clock would vary the input's length,
+    /// and with it the fake AI's character-counted tokens, from run to run. Timers are the system's.
+    /// </summary>
+    private sealed class WholeSecondClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow()
+        {
+            var now = base.GetUtcNow();
+            return now.AddTicks(-(now.Ticks % TimeSpan.TicksPerSecond));
+        }
+    }
+}

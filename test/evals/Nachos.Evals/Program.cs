@@ -1,6 +1,252 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using Microsoft.Extensions.Configuration;
+using Nachos.Abstractions;
+using Nachos.Core.Dialectic;
+
 namespace Nachos.Evals;
 
+/// <summary>The eval console app: a run (<c>--mode offline|live</c>) or a <c>report</c> that re-prices a recorded run.</summary>
 internal static class Program
 {
-    public static int Main() => 0;
+    public const int Succeeded = 0;
+    public const int Failed = 1;
+    public const int UsageError = 2;
+    public const int LiveRefused = 3;
+
+    private const string Usage = """
+        Usage:
+          Nachos.Evals --mode offline|live --corpora-dir <dir> [--corpus <id>[,<id>...]] --levels <level>[,<level>...]
+                       --out <dir> [--pricing <path>]
+          Nachos.Evals report --results <run-id>.json --pricing <path>
+
+        A run asks every question of every selected corpus (every corpus in the directory without --corpus) at every level
+        (minimal, low, medium, high, max) and writes <out>/<run-id>.json and <out>/<run-id>.md. Live mode refuses to start
+        unless NACHOS_EVALS_LIVE_APPROVED is 'azure-live' and AzureOpenAI:Endpoint, AzureOpenAI:ChatDeployment and
+        AzureOpenAI:EmbeddingDeployment are set; only the owner-gated evals-live.yml workflow runs it.
+        report writes <run-id>.priced.json and <run-id>.priced.md beside the recorded run.
+
+        Exit codes: 0 succeeded, 1 the run or report failed, 2 invalid arguments, 3 live mode refused.
+        """;
+
+    private static readonly string[] RunOptions = ["--mode", "--corpora-dir", "--corpus", "--levels", "--out", "--pricing"];
+    private static readonly string[] ReportOptions = ["--results", "--pricing"];
+
+    public static async Task<int> Main(string[] args)
+    {
+        using var cancel = new CancellationTokenSource();
+        void Cancel(object? sender, ConsoleCancelEventArgs e)
+        {
+            e.Cancel = true;
+            cancel.Cancel();
+        }
+
+        Console.CancelKeyPress += Cancel;
+        try
+        {
+            // Environment variables are the configuration: AzureOpenAI__Endpoint is AzureOpenAI:Endpoint.
+            var configuration = new ConfigurationBuilder().AddEnvironmentVariables().Build();
+            return await RunAsync(args, Environment.GetEnvironmentVariable(LiveGuard.ApprovalVariable), configuration,
+                Console.Out, Console.Error, cancel.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= Cancel;
+        }
+    }
+
+    /// <param name="liveApproval">The value of <see cref="LiveGuard.ApprovalVariable"/>.</param>
+    /// <param name="configuration">The <c>AzureOpenAI</c> settings for live mode, and any host setting to override.</param>
+    internal static async Task<int> RunAsync(IReadOnlyList<string> args, string? liveApproval, IConfiguration configuration,
+        TextWriter output, TextWriter error, CancellationToken ct)
+    {
+        if (args is ["--help"] or ["-h"])
+        {
+            await output.WriteLineAsync(Usage).ConfigureAwait(false);
+            return Succeeded;
+        }
+
+        var report = args is ["report", ..];
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        var problem = ReadOptions(report ? args.Skip(1).ToList() : args, report ? ReportOptions : RunOptions, options);
+        try
+        {
+            return problem is not null
+                ? await UsageErrorAsync(error, problem).ConfigureAwait(false)
+                : report
+                    ? await ReportAsync(options, output, error, ct).ConfigureAwait(false)
+                    : await RunEvalAsync(options, liveApproval, configuration, output, error, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or TimeoutException
+                                       or InvalidOperationException or NachosException or ArgumentException)
+        {
+            await error.WriteLineAsync($"error: {ex.Message}").ConfigureAwait(false);
+            return Failed;
+        }
+    }
+
+    private static async Task<int> RunEvalAsync(Dictionary<string, string> options, string? liveApproval,
+        IConfiguration configuration, TextWriter output, TextWriter error, CancellationToken ct)
+    {
+        if (Missing(options, "--mode", "--corpora-dir", "--levels", "--out") is { } missing)
+        {
+            return await UsageErrorAsync(error, missing).ConfigureAwait(false);
+        }
+
+        var mode = options["--mode"] switch
+        {
+            "offline" => EvalMode.Offline,
+            "live" => EvalMode.Live,
+            _ => (EvalMode?)null,
+        };
+        if (mode is null)
+        {
+            return await UsageErrorAsync(error, $"--mode must be offline or live, not '{options["--mode"]}'.").ConfigureAwait(false);
+        }
+
+        var levels = List(options["--levels"]);
+        if (levels.FirstOrDefault(level => ReasoningLevels.Parse(level) is null) is { } unknownLevel)
+        {
+            return await UsageErrorAsync(error, $"--levels: '{unknownLevel}' is not minimal, low, medium, high or max.").ConfigureAwait(false);
+        }
+
+        if (Repeated(levels) is { } repeatedLevel)
+        {
+            return await UsageErrorAsync(error, $"--levels names '{repeatedLevel}' twice.").ConfigureAwait(false);
+        }
+
+        // Before anything is read or built, so a refused live run makes no network call.
+        if (mode == EvalMode.Live && LiveGuard.Refusals(liveApproval, configuration) is { Count: > 0 } refusals)
+        {
+            await error.WriteLineAsync("Live mode refused:").ConfigureAwait(false);
+            foreach (var refusal in refusals)
+            {
+                await error.WriteLineAsync($"- {refusal}").ConfigureAwait(false);
+            }
+
+            return LiveRefused;
+        }
+
+        var corpora = EvalCorpus.LoadDirectory(options["--corpora-dir"]);
+        if (options.TryGetValue("--corpus", out var selection))
+        {
+            var ids = List(selection);
+            if (ids.FirstOrDefault(id => corpora.All(corpus => corpus.Id != id)) is { } unknown)
+            {
+                return await UsageErrorAsync(error,
+                    $"--corpus: no corpus '{unknown}' in {options["--corpora-dir"]}; it has {string.Join(", ", corpora.Select(c => c.Id))}.")
+                    .ConfigureAwait(false);
+            }
+
+            if (Repeated(ids) is { } repeatedId)
+            {
+                return await UsageErrorAsync(error, $"--corpus names '{repeatedId}' twice.").ConfigureAwait(false);
+            }
+
+            corpora = [.. corpora.Where(corpus => ids.Contains(corpus.Id))];
+        }
+
+        var pricing = options.TryGetValue("--pricing", out var pricingPath) ? PricingFile.Load(pricingPath) : null;
+        var settings = new EvalRunSettings(mode.Value, corpora, levels, pricing, GitSha(configuration));
+        var results = await EvalRunner.RunAsync(settings, configuration, ct).ConfigureAwait(false);
+        var (jsonPath, markdownPath) = await results.WriteAsync(options["--out"], ct).ConfigureAwait(false);
+
+        await output.WriteLineAsync($"Run {results.RunId} ({EvalJson.Name(results.Mode)}): {results.Questions.Count} answers.")
+            .ConfigureAwait(false);
+        foreach (var row in results.Metrics.Accuracy.ByLevel)
+        {
+            await output.WriteLineAsync(string.Create(CultureInfo.InvariantCulture,
+                $"  {row.Key}: {row.Correct}/{row.Total} correct ({row.Accuracy * 100:0.0}%)")).ConfigureAwait(false);
+        }
+
+        await output.WriteLineAsync($"Wrote {jsonPath}").ConfigureAwait(false);
+        await output.WriteLineAsync($"Wrote {markdownPath}").ConfigureAwait(false);
+        return Succeeded;
+    }
+
+    private static async Task<int> ReportAsync(Dictionary<string, string> options, TextWriter output, TextWriter error, CancellationToken ct)
+    {
+        if (Missing(options, "--results", "--pricing") is { } missing)
+        {
+            return await UsageErrorAsync(error, missing).ConfigureAwait(false);
+        }
+
+        var (jsonPath, markdownPath) = await EvalResults.ReportAsync(options["--results"], options["--pricing"], ct).ConfigureAwait(false);
+        await output.WriteLineAsync($"Wrote {jsonPath}").ConfigureAwait(false);
+        await output.WriteLineAsync($"Wrote {markdownPath}").ConfigureAwait(false);
+        return Succeeded;
+    }
+
+    /// <summary>Reads <c>--name value</c> pairs into <paramref name="options"/>; the problem with them, if any.</summary>
+    private static string? ReadOptions(IReadOnlyList<string> args, string[] known, Dictionary<string, string> options)
+    {
+        for (var i = 0; i < args.Count; i += 2)
+        {
+            var name = args[i];
+            if (!known.Contains(name))
+            {
+                return $"Unknown argument '{name}'.";
+            }
+
+            if (i + 1 >= args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                return $"{name} needs a value.";
+            }
+
+            if (!options.TryAdd(name, args[i + 1]))
+            {
+                return $"{name} is given twice.";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? Missing(Dictionary<string, string> options, params string[] required) =>
+        required.FirstOrDefault(name => !options.ContainsKey(name)) is { } name ? $"{name} is required." : null;
+
+    /// <summary>A comma-separated list; an empty entry is kept, so it is reported rather than skipped.</summary>
+    private static List<string> List(string value) => [.. value.Split(',', StringSplitOptions.TrimEntries)];
+
+    private static string? Repeated(List<string> values) =>
+        values.GroupBy(value => value, StringComparer.Ordinal).FirstOrDefault(group => group.Count() > 1)?.Key;
+
+    private static async Task<int> UsageErrorAsync(TextWriter error, string problem)
+    {
+        await error.WriteLineAsync(problem).ConfigureAwait(false);
+        await error.WriteLineAsync().ConfigureAwait(false);
+        await error.WriteLineAsync(Usage).ConfigureAwait(false);
+        return UsageError;
+    }
+
+    /// <summary>The revision evaluated: <c>GITHUB_SHA</c> in a workflow, else the working tree's <c>HEAD</c>, else "unknown".</summary>
+    private static string GitSha(IConfiguration configuration)
+    {
+        if (configuration["GITHUB_SHA"] is { Length: > 0 } sha)
+        {
+            return sha;
+        }
+
+        try
+        {
+            using var git = Process.Start(new ProcessStartInfo("git", ["rev-parse", "HEAD"])
+            {
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+            });
+            if (git is null)
+            {
+                return "unknown";
+            }
+
+            var head = git.StandardOutput.ReadToEnd().Trim();
+            return git.WaitForExit(TimeSpan.FromSeconds(10)) && git.ExitCode == 0 && head.Length > 0 ? head : "unknown";
+        }
+        catch (Win32Exception)
+        {
+            // git is not installed.
+            return "unknown";
+        }
+    }
 }

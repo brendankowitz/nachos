@@ -1,0 +1,148 @@
+using System.Security.Cryptography;
+using Microsoft.Extensions.Configuration;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Core.Dialectic;
+
+namespace Nachos.Evals;
+
+/// <summary>One run's settings, as read from the command line.</summary>
+/// <param name="Levels">The reasoning levels to ask every question at, in the order asked.</param>
+/// <param name="GitSha">The revision being evaluated, recorded in the results.</param>
+internal sealed record EvalRunSettings(
+    EvalMode Mode, IReadOnlyList<EvalCorpus> Corpora, IReadOnlyList<string> Levels, PricingFile? Pricing, string GitSha);
+
+/// <summary>
+/// Runs the corpora through Nachos hosted in-process (<see cref="EvalHost"/>): builds each corpus's memory, asks every
+/// question at every level through <c>NachosService.ChatAsync</c> with evidence, scores the answers, and records the model
+/// calls (<see cref="UsageRecorder"/>) into one <see cref="EvalResults"/>.
+/// </summary>
+/// <remarks>
+/// Offline, the fake AI answers and <see cref="AnswerScorer"/> scores; neither is a quality number. Live, Azure OpenAI answers
+/// and the <see cref="LlmJudge"/> grades, and also judges the derived explicit conclusions for precision. A live run must
+/// pass <see cref="LiveGuard"/> first; this class does not check it.
+/// </remarks>
+internal static class EvalRunner
+{
+    /// <summary>How long a run waits for its memory to be built before it fails.</summary>
+    public static TimeSpan QueueTimeout(EvalMode mode) => mode == EvalMode.Offline ? TimeSpan.FromMinutes(2) : TimeSpan.FromMinutes(30);
+
+    /// <summary>A new run id: the start time and a random suffix, always the same length.</summary>
+    public static string NewRunId(DateTimeOffset started) =>
+        $"{started.UtcDateTime:yyyyMMdd'T'HHmmss'Z'}-{RandomNumberGenerator.GetHexString(8, lowercase: true)}";
+
+    /// <exception cref="TimeoutException">The memory was not built in time (<see cref="QueueTimeout"/>).</exception>
+    /// <exception cref="InvalidOperationException">A work item was dead-lettered, or the host failed.</exception>
+    /// <exception cref="InvalidDataException">The judge's reply could not be read.</exception>
+    public static async Task<EvalResults> RunAsync(EvalRunSettings settings, IConfiguration configuration, CancellationToken ct)
+    {
+        var started = DateTimeOffset.UtcNow;
+        var runId = NewRunId(started);
+        Dictionary<string, string>? deployments = settings.Mode == EvalMode.Live
+            ? new()
+            {
+                ["chat"] = configuration["AzureOpenAI:ChatDeployment"]!,
+                ["embedding"] = configuration["AzureOpenAI:EmbeddingDeployment"]!,
+            }
+            : null;
+
+        await using var host = EvalHost.Create(
+            configuration, runId, deployments is null ? EvalHost.FakeAI : EvalHost.AzureOpenAI(deployments["chat"]));
+        // Before the memory is built, so the Deriver's calls and dedup ratios are recorded too.
+        using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics);
+        await host.IngestAsync(settings.Corpora, QueueTimeout(settings.Mode), ct).ConfigureAwait(false);
+        var judge = deployments is null ? null : new LlmJudge(host.ChatClients.ForAgent(LlmJudge.AgentName));
+
+        var questions = new List<QuestionResult>();
+        foreach (var corpus in settings.Corpora)
+        {
+            foreach (var question in corpus.Questions)
+            {
+                foreach (var level in settings.Levels)
+                {
+                    questions.Add(await AskAsync(host, recorder, judge, corpus, question, level, ct).ConfigureAwait(false));
+                }
+            }
+        }
+
+        var precision = judge is null
+            ? null
+            : AnswerScorer.Precision(await JudgeConclusionsAsync(host, judge, settings.Corpora, ct).ConfigureAwait(false));
+        var workspaces = settings.Corpora.Select(host.Workspace).ToHashSet(StringComparer.Ordinal);
+        var usage = UsageTotals.Of(recorder.Calls.Where(call => call.Workspace is { } workspace && workspaces.Contains(workspace)))
+            .Rows(settings.Pricing);
+        return new EvalResults(
+            runId,
+            settings.Mode,
+            settings.GitSha,
+            started,
+            DateTimeOffset.UtcNow,
+            [.. settings.Corpora.Select(corpus => new CorpusVersion(corpus.Id, corpus.Version))],
+            settings.Levels,
+            deployments,
+            new EvalMetrics(AnswerScorer.Accuracy(questions), precision, recorder.DedupRatioMean),
+            usage,
+            questions);
+    }
+
+    private static async Task<QuestionResult> AskAsync(
+        EvalHost host, UsageRecorder recorder, LlmJudge? judge, EvalCorpus corpus, EvalQuestion question, string level, CancellationToken ct)
+    {
+        var workspace = host.Workspace(corpus);
+        var before = recorder.Calls.Count;
+        DialecticResponse? response;
+        try
+        {
+            response = await host.AskAsync(corpus, question, level, ct).ConfigureAwait(false);
+        }
+        catch (NachosValidationException) when (question.ResponseFormat is not null)
+        {
+            // The answer did not match response_format even after the retry (the API's 422): the question was answered wrongly.
+            response = null;
+        }
+
+        // Questions are asked one at a time and the worker is idle, so every dialectic call since `before` is this question's.
+        var calls = recorder.Calls.Skip(before)
+            .Where(call => call.Workspace == workspace && call.Agent == DialecticService.AgentName)
+            .ToList();
+        var verdict = response switch
+        {
+            null => AnswerVerdict.Incorrect,
+            { Content: { } content } when judge is not null =>
+                await judge.GradeAnswerAsync(workspace, question, content, ct).ConfigureAwait(false),
+            _ => AnswerScorer.Score(question, response.Content),
+        };
+        var evidence = response?.Evidence;
+        return new QuestionResult(
+            corpus.Id,
+            question.Id,
+            question.Kind,
+            level,
+            verdict,
+            response?.Content,
+            new EvidenceCounts(evidence?.Conclusions.Count ?? 0, evidence?.Messages.Count ?? 0, evidence?.ToolCalls.Count ?? 0),
+            calls.Sum(call => call.InputTokens),
+            calls.Sum(call => call.OutputTokens));
+    }
+
+    /// <summary>Judges every explicit conclusion derived for each corpus against that corpus's facts of the same pair.</summary>
+    private static async Task<List<ConclusionVerdict>> JudgeConclusionsAsync(
+        EvalHost host, LlmJudge judge, IReadOnlyList<EvalCorpus> corpora, CancellationToken ct)
+    {
+        var verdicts = new List<ConclusionVerdict>();
+        foreach (var corpus in corpora)
+        {
+            foreach (var conclusion in await host.ExplicitConclusionsAsync(corpus, ct).ConfigureAwait(false))
+            {
+                var facts = corpus.Facts
+                    .Where(fact => fact.Observer == conclusion.ObserverId && fact.Observed == conclusion.ObservedId)
+                    .ToList();
+                var supported = await judge.IsSupportedAsync(host.Workspace(corpus), conclusion.ObserverId, conclusion.ObservedId,
+                    conclusion.Content, facts, ct).ConfigureAwait(false);
+                verdicts.Add(new ConclusionVerdict(corpus.Id, conclusion.Content, supported));
+            }
+        }
+
+        return verdicts;
+    }
+}
