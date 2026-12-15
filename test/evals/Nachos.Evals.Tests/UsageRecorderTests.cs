@@ -196,8 +196,8 @@ public sealed class UsageRecorderTests
 
         rows.ShouldBe(
         [
-            new UsageRow(UsageOperation.Chat, Loop, "model-a", 2, 500_000, 50_000, 1.75m),
-            new UsageRow(UsageOperation.Chat, Loop, "model-b", 1, 1_000_000, 0, 0.5m),
+            new UsageRow(UsageOperation.Chat, Loop, "model-a", 2, 500_000, 50_000, 1.75m, 0),
+            new UsageRow(UsageOperation.Chat, Loop, "model-b", 1, 1_000_000, 0, 0.5m, 0),
         ]);
         pricing.CostOf("model-a", 1_000_000, 1_000_000).ShouldBe(12.5m);
     }
@@ -268,8 +268,8 @@ public sealed class UsageRecorderTests
 
         totals.Rows(pricing).ShouldBe(
         [
-            new UsageRow(UsageOperation.Chat, Loop, "model-a", 1, 400_000, 20_000, 1.2m),
-            new UsageRow(UsageOperation.Embeddings, null, "embed-model", 2, 1_000_000, 0, 0.02m),
+            new UsageRow(UsageOperation.Chat, Loop, "model-a", 1, 400_000, 20_000, 1.2m, 0),
+            new UsageRow(UsageOperation.Embeddings, null, "embed-model", 2, 1_000_000, 0, 0.02m, 0),
         ]);
         totals.ByPrompt.Keys.ShouldBe([Loop]);
         totals.ByModel["embed-model"].ShouldBe(new TokenCount(2, 1_000_000, 0));

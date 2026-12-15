@@ -173,8 +173,8 @@ dotnet run --project test/evals/Nachos.Evals -- report --results <run-id>.json -
 ```
 
 `report` writes `<run-id>.priced.json` and `<run-id>.priced.md` beside the recorded run and never changes it. A model the file
-does not list, "unknown model", and a row with `incomplete_calls` are reported as not priced. A cost covers measured usage
-only.
+does not list, "unknown model", a row with any `incomplete_calls`, and a row of unknown completeness (`incomplete_calls: null`)
+are reported as not priced. A cost covers measured usage only.
 
 ## Results
 
@@ -205,7 +205,9 @@ overwritten. The JSON (snake_case) holds:
   `gen_ai.usage.output_tokens`) adds nothing to them and is counted in `incomplete_calls` instead, and a row with any
   incomplete call is never priced (the summary says "not priced: N calls reported no usage"), because its true usage is
   unknown, not zero. A run recorded before rows named their operation had only chat rows, so `report` reads a row without
-  `operation` as `chat`; a row without `incomplete_calls` is read as complete.
+  `operation` as `chat`. A run recorded before incomplete calls were counted wrote a missing token count as 0, so `report`
+  reads a row without `incomplete_calls` as of unknown completeness (`incomplete_calls: null`) and never prices it (the
+  summary says "not priced (completeness unknown)").
 - `questions`: one row per question and level, `{ corpus, question, kind, level, verdict, content, evidence, input_tokens,
   output_tokens }`, where `verdict` is `correct`, `incorrect` or `abstained`, `evidence` counts the conclusions, messages and
   tool calls the answer was built from, and the tokens are that question's dialectic calls (null, shown as "unknown", when

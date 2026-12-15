@@ -39,8 +39,10 @@ internal sealed record EvalResults(
     public string ToJson() => JsonSerializer.Serialize(this, EvalJson.Options);
 
     /// <summary>
-    /// Reads a results file, including one recorded before usage rows named their operation: every row of such a run was a
-    /// chat row, so a row without <c>operation</c> is read as <see cref="UsageOperation.Chat"/>. Otherwise strict.
+    /// Reads a results file, including one recorded before usage rows named their operation or counted incomplete calls:
+    /// every row of such a run was a chat row, so a row without <c>operation</c> is read as <see cref="UsageOperation.Chat"/>,
+    /// and its recorder wrote a missing token count as 0, so a row without <c>incomplete_calls</c> is read as of unknown
+    /// completeness (null). Otherwise strict.
     /// </summary>
     /// <exception cref="InvalidDataException">The JSON is not a results file.</exception>
     public static EvalResults FromJson(string json)
@@ -50,9 +52,17 @@ internal sealed record EvalResults(
             var node = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false });
             if (node is JsonObject run && run["usage"] is JsonArray rows)
             {
-                foreach (var row in rows.OfType<JsonObject>().Where(row => !row.ContainsKey("operation")))
+                foreach (var row in rows.OfType<JsonObject>())
                 {
-                    row.Insert(0, "operation", EvalJson.Name(UsageOperation.Chat));
+                    if (!row.ContainsKey("operation"))
+                    {
+                        row.Insert(0, "operation", EvalJson.Name(UsageOperation.Chat));
+                    }
+
+                    if (!row.ContainsKey("incomplete_calls"))
+                    {
+                        row.Add("incomplete_calls", null);
+                    }
                 }
             }
 
@@ -263,12 +273,13 @@ internal sealed record EvalResults(
     private static string Cost(decimal? cost) =>
         cost is { } value ? value.ToString("0.########", CultureInfo.InvariantCulture) : "not priced";
 
-    /// <summary>The row's cost, or why it has none when its usage is incomplete.</summary>
+    /// <summary>The row's cost, or why it has none when its usage is incomplete or of unknown completeness.</summary>
     private static string RowCost(UsageRow row) => row.IncompleteCalls switch
     {
+        null => "not priced (completeness unknown)",
         0 => Cost(row.Cost),
         1 => "not priced: 1 call reported no usage",
-        var calls => $"not priced: {Number(calls)} calls reported no usage",
+        { } calls => $"not priced: {Number(calls)} calls reported no usage",
     };
 
     private static string Tokens(long? tokens) => tokens is { } value ? Number(value) : "unknown";
@@ -329,17 +340,18 @@ internal sealed record PrecisionMetric(int Supported, int Total)
 /// <param name="Cost">Tokens × the pricing file's prices; null when not priced.</param>
 /// <param name="IncompleteCalls">
 /// How many of the calls left a token count unreported. Their usage is unknown, not 0, so a row with any is never priced.
+/// Null when unknown: a row recorded before incomplete calls were counted, whose missing counts were written as 0.
 /// </param>
 internal sealed record UsageRow(
     UsageOperation Operation, string? Prompt, string Model, int Calls, long InputTokens, long OutputTokens, decimal? Cost,
-    int IncompleteCalls = 0)
+    int? IncompleteCalls)
 {
     /// <summary>
-    /// This row priced from <paramref name="pricing"/>: not priced without a file, for a model it does not list, or when the
-    /// row is incomplete.
+    /// This row priced from <paramref name="pricing"/>: not priced without a file, for a model it does not list, or unless the
+    /// row is known to be complete.
     /// </summary>
     public UsageRow Price(PricingFile? pricing) =>
-        this with { Cost = IncompleteCalls > 0 ? null : pricing?.CostOf(Model, InputTokens, OutputTokens) };
+        this with { Cost = IncompleteCalls == 0 ? pricing?.CostOf(Model, InputTokens, OutputTokens) : null };
 }
 
 /// <param name="Content">The answer as returned; null when it was <c>content: null</c>.</param>

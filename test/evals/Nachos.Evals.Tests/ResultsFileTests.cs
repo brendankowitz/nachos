@@ -241,10 +241,10 @@ public sealed class ResultsFileTests : IDisposable
     }
 
     [Fact]
-    public async Task Report_RepricesARunRecordedBeforeUsageHadOperations()
+    public async Task Report_ReadsARunRecordedBeforeUsageHadOperations()
     {
         // A run recorded before embeddings had rows of their own: every usage row was a chat row and named no operation (nor
-        // any incomplete calls, which were not yet counted).
+        // any incomplete calls, which were not yet counted, so its completeness is unknown and it is not priced).
         var current = Sample(EvalMode.Live);
         var legacy = JsonNode.Parse((current with { Usage = [.. current.Usage.Where(row => row.Operation == UsageOperation.Chat)] }).ToJson())!;
         foreach (var row in legacy["usage"]!.AsArray())
@@ -260,15 +260,53 @@ public sealed class ResultsFileTests : IDisposable
         var (pricedPath, pricedMarkdownPath) = await EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None);
 
         var priced = EvalResults.FromJson(await File.ReadAllTextAsync(pricedPath));
-        priced.Usage.Select(row => (row.Operation, row.Prompt, row.Cost)).ShouldBe(
+        priced.Usage.Select(row => (row.Operation, row.Prompt, row.IncompleteCalls, row.Cost)).ShouldBe(
         [
-            (UsageOperation.Chat, "deriver@1", null),
-            (UsageOperation.Chat, "dialectic-synthesis@1", 0.0029m),
-            (UsageOperation.Chat, "dialectic@1", 0.018m),
+            (UsageOperation.Chat, "deriver@1", (int?)null, (decimal?)null),
+            (UsageOperation.Chat, "dialectic-synthesis@1", null, null),
+            (UsageOperation.Chat, "dialectic@1", null, null),
         ]);
         JsonNode.Parse(await File.ReadAllTextAsync(pricedPath))!["usage"]!.AsArray()
             .ShouldAllBe(row => row!["operation"]!.GetValue<string>() == "chat");
-        (await File.ReadAllTextAsync(pricedMarkdownPath)).ShouldContain("| chat | dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | 0.018 |");
+        var markdown = await File.ReadAllTextAsync(pricedMarkdownPath);
+        markdown.ShouldContain("| chat | dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | not priced (completeness unknown) |");
+        markdown.ShouldContain("| **Total** |  |  | 9 | 7,100 | 350 | not priced |");
+    }
+
+    [Fact]
+    public async Task Report_NeverPricesARowRecordedBeforeIncompleteCallsWereCounted()
+    {
+        // Before incomplete calls were counted, the recorder wrote a missing token count as 0, so a row's totals can be nonzero
+        // while one of its calls reported nothing: this row looks complete, but nothing in the file says whether every call
+        // reported its usage. Its completeness is unknown, so it stays unpriced even though the pricing file lists its model,
+        // and it stays unknown once re-priced.
+        var recorded = """
+            {
+              "run_id": "run-0002", "mode": "live", "git_sha": "0123456789abcdef",
+              "started_at": "2026-12-15T01:00:00+00:00", "completed_at": "2026-12-15T01:03:00+00:00",
+              "corpora": [{ "id": "household-preferences", "version": 1 }], "levels": ["low"],
+              "model_deployments": { "chat": "chat-deployment", "embedding": "embedding-deployment" },
+              "metrics": { "accuracy": { "by_level": [], "by_kind": [] }, "conclusion_precision": null, "dedup_ratio_mean": null },
+              "usage": [
+                { "operation": "chat", "prompt": "dialectic@1", "model": "gpt-test-model", "calls": 3, "input_tokens": 3000,
+                  "output_tokens": 150, "cost": null }
+              ],
+              "questions": []
+            }
+            """;
+        var jsonPath = Path.Combine(_directory, "run-0002.json");
+        await File.WriteAllTextAsync(jsonPath, recorded);
+        var pricingPath = await WritePricing("""{ "embed-test-model": { "input_per_million": 0.02, "output_per_million": 0 } }""");
+
+        var (pricedPath, pricedMarkdownPath) = await EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None);
+
+        var pricedJson = await File.ReadAllTextAsync(pricedPath);
+        JsonNode.Parse(pricedJson)!["usage"]![0]!.ToJsonString().ShouldBe(
+            """{"operation":"chat","prompt":"dialectic@1","model":"gpt-test-model","calls":3,"input_tokens":3000,"output_tokens":150,"cost":null,"incomplete_calls":null}""");
+        EvalResults.FromJson(pricedJson).Reprice(PricingFile.Load(pricingPath)).Usage.Single().Cost.ShouldBeNull();
+        var markdown = await File.ReadAllTextAsync(pricedMarkdownPath);
+        markdown.ShouldContain("| chat | dialectic@1 | gpt-test-model | 3 | 3,000 | 150 | not priced (completeness unknown) |");
+        markdown.ShouldContain("| **Total** |  |  | 3 | 3,000 | 150 | not priced |");
     }
 
     [Fact]
@@ -299,7 +337,7 @@ public sealed class ResultsFileTests : IDisposable
     }
 
     [Fact]
-    public void ResultsFile_IsReadStrictlyApartFromAMissingOperation()
+    public void ResultsFile_IsReadStrictlyApartFromLegacyUsageFields()
     {
         var json = Sample(EvalMode.Live).ToJson();
         var unknown = JsonNode.Parse(json)!;
@@ -338,10 +376,10 @@ public sealed class ResultsFileTests : IDisposable
         ];
         UsageRow[] usage =
         [
-            new(UsageOperation.Chat, "deriver@1", "unknown model", 2, 100, 10, null),
-            new(UsageOperation.Chat, "dialectic-synthesis@1", "gpt-test-model", 1, 1_000, 40, null),
-            new(UsageOperation.Chat, "dialectic@1", "gpt-test-model", 6, 6_000, 300, null),
-            new(UsageOperation.Embeddings, null, "embed-test-model", 4, 2_000, 0, null),
+            new(UsageOperation.Chat, "deriver@1", "unknown model", 2, 100, 10, null, 0),
+            new(UsageOperation.Chat, "dialectic-synthesis@1", "gpt-test-model", 1, 1_000, 40, null, 0),
+            new(UsageOperation.Chat, "dialectic@1", "gpt-test-model", 6, 6_000, 300, null, 0),
+            new(UsageOperation.Embeddings, null, "embed-test-model", 4, 2_000, 0, null, 0),
         ];
         var precision = AnswerScorer.Precision(
         [
