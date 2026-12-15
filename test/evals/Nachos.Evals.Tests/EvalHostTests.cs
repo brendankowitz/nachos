@@ -62,6 +62,7 @@ public sealed class EvalHostTests
             await host.DisposeAsync();
         }
 
+        store.HoldsReleasedByWatchdog.ShouldBe(0, "the held commit was let go by the watchdog, not by the worker stopping");
         store.PausedCommits.ShouldBe(1);
         samples.Count.ShouldBeGreaterThan(0);
         samplesAtIngest.ShouldBe(samples.Count, "a dedup sample was published after ingestion returned, too late for the run's mean");

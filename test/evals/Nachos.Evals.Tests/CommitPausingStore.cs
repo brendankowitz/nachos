@@ -9,51 +9,115 @@ namespace Nachos.Evals.Tests;
 /// <summary>
 /// A store that holds the Deriver between its commit and its dedup sample: once a <see cref="IConclusionStore.CommitDerivationAsync"/>
 /// leaves its workspace with no pending or in-progress work, the commit is applied and then does not return until the
-/// worker is stopped (its token is cancelled). The Deriver publishes <c>nachos.dedup.ratio</c> only after the commit returns,
-/// so the queue already reads as drained while that batch's sample is still unpublished. Everything else passes through.
+/// worker is stopped. The Deriver publishes <c>nachos.dedup.ratio</c> only after the commit returns, so the queue already
+/// reads as drained while that batch's sample is still unpublished. Everything else passes through.
 /// </summary>
-internal sealed class CommitPausingStore(IMemoryStore inner) : IMemoryStore
+/// <remarks>
+/// The worker's stop is its stopping token, which its loops pass to <see cref="IWorkQueue.TryAcquireAsync"/> (the reconciler
+/// leases with <see cref="IWorkQueue.TryLeaseAsync"/> instead). The commit's own token is no use: it is the lease keeper's,
+/// which a renewal also cancels on finding the lease already completed by the commit, long before the worker stops.
+/// </remarks>
+internal sealed class CommitPausingStore : IMemoryStore
 {
-    private readonly PausingConclusionStore _conclusions = new(inner.Conclusions, inner.WorkQueue);
+    /// <summary>
+    /// How long a held commit waits for the worker to stop: far longer than a host takes to stop it, and shorter than
+    /// <see cref="EvalHost"/>'s 30-second wait for a stopped service, so a hold nothing releases is reported here, by name.
+    /// </summary>
+    private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(20);
+
+    private readonly IMemoryStore _inner;
+    private readonly StopObservingQueue _queue;
+    private readonly PausingConclusionStore _conclusions;
+
+    public CommitPausingStore(IMemoryStore inner)
+    {
+        _inner = inner;
+        _queue = new StopObservingQueue(inner.WorkQueue);
+        _conclusions = new PausingConclusionStore(inner.Conclusions, _queue);
+    }
 
     /// <summary>How many commits were held: each the last of its workspace.</summary>
     public int PausedCommits => _conclusions.Paused;
 
-    public IWorkspaceStore Workspaces => inner.Workspaces;
+    /// <summary>How many held commits the watchdog let go because the worker had not stopped; a passing run has none.</summary>
+    public int HoldsReleasedByWatchdog => _conclusions.ReleasedByWatchdog;
 
-    public IPeerStore Peers => inner.Peers;
+    public IWorkspaceStore Workspaces => _inner.Workspaces;
 
-    public ISessionStore Sessions => inner.Sessions;
+    public IPeerStore Peers => _inner.Peers;
 
-    public IMessageStore Messages => inner.Messages;
+    public ISessionStore Sessions => _inner.Sessions;
 
-    public IGrantStore Grants => inner.Grants;
+    public IMessageStore Messages => _inner.Messages;
 
-    public IIdempotencyStore Idempotency => inner.Idempotency;
+    public IGrantStore Grants => _inner.Grants;
+
+    public IIdempotencyStore Idempotency => _inner.Idempotency;
 
     public IConclusionStore Conclusions => _conclusions;
 
-    public IPeerCardStore PeerCards => inner.PeerCards;
+    public IPeerCardStore PeerCards => _inner.PeerCards;
 
-    public IWorkQueue WorkQueue => inner.WorkQueue;
+    public IWorkQueue WorkQueue => _queue;
 
-    public IEmbeddingStore Embeddings => inner.Embeddings;
+    public IEmbeddingStore Embeddings => _inner.Embeddings;
 
-    public ISummaryStore Summaries => inner.Summaries;
+    public ISummaryStore Summaries => _inner.Summaries;
 
-    public IMessageSearch Search => inner.Search;
+    public IMessageSearch Search => _inner.Search;
 
-    public IDeletionStore Deletion => inner.Deletion;
+    public IDeletionStore Deletion => _inner.Deletion;
 
-    public bool IsTransientFailure(Exception exception) => inner.IsTransientFailure(exception);
+    public bool IsTransientFailure(Exception exception) => _inner.IsTransientFailure(exception);
 
-    public bool IsUnavailableFailure(Exception exception) => inner.IsUnavailableFailure(exception);
+    public bool IsUnavailableFailure(Exception exception) => _inner.IsUnavailableFailure(exception);
 
-    private sealed class PausingConclusionStore(IConclusionStore inner, IWorkQueue queue) : IConclusionStore
+    /// <summary>The work queue, recording the worker's stopping token from its acquisitions.</summary>
+    private sealed class StopObservingQueue(IWorkQueue inner) : IWorkQueue
+    {
+        /// <summary>
+        /// The token of the latest acquisition, which every loop of the worker passes. Set before the lease it returns
+        /// exists, so a commit under that lease always reads it.
+        /// </summary>
+        public CancellationToken WorkerStopping { get; private set; }
+
+        public Task<WorkLease?> TryAcquireAsync(
+            string owner, IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> taskTypes, TimeSpan leaseDuration, CancellationToken ct)
+        {
+            WorkerStopping = ct;
+            return inner.TryAcquireAsync(owner, taskTypes, leaseDuration, ct);
+        }
+
+        public Task<WorkLease?> TryLeaseAsync(string workUnitKey, string owner, TimeSpan leaseDuration, CancellationToken ct) =>
+            inner.TryLeaseAsync(workUnitKey, owner, leaseDuration, ct);
+
+        public Task RenewAsync(WorkLease lease, TimeSpan leaseDuration, CancellationToken ct) => inner.RenewAsync(lease, leaseDuration, ct);
+
+        public Task CompleteAsync(WorkLease lease, CancellationToken ct) => inner.CompleteAsync(lease, ct);
+
+        public Task ReleaseAsync(WorkLease lease, TimeSpan retryDelay, CancellationToken ct) => inner.ReleaseAsync(lease, retryDelay, ct);
+
+        public Task FailAsync(WorkLease lease, string reason, TimeSpan retryDelay, int maxAttempts, CancellationToken ct) =>
+            inner.FailAsync(lease, reason, retryDelay, maxAttempts, ct);
+
+        public Task<QueueStatusRecord> GetStatusAsync(
+            string workspaceName, string? observerName, string? senderName, string? sessionName, CancellationToken ct) =>
+            inner.GetStatusAsync(workspaceName, observerName, senderName, sessionName, ct);
+
+        public Task<QueueBacklog> GetBacklogAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> taskTypes, CancellationToken ct) =>
+            inner.GetBacklogAsync(taskTypes, ct);
+
+        public Task<int> PruneSucceededAsync(TimeSpan retention, CancellationToken ct) => inner.PruneSucceededAsync(retention, ct);
+    }
+
+    private sealed class PausingConclusionStore(IConclusionStore inner, StopObservingQueue queue) : IConclusionStore
     {
         private int _paused;
+        private int _releasedByWatchdog;
 
         public int Paused => Volatile.Read(ref _paused);
+
+        public int ReleasedByWatchdog => Volatile.Read(ref _releasedByWatchdog);
 
         public async Task CommitDerivationAsync(WorkLease lease, DerivationChanges changes, CancellationToken ct)
         {
@@ -66,16 +130,17 @@ internal sealed class CommitPausingStore(IMemoryStore inner) : IMemoryStore
             }
 
             Interlocked.Increment(ref _paused);
-            try
+            var workerStopping = queue.WorkerStopping;
+            using var watchdog = CancellationTokenSource.CreateLinkedTokenSource(workerStopping);
+            watchdog.CancelAfter(Watchdog);
+            await Task.Delay(Timeout.InfiniteTimeSpan, watchdog.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (!workerStopping.IsCancellationRequested)
             {
-                await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+                Interlocked.Increment(ref _releasedByWatchdog);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // The commit itself succeeded, so it returns normally and the Deriver goes on to publish its sample.
-            }
-        }
 
+            // The commit itself succeeded either way, so it returns normally and the Deriver goes on to publish its sample.
+        }
         public Task<CollectionRecord?> GetCollectionAsync(string workspaceName, string observerName, string observedName, CancellationToken ct) =>
             inner.GetCollectionAsync(workspaceName, observerName, observedName, ct);
 
