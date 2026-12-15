@@ -228,6 +228,8 @@ public sealed class CorpusTests
         { "string argument too long", c => Arguments(c, "hp-cooking-oil")["text"] = new string('a', 201), "text must be a string of 1 to 200 characters" },
         { "integer argument out of range", c => Arguments(c, "hp-allergy")["top_k"] = 26, "top_k must be an integer from 1 to 25" },
         { "fractional integer argument", c => Arguments(c, "hp-allergy")["top_k"] = 2.5, "top_k must be an integer from 1 to 25" },
+        { "integer argument with a fraction past decimal precision", c => Arguments(c, "hp-allergy")["top_k"] = JsonNode.Parse("2.0000000000000000000000000000000001"), "top_k must be an integer from 1 to 25" },
+        { "integer argument too large to read", c => Arguments(c, "hp-allergy")["top_k"] = JsonNode.Parse("1e400"), "top_k must be an integer from 1 to 25" },
         { "integer argument as a string", c => Arguments(c, "hp-allergy")["top_k"] = "5", "top_k must be an integer from 1 to 25" },
         { "null optional argument", c => Arguments(c, "hp-allergy")["top_k"] = null, "top_k must be an integer from 1 to 25" },
         { "boolean argument of the wrong type", c => Arguments(c, "hp-saturday-chat")["newest_first"] = "yes", "newest_first must be true or false" },
@@ -276,6 +278,12 @@ public sealed class CorpusTests
             .ShouldBeEmpty();
         DialecticToolContracts.Problems(DialecticToolNames.GetMessagesByDateRange, JsonNode.Parse("""{"before":"2026-03-08T09:30:00+02:00","limit":25.0,"newest_first":true}""")!.AsObject(), sessionScoped: false)
             .ShouldBeEmpty();
+        // An integer is any integral JSON number however it is spelled, as Core reads one.
+        foreach (var integral in new[] { "3", "3.0", "30e-1", "0.3e1", "3.000000000000000000000000000000000000" })
+        {
+            DialecticToolContracts.Problems(DialecticToolNames.SearchConclusions, JsonNode.Parse($$"""{"query":"q","top_k":{{integral}}}""")!.AsObject(), sessionScoped: false)
+                .ShouldBeEmpty(integral);
+        }
     }
 
     private static JsonArray Sessions(JsonObject corpus) => corpus["sessions"]!.AsArray();

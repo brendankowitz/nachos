@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Filtering;
 using Nachos.Core.Dialectic.Tools;
@@ -15,9 +17,10 @@ namespace Nachos.Evals;
 /// </summary>
 /// <remarks>
 /// Core's argument readers (<c>ToolArguments</c>, <c>GetMessagesByDateRangeTool.ReadWindow</c>) are internal, so the
-/// public declared schema is the contract checked; the window is read with the same <see cref="FilterParser"/> call the
-/// tools make. The schema is applied as written, so a null optional argument, which a tool reads as absent, is rejected.
-/// A schema keyword this class does not check throws, so a change to a tool's contract cannot pass unchecked.
+/// public declared schema is the contract checked, with Core's reading of an <c>integer</c> ported exactly
+/// (<see cref="TryReadIntegral"/>); the window is read with the same <see cref="FilterParser"/> call the tools make. The
+/// schema is applied as written, so a null optional argument, which a tool reads as absent, is rejected. A schema keyword
+/// this class does not check throws, so a change to a tool's contract cannot pass unchecked.
 /// </remarks>
 internal static class DialecticToolContracts
 {
@@ -25,17 +28,21 @@ internal static class DialecticToolContracts
 
     private static readonly string[] WindowTools = [DialecticToolNames.GetMessagesByDateRange, DialecticToolNames.SearchMessagesTemporal];
 
-    // Only the declared schemas are read, never InvokeAsync, so the tools are built without the services they read through.
-    private static readonly Dictionary<string, JsonElement> Schemas = new IDialecticTool[]
+    private static readonly Dictionary<string, JsonElement> Schemas = DeclaredSchemas();
+
+    /// <summary>
+    /// The schemas the registered tools declare, read from the tools an offline in-memory Nachos host resolves, as the
+    /// runner hosts them; nothing is invoked and the host is disposed once they are read.
+    /// </summary>
+    private static Dictionary<string, JsonElement> DeclaredSchemas()
     {
-        new SearchConclusionsTool(null!),
-        new GetReasoningChainTool(null!),
-        new SearchMessagesTool(null!),
-        new GrepMessagesTool(null!),
-        new GetMessagesByDateRangeTool(null!),
-        new SearchMessagesTemporalTool(null!),
-        new GetConclusionContextTool(null!, null!),
-    }.ToDictionary(tool => tool.Name, tool => tool.ParametersSchema, StringComparer.Ordinal);
+        var services = new ServiceCollection();
+        services.AddNachos(nachos => nachos.UseInMemory());
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        return scope.ServiceProvider.GetServices<IDialecticTool>()
+            .ToDictionary(tool => tool.Name, tool => tool.ParametersSchema.Clone(), StringComparer.Ordinal);
+    }
 
     /// <summary>The tools whose contract is known.</summary>
     public static IReadOnlyCollection<string> Names => Schemas.Keys;
@@ -112,14 +119,59 @@ internal static class DialecticToolContracts
         {
             "string" => kind == JsonValueKind.String
                 && Within(schema, "minLength", "maxLength", value!.GetValue<string>().EnumerateRunes().Count()),
-            // An integer is any integral JSON number however it is spelled (3, 3.0, 30e-1), as the tools read one.
+            // An integer is any integral JSON number however it is spelled (3, 3.0, 30e-1), read from its exact text as Core
+            // reads one, so a fraction past decimal's precision is never rounded away.
             "integer" => kind == JsonValueKind.Number
-                && JsonElement.Parse(value!.ToJsonString()).TryGetDecimal(out var number)
-                && number == decimal.Truncate(number)
+                && TryReadIntegral(value!.ToJsonString(), out var number)
                 && Within(schema, "minimum", "maximum", number),
             "boolean" => kind is JsonValueKind.True or JsonValueKind.False,
             var type => throw Unchecked($"type '{type}'"),
         };
+    }
+
+    /// <summary>
+    /// Reads JSON number text whose value is an integer of at most 18 digits: Core's <c>ToolArguments.TryReadIntegral</c>,
+    /// which is internal, ported unchanged so the corpus checker and the tools agree on every spelling.
+    /// </summary>
+    private static bool TryReadIntegral(string number, out long value)
+    {
+        value = 0;
+        var negative = number.StartsWith('-');
+        var unsigned = negative ? number[1..] : number;
+        var e = unsigned.IndexOfAny(['e', 'E']);
+        var exponent = 0;
+        if (e >= 0 && !int.TryParse(unsigned.AsSpan(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out exponent))
+        {
+            return false;
+        }
+
+        var mantissa = e >= 0 ? unsigned[..e] : unsigned;
+        var point = mantissa.IndexOf('.', StringComparison.Ordinal);
+        var whole = point >= 0 ? mantissa[..point] : mantissa;
+        var digits = whole + (point >= 0 ? mantissa[(point + 1)..] : "");
+        // How many of the digits come before the decimal point once the exponent is applied.
+        var integerDigits = (long)whole.Length + exponent;
+        var significant = digits.TrimStart('0');
+        integerDigits -= digits.Length - significant.Length;
+        significant = significant.TrimEnd('0');
+        if (significant.Length == 0)
+        {
+            return true;
+        }
+
+        if (significant.Length > integerDigits || integerDigits > 18)
+        {
+            return false;
+        }
+
+        value = long.Parse(significant, CultureInfo.InvariantCulture);
+        for (var i = significant.Length; i < integerDigits; i++)
+        {
+            value *= 10;
+        }
+
+        value = negative ? -value : value;
+        return true;
     }
 
     private static string Describe(JsonElement schema) => schema.GetProperty("type").GetString() switch
