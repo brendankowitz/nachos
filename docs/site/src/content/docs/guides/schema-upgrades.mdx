@@ -4,23 +4,61 @@ title: Schema upgrades
 
 Nachos uses database projects and a DacFx-based schema CLI, not EF migrations.
 Application startup and schema changes have different permissions and risks.
-The source CLI includes `schema init`, `schema report` and `schema apply`:
+Use `schema status`, `schema report` and `schema upgrade`. Each requires
+`--connection` with a SQL Server connection string that names the Nachos database.
+The CLI passes the string to SqlClient unchanged and selects the schema for the
+target platform automatically.
 
 ```powershell
-dotnet run --project src\Nachos.Cli -- schema --help
-dotnet run --project src\Nachos.Cli -- schema report --help
+nachos schema status --connection "<connection string>"
+nachos schema report --connection "<connection string>" --out report.xml
 ```
 
-The [generated CLI reference](/nachos/reference/cli/) contains exact connection,
-target and safety arguments. Review a report before applying changes; identify
-the current and target versions, backups and a recovery plan. A report is not
-proof that arbitrary migrations are safe.
+From a source checkout, replace `nachos` with `dotnet run --project src\Nachos.Cli --`.
+See the [generated CLI reference](/nachos/reference/cli/) for command help.
+
+- `status` prints `platform`, `deployed`, `current` and `state` as JSON. It can fail
+  if a database stamped current is missing an expected table; `report` and
+  `upgrade` still work in that case.
+- `report` makes no database changes. It writes XML to standard output unless
+  `--out <file>` is set. Classification, pending-change status and reasons go
+  to standard error. `upgrade --report-only` also reports without applying
+  changes and writes the XML to standard output.
+- `upgrade` initializes an empty database or applies auto-safe changes by default.
+  `--approve-reviewed` permits unsafe or unclassifiable changes after review.
+  Possible data loss remains blocked unless you explicitly add `--allow-data-loss`
+  with `--approve-reviewed`. Use `--adopt-unstamped` only to deliberately adopt
+  a database that has objects but no Nachos schema version. Nachos never downgrades
+  a database. Upgrade exits `0` on success or no change, `2` on refusal, and `1`
+  on error.
+
+Review the report and confirm your backups and recovery plan before applying
+changes. A report is not proof that arbitrary migrations are safe.
+
+## Roll out M4 to an existing SQL database
+
+1. Drain and stop **all** old API and worker revisions. Do not run old and M4
+   revisions together: older revisions read by timestamp and write membership
+   changes without maintaining M4's sequence windows.
+2. With the M4 CLI, run `nachos schema report --connection "<connection string>"`
+   and review the pending changes.
+3. Run `nachos schema upgrade --connection "<connection string>"`. The M4
+   membership-window change alone is additive and auto-safe: nullable columns
+   and the `SessionPeerWindows` table, with no data moved during deployment.
+   If the report also contains older changes that are not auto-safe, use
+   `--approve-reviewed` only after you have reviewed and accepted them.
+4. Start the M4 API and worker only after the upgrade succeeds.
+
+The pre-release schema version remains `1`. The startup gate does not deploy
+changes just because a version-1 database is missing M4 objects; it refuses a
+database missing an expected table. Do not skip the manual upgrade based on the
+version stamp or rely on Development auto-deployment for this rollout.
 
 Automatic schema deployment is **off by default**. AppHost enables it only for
 Development run mode, not a published manifest. A production runtime identity
 should not own schema-changing permissions.
 
 SQL integration CI exercises real deployment/report cases against Docker.
-This documentation build invokes help only, never `init`, `apply`, grant writes
-or a database connection. [Self-hosting](/nachos/getting-started/self-host/)
+This documentation build invokes help only; it does not run schema operations,
+write grants or connect to a database. [Self-hosting](/nachos/getting-started/self-host/)
 describes provider selection.
