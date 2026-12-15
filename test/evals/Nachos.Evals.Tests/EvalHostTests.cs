@@ -234,6 +234,136 @@ public sealed class EvalHostTests
         gated.DisposedWhileStopping.ShouldBeFalse();
     }
 
+    [Fact]
+    public async Task Ingest_FailsOnAServiceWhoseWorkFaultsWithTheQueueDrained()
+    {
+        // Nothing is left to do, so the memory reads as complete however the work ended; the fault must still fail the run,
+        // and only once the services started before the faulted one have stopped too.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var startedFirst = new SlowToStopService(onStopping: () => { });
+        var faulting = new FaultingService();
+        var host = EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
+        {
+            nachos.UseFakeAI();
+            nachos.Services.AddSingleton<IHostedService>(_ => startedFirst);
+            nachos.Services.AddSingleton<IHostedService>(_ => faulting);
+        });
+        try
+        {
+            var error = await Should.ThrowAsync<InvalidOperationException>(
+                () => host.IngestAsync([], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None).WaitAsync(test.Token));
+
+            error.Message.ShouldContain(nameof(FaultingService));
+            error.Message.ShouldContain(nameof(ArgumentOutOfRangeException));
+            error.InnerException.ShouldBeOfType<ArgumentOutOfRangeException>();
+            startedFirst.ExecuteTask.ShouldNotBeNull().IsCompleted.ShouldBeTrue("the fault was reported before every service had stopped");
+        }
+        finally
+        {
+            // Every service was stopped and forgotten, so disposal reports nothing more and disposes the container.
+            await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+        }
+
+        faulting.Disposed.ShouldBeTrue();
+        startedFirst.DisposedWhileRunning.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Ingest_FailsAsSoonAsAServiceWorkFaultsWhileWorkIsOutstanding()
+    {
+        // The backlog never drains, so a host that looked only at the backlog would wait out the queue timeout; the fault is
+        // reported instead, as soon as it is seen.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var corpus = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory).Single(c => c.Id == "household-preferences");
+        var faulting = new FaultingService();
+        var host = CreateHostWithEndlessBacklog(faulting, corpus);
+        try
+        {
+            var error = await Should.ThrowAsync<InvalidOperationException>(
+                () => host.IngestAsync([corpus], TimeSpan.FromSeconds(10), CancellationToken.None).WaitAsync(test.Token));
+
+            error.Message.ShouldContain(nameof(FaultingService));
+            error.InnerException.ShouldBeOfType<ArgumentOutOfRangeException>();
+        }
+        finally
+        {
+            await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+        }
+
+        faulting.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task Ingest_TakesAWorkCancelledByItsStopAsStopped()
+    {
+        // The usual way a BackgroundService ends: its stopping token cancels its wait, and the OperationCanceledException
+        // escapes. That is the stop working, not a failure.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var cancelled = new CancelledOnStopService();
+        var host = CreateHost(cancelled, shutdownTimeout: TimeSpan.FromSeconds(30));
+
+        await host.IngestAsync([], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None).WaitAsync(test.Token);
+        await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+
+        cancelled.ExecuteTask.ShouldNotBeNull().IsCanceled.ShouldBeTrue();
+        cancelled.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task Ingest_CancelledByTheCaller_PropagatesTheCancellationOfAWorkStartedWithItsToken()
+    {
+        // The services are started with the caller's token, which BackgroundService links into their stopping tokens, so the
+        // caller's cancellation cancels their work before they are asked to stop. That is a cancelled run, not a failed one,
+        // during ingestion and in the disposal that stops the services afterwards.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var caller = new CancellationTokenSource();
+        var corpus = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory).Single(c => c.Id == "household-preferences");
+        var cancelled = new CancelledOnStopService();
+        var host = CreateHostWithEndlessBacklog(cancelled, corpus);
+        try
+        {
+            var ingest = host.IngestAsync([corpus], EvalRunner.QueueTimeout(EvalMode.Offline), caller.Token);
+            await Task.WhenAny(cancelled.Started, ingest).WaitAsync(test.Token);
+            ingest.IsCompleted.ShouldBeFalse("ingestion ended before the service started");
+            await caller.CancelAsync();
+
+            await Should.ThrowAsync<OperationCanceledException>(() => ingest.WaitAsync(test.Token));
+            // The work ends on its own continuation, perhaps after ingestion saw the cancellation; wait for it, so disposal
+            // finds it cancelled before it asks the service to stop.
+            await cancelled.ExecuteTask.ShouldNotBeNull().WaitAsync(test.Token)
+                .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+            cancelled.ExecuteTask.IsCanceled.ShouldBeTrue();
+        }
+        finally
+        {
+            await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+        }
+
+        cancelled.Disposed.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// A host running <paramref name="service"/> beside the worker over a backlog that never drains: every embedding the
+    /// reconciler makes of a piece of <paramref name="corpus"/>'s messages fails, and it never gives up on one.
+    /// </summary>
+    private static EvalHost CreateHostWithEndlessBacklog(IHostedService service, EvalCorpus corpus)
+    {
+        var messages = corpus.Sessions.SelectMany(session => session.Messages).Select(message => message.Content).ToHashSet(StringComparer.Ordinal);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Embeddings:ChunkTokens"] = "4",
+            ["Reconciler:EmbeddingMaxAttempts"] = "1000000",
+        }).Build();
+        var generator = new FailingEmbeddingGenerator(
+            input => !messages.Contains(input) && messages.Any(message => message.Contains(input, StringComparison.Ordinal)));
+        return EvalHost.Create(configuration, EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
+        {
+            nachos.UseFakeAI().UseEmbeddingGenerator(_ => generator, _ => EmbeddingChunking.Cl100kBase());
+            // A factory registration, so the container disposes it with the host.
+            nachos.Services.AddSingleton<IHostedService>(_ => service);
+        });
+    }
+
     /// <summary>A host running <paramref name="service"/> beside the worker, its stop following the worker's.</summary>
     private static EvalHost CreateHost(IHostedService service, TimeSpan shutdownTimeout) =>
         EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
@@ -329,6 +459,51 @@ public sealed class EvalHostTests
         {
             await _gate.Task.ConfigureAwait(false);
             _stopFinished = true;
+        }
+    }
+
+    /// <summary>A service whose work faults soon after it starts, before it is asked to stop, as a worker's bad wait would.</summary>
+    private sealed class FaultingService : BackgroundService
+    {
+        private volatile bool _disposed;
+
+        public bool Disposed => _disposed;
+
+        public override void Dispose()
+        {
+            _disposed = true;
+            base.Dispose();
+        }
+
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            // Past the start, so the fault is the work's rather than the start's; then a wait longer than Task.Delay allows,
+            // as a reconciler configured with a 50-day interval makes.
+            await Task.Yield();
+            await Task.Delay(TimeSpan.FromDays(50), stoppingToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>A service whose work waits for its stopping token and lets the cancellation escape, as most do.</summary>
+    private sealed class CancelledOnStopService : BackgroundService
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _disposed;
+
+        public Task Started => _started.Task;
+
+        public bool Disposed => _disposed;
+
+        public override void Dispose()
+        {
+            _disposed = true;
+            base.Dispose();
+        }
+
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            _started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(false);
         }
     }
 

@@ -6,6 +6,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Nachos.Core.Llm;
+using Nachos.Core.Worker;
 using Nachos.Hosting;
 using Shouldly;
 
@@ -159,6 +160,30 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         await Should.ThrowAsync<OperationCanceledException>(() => Program.RunAsync(
             ["--mode", "offline", "--corpora-dir", CorpusTests.CorporaDirectory, "--levels", "low", "--out", output],
             null, new ConfigurationBuilder().Build(), NoLiveAI, new StringWriter(), new StringWriter(), cancel.Token));
+        Directory.Exists(output).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task OfflineRun_AWorkerWhoseWorkFails_ExitsFailedWithoutResults()
+    {
+        // The reviewer's case: a reconciler wait past Task.Delay's limit of about 49.7 days passes options validation, then
+        // faults the reconciler's work at its first wait. The memory is complete by then, so only the fault fails the run.
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Reconciler:Interval"] = "50.00:00:00",
+            ["Reconciler:MaxInterval"] = "50.00:00:00",
+        }).Build();
+        var output = Path.Combine(_directory, "worker-failed");
+        var (stdout, stderr) = (new StringWriter(), new StringWriter());
+
+        var exit = await Program.RunAsync(
+            ["--mode", "offline", "--corpora-dir", CorpusTests.CorporaDirectory, "--corpus", "team-project", "--levels", "low", "--out", output],
+            null, configuration, NoLiveAI, stdout, stderr, CancellationToken.None);
+
+        exit.ShouldBe(Program.Failed, stderr.ToString());
+        stderr.ToString().ShouldContain(nameof(ReconcilerService));
+        stderr.ToString().ShouldContain(nameof(ArgumentOutOfRangeException));
+        stdout.ToString().ShouldBeEmpty();
         Directory.Exists(output).ShouldBeFalse();
     }
 

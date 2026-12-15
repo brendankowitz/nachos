@@ -59,6 +59,12 @@ internal sealed class EvalHost : IAsyncDisposable
     private bool _ingested;
 
     /// <summary>
+    /// The token the hosted services were started with, which a <see cref="BackgroundService"/> links into its stopping
+    /// token: a work cancelled through it was asked to stop.
+    /// </summary>
+    private CancellationToken _startedWith;
+
+    /// <summary>
     /// The stop of the last service in <see cref="_started"/>, joined with its work, once begun. Kept until it completes, so a
     /// later teardown waits for that stop rather than stopping the service again, which might return before the first ends.
     /// </summary>
@@ -162,8 +168,9 @@ internal sealed class EvalHost : IAsyncDisposable
     /// limit expired.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// The host already ingested, a work item was dead-lettered, the reconciler gave up on an embedding, or work was still
-    /// outstanding once the worker stopped.
+    /// The host already ingested, a work item was dead-lettered, the reconciler gave up on an embedding, work was still
+    /// outstanding once the worker stopped, or a hosted service's work failed (<see cref="WorkFailure"/>); a failed work is
+    /// reported, by service, once every started service has been stopped.
     /// </exception>
     public async Task IngestAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
     {
@@ -207,6 +214,7 @@ internal sealed class EvalHost : IAsyncDisposable
             }
         }
 
+        _startedWith = ct;
         foreach (var service in _services.GetServices<IHostedService>())
         {
             await service.StartAsync(ct).ConfigureAwait(false);
@@ -267,6 +275,9 @@ internal sealed class EvalHost : IAsyncDisposable
     /// A hosted service was still running when the shutdown limit expired, so nothing was disposed; or the container's
     /// disposal was. Either is left running, and a later disposal waits for it again.
     /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// A hosted service's work failed (<see cref="WorkFailure"/>); every service was still stopped and then disposed.
+    /// </exception>
     public async ValueTask DisposeAsync()
     {
         using var deadline = new CancellationTokenSource(_shutdownTimeout);
@@ -289,11 +300,13 @@ internal sealed class EvalHost : IAsyncDisposable
     /// Stops the started hosted services in reverse order, as a host does, and forgets each one only once its stop and its
     /// work have both finished. <paramref name="ct"/> can cut short a service's own stop, but not the wait for its work,
     /// because the services that work still uses must not be disposed under it; <paramref name="deadline"/> bounds both.
+    /// A service whose stop or work failed is forgotten too, and the first such failure is thrown once the rest are stopped.
     /// </summary>
     /// <exception cref="TimeoutException">
     /// A service was still running at <paramref name="deadline"/>; it and the services started before it stay tracked, so
     /// disposal leaves the container undisposed, and its stop is left running for the next teardown to wait for.
     /// </exception>
+    /// <exception cref="InvalidOperationException">A service's work failed (<see cref="WorkFailure"/>).</exception>
     private async Task StopStartedAsync(CancellationToken ct, CancellationToken deadline)
     {
         Task? failedStop = null;
@@ -324,15 +337,18 @@ internal sealed class EvalHost : IAsyncDisposable
     /// <summary>
     /// Stops <paramref name="service"/> with a token cancelled by <paramref name="ct"/> or <paramref name="deadline"/>, then
     /// waits for its work. It runs off the caller's thread: a stop that blocks before it returns a task would otherwise hold
-    /// the caller past any deadline. Faults only if the stop itself failed; the work's own outcome is the service's to report.
+    /// the caller past any deadline. Faults if the stop itself failed, or else if the work failed (<see cref="WorkFailure"/>):
+    /// a <see cref="BackgroundService"/>'s stop returns normally however its work ended.
     /// </summary>
-    private static Task StopAndJoinAsync(IHostedService service, CancellationToken ct, CancellationToken deadline)
+    private Task StopAndJoinAsync(IHostedService service, CancellationToken ct, CancellationToken deadline)
     {
         var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline);
         return Task.Run(async () =>
         {
             using (stopping)
             {
+                // Read before the stop, after which any cancellation of the work counts as the stop's own.
+                var failedUnasked = WorkFailure(service, stopRequested: false);
                 try
                 {
                     await service.StopAsync(stopping.Token).ConfigureAwait(false);
@@ -345,8 +361,40 @@ internal sealed class EvalHost : IAsyncDisposable
                         await work.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                     }
                 }
+
+                if ((failedUnasked ?? WorkFailure(service, stopRequested: true)) is { } failure)
+                {
+                    throw failure;
+                }
             }
         }, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Why <paramref name="service"/>'s work failed, or null if it has not ended or ended normally. A work fails by faulting,
+    /// or by being cancelled before it was asked to stop by anything other than the token it was started with, as the
+    /// generic host judges a <see cref="BackgroundService"/>. Once <paramref name="stopRequested"/>, a cancellation cannot be
+    /// told from the stop's own, so only a fault counts. A work that returns early is the service's choice, not a failure.
+    /// </summary>
+    private InvalidOperationException? WorkFailure(IHostedService service, bool stopRequested)
+    {
+        // The work's state is read before the token: cancelling the token is what cancels a work through it, so a work
+        // cancelled that way always finds the token cancelled.
+        if (service is not BackgroundService { ExecuteTask: { IsCompleted: true } work })
+        {
+            return null;
+        }
+
+        var name = service.GetType().Name;
+        if (work.Exception is { } faulted)
+        {
+            Exception fault = faulted.InnerExceptions is [var single] ? single : faulted;
+            return new InvalidOperationException($"{name}'s work failed: {fault.GetType().Name}: {fault.Message}", fault);
+        }
+
+        return work.IsCanceled && !stopRequested && !_startedWith.IsCancellationRequested
+            ? new InvalidOperationException($"{name}'s work was cancelled before it was asked to stop.")
+            : null;
     }
 
     /// <summary>
@@ -370,7 +418,9 @@ internal sealed class EvalHost : IAsyncDisposable
     /// <summary>
     /// Waits until <c>W/queue/status</c> shows no pending or in-progress work for any corpus and the store has nothing left
     /// to embed: the reconciler embeds the messages' chunks and any conclusion stored without a vector, and the dialectic
-    /// reads rank by them. A fault (<see cref="ThrowIfFaultedAsync"/>) fails the wait as soon as it is seen.
+    /// reads rank by them. A fault (<see cref="ThrowIfFaultedAsync"/>) fails the wait as soon as it is seen; a service whose
+    /// work failed (<see cref="WorkFailure"/>) ends it as soon as it is seen, since the memory may never be complete, and
+    /// stopping the services then reports it.
     /// </summary>
     private async Task WaitUntilCompleteAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
     {
@@ -378,6 +428,11 @@ internal sealed class EvalHost : IAsyncDisposable
         while (true)
         {
             await ThrowIfFaultedAsync(corpora, ct).ConfigureAwait(false);
+            if (_started.Any(service => WorkFailure(service, stopRequested: false) is not null))
+            {
+                return;
+            }
+
             var backlog = await BacklogAsync(corpora, ct).ConfigureAwait(false);
             if (backlog.IsEmpty)
             {
