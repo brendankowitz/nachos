@@ -94,6 +94,21 @@ public sealed class LiveGuardTests : IDisposable
         Directory.Exists(Output).ShouldBeFalse();
     }
 
+    [Fact]
+    public void OwnerSetup_RequiresTheEnvironmentControlsBeforeDispatch()
+    {
+        // The workflow's own ref check lives in the revision being dispatched, so only the environment's rules bind.
+        var readme = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "README.md"));
+        var live = readme[readme.IndexOf("## Running live (owner only)", StringComparison.Ordinal)..];
+        var setup = live[..live.IndexOf("\n## ", 1, StringComparison.Ordinal)];
+
+        setup.ShouldContain("**Before the first dispatch**");
+        setup.ShouldContain("**Required reviewers**");
+        setup.ShouldContain("**Deployment branches and tags**");
+        setup.ShouldContain("`main`");
+        setup.ShouldContain("not a substitute");
+    }
+
     private string Output => Path.Combine(_directory, "out");
 
     private string[] LiveArguments() =>

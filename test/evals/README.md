@@ -89,8 +89,21 @@ anything, unless `NACHOS_EVALS_LIVE_APPROVED` is exactly `azure-live`, `AzureOpe
 (`LiveSettings`) can select Azure OpenAI, and the run uses exactly those values.
 
 The owner runs it by dispatching `.github/workflows/evals-live.yml` from `main` (inputs `corpora`, default `all`, and `levels`,
-default `low`). Its single job runs in the `azure-live` GitHub environment, which the owner creates with these
-**environment variables** (no secret is needed: `azure/login` uses OIDC):
+default `low`). Its single job runs in the `azure-live` GitHub environment.
+
+**Before the first dispatch**, the owner sets both of these protection rules on `azure-live` (repository Settings >
+Environments > `azure-live`), and keeps them for every later dispatch. They are what binds a live run (D17):
+
+- **Required reviewers**: the owner, so every job in `azure-live` waits for the owner's approval of that run before it
+  starts, and so before any credential is issued.
+- **Deployment branches and tags**: "Selected branches and tags", with `main` as the only rule, so a job dispatched from any
+  other branch or tag cannot use the environment: it fails before it starts, without the environment's variables.
+
+The workflow's own first step, which refuses any ref but `refs/heads/main`, is not a substitute: it lives in the workflow
+revision being dispatched, so a branch that changes the workflow can change the check. Do not dispatch until both rules are
+in place.
+
+The owner also creates these **environment variables** on `azure-live` (no secret is needed: `azure/login` uses OIDC):
 
 | `azure-live` variable | Used as |
 | --- | --- |

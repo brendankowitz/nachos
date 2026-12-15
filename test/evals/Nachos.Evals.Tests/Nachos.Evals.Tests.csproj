@@ -8,5 +8,7 @@
   <!-- The committed corpora, copied beside the tests so they are read exactly as the runner reads its corpora directory. -->
   <ItemGroup>
     <None Include="..\corpora\*.json" Link="corpora\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The owner's live-run instructions, checked for the binding azure-live controls. -->
+    <None Include="..\README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
