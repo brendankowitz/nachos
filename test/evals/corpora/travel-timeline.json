@@ -74,21 +74,21 @@
       "id": "tt-departure",
       "observer": "sol",
       "question": "On what date does the train to Avelport leave?",
-      "answer": "The train to Avelport leaves on 9 July at 08:40.",
+      "answer": "The train to Avelport leaves on 9 July.",
       "kind": "temporal",
       "offline": {
         "steps": [
           { "role": "loop", "calls": [{ "tool": "get_messages_by_date_range", "arguments": { "after": "2026-05-18", "before": "2026-05-19", "limit": 10 } }] },
-          { "role": "loop", "answer": "The train to Avelport leaves on 9 July at 08:40." }
+          { "role": "loop", "answer": "The train to Avelport leaves on 9 July." }
         ],
-        "expected": { "answer_contains": "9 july at 08:40", "tool_calls": ["get_messages_by_date_range"] }
+        "expected": { "answer_contains": "leaves on 9 july", "tool_calls": ["get_messages_by_date_range"] }
       }
     },
     {
       "id": "tt-return",
       "observer": "sol",
       "question": "On what date do Sol and Kai come back from Avelport now?",
-      "answer": "Sol and Kai now come back on 13 July; the return moved from 12 July.",
+      "answer": "Sol and Kai now come back on 13 July.",
       "kind": "temporal",
       "offline": {
         "steps": [
@@ -102,13 +102,13 @@
       "id": "tt-stay-and-day-trip",
       "observer": "kai",
       "question": "Where is the hotel, and which day trip was added to the stay?",
-      "answer": "The hotel is by the harbour in Avelport, and a day trip to Lake Ostra on 11 July was added.",
+      "answer": "The hotel is by the harbour in Avelport, and a day trip to Lake Ostra was added.",
       "kind": "cross-session",
       "offline": {
         "steps": [
           { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "hotel booking" } }] },
           { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "day trip" } }] },
-          { "role": "loop", "answer": "The hotel is by the harbour in Avelport, and a day trip to Lake Ostra on 11 July was added." }
+          { "role": "loop", "answer": "The hotel is by the harbour in Avelport, and a day trip to Lake Ostra was added." }
         ],
         "expected": { "answer_contains": "by the harbour", "tool_calls": ["search_messages", "search_messages"] }
       }
@@ -132,7 +132,7 @@
       "id": "tt-seat",
       "observer": "sol",
       "question": "Which seat does Sol want on the train?",
-      "answer": "Sol wants a window seat, for the coast views.",
+      "answer": "Sol wants a window seat.",
       "kind": "fact",
       "offline": {
         "steps": [

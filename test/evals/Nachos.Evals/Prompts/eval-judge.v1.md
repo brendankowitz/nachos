@@ -18,9 +18,9 @@ The document has:
 
 Reply with one JSON object, `{"verdict": "..."}`, where the verdict is one of:
 
-- `correct`: the answer gives the gold answer. Wording, order and extra detail do not matter, as long as nothing in it contradicts the gold answer. With `gold_values`, the answer must give every value, each with the same meaning. When the gold answer says the answer is not in the memory, an answer that says the memory does not hold it is correct.
+- `correct`: the answer gives the gold answer. Wording, order and extra detail do not matter, as long as nothing in it contradicts the gold answer. A detail of the gold answer that the question did not ask for is not required. With `gold_values`, the answer must give every value, each with the same meaning. When the gold answer says the answer is not in the memory, an answer that says the memory does not hold it is correct.
 - `abstained`: the answer gives no answer: it says the memory does not hold it, declines, or asks for more information, without stating an answer.
-- `incorrect`: anything else: the answer states something that contradicts the gold answer, gives only part of it, gets one of the `gold_values` wrong or leaves it out, or states an answer when the gold answer says it is not in the memory.
+- `incorrect`: anything else: the answer states something that contradicts the gold answer, gives only part of what the question asked for, gets one of the `gold_values` wrong or leaves it out, or states an answer when the gold answer says it is not in the memory.
 
 ## Task `check_conclusion`
 

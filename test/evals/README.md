@@ -31,7 +31,8 @@ A corpus is `{ id, version, description, authorship, peers, sessions, facts, que
 - `questions[]` are `{ id, observer, target?, session_id?, question, answer, kind, response_format?, answer_values?, offline }`.
   `kind` is `fact`, `temporal`, `cross-session`, `cross-peer`, `structured` (with a `response_format` and gold
   `answer_values`) or `abstention` (the answer is not in the observer's memory). `answer` is the complete reference answer,
-  giving everything the question asks for (for an abstention, why it is not in memory): the live judge grades against it.
+  giving everything the question asks for and nothing it does not (for an abstention, why it is not in memory): the live
+  judge grades against it, and is told not to require a reference detail the question did not ask for.
 - `offline` is the question's deterministic script for the scripted run: `steps[]`, one per model call at the `low` level,
   each `{ role: loop|synthesis|retry, calls?: [{ tool, arguments }], answer? }`, and the `expected` outcome
   (`answer_contains`, the ordered `tool_calls`, and `content: null` for an abstention). `answer_contains` is the offline

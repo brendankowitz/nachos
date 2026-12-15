@@ -69,7 +69,7 @@
       "id": "hp-milk",
       "observer": "mara",
       "question": "What kind of milk does Mara drink?",
-      "answer": "Mara drinks oat milk; she only drinks oat milk these days.",
+      "answer": "Mara drinks oat milk.",
       "kind": "fact",
       "offline": {
         "steps": [
@@ -84,14 +84,14 @@
       "observer": "mara",
       "session_id": "kitchen-planning",
       "question": "Which fat does Mara prefer to cook with?",
-      "answer": "Mara prefers to cook with olive oil instead of butter.",
+      "answer": "Mara prefers to cook with olive oil.",
       "kind": "fact",
       "offline": {
         "steps": [
           { "role": "loop", "calls": [{ "tool": "grep_messages", "arguments": { "text": "olive oil" } }] },
           { "role": "loop", "answer": "Mara prefers cooking with olive oil instead of butter." }
         ],
-        "expected": { "answer_contains": "olive oil instead of butter", "tool_calls": ["grep_messages"] }
+        "expected": { "answer_contains": "olive oil", "tool_calls": ["grep_messages"] }
       }
     },
     {
@@ -113,7 +113,7 @@
       "id": "hp-saturday-chat",
       "observer": "mara",
       "question": "What temperature did Mara ask for when she and Tomas talked on 7 March 2026?",
-      "answer": "Mara asked to keep the thermostat at 19 degrees, because anything warmer stops her sleeping.",
+      "answer": "Mara asked to keep the thermostat at 19 degrees.",
       "kind": "temporal",
       "offline": {
         "steps": [
@@ -127,7 +127,7 @@
       "id": "hp-basil-watering",
       "observer": "mara",
       "question": "Who will water the basil seedlings Mara is getting from Juno?",
-      "answer": "Tomas will water them: he does the watering, and he waters the plants every Saturday morning.",
+      "answer": "Tomas will water them.",
       "kind": "cross-session",
       "offline": {
         "steps": [

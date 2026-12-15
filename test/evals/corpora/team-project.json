@@ -78,7 +78,7 @@
       "observer": "odile",
       "target": "ravi",
       "question": "Which part of Lantern does Ravi own?",
-      "answer": "Ravi owns the Lantern API: its endpoints, its storage and its load tests.",
+      "answer": "Ravi owns the Lantern API.",
       "kind": "cross-peer",
       "offline": {
         "steps": [
@@ -92,7 +92,7 @@
       "id": "tp-ship-date",
       "observer": "odile",
       "question": "What is Lantern's ship date now?",
-      "answer": "The ship date is 6 June now; it moved from 30 May because the load tests need another week.",
+      "answer": "The ship date is 6 June now.",
       "kind": "temporal",
       "offline": {
         "steps": [
@@ -161,12 +161,12 @@
       "observer": "lena",
       "target": "bram",
       "question": "How does Bram prefer to receive feedback?",
-      "answer": "Bram prefers written feedback over calls.",
+      "answer": "Bram prefers written feedback.",
       "kind": "cross-peer",
       "offline": {
         "steps": [
           { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "feedback preference" } }] },
-          { "role": "loop", "answer": "Bram prefers written feedback over calls." }
+          { "role": "loop", "answer": "Bram prefers written feedback." }
         ],
         "expected": { "answer_contains": "written feedback", "tool_calls": ["search_conclusions"] }
       }

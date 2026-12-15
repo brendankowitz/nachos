@@ -142,6 +142,35 @@ public sealed class ScoringTests
     }
 
     [Theory]
+    [InlineData("household-preferences", "hp-milk", "oat milk", "only")]
+    [InlineData("household-preferences", "hp-cooking-oil", "olive oil", "butter")]
+    [InlineData("household-preferences", "hp-saturday-chat", "19 degrees", "sleeping")]
+    [InlineData("household-preferences", "hp-basil-watering", "Tomas will water", "Saturday")]
+    [InlineData("team-project", "tp-api-owner", "Lantern API", "load tests")]
+    [InlineData("team-project", "tp-ship-date", "6 June", "30 May")]
+    [InlineData("team-project", "tp-feedback-style", "written feedback", "calls")]
+    [InlineData("travel-timeline", "tt-departure", "9 July", "08:40")]
+    [InlineData("travel-timeline", "tt-return", "13 July", "12 July")]
+    [InlineData("travel-timeline", "tt-stay-and-day-trip", "Lake Ostra", "11 July")]
+    [InlineData("travel-timeline", "tt-seat", "window seat", "coast")]
+    public async Task Judge_GetsAReferenceGivingOnlyWhatWasAsked(string corpusId, string questionId, string asked, string unasked)
+    {
+        var question = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory).Single(c => c.Id == corpusId)
+            .Questions.Single(q => q.Id == questionId);
+        var model = new ScriptedChatClient().EnqueueText("""{"verdict":"correct"}""");
+
+        await new LlmJudge(model).GradeAnswerAsync("ws", question, "an answer", CancellationToken.None);
+
+        // The judge marks an answer giving only part of the reference incorrect, so a reference detail the question did not
+        // ask for would fail a correct answer: the reference leaves it out, and the judge is told not to require one anyway.
+        var request = model.Requests.ShouldHaveSingleItem();
+        var gold = JsonNode.Parse(request.Messages[^1].Text)!["gold_answer"]!.GetValue<string>();
+        AnswerScorer.Contains(gold, asked).ShouldBeTrue(gold);
+        AnswerScorer.Contains(gold, unasked).ShouldBeFalse(gold);
+        request.Messages[0].Text.ShouldContain("did not ask for");
+    }
+
+    [Theory]
     [InlineData("""{"verdict":"right"}""")]
     [InlineData("""{"verdict":"correct","why":"it matches"}""")]
     [InlineData("""{"verdict":true}""")]
