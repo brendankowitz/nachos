@@ -9,12 +9,18 @@ namespace Nachos.Evals;
 /// Such an item leaves the backlog without a vector, so the queue drains while its text is missing from vector reads, and
 /// the store offers no count of them. Everything else passes straight through. Thread-safe, as the store it wraps.
 /// </summary>
-internal sealed class FailedEmbeddingsStore(IMemoryStore inner) : IMemoryStore
+/// <remarks>
+/// A failure is recorded before the store is told, so a reader that sees the backlog drained also sees every failure that
+/// drained it. A mark the store then rejects stays recorded, since the reconciler gave up on the item either way; a repeated
+/// mark is recorded once.
+/// </remarks>
+/// <param name="betweenUpdates">Test-only: awaited between recording a failure and marking it in the store.</param>
+internal sealed class FailedEmbeddingsStore(IMemoryStore inner, Func<Task>? betweenUpdates = null) : IMemoryStore
 {
-    private readonly ConcurrentQueue<PendingEmbedding> _failed = new();
+    private readonly ConcurrentDictionary<PendingEmbedding, byte> _failed = new();
 
-    /// <summary>Every item marked failed so far, in any workspace.</summary>
-    public IReadOnlyList<PendingEmbedding> Failed => [.. _failed];
+    /// <summary>Every item marked failed so far, in any workspace, each once.</summary>
+    public IReadOnlyList<PendingEmbedding> Failed => [.. _failed.Keys];
 
     public IWorkspaceStore Workspaces => inner.Workspaces;
 
@@ -34,7 +40,7 @@ internal sealed class FailedEmbeddingsStore(IMemoryStore inner) : IMemoryStore
 
     public IWorkQueue WorkQueue => inner.WorkQueue;
 
-    public IEmbeddingStore Embeddings => new RecordingEmbeddingStore(inner.Embeddings, _failed);
+    public IEmbeddingStore Embeddings => new RecordingEmbeddingStore(inner.Embeddings, _failed, betweenUpdates);
 
     public ISummaryStore Summaries => inner.Summaries;
 
@@ -46,12 +52,18 @@ internal sealed class FailedEmbeddingsStore(IMemoryStore inner) : IMemoryStore
 
     public bool IsUnavailableFailure(Exception exception) => inner.IsUnavailableFailure(exception);
 
-    private sealed class RecordingEmbeddingStore(IEmbeddingStore inner, ConcurrentQueue<PendingEmbedding> failed) : IEmbeddingStore
+    private sealed class RecordingEmbeddingStore(
+        IEmbeddingStore inner, ConcurrentDictionary<PendingEmbedding, byte> failed, Func<Task>? betweenUpdates) : IEmbeddingStore
     {
         public async Task MarkFailedAsync(PendingEmbedding pending, CancellationToken ct)
         {
+            failed.TryAdd(pending, 0);
+            if (betweenUpdates is not null)
+            {
+                await betweenUpdates().ConfigureAwait(false);
+            }
+
             await inner.MarkFailedAsync(pending, ct).ConfigureAwait(false);
-            failed.Enqueue(pending);
         }
 
         public Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, CancellationToken ct) => inner.ListPendingAsync(limit, ct);
