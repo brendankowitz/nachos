@@ -244,8 +244,8 @@ def _admin_headers(nachos) -> dict[str, str]:
 # (sdk-expected-calls.json) runs through the SDK with a raw-HTTP twin for the exception path; any other call is raw-HTTP
 # wire-only coverage. Terminal SSE frames are asserted on raw HTTP only, never through an SDK text iterator.
 #
-# No SDK source was read. Each SDK call below comes from an example on a public Honcho docs page; the quoted snippet is
-# the shape the page shows (as recorded in the M4 plan's Global Constraints):
+# No SDK source was read. Each SDK call below is cited to an example on a public Honcho docs page; the quoted snippets
+# come from the cited pages:
 #   chat: Chat page, Basic Usage, https://honcho.dev/docs/v3/documentation/features/chat#basic-usage:
 #     "`answer = peer.chat(query)`".
 #   chat_structured: Chat page, same URL: "`peer.chat(query, response_format=...)`".

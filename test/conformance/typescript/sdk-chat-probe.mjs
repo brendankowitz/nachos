@@ -10,8 +10,8 @@
 // fixture-confirmed when the SDK exposes it, sends `POST /v3/workspaces/{w}/peers/{p}/chat` with the documented body and
 // returns what the canned answer gives; each report entry states the reason.
 //
-// No SDK source was read. Each call below comes from an example on a public Honcho docs page; the quoted snippet is the
-// shape the page shows (as recorded in the M4 plan's Global Constraints):
+// No SDK source was read. Each call below is cited to an example on a public Honcho docs page; the quoted snippets come
+// from the cited pages:
 //
 // - chat: Chat page, Basic Usage, https://honcho.dev/docs/v3/documentation/features/chat#basic-usage:
 //   "`const answer = await peer.chat(query);`".
