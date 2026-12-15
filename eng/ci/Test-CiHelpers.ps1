@@ -182,6 +182,17 @@ try {
     CheckFails 'a case-aliased exceptions tuple cannot except a call' "unknown call 'Chat'" {
         Assert-CallsRaw (@($excepted) + $valid[1..5]) $expectedText ('[' + $exceptionText.Replace('"chat"', '"Chat"') + ']')
     }
+    # Invoke-SdkSmoke.ps1 cannot run here (bash, SDK installs, a live host), so its wiring is pinned on the parsed script
+    # (comments ignored): it must still hand the suites NACHOS_SDK_RESULTS and gate on Assert-CiSdkCallRecord over it.
+    Check 'Invoke-SdkSmoke.ps1 still sets NACHOS_SDK_RESULTS and calls Assert-CiSdkCallRecord' {
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Invoke-SdkSmoke.ps1'), [ref]$null, [ref]$null)
+        $sets = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $n.Left.Extent.Text -eq '$env:NACHOS_SDK_RESULTS' -and $n.Right.Extent.Text -eq '$callRecords' }, $true)
+        $gates = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
+            $n.GetCommandName() -eq 'Assert-CiSdkCallRecord' -and $n.Extent.Text -match '-Path\s+\$callRecords\b' }, $true)
+        if ($sets.Count -eq 0) { throw 'It no longer sets $env:NACHOS_SDK_RESULTS to the call-record file.' }
+        if ($gates.Count -eq 0) { throw 'It no longer calls Assert-CiSdkCallRecord on the call-record file.' }
+    }
     $env:Nachos__SqlServer__ConnectionString = 'injected-test-value'
     $env:ConnectionStrings__nachos = 'injected-test-value'
     $env:AZURE_CLIENT_SECRET = 'injected-test-value'
