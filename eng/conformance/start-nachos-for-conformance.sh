@@ -112,8 +112,12 @@ hermetic_exec() {
 
 # What a build step may additionally see (package-feed access only), when the caller has it set.
 build_environment="HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy no_proxy all_proxy SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE NUGET_PACKAGES NUGET_HTTP_CACHE_PATH DOTNET_NUGET_SIGNATURE_VERIFICATION DOTNET_CLI_HOME"
+venv_python="$work_dir/venv/bin/python"
 case "$(uname -s)" in
-  MINGW*|MSYS*) build_environment+=" USERPROFILE APPDATA LOCALAPPDATA ProgramData" ;;
+  MINGW*|MSYS*)
+    build_environment+=" USERPROFILE APPDATA LOCALAPPDATA ProgramData"
+    venv_python="$work_dir/venv/Scripts/python.exe"
+    ;;
 esac
 
 # Build once; the output paths are asked of MSBuild rather than guessed. Builds never reuse shared build servers, MSBuild
@@ -244,8 +248,8 @@ export NACHOS_SDK_RESULTS
 
 echo "== Python (honcho-ai) ==" >&2
 if python3 -m venv "$work_dir/venv" &&
-   "$work_dir/venv/bin/python" -m pip install -q --disable-pip-version-check --require-hashes -r "$python_dir/requirements.lock"; then
-  (cd "$python_dir" && set -a && . "$env_file" && set +a && "$work_dir/venv/bin/python" -m pytest -rs) || status=1
+   "$venv_python" -m pip install -q --disable-pip-version-check --require-hashes -r "$python_dir/requirements.lock"; then
+  (cd "$python_dir" && set -a && . "$env_file" && set +a && "$venv_python" -m pytest -rs) || status=1
 else
   echo "error: installing the Python suite failed" >&2; status=1
 fi
