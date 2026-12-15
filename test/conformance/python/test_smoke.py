@@ -1,14 +1,16 @@
 """Smoke conformance: the unmodified honcho-ai SDK, used through its documented API, against a running Nachos."""
 
+import json
 import time
 import uuid
 
 import httpx
 import pytest
-from honcho import AuthenticationError, Honcho, ServerError
+from honcho import AuthenticationError, Honcho
 from honcho.api_types import SessionPeerConfig
 
 from conftest import MATCH_ALL
+from sdk_exceptions import sdk_or_raw, write_record
 
 
 def test_workspace_get_or_create_and_metadata(honcho: Honcho):
@@ -232,14 +234,165 @@ def test_session_delete_is_accepted_and_blocks_writes(nachos, honcho: Honcho, wo
     honcho.delete_workspace(workspace_id)
 
 
-def test_unimplemented_call_surfaces_501_promptly(nachos, workspace_id: str):
-    client = nachos.client(workspace_id, timeout=3)
-    alice = client.peer("alice")
+def _admin_headers(nachos) -> dict[str, str]:
+    return {"Authorization": f"Bearer {nachos.admin_key}"}
 
+
+# The peer chat scenarios. The conformance host runs the offline fake AI: its deriver turns each message into a
+# conclusion with the message's own text, and its dialectic answer joins the prefetched conclusions, so the answer and
+# the evidence must name every seeded message. Each SDK call goes through `sdk_or_raw`: a fixture-confirmed call
+# (sdk-expected-calls.json) runs through the SDK with a raw-HTTP twin for the exception path; any other call is raw-HTTP
+# wire-only coverage. Terminal SSE frames are asserted on raw HTTP only, never through an SDK text iterator.
+CHAT_QUERY = "What do you know about me?"
+SEEDED = ("I like green tea", "I walk to work")
+LIKES_SCHEMA = {
+    "type": "object",
+    "properties": {"likes": {"type": "string"}, "count": {"type": "integer"}},
+    "required": ["likes"],
+}
+
+
+def _seed_and_drain(nachos, honcho: Honcho, workspace_id: str):
+    alice = honcho.peer("alice")
+    session = honcho.session("s1")
+    session.add_peers([alice])
+    session.add_messages([alice.message(text) for text in SEEDED])
+
+    deadline = time.monotonic() + 30
+    while True:
+        status = httpx.get(f"{nachos.base_url}/v3/workspaces/{workspace_id}/queue/status", headers=_admin_headers(nachos))
+        assert status.status_code == 200, status.text
+        units = status.json()
+        if units["total_work_units"] > 0 and units["pending_work_units"] == 0 and units["in_progress_work_units"] == 0:
+            return alice
+        assert time.monotonic() < deadline, f"the deriver queue did not drain within 30s: {units}"
+        time.sleep(0.2)
+
+
+def _raw_chat(nachos, workspace_id: str, **body) -> httpx.Response:
+    return httpx.post(
+        f"{nachos.base_url}/v3/workspaces/{workspace_id}/peers/alice/chat",
+        json={"query": CHAT_QUERY, **body},
+        headers=_admin_headers(nachos),
+        timeout=30,
+    )
+
+
+def _raw_json(nachos, workspace_id: str, **body) -> dict:
+    response = _raw_chat(nachos, workspace_id, stream=False, **body)
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json"), response.headers["content-type"]
+    return response.json()
+
+
+def _raw_stream(nachos, workspace_id: str, **body) -> tuple[str, dict]:
+    """Reads the SSE body strictly: every event is a single `data: <json>` line, every frame before the last is exactly
+    `{"delta":{"content":<string>},"done":false}`. Returns the concatenated delta text and the terminal frame."""
+    response = _raw_chat(nachos, workspace_id, stream=True, **body)
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream"), response.headers["content-type"]
+    assert response.text.endswith("\n\n"), f"the stream does not end with a complete event: {response.text[-80:]!r}"
+    frames = []
+    for event in response.text[:-2].split("\n\n"):
+        assert event.startswith("data: ") and "\n" not in event, f"malformed SSE event: {event!r}"
+        frames.append(json.loads(event[len("data: "):]))
+    *deltas, terminal = frames
+    for frame in deltas:
+        assert set(frame) == {"delta", "done"} and frame["done"] is False, frame
+        assert set(frame["delta"]) == {"content"} and isinstance(frame["delta"]["content"], str), frame
+    return "".join(frame["delta"]["content"] for frame in deltas), terminal
+
+
+def _assert_answer(content: object) -> None:
+    assert isinstance(content, str), content
+    for text in SEEDED:
+        assert text in content, f"{text!r} missing from the answer {content!r}"
+
+
+def _assert_likes(content: object) -> None:
+    value = json.loads(content)
+    assert isinstance(value, dict) and isinstance(value.get("likes"), str), value
+    if "count" in value:
+        assert isinstance(value["count"], int) and not isinstance(value["count"], bool), value
+
+
+def _assert_evidence(conclusion_contents) -> None:
+    contents = list(conclusion_contents)
+    assert set(SEEDED) <= set(contents), f"the evidence does not list the prefetched conclusions: {contents}"
+
+
+def test_peer_chat_json_and_stream(nachos, honcho: Honcho, workspace_id: str):
+    alice = _seed_and_drain(nachos, honcho, workspace_id)
+    reference = _raw_json(nachos, workspace_id)
+    assert "evidence" not in reference, reference
+    answer = reference["content"]
+    _assert_answer(answer)
+
+    def raw_stream_plain() -> None:
+        text, terminal = _raw_stream(nachos, workspace_id)
+        assert text == answer
+        assert terminal == {"done": True}
+
+    def sdk_chat() -> None:
+        assert alice.chat(CHAT_QUERY) == answer
+
+    def raw_chat() -> None:
+        assert _raw_json(nachos, workspace_id)["content"] == answer
+
+    def sdk_chat_stream() -> None:
+        assert "".join(alice.chat(CHAT_QUERY, stream=True).iter_text()) == answer
+
+    sdk_or_raw("python", "chat", sdk_chat, raw_chat)
+    sdk_or_raw("python", "chat_stream", sdk_chat_stream, raw_stream_plain)
+    # The terminal frame of a plain stream is exactly {"done":true}, with no evidence: checked on raw HTTP every time.
+    raw_stream_plain()
+
+
+def test_peer_chat_structured_and_evidence(nachos, honcho: Honcho, workspace_id: str):
+    alice = _seed_and_drain(nachos, honcho, workspace_id)
+
+    sdk_or_raw(
+        "python",
+        "chat_structured",
+        lambda: _assert_likes(alice.chat(CHAT_QUERY, response_format=LIKES_SCHEMA)),
+        lambda: _assert_likes(_raw_json(nachos, workspace_id, response_format=LIKES_SCHEMA)["content"]),
+    )
+
+    def sdk_evidence() -> None:
+        result = alice.chat(CHAT_QUERY, include_evidence=True)
+        _assert_answer(result.content)
+        _assert_evidence(conclusion.content for conclusion in result.evidence.conclusions)
+
+    def raw_evidence() -> None:
+        body = _raw_json(nachos, workspace_id, include_evidence=True)
+        _assert_answer(body["content"])
+        _assert_evidence(conclusion["content"] for conclusion in body["evidence"]["conclusions"])
+
+    def sdk_stream_evidence() -> None:
+        stream = alice.chat_stream(CHAT_QUERY, include_evidence=True)
+        _assert_answer("".join(chunk for chunk in stream))
+        # The evidence arrives with the terminal frame, so it is read only once the stream is drained.
+        _assert_evidence(conclusion.content for conclusion in stream.evidence.conclusions)
+
+    def raw_stream_evidence() -> None:
+        text, terminal = _raw_stream(nachos, workspace_id, include_evidence=True)
+        _assert_answer(text)
+        assert set(terminal) == {"done", "evidence"} and terminal["done"] is True, terminal
+        _assert_evidence(conclusion["content"] for conclusion in terminal["evidence"]["conclusions"])
+
+    sdk_or_raw("python", "chat_evidence", sdk_evidence, raw_evidence)
+    sdk_or_raw("python", "chat_stream_evidence", sdk_stream_evidence, raw_stream_evidence)
+    # The terminal frame of an evidence stream carries the evidence: checked on raw HTTP every time.
+    raw_stream_evidence()
+
+
+def test_unimplemented_route_surfaces_501_promptly(nachos, workspace_id: str):
+    # Raw HTTP: the 501 probe is a wire check, not an SDK call. Session clone is still unimplemented in this version.
     started = time.monotonic()
-    with pytest.raises(ServerError) as failure:
-        alice.chat("What do you know about me?")
-    assert failure.value.status == 501
+    response = httpx.post(
+        f"{nachos.base_url}/v3/workspaces/{workspace_id}/sessions/s1/clone", headers=_admin_headers(nachos), timeout=3
+    )
+    assert response.status_code == 501, response.text
     assert time.monotonic() - started < 3
 
 
@@ -288,3 +441,5 @@ def test_peer_scoped_key_reads_members_but_cannot_list_workspaces(nachos):
     with pytest.raises(AuthenticationError) as denied:
         list(scoped.workspaces(filters=MATCH_ALL))
     assert denied.value.status == 401
+    # Named record, so the CI gate requires this scenario's denials by name rather than inferring them from counts.
+    write_record({"record": "SCOPED-DENIAL", "sdk": "python", "status": "passed"})
