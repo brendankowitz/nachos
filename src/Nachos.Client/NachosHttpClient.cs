@@ -555,6 +555,7 @@ public sealed class NachosHttpClient : INachosClient
     public async IAsyncEnumerable<DialecticStreamFrame> StreamChatAsync(string workspaceId, string peerId,
         DialecticOptions options, [EnumeratorCancellation] CancellationToken ct = default)
     {
+        const string truncated = "The chat stream ended before its terminal frame.";
         ct.ThrowIfCancellationRequested();
         var (request, bearer) = await CreateRequestAsync(HttpMethod.Post, ChatRoute, [workspaceId, peerId], null,
             ChatBody(options, stream: true), null, ct).ConfigureAwait(false);
@@ -606,6 +607,13 @@ public sealed class NachosHttpClient : INachosClient
                     {
                         line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
                     }
+                    catch (IOException)
+                    {
+                        // A broken response body is truncation, just like EOF without a terminal frame.
+                        // Do not surface the underlying transport exception or override caller cancellation.
+                        ct.ThrowIfCancellationRequested();
+                        throw new IOException(truncated);
+                    }
                     catch (Exception ex)
                     {
                         throw Redacted(ex, bearer);
@@ -613,7 +621,8 @@ public sealed class NachosHttpClient : INachosClient
 
                     if (line is null)
                     {
-                        throw new IOException("The chat stream ended before its terminal frame.");
+                        ct.ThrowIfCancellationRequested();
+                        throw new IOException(truncated);
                     }
 
                     if (line.Length == 0)

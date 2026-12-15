@@ -1,6 +1,9 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Nachos.Abstractions.Contracts;
 using Shouldly;
 
@@ -81,6 +84,50 @@ public sealed class ChatStreamTests
         var error = await Should.ThrowAsync<IOException>(() => Parse([bytes.Length], body));
 
         error.Message.ShouldBe("The chat stream ended before its terminal frame.");
+    }
+
+    [Fact]
+    public async Task KestrelAbortMidFrame_ThrowsTruncationWithoutTransportDetails()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var abort = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var app = builder.Build();
+        app.MapPost("/v3/workspaces/w1/peers/alice/chat", async context =>
+        {
+            context.Response.ContentType = "text/event-stream";
+            await context.Response.WriteAsync("data: {\"delta\":{\"content\":\"first\"},\"done\":false}\n\n" +
+                "data: {\"done\":", context.RequestAborted);
+            await context.Response.Body.FlushAsync(context.RequestAborted);
+            await abort.Task.WaitAsync(context.RequestAborted);
+            context.Abort();
+        });
+        await app.StartAsync(deadline.Token);
+        using var http = new HttpClient(new RetryHandler { InnerHandler = new SocketsHttpHandler() });
+        var client = new NachosHttpClient(http, new NachosClientOptions
+        {
+            BaseAddress = new Uri(app.Urls.Single()),
+            ApiKey = "nk-test",
+        });
+        await using var frames = client.StreamChatAsync("w1", "alice", new DialecticOptions("q"), deadline.Token)
+            .GetAsyncEnumerator();
+        try
+        {
+            (await frames.MoveNextAsync()).ShouldBeTrue();
+            frames.Current.Done.ShouldBeFalse();
+            frames.Current.Delta.ShouldNotBeNull().Content.ShouldBe("first");
+
+            abort.SetResult();
+            var error = await Should.ThrowAsync<IOException>(async () => { await frames.MoveNextAsync(); });
+            error.ShouldBeOfType<IOException>();
+            error.Message.ShouldBe("The chat stream ended before its terminal frame.");
+            error.InnerException.ShouldBeNull();
+        }
+        finally
+        {
+            abort.TrySetResult();
+        }
     }
 
     [Fact]
