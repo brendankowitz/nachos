@@ -1,0 +1,176 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
+using Shouldly;
+
+namespace Nachos.Evals.Tests;
+
+public sealed class ResultsFileTests : IDisposable
+{
+    private readonly string _directory = Directory.CreateTempSubdirectory("nachos-evals-").FullName;
+
+    public void Dispose() => Directory.Delete(_directory, recursive: true);
+
+    [Fact]
+    public async Task ResultsFile_HasRequiredFields()
+    {
+        var (jsonPath, markdownPath) = await Sample(EvalMode.Live).WriteAsync(_directory, CancellationToken.None);
+
+        Path.GetFileName(jsonPath).ShouldBe("run-0001.json");
+        Path.GetFileName(markdownPath).ShouldBe("run-0001.md");
+        var json = JsonNode.Parse(await File.ReadAllTextAsync(jsonPath))!.AsObject();
+        json["run_id"]!.GetValue<string>().ShouldBe("run-0001");
+        json["mode"]!.GetValue<string>().ShouldBe("live");
+        json["git_sha"]!.GetValue<string>().ShouldBe("0123456789abcdef");
+        json["started_at"]!.GetValue<DateTimeOffset>().ShouldBe(Started);
+        json["completed_at"]!.GetValue<DateTimeOffset>().ShouldBe(Started.AddMinutes(3));
+        json["corpora"]!.ToJsonString().ShouldBe("""[{"id":"household-preferences","version":1},{"id":"team-project","version":2}]""");
+        json["levels"]!.ToJsonString().ShouldBe("""["low","high"]""");
+        json["prompts"]!.ToJsonString().ShouldBe("""["deriver@1","dialectic-synthesis@1","dialectic@1"]""");
+        json["model_deployments"]!.ToJsonString().ShouldBe("""{"chat":"chat-deployment","embedding":"embedding-deployment"}""");
+
+        var metrics = json["metrics"]!.AsObject();
+        var byLevel = metrics["accuracy"]!["by_level"]!.AsArray();
+        byLevel.Select(row => row!["key"]!.GetValue<string>()).ShouldBe(["low", "high"]);
+        byLevel[0]!.ToJsonString().ShouldBe("""{"key":"low","correct":2,"total":3,"accuracy":0.6666666666666666}""");
+        metrics["accuracy"]!["by_kind"]!.AsArray().Select(row => row!["key"]!.GetValue<string>())
+            .ShouldBe(["fact", "cross-session", "abstention"]);
+        metrics["conclusion_precision"]!.ToJsonString().ShouldBe("""{"supported":3,"total":4,"precision":0.75}""");
+        metrics["dedup_ratio_mean"]!.GetValue<double>().ShouldBe(0.25);
+
+        var usage = json["usage"]!.AsArray();
+        usage.Count.ShouldBe(3);
+        usage[0]!.ToJsonString().ShouldBe(
+            """{"prompt":"deriver@1","model":"unknown model","calls":2,"input_tokens":100,"output_tokens":10,"cost":null}""");
+
+        var question = json["questions"]!.AsArray()[0]!.AsObject();
+        question.Select(p => p.Key).ShouldBe(
+            ["corpus", "question", "kind", "level", "verdict", "content", "evidence", "input_tokens", "output_tokens"]);
+        question["kind"]!.GetValue<string>().ShouldBe("fact");
+        question["verdict"]!.GetValue<string>().ShouldBe("correct");
+        question["evidence"]!.ToJsonString().ShouldBe("""{"conclusions":2,"messages":1,"tool_calls":1}""");
+        json["questions"]!.AsArray().Single(q => q!["question"]!.GetValue<string>() == "hp-never-met")!["content"].ShouldBeNull();
+
+        var offline = JsonNode.Parse(Sample(EvalMode.Offline).ToJson())!.AsObject();
+        offline["mode"]!.GetValue<string>().ShouldBe("offline");
+        offline.ContainsKey("model_deployments").ShouldBeTrue();
+        offline["model_deployments"].ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Summary_MatchesJson()
+    {
+        var results = Sample(EvalMode.Live);
+        var (jsonPath, markdownPath) = await results.WriteAsync(_directory, CancellationToken.None);
+        var json = await File.ReadAllTextAsync(jsonPath);
+        var markdown = await File.ReadAllTextAsync(markdownPath);
+
+        // The summary is a rendering of the recorded JSON, nothing more.
+        var recorded = EvalResults.FromJson(json);
+        recorded.ToJson().ShouldBe(json);
+        recorded.ToMarkdown().ShouldBe(markdown);
+
+        markdown.ShouldContain("run-0001");
+        markdown.ShouldContain("0123456789abcdef");
+        markdown.ShouldContain("household-preferences v1, team-project v2");
+        markdown.ShouldContain("deriver@1, dialectic-synthesis@1, dialectic@1");
+        markdown.ShouldContain("chat: chat-deployment, embedding: embedding-deployment");
+        markdown.ShouldContain("| low | 2 | 3 | 66.7% |");
+        markdown.ShouldContain("| cross-session | 0 | 1 | 0.0% |");
+        markdown.ShouldContain("3 / 4 (75.0%)");
+        markdown.ShouldContain("0.250");
+        markdown.ShouldContain("| dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | not priced |");
+        markdown.ShouldContain("| deriver@1 | unknown model | 2 | 100 | 10 | not priced |");
+        foreach (var row in recorded.Questions)
+        {
+            markdown.ShouldContain(string.Create(CultureInfo.InvariantCulture,
+                $"| {row.Corpus} | {row.Question} | {Kind(row.Kind)} | {row.Level} | {row.Verdict.ToString().ToLowerInvariant()} | {row.Evidence.Conclusions} | {row.Evidence.Messages} | {row.Evidence.ToolCalls} | {row.InputTokens:N0} | {row.OutputTokens:N0} |"));
+        }
+    }
+
+    [Fact]
+    public async Task Report_RepricesRecordedRun()
+    {
+        var (jsonPath, markdownPath) = await Sample(EvalMode.Live).WriteAsync(_directory, CancellationToken.None);
+        var recordedJson = await File.ReadAllTextAsync(jsonPath);
+        var recordedMarkdown = await File.ReadAllTextAsync(markdownPath);
+        var pricingPath = Path.Combine(_directory, "pricing.json");
+        await File.WriteAllTextAsync(pricingPath, """
+            {
+              "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 },
+              "unknown model": { "input_per_million": 1, "output_per_million": 1 }
+            }
+            """);
+
+        var (pricedJsonPath, pricedMarkdownPath) = await EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None);
+
+        Path.GetFileName(pricedJsonPath).ShouldBe("run-0001.priced.json");
+        Path.GetFileName(pricedMarkdownPath).ShouldBe("run-0001.priced.md");
+        (await File.ReadAllTextAsync(jsonPath)).ShouldBe(recordedJson);
+        (await File.ReadAllTextAsync(markdownPath)).ShouldBe(recordedMarkdown);
+
+        var recorded = EvalResults.FromJson(recordedJson);
+        var priced = EvalResults.FromJson(await File.ReadAllTextAsync(pricedJsonPath));
+        priced.Usage.Select(row => row.Cost).ShouldBe([null, 0.0029m, 0.018m]);
+        priced.Usage.Select(row => (row.Prompt, row.Model, row.Calls, row.InputTokens, row.OutputTokens))
+            .ShouldBe(recorded.Usage.Select(row => (row.Prompt, row.Model, row.Calls, row.InputTokens, row.OutputTokens)));
+        priced.Questions.Count.ShouldBe(recorded.Questions.Count);
+        priced.RunId.ShouldBe(recorded.RunId);
+
+        var pricedMarkdown = await File.ReadAllTextAsync(pricedMarkdownPath);
+        pricedMarkdown.ShouldBe(priced.ToMarkdown());
+        pricedMarkdown.ShouldContain("| dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | 0.018 |");
+        pricedMarkdown.ShouldContain("| deriver@1 | unknown model | 2 | 100 | 10 | not priced |");
+    }
+
+    private static readonly DateTimeOffset Started = new(2026, 12, 15, 1, 0, 0, TimeSpan.Zero);
+
+    private static EvalResults Sample(EvalMode mode)
+    {
+        QuestionResult[] questions =
+        [
+            new("household-preferences", "hp-milk", QuestionKind.Fact, "low", AnswerVerdict.Correct, "Mara only drinks oat milk.",
+                new EvidenceCounts(2, 1, 1), 1_200, 40),
+            new("household-preferences", "hp-milk", QuestionKind.Fact, "high", AnswerVerdict.Correct, "Oat milk.",
+                new EvidenceCounts(2, 1, 1), 1_300, 45),
+            new("household-preferences", "hp-never-met", QuestionKind.Abstention, "low", AnswerVerdict.Correct, null,
+                new EvidenceCounts(0, 0, 1), 800, 10),
+            new("team-project", "tp-api-storage", QuestionKind.CrossSession, "low", AnswerVerdict.Incorrect, "Lena owns it.",
+                new EvidenceCounts(1, 3, 2), 2_000, 60),
+            new("team-project", "tp-never-met", QuestionKind.Abstention, "high", AnswerVerdict.Abstained, "I don't know.",
+                new EvidenceCounts(0, 0, 1), 900, 12),
+        ];
+        UsageRow[] usage =
+        [
+            new("deriver@1", "unknown model", 2, 100, 10, null),
+            new("dialectic-synthesis@1", "gpt-test-model", 1, 1_000, 40, null),
+            new("dialectic@1", "gpt-test-model", 6, 6_000, 300, null),
+        ];
+        var precision = AnswerScorer.Precision(
+        [
+            new ConclusionVerdict("team-project", "a", true),
+            new ConclusionVerdict("team-project", "b", true),
+            new ConclusionVerdict("team-project", "c", true),
+            new ConclusionVerdict("team-project", "d", false),
+        ]);
+
+        return new EvalResults(
+            "run-0001",
+            mode,
+            "0123456789abcdef",
+            Started,
+            Started.AddMinutes(3),
+            [new CorpusVersion("household-preferences", 1), new CorpusVersion("team-project", 2)],
+            ["low", "high"],
+            mode == EvalMode.Live ? new Dictionary<string, string> { ["chat"] = "chat-deployment", ["embedding"] = "embedding-deployment" } : null,
+            new EvalMetrics(AnswerScorer.Accuracy(questions), precision, 0.25),
+            usage,
+            questions);
+    }
+
+    private static string Kind(QuestionKind kind) => kind switch
+    {
+        QuestionKind.CrossSession => "cross-session",
+        QuestionKind.CrossPeer => "cross-peer",
+        _ => kind.ToString().ToLowerInvariant(),
+    };
+}

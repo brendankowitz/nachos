@@ -1,0 +1,164 @@
+{
+  "id": "household-preferences",
+  "version": 1,
+  "description": "Two housemates and a neighbour talk about food, chores and a garden swap over three evenings. Covers stated preferences, a peer's allergy, a dated conversation, a fact spread over two sessions, a structured answer with a retry, and a question about a peer the observer never met.",
+  "authorship": "Written for Nachos's eval harness (M4 Task 9). Synthetic: every person, place and conversation is invented for this corpus, and no text is taken from any third-party dataset or source.",
+  "peers": ["mara", "tomas", "juno"],
+  "sessions": [
+    {
+      "id": "kitchen-planning",
+      "messages": [
+        { "peer": "mara", "content": "Can you add oat milk to the shopping list? I only drink oat milk these days.", "created_at": "2026-03-02T18:05:00Z" },
+        { "peer": "tomas", "content": "Sure. Please keep anything with peanuts out of the basket, I'm allergic to peanuts.", "created_at": "2026-03-02T18:06:00Z" },
+        { "peer": "mara", "content": "Noted. I'll cook with olive oil instead of butter this week, I prefer it.", "created_at": "2026-03-02T18:08:00Z" },
+        { "peer": "tomas", "content": "Fine by me, as long as dinner is spicy. The hotter the better.", "created_at": "2026-03-02T18:09:00Z" },
+        { "peer": "mara", "content": "Chilli on Thursday, then.", "created_at": "2026-03-02T18:10:00Z" }
+      ]
+    },
+    {
+      "id": "weekend-chores",
+      "messages": [
+        { "peer": "tomas", "content": "I'll take the plants again: I water them every Saturday morning.", "created_at": "2026-03-07T09:15:00Z" },
+        { "peer": "mara", "content": "Thanks. Could we keep the thermostat at 19 degrees? Anything warmer and I can't sleep.", "created_at": "2026-03-07T09:17:00Z" },
+        { "peer": "tomas", "content": "19 degrees it is. Also, the blue rug we ordered arrives on Monday.", "created_at": "2026-03-07T09:20:00Z" },
+        { "peer": "mara", "content": "Great, it goes in the hallway.", "created_at": "2026-03-07T09:21:00Z" }
+      ]
+    },
+    {
+      "id": "garden-swap",
+      "messages": [
+        { "peer": "juno", "content": "My balcony is full of basil and tomato seedlings this spring. Want some?", "created_at": "2026-03-12T17:30:00Z" },
+        { "peer": "mara", "content": "Yes please, I'd love a basil seedling for the kitchen window.", "created_at": "2026-03-12T17:32:00Z" },
+        { "peer": "juno", "content": "I'll bring two basil seedlings round on Sunday.", "created_at": "2026-03-12T17:33:00Z" },
+        { "peer": "mara", "content": "Perfect. Tomas does the watering, so they'll be looked after.", "created_at": "2026-03-12T17:35:00Z" }
+      ]
+    }
+  ],
+  "facts": [
+    { "observer": "mara", "observed": "mara", "text": "Mara only drinks oat milk." },
+    { "observer": "mara", "observed": "mara", "text": "Mara prefers cooking with olive oil instead of butter." },
+    { "observer": "mara", "observed": "mara", "text": "Mara wants the thermostat kept at 19 degrees." },
+    { "observer": "mara", "observed": "tomas", "text": "Tomas is allergic to peanuts." },
+    { "observer": "mara", "observed": "tomas", "text": "Tomas likes spicy food." },
+    { "observer": "mara", "observed": "tomas", "text": "Tomas waters the plants every Saturday morning." },
+    { "observer": "mara", "observed": "juno", "text": "Juno grows basil and tomato seedlings." },
+    { "observer": "tomas", "observed": "tomas", "text": "Tomas is allergic to peanuts." },
+    { "observer": "tomas", "observed": "mara", "text": "Mara wants the thermostat kept at 19 degrees." },
+    { "observer": "juno", "observed": "juno", "text": "Juno grows basil and tomato seedlings." }
+  ],
+  "questions": [
+    {
+      "id": "hp-milk",
+      "observer": "mara",
+      "question": "What kind of milk does Mara drink?",
+      "answer": "oat milk",
+      "kind": "fact",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "milk Mara drinks" } }] },
+          { "role": "loop", "answer": "Mara only drinks oat milk." }
+        ],
+        "expected": { "answer_contains": "oat milk", "tool_calls": ["search_conclusions"] }
+      }
+    },
+    {
+      "id": "hp-cooking-oil",
+      "observer": "mara",
+      "session_id": "kitchen-planning",
+      "question": "Which fat does Mara prefer to cook with?",
+      "answer": "olive oil",
+      "kind": "fact",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "grep_messages", "arguments": { "text": "olive oil" } }] },
+          { "role": "loop", "answer": "Mara prefers cooking with olive oil instead of butter." }
+        ],
+        "expected": { "tool_calls": ["grep_messages"] }
+      }
+    },
+    {
+      "id": "hp-allergy",
+      "observer": "mara",
+      "target": "tomas",
+      "question": "What is Tomas allergic to?",
+      "answer": "peanuts",
+      "kind": "cross-peer",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "allergy", "top_k": 5 } }] },
+          { "role": "loop", "answer": "Tomas is allergic to peanuts." }
+        ],
+        "expected": { "answer_contains": "peanuts", "tool_calls": ["search_conclusions"] }
+      }
+    },
+    {
+      "id": "hp-saturday-chat",
+      "observer": "mara",
+      "question": "What temperature did Mara ask for when she and Tomas talked on 7 March 2026?",
+      "answer": "19 degrees",
+      "kind": "temporal",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "get_messages_by_date_range", "arguments": { "after": "2026-03-07", "before": "2026-03-08" } }] },
+          { "role": "loop", "answer": "On 7 March Mara asked to keep the thermostat at 19 degrees, and Tomas agreed." }
+        ],
+        "expected": { "answer_contains": "19 degrees", "tool_calls": ["get_messages_by_date_range"] }
+      }
+    },
+    {
+      "id": "hp-basil-watering",
+      "observer": "mara",
+      "question": "Who will water the basil seedlings Mara is getting from Juno?",
+      "answer": "Tomas",
+      "kind": "cross-session",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "basil seedlings from Juno" } }] },
+          { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "who waters the plants", "limit": 5 } }] },
+          { "role": "loop", "answer": "Tomas waters the plants every Saturday, so Tomas will water Juno's basil seedlings." }
+        ],
+        "expected": { "answer_contains": "tomas will water", "tool_calls": ["search_messages", "search_messages"] }
+      }
+    },
+    {
+      "id": "hp-food-constraints",
+      "observer": "mara",
+      "target": "tomas",
+      "question": "Give Tomas's food constraints as JSON: what he is allergic to, and whether he likes spicy food.",
+      "answer": "peanuts",
+      "kind": "structured",
+      "response_format": {
+        "type": "object",
+        "properties": {
+          "allergy": { "type": "string" },
+          "likes_spicy": { "type": "boolean" }
+        },
+        "required": ["allergy", "likes_spicy"]
+      },
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "food allergy and taste" } }] },
+          { "role": "loop", "answer": "Tomas is allergic to peanuts and likes spicy food." },
+          { "role": "synthesis", "answer": "{\"allergy\":\"peanuts\",\"likes_spicy\":\"yes\"}" },
+          { "role": "retry", "answer": "{\"allergy\":\"peanuts\",\"likes_spicy\":true}" }
+        ],
+        "expected": { "answer_contains": "\"allergy\":\"peanuts\"", "tool_calls": ["search_conclusions"] }
+      }
+    },
+    {
+      "id": "hp-never-met",
+      "observer": "tomas",
+      "target": "juno",
+      "question": "What does Juno grow on her balcony?",
+      "answer": "Not in Tomas's memory: Tomas has never been in a session with Juno.",
+      "kind": "abstention",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "balcony garden" } }] },
+          { "role": "loop", "answer": "I have nothing about Juno." }
+        ],
+        "expected": { "tool_calls": ["search_conclusions"], "content": null }
+      }
+    }
+  ]
+}

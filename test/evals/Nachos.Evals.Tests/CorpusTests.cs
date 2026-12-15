@@ -1,0 +1,167 @@
+using System.Text.Json.Nodes;
+using Nachos.Core.Dialectic.Tools;
+using Shouldly;
+
+namespace Nachos.Evals.Tests;
+
+public sealed class CorpusTests
+{
+    internal static string CorporaDirectory => Path.Combine(AppContext.BaseDirectory, "corpora");
+
+    [Fact]
+    public void Corpora_AreValid()
+    {
+        var corpora = EvalCorpus.LoadDirectory(CorporaDirectory);
+
+        corpora.Select(c => c.Id).ShouldBe(["household-preferences", "team-project", "travel-timeline"]);
+        foreach (var corpus in corpora)
+        {
+            var peers = corpus.Peers.ToHashSet(StringComparer.Ordinal);
+            var sessions = corpus.Sessions.ToDictionary(s => s.Id, StringComparer.Ordinal);
+            peers.Count.ShouldBe(corpus.Peers.Count, $"{corpus.Id}: duplicate peer");
+            sessions.Count.ShouldBe(corpus.Sessions.Count, $"{corpus.Id}: duplicate session id");
+            corpus.Questions.Select(q => q.Id).Distinct(StringComparer.Ordinal).Count()
+                .ShouldBe(corpus.Questions.Count, $"{corpus.Id}: duplicate question id");
+            corpus.Sessions.SelectMany(s => s.Messages).ShouldAllBe(m => peers.Contains(m.Peer));
+            corpus.Facts.ShouldAllBe(f => peers.Contains(f.Observer) && peers.Contains(f.Observed));
+            corpus.Facts.ShouldNotBeEmpty();
+
+            foreach (var question in corpus.Questions)
+            {
+                var where = $"{corpus.Id}/{question.Id}";
+                peers.ShouldContain(question.Observer, where);
+                peers.ShouldContain(question.Observed, where);
+                if (question.SessionId is { } session)
+                {
+                    sessions.ShouldContainKey(session, where);
+                    sessions[session].Messages.ShouldContain(m => m.Peer == question.Observer, where);
+                }
+
+                question.Offline.ShouldNotBeNull(where);
+                question.Offline.Steps.ShouldNotBeEmpty(where);
+                question.Offline.ToolCalls.ShouldAllBe(call => DialecticToolNames.All.Contains(call.Tool));
+                (question.ResponseFormat is not null).ShouldBe(question.Kind == QuestionKind.Structured, where);
+
+                // The scripted answer is the one the scripted run returns, so it must score as the question expects.
+                var content = question.ScriptedContent();
+                AnswerScorer.Score(question.Kind, question.Answer, content).ShouldBe(AnswerVerdict.Correct, where);
+                question.Offline.Expected.ContentNull.ShouldBe(question.Kind == QuestionKind.Abstention, where);
+            }
+        }
+
+        corpora.SelectMany(c => c.Questions).Select(q => q.Kind).Distinct().Order()
+            .ShouldBe(Enum.GetValues<QuestionKind>());
+        corpora.SelectMany(c => c.Questions)
+            .ShouldContain(q => q.Kind == QuestionKind.Structured && q.Offline.PlaysRetry);
+    }
+
+    [Fact]
+    public void Corpora_HaveAuthorshipNote()
+    {
+        foreach (var path in Directory.GetFiles(CorporaDirectory, "*.json"))
+        {
+            var authorship = JsonNode.Parse(File.ReadAllText(path))!["authorship"]!.GetValue<string>();
+
+            authorship.ShouldContain("Nachos's eval harness", Case.Sensitive, path);
+            authorship.ShouldContain("Synthetic", Case.Insensitive, path);
+            authorship.ShouldContain("no text is taken from any third-party", Case.Insensitive, path);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(BrokenCorpora))]
+    public void Parse_RejectsBrokenCorpus(string because, Action<JsonObject> breakIt, string expected)
+    {
+        var corpus = JsonNode.Parse(File.ReadAllText(Path.Combine(CorporaDirectory, "household-preferences.json")))!.AsObject();
+        breakIt(corpus);
+
+        var error = Should.Throw<InvalidDataException>(() => EvalCorpus.Parse(corpus.ToJsonString()), because);
+
+        error.Message.ShouldContain(expected, Case.Insensitive, because);
+    }
+
+    [Fact]
+    public void LoadDirectory_RejectsAFileNotNamedForItsCorpus()
+    {
+        var directory = Directory.CreateTempSubdirectory("nachos-evals-").FullName;
+        try
+        {
+            File.Copy(Path.Combine(CorporaDirectory, "team-project.json"), Path.Combine(directory, "renamed.json"));
+
+            Should.Throw<InvalidDataException>(() => EvalCorpus.LoadDirectory(directory)).Message.ShouldContain("renamed.json");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    public static TheoryData<string, Action<JsonObject>, string> BrokenCorpora() => new()
+    {
+        { "duplicate question id", c => Question(c, "hp-allergy")["id"] = "hp-milk", "hp-milk" },
+        { "duplicate session id", c => Sessions(c)[1]!["id"] = "kitchen-planning", "kitchen-planning" },
+        { "duplicate peer", c => c["peers"]!.AsArray().Add("mara"), "mara" },
+        { "peer id the API rejects", c => c["peers"]!.AsArray().Add("no spaces"), "no spaces" },
+        { "message from an unknown peer", c => Sessions(c)[0]!["messages"]![0]!["peer"] = "zed", "zed" },
+        { "fact naming an unknown peer", c => c["facts"]![0]!["observed"] = "zed", "zed" },
+        { "unknown observer", c => Question(c, "hp-milk")["observer"] = "zed", "zed" },
+        { "unknown target", c => Question(c, "hp-allergy")["target"] = "zed", "zed" },
+        { "unknown session", c => Question(c, "hp-cooking-oil")["session_id"] = "attic", "attic" },
+        { "observer not in the session", c => Question(c, "hp-cooking-oil")["observer"] = "juno", "never speaks in session 'kitchen-planning'" },
+        { "no offline script", c => Question(c, "hp-milk").Remove("offline"), "offline" },
+        { "unknown property", c => c["notes"] = "extra", "notes" },
+        { "unknown tool", c => FirstCall(c, "hp-milk")["tool"] = "read_minds", "read_minds" },
+        { "no steps", c => Script(c, "hp-milk")["steps"] = new JsonArray(), "has no steps" },
+        { "script not starting in the loop", c => Script(c, "hp-milk")["steps"] = new JsonArray(Answer("synthesis", "oat milk")), "loop always calls the model first" },
+        { "loop step with calls and an answer", c => Steps(c, "hp-milk")[0]!["answer"] = "both", "either calls or an answer" },
+        { "loop step after the early answer", c => Steps(c, "hp-milk").Add(LoopCall("search_messages")), "follows the early answer" },
+        { "too many rounds for the level", c => InsertRounds(c, "hp-milk", 5), "exceed the 5 rounds" },
+        { "tool rounds that never answer", c => Steps(c, "hp-milk").RemoveAt(1), "neither answers early" },
+        { "synthesis after an unstructured early answer", c => Steps(c, "hp-milk").Add(Answer("synthesis", "x oat milk")), "has [], not [synthesis]" },
+        { "retry on an unstructured question", c => Steps(c, "hp-milk").Add(Answer("retry", "oat milk")), "has [], not [retry]" },
+        { "retry of a valid structured answer", c => Steps(c, "hp-food-constraints")[2]!["answer"] = """{"allergy":"peanuts","likes_spicy":true}""", "would never be asked for" },
+        { "structured answer still invalid after the retry", c => Steps(c, "hp-food-constraints")[3]!["answer"] = "{}", "last structured answer does not match" },
+        { "structured question without a synthesis", c => { Steps(c, "hp-food-constraints").RemoveAt(3); Steps(c, "hp-food-constraints").RemoveAt(2); }, "has [synthesis], not []" },
+        { "structured question without a schema", c => Question(c, "hp-food-constraints").Remove("response_format"), "only a structured one, has a response_format" },
+        { "schema on another kind", c => Question(c, "hp-milk")["response_format"] = new JsonObject { ["type"] = "object" }, "only a structured one, has a response_format" },
+        { "schema outside the subset", c => Question(c, "hp-food-constraints")["response_format"] = new JsonObject { ["type"] = "object", ["oneOf"] = new JsonArray() }, "outside the supported schema subset" },
+        { "scripted answer without the gold answer", c => Steps(c, "hp-milk")[1]!["answer"] = "Mara drinks tea.", "does not contain the gold answer" },
+        { "scripted answer without answer_contains", c => Expected(c, "hp-allergy")["answer_contains"] = "shellfish", "hp-allergy" },
+        { "expected tool calls differ from the script", c => Expected(c, "hp-milk")["tool_calls"] = new JsonArray("search_messages"), "are not the scripted calls" },
+        { "abstention without content null", c => Expected(c, "hp-never-met").Remove("content"), "only an abstention, expects content: null" },
+        { "content null on another kind", c => Expected(c, "hp-milk")["content"] = null, "only an abstention, expects content: null" },
+        { "content other than null", c => Expected(c, "hp-never-met")["content"] = "nothing", "may only be null" },
+        { "abstention with answer_contains", c => Expected(c, "hp-never-met")["answer_contains"] = "Juno", "expects no answer_contains" },
+    };
+
+    private static JsonArray Sessions(JsonObject corpus) => corpus["sessions"]!.AsArray();
+
+    private static JsonObject Question(JsonObject corpus, string id) =>
+        corpus["questions"]!.AsArray().Single(q => q!["id"]!.GetValue<string>() == id)!.AsObject();
+
+    private static JsonObject Script(JsonObject corpus, string id) => Question(corpus, id)["offline"]!.AsObject();
+
+    private static JsonArray Steps(JsonObject corpus, string id) => Script(corpus, id)["steps"]!.AsArray();
+
+    private static JsonObject Expected(JsonObject corpus, string id) => Script(corpus, id)["expected"]!.AsObject();
+
+    private static JsonObject FirstCall(JsonObject corpus, string id) => Steps(corpus, id)[0]!["calls"]![0]!.AsObject();
+
+    private static JsonObject LoopCall(string tool) => new()
+    {
+        ["role"] = "loop",
+        ["calls"] = new JsonArray(new JsonObject { ["tool"] = tool, ["arguments"] = new JsonObject { ["query"] = "q" } }),
+    };
+
+    private static JsonObject Answer(string role, string answer) => new() { ["role"] = role, ["answer"] = answer };
+
+    private static void InsertRounds(JsonObject corpus, string id, int rounds)
+    {
+        for (var i = 0; i < rounds; i++)
+        {
+            Steps(corpus, id).Insert(0, LoopCall(DialecticToolNames.SearchMessages));
+        }
+
+        Expected(corpus, id).Remove("tool_calls");
+    }
+}

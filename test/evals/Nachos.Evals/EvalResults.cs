@@ -1,0 +1,233 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+
+namespace Nachos.Evals;
+
+internal enum EvalMode
+{
+    Offline,
+    Live,
+}
+
+/// <summary>
+/// One run's results: written as <c>&lt;run-id&gt;.json</c> and rendered from that same record as the Markdown summary
+/// <c>&lt;run-id&gt;.md</c>, so the two always agree.
+/// </summary>
+/// <param name="RunId">Names the run's files, so it is restricted to <c>[a-zA-Z0-9_-]</c>.</param>
+/// <param name="ModelDeployments">The live run's deployments by role (<c>chat</c>, <c>embedding</c>); null offline.</param>
+internal sealed record EvalResults(
+    string RunId,
+    EvalMode Mode,
+    string GitSha,
+    DateTimeOffset StartedAt,
+    DateTimeOffset CompletedAt,
+    IReadOnlyList<CorpusVersion> Corpora,
+    IReadOnlyList<string> Levels,
+    IReadOnlyDictionary<string, string>? ModelDeployments,
+    EvalMetrics Metrics,
+    IReadOnlyList<UsageRow> Usage,
+    IReadOnlyList<QuestionResult> Questions)
+{
+    /// <summary>The prompt ids and versions the run's model calls carried, from <see cref="Usage"/>.</summary>
+    public IReadOnlyList<string> Prompts => [.. Usage.Select(row => row.Prompt).Distinct().Order(StringComparer.Ordinal)];
+
+    public string ToJson() => JsonSerializer.Serialize(this, EvalJson.Options);
+
+    /// <exception cref="InvalidDataException">The JSON is not a results file.</exception>
+    public static EvalResults FromJson(string json)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<EvalResults>(json, EvalJson.Options)
+                ?? throw new InvalidDataException("The results file is JSON null.");
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"The results file does not match the results format: {ex.Message}", ex);
+        }
+    }
+
+    public string ToMarkdown()
+    {
+        var md = new MarkdownBuilder();
+        md.Line($"# Nachos eval run {Cell(RunId)}").Line();
+        md.Header("Field", "Value");
+        md.Row("Mode", EvalJson.Name(Mode));
+        md.Row("Git SHA", Cell(GitSha));
+        md.Row("Started", StartedAt.ToString("O", CultureInfo.InvariantCulture));
+        md.Row("Completed", CompletedAt.ToString("O", CultureInfo.InvariantCulture));
+        md.Row("Corpora", string.Join(", ", Corpora.Select(corpus => $"{Cell(corpus.Id)} v{Number(corpus.Version)}")));
+        md.Row("Levels", string.Join(", ", Levels.Select(Cell)));
+        md.Row("Prompts", string.Join(", ", Prompts.Select(Cell)));
+        md.Row("Model deployments", ModelDeployments is null
+            ? "none (offline)"
+            : string.Join(", ", ModelDeployments.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => $"{Cell(pair.Key)}: {Cell(pair.Value)}")));
+
+        md.Line().Line("## Metrics").Line();
+        md.Header("Metric", "Value");
+        md.Row("Conclusion precision", Metrics.ConclusionPrecision is { Total: > 0 } precision
+            ? $"{Number(precision.Supported)} / {Number(precision.Total)} ({Percent(precision.Precision!.Value)})"
+            : "not judged");
+        md.Row("Dedup ratio (mean)", Metrics.DedupRatioMean is { } ratio
+            ? ratio.ToString("0.000", CultureInfo.InvariantCulture)
+            : "no batches recorded");
+        AccuracyTable(md, "Accuracy by level", "Level", Metrics.Accuracy.ByLevel);
+        AccuracyTable(md, "Accuracy by kind", "Kind", Metrics.Accuracy.ByKind);
+
+        md.Line().Line("## Tokens and cost").Line();
+        md.Header("Prompt", "Model", "Calls", "Input tokens", "Output tokens", "Cost");
+        foreach (var row in Usage)
+        {
+            md.Row(Cell(row.Prompt), Cell(row.Model), Number(row.Calls), Number(row.InputTokens), Number(row.OutputTokens), Cost(row.Cost));
+        }
+
+        md.Row("**Total**", "", Number(Usage.Sum(row => row.Calls)), Number(Usage.Sum(row => row.InputTokens)),
+            Number(Usage.Sum(row => row.OutputTokens)), TotalCost());
+
+        md.Line().Line("## Questions").Line();
+        md.Header("Corpus", "Question", "Kind", "Level", "Verdict", "Conclusions", "Messages", "Tool calls", "Input tokens", "Output tokens");
+        foreach (var row in Questions)
+        {
+            md.Row(Cell(row.Corpus), Cell(row.Question), EvalJson.Name(row.Kind), Cell(row.Level), EvalJson.Name(row.Verdict),
+                Number(row.Evidence.Conclusions), Number(row.Evidence.Messages), Number(row.Evidence.ToolCalls),
+                Number(row.InputTokens), Number(row.OutputTokens));
+        }
+
+        return md.ToString();
+    }
+
+    /// <summary>The same run with every usage row priced from <paramref name="pricing"/>; tokens are unchanged.</summary>
+    public EvalResults Reprice(PricingFile? pricing) => this with { Usage = [.. Usage.Select(row => row.Price(pricing))] };
+
+    /// <summary>Writes <c>&lt;run-id&gt;.json</c> and <c>&lt;run-id&gt;.md</c> into <paramref name="directory"/>, creating it.</summary>
+    public Task<(string JsonPath, string MarkdownPath)> WriteAsync(string directory, CancellationToken ct) =>
+        WriteAsync(directory, RunId, ct);
+
+    /// <summary>
+    /// The <c>report</c> operation: re-prices the recorded run at <paramref name="resultsPath"/> with the pricing file at
+    /// <paramref name="pricingPath"/> and writes <c>&lt;run-id&gt;.priced.json</c> and <c>.priced.md</c> beside it, leaving
+    /// the recorded run untouched.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The results or the pricing file is invalid.</exception>
+    public static async Task<(string JsonPath, string MarkdownPath)> ReportAsync(string resultsPath, string pricingPath, CancellationToken ct)
+    {
+        var recorded = FromJson(await File.ReadAllTextAsync(resultsPath, ct).ConfigureAwait(false));
+        var priced = recorded.Reprice(PricingFile.Load(pricingPath));
+        var directory = Path.GetDirectoryName(Path.GetFullPath(resultsPath))!;
+        return await priced.WriteAsync(directory, $"{recorded.RunId}.priced", ct).ConfigureAwait(false);
+    }
+
+    private async Task<(string JsonPath, string MarkdownPath)> WriteAsync(string directory, string baseName, CancellationToken ct)
+    {
+        var problems = new List<string>();
+        EvalCorpus.RequireName(problems, "run_id", RunId);
+        if (problems.Count > 0)
+        {
+            throw new InvalidDataException(problems[0]);
+        }
+
+        Directory.CreateDirectory(directory);
+        var jsonPath = Path.Combine(directory, $"{baseName}.json");
+        var markdownPath = Path.Combine(directory, $"{baseName}.md");
+        await File.WriteAllTextAsync(jsonPath, ToJson(), ct).ConfigureAwait(false);
+        await File.WriteAllTextAsync(markdownPath, ToMarkdown(), ct).ConfigureAwait(false);
+        return (jsonPath, markdownPath);
+    }
+
+    private string TotalCost()
+    {
+        var priced = Usage.Where(row => row.Cost is not null).ToList();
+        if (priced.Count == 0)
+        {
+            return "not priced";
+        }
+
+        var total = Cost(priced.Sum(row => row.Cost));
+        return priced.Count == Usage.Count ? total : $"{total} (excludes not-priced rows)";
+    }
+
+    private static void AccuracyTable(MarkdownBuilder md, string title, string keyHeader, IReadOnlyList<AccuracyRow> rows)
+    {
+        md.Line().Line($"### {title}").Line();
+        md.Header(keyHeader, "Correct", "Total", "Accuracy");
+        foreach (var row in rows)
+        {
+            md.Row(Cell(row.Key), Number(row.Correct), Number(row.Total), Percent(row.Accuracy));
+        }
+    }
+
+    private static string Cost(decimal? cost) =>
+        cost is { } value ? value.ToString("0.########", CultureInfo.InvariantCulture) : "not priced";
+
+    private static string Percent(double share) => (share * 100).ToString("0.0", CultureInfo.InvariantCulture) + "%";
+
+    private static string Number(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
+
+    /// <summary>Text from the run (ids, model names) made safe for one table cell.</summary>
+    private static string Cell(string text) => text.Replace("|", "\\|", StringComparison.Ordinal).ReplaceLineEndings(" ");
+
+    /// <summary>Builds Markdown with <c>\n</c> line endings, so a summary is byte-identical on every platform.</summary>
+    private sealed class MarkdownBuilder
+    {
+        private readonly StringBuilder _text = new();
+
+        public MarkdownBuilder Line(string text = "")
+        {
+            _text.Append(text).Append('\n');
+            return this;
+        }
+
+        public void Header(params string[] cells)
+        {
+            Row(cells);
+            Row([.. cells.Select(_ => "---")]);
+        }
+
+        public void Row(params string[] cells) => Line($"| {string.Join(" | ", cells)} |");
+
+        public override string ToString() => _text.ToString();
+    }
+}
+
+internal sealed record CorpusVersion(string Id, int Version);
+
+/// <param name="ConclusionPrecision">Null when no conclusion was judged (every offline run).</param>
+/// <param name="DedupRatioMean">Null when the worker committed no batch with observer facts.</param>
+internal sealed record EvalMetrics(AccuracyMetrics Accuracy, PrecisionMetric? ConclusionPrecision, double? DedupRatioMean);
+
+internal sealed record AccuracyMetrics(IReadOnlyList<AccuracyRow> ByLevel, IReadOnlyList<AccuracyRow> ByKind);
+
+/// <param name="Key">The level or kind name.</param>
+/// <param name="Total">At least 1: a row exists only for a level or kind that was asked.</param>
+internal sealed record AccuracyRow(string Key, int Correct, int Total)
+{
+    public double Accuracy => (double)Correct / Total;
+}
+
+internal sealed record PrecisionMetric(int Supported, int Total)
+{
+    /// <summary>Null when nothing was judged.</summary>
+    public double? Precision => Total == 0 ? null : (double)Supported / Total;
+}
+
+/// <param name="Cost">Tokens × the pricing file's prices; null when not priced.</param>
+internal sealed record UsageRow(string Prompt, string Model, int Calls, long InputTokens, long OutputTokens, decimal? Cost)
+{
+    /// <summary>This row priced from <paramref name="pricing"/>: not priced without a file or for a model it does not list.</summary>
+    public UsageRow Price(PricingFile? pricing) => this with { Cost = pricing?.CostOf(Model, InputTokens, OutputTokens) };
+}
+
+/// <param name="Content">The answer as returned; null when it was <c>content: null</c>.</param>
+internal sealed record QuestionResult(
+    string Corpus,
+    string Question,
+    QuestionKind Kind,
+    string Level,
+    AnswerVerdict Verdict,
+    string? Content,
+    EvidenceCounts Evidence,
+    long InputTokens,
+    long OutputTokens);
+
+internal sealed record EvidenceCounts(int Conclusions, int Messages, int ToolCalls);

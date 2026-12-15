@@ -1,0 +1,462 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Nachos.Abstractions;
+using Nachos.Core.Configuration;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dialectic.StructuredOutput;
+using Nachos.Core.Dialectic.Tools;
+
+namespace Nachos.Evals;
+
+/// <summary>
+/// One eval corpus: the peers, the sessions and their messages to append, the gold facts for conclusion precision, and
+/// the questions to ask. <see cref="Parse"/> is the only way one is made, and it rejects a corpus that breaks any rule.
+/// </summary>
+internal sealed record EvalCorpus(
+    string Id,
+    int Version,
+    string Description,
+    string Authorship,
+    IReadOnlyList<string> Peers,
+    IReadOnlyList<EvalSession> Sessions,
+    IReadOnlyList<EvalFact> Facts,
+    IReadOnlyList<EvalQuestion> Questions)
+{
+    /// <exception cref="InvalidDataException">The JSON is malformed, or the corpus breaks a rule; the message lists every problem.</exception>
+    public static EvalCorpus Parse(string json)
+    {
+        EvalCorpus? corpus;
+        try
+        {
+            corpus = JsonSerializer.Deserialize<EvalCorpus>(json, EvalJson.Options);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"The corpus does not match the corpus format: {ex.Message}", ex);
+        }
+
+        if (corpus is null)
+        {
+            throw new InvalidDataException("The corpus is JSON null.");
+        }
+
+        var problems = corpus.Problems();
+        return problems.Count == 0
+            ? corpus
+            : throw new InvalidDataException(
+                $"Corpus '{corpus.Id}' is invalid:{Environment.NewLine}- {string.Join($"{Environment.NewLine}- ", problems)}");
+    }
+
+    /// <summary>Every <c>*.json</c> corpus in <paramref name="directory"/>, by file name; each file is named for its corpus id.</summary>
+    /// <exception cref="InvalidDataException">A corpus is invalid, misnamed, or the directory holds none.</exception>
+    /// <exception cref="DirectoryNotFoundException">The directory does not exist.</exception>
+    public static IReadOnlyList<EvalCorpus> LoadDirectory(string directory)
+    {
+        var files = Directory.GetFiles(directory, "*.json").Order(StringComparer.Ordinal).ToList();
+        if (files.Count == 0)
+        {
+            throw new InvalidDataException($"No *.json corpus in '{directory}'.");
+        }
+
+        var corpora = new List<EvalCorpus>(files.Count);
+        foreach (var file in files)
+        {
+            var name = Path.GetFileName(file);
+            EvalCorpus corpus;
+            try
+            {
+                corpus = Parse(File.ReadAllText(file));
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new InvalidDataException($"{name}: {ex.Message}", ex);
+            }
+
+            // Naming the file for the id makes ids unique across the directory and lets --corpus select by file.
+            if (corpus.Id != Path.GetFileNameWithoutExtension(file))
+            {
+                throw new InvalidDataException($"{name} holds corpus '{corpus.Id}'; a corpus file is named for its id.");
+            }
+
+            corpora.Add(corpus);
+        }
+
+        return corpora;
+    }
+
+    private List<string> Problems()
+    {
+        var problems = new List<string>();
+        RequireName(problems, "id", Id);
+        if (Version < 1)
+        {
+            problems.Add("version must be at least 1.");
+        }
+
+        if (string.IsNullOrWhiteSpace(Description) || string.IsNullOrWhiteSpace(Authorship))
+        {
+            problems.Add("description and authorship must not be empty.");
+        }
+
+        var peers = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var peer in Peers)
+        {
+            RequireName(problems, "peer", peer);
+            if (!peers.Add(peer))
+            {
+                problems.Add($"peer '{peer}' is listed twice.");
+            }
+        }
+
+        var sessions = new Dictionary<string, EvalSession>(StringComparer.Ordinal);
+        foreach (var session in Sessions)
+        {
+            RequireName(problems, "session", session.Id);
+            if (!sessions.TryAdd(session.Id, session))
+            {
+                problems.Add($"session '{session.Id}' is listed twice.");
+            }
+
+            if (session.Messages.Count == 0)
+            {
+                problems.Add($"session '{session.Id}' has no messages.");
+            }
+
+            foreach (var message in session.Messages)
+            {
+                if (!peers.Contains(message.Peer))
+                {
+                    problems.Add($"session '{session.Id}' has a message from unknown peer '{message.Peer}'.");
+                }
+
+                if (string.IsNullOrWhiteSpace(message.Content))
+                {
+                    problems.Add($"session '{session.Id}' has an empty message.");
+                }
+            }
+        }
+
+        foreach (var fact in Facts)
+        {
+            if (!peers.Contains(fact.Observer) || !peers.Contains(fact.Observed))
+            {
+                problems.Add($"fact '{fact.Text}' names an unknown peer ('{fact.Observer}' about '{fact.Observed}').");
+            }
+        }
+
+        var questions = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var question in Questions)
+        {
+            if (!questions.Add(question.Id))
+            {
+                problems.Add($"question '{question.Id}' is listed twice.");
+            }
+
+            problems.AddRange(question.Problems(peers, sessions).Select(problem => $"question '{question.Id}': {problem}"));
+        }
+
+        return problems;
+    }
+
+    /// <summary>Ids are created through the API, which accepts <c>^[a-zA-Z0-9_-]+$</c> up to 512 characters.</summary>
+    internal static void RequireName(List<string> problems, string what, string name)
+    {
+        if (name.Length is 0 or > 512 || !name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+        {
+            problems.Add($"{what} '{name}' must match ^[a-zA-Z0-9_-]+$ (1 to 512 characters).");
+        }
+    }
+}
+
+internal sealed record EvalSession(string Id, IReadOnlyList<EvalMessage> Messages);
+
+internal sealed record EvalMessage(string Peer, string Content, DateTimeOffset CreatedAt);
+
+/// <summary>A gold explicit conclusion: what <see cref="Observer"/> should come to hold about <see cref="Observed"/>.</summary>
+internal sealed record EvalFact(string Observer, string Observed, string Text);
+
+/// <param name="Target">The peer asked about; the observer itself when null.</param>
+/// <param name="SessionId">The session the question is restricted to, if any.</param>
+/// <param name="Answer">The gold answer, matched by normalized containment; for an abstention, a note on why it is not in memory.</param>
+/// <param name="ResponseFormat">The JSON schema of a structured question; null for every other kind.</param>
+internal sealed record EvalQuestion(
+    string Id,
+    string Observer,
+    string Question,
+    string Answer,
+    QuestionKind Kind,
+    OfflineScript Offline,
+    string? Target = null,
+    string? SessionId = null,
+    JsonObject? ResponseFormat = null)
+{
+    public string Observed => Target ?? Observer;
+
+    /// <summary>
+    /// The content the scripted run must return: null for an abstention, the validated (normalized) JSON of the last
+    /// answer for a structured question, else the last answer. Defined for a question <see cref="EvalCorpus.Parse"/> accepted.
+    /// </summary>
+    public string? ScriptedContent()
+    {
+        if (Kind == QuestionKind.Abstention)
+        {
+            return null;
+        }
+
+        var last = Offline.Steps[^1].Answer!;
+        return ResponseFormat is null
+            ? last
+            : ((StructuredOutputResult.Valid)ResponseFormatSchema.Parse(ResponseFormat).Validate(last)).Content;
+    }
+
+    internal IEnumerable<string> Problems(HashSet<string> peers, Dictionary<string, EvalSession> sessions)
+    {
+        var problems = new List<string>();
+        EvalCorpus.RequireName(problems, "id", Id);
+        if (!peers.Contains(Observer))
+        {
+            problems.Add($"observer '{Observer}' is not a peer.");
+        }
+
+        if (Target is not null && !peers.Contains(Target))
+        {
+            problems.Add($"target '{Target}' is not a peer.");
+        }
+
+        if (SessionId is not null)
+        {
+            if (!sessions.TryGetValue(SessionId, out var session))
+            {
+                problems.Add($"session_id '{SessionId}' is not a session.");
+            }
+            else if (!session.Messages.Any(message => message.Peer == Observer))
+            {
+                problems.Add($"observer '{Observer}' never speaks in session '{SessionId}', so it is not a member.");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(Question) || string.IsNullOrWhiteSpace(Answer))
+        {
+            problems.Add("question and answer must not be empty.");
+        }
+
+        var formatMatchesKind = (Kind == QuestionKind.Structured) == (ResponseFormat is not null);
+        var schema = SchemaProblems(problems);
+        var scriptProblems = Offline.Problems(Kind, schema).ToList();
+        problems.AddRange(scriptProblems);
+        if (scriptProblems.Count == 0 && formatMatchesKind && (ResponseFormat is null || schema is not null))
+        {
+            problems.AddRange(OutcomeProblems());
+        }
+
+        return problems;
+    }
+
+    private ResponseFormatSchema? SchemaProblems(List<string> problems)
+    {
+        if ((Kind == QuestionKind.Structured) != (ResponseFormat is not null))
+        {
+            problems.Add("a structured question, and only a structured one, has a response_format.");
+        }
+
+        if (ResponseFormat is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return ResponseFormatSchema.Parse(ResponseFormat);
+        }
+        catch (RequestValidationException ex)
+        {
+            problems.Add($"response_format is outside the supported schema subset: {string.Join("; ", ex.Errors.Select(error => error.Msg))}");
+            return null;
+        }
+    }
+
+    private IEnumerable<string> OutcomeProblems()
+    {
+        var expected = Offline.Expected;
+        if (expected.Content.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
+        {
+            yield return "expected.content may only be null.";
+        }
+
+        if (expected.ContentNull != (Kind == QuestionKind.Abstention))
+        {
+            yield return "an abstention, and only an abstention, expects content: null.";
+        }
+
+        if (expected.ToolCalls is { } toolCalls && !toolCalls.SequenceEqual(Offline.ToolCalls.Select(call => call.Tool), StringComparer.Ordinal))
+        {
+            yield return $"expected.tool_calls [{string.Join(", ", toolCalls)}] are not the scripted calls.";
+        }
+
+        if (Kind == QuestionKind.Abstention)
+        {
+            if (expected.AnswerContains is not null)
+            {
+                yield return "an abstention expects no answer_contains.";
+            }
+
+            yield break;
+        }
+
+        var content = ScriptedContent();
+        if (AnswerScorer.Score(Kind, Answer, content) != AnswerVerdict.Correct)
+        {
+            yield return $"the scripted answer does not contain the gold answer '{Answer}'.";
+        }
+
+        if (expected.AnswerContains is { } contains && AnswerScorer.Score(Kind, contains, content) != AnswerVerdict.Correct)
+        {
+            yield return $"the scripted answer does not contain answer_contains '{contains}'.";
+        }
+    }
+}
+
+internal enum QuestionKind
+{
+    Fact,
+    Temporal,
+    CrossSession,
+    CrossPeer,
+    Structured,
+    Abstention,
+}
+
+/// <summary>
+/// What the model does for one question when the offline scripted run plays it through the real dialectic loop at
+/// <see cref="Level"/>: each step is one model call, declared by its role, so the expected token use per prompt is known
+/// without reading any telemetry. A loop step either asks for tools or answers early (ending the loop); a synthesis step
+/// and its retry answer with no tools.
+/// </summary>
+internal sealed record OfflineScript(IReadOnlyList<ScriptStep> Steps, ExpectedOutcome Expected)
+{
+    /// <summary>The reasoning level every script is written for: its round cap and the tools it offers decide the roles.</summary>
+    public const string Level = "low";
+
+    /// <summary>Every scripted tool call, in call order.</summary>
+    public IReadOnlyList<ScriptedToolCall> ToolCalls => [.. Steps.SelectMany(step => step.Calls ?? [])];
+
+    public int CallsIn(StepRole role) => Steps.Count(step => step.Role == role);
+
+    public bool PlaysRetry => CallsIn(StepRole.Retry) > 0;
+
+    /// <summary>
+    /// Whether the dialectic loop at <see cref="Level"/> makes exactly these calls in these roles: the loop either answers
+    /// early or uses every round, an unstructured question is synthesized only when the loop did not answer, a structured
+    /// one always is (and retried only after an invalid answer), and an abstention ends without one.
+    /// </summary>
+    /// <param name="schema">The parsed response format of a structured question; null when it has none or it did not parse.</param>
+    internal IEnumerable<string> Problems(QuestionKind kind, ResponseFormatSchema? schema)
+    {
+        if (Steps.Count == 0)
+        {
+            yield return "the offline script has no steps.";
+            yield break;
+        }
+
+        var shapeIsValid = true;
+        for (var i = 0; i < Steps.Count; i++)
+        {
+            var step = Steps[i];
+            var hasCalls = step.Calls is { Count: > 0 };
+            var valid = step.Role == StepRole.Loop
+                ? hasCalls != (step.Answer is not null) && step.Calls is null or { Count: > 0 }
+                : step.Calls is null && step.Answer is not null;
+            if (!valid)
+            {
+                shapeIsValid = false;
+                yield return $"step {i + 1} ({EvalJson.Name(step.Role)}) must have "
+                    + (step.Role == StepRole.Loop ? "either calls or an answer." : "an answer and no calls.");
+            }
+
+            foreach (var call in step.Calls ?? [])
+            {
+                if (!DialecticToolNames.All.Contains(call.Tool, StringComparer.Ordinal))
+                {
+                    yield return $"step {i + 1} calls unknown tool '{call.Tool}'.";
+                }
+            }
+        }
+
+        if (!shapeIsValid)
+        {
+            yield break;
+        }
+
+        var loop = Steps.TakeWhile(step => step.Role == StepRole.Loop).ToList();
+        var afterLoop = Steps.Skip(loop.Count).Select(step => step.Role).ToList();
+        var rounds = LevelOptions.MaxToolIterations;
+        var answeredEarly = loop.Count > 0 && loop[^1].Answer is not null;
+        var loopProblem = loop switch
+        {
+            [] => "the script starts with a loop step: the loop always calls the model first.",
+            _ when loop.SkipLast(1).Any(step => step.Answer is not null) => "a loop step follows the early answer, which ends the loop.",
+            _ when loop.Count > rounds => $"{loop.Count} loop steps exceed the {rounds} rounds of level '{Level}'.",
+            _ when !answeredEarly && loop.Count < rounds =>
+                $"the loop neither answers early nor uses all {rounds} rounds of level '{Level}', so the model would be asked again.",
+            _ => null,
+        };
+        if (loopProblem is not null)
+        {
+            yield return loopProblem;
+            yield break;
+        }
+
+        StepRole[] expected = kind switch
+        {
+            QuestionKind.Structured when afterLoop is [StepRole.Synthesis, StepRole.Retry] => [StepRole.Synthesis, StepRole.Retry],
+            QuestionKind.Structured => [StepRole.Synthesis],
+            QuestionKind.Abstention => [],
+            _ => answeredEarly ? [] : [StepRole.Synthesis],
+        };
+        if (!afterLoop.SequenceEqual(expected))
+        {
+            yield return $"after the loop a {EvalJson.Name(kind)} question's script has [{string.Join(", ", expected.Select(EvalJson.Name))}], "
+                + $"not [{string.Join(", ", afterLoop.Select(EvalJson.Name))}].";
+            yield break;
+        }
+
+        if (kind != QuestionKind.Structured || schema is null)
+        {
+            yield break;
+        }
+
+        // The synthesis is retried only when its answer is invalid, and the retry is the last chance to be valid.
+        var answers = Steps.Skip(loop.Count).Select(step => schema.Validate(step.Answer!)).ToList();
+        if (answers[^1] is not StructuredOutputResult.Valid)
+        {
+            yield return "the last structured answer does not match response_format.";
+        }
+
+        if (answers.Count == 2 && answers[0] is StructuredOutputResult.Valid)
+        {
+            yield return "the synthesis answer matches response_format, so the scripted retry would never be asked for.";
+        }
+    }
+
+    private static DialecticLevelOptions LevelOptions => new DialecticLevels().For(ReasoningLevels.Parse(Level)!.Value);
+}
+
+internal enum StepRole
+{
+    Loop,
+    Synthesis,
+    Retry,
+}
+
+/// <summary>One model call: tool calls (a loop round) or an answer.</summary>
+internal sealed record ScriptStep(StepRole Role, IReadOnlyList<ScriptedToolCall>? Calls = null, string? Answer = null);
+
+internal sealed record ScriptedToolCall(string Tool, JsonObject Arguments);
+
+/// <param name="AnswerContains">Text the answer must contain; the question's gold answer when null.</param>
+/// <param name="ToolCalls">The tool names the evidence must list, in call order.</param>
+/// <param name="Content">Present and <c>null</c> for an abstention, whose answer is <c>content: null</c>; absent otherwise.</param>
+internal sealed record ExpectedOutcome(string? AnswerContains = null, IReadOnlyList<string>? ToolCalls = null, JsonElement Content = default)
+{
+    public bool ContentNull => Content.ValueKind == JsonValueKind.Null;
+}
