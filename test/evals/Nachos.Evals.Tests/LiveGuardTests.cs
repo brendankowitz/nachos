@@ -15,6 +15,8 @@ public sealed class LiveGuardTests : IDisposable
 {
     private const string Endpoint = "https://eval-guard.invalid/";
     private const string Selected = "the fake live AI was selected";
+    private const string MissingApproval = LiveGuard.ApprovalVariable + " is not set";
+    private const string InvalidApproval = LiveGuard.ApprovalVariable + " is set but is not the approval value";
 
     private readonly string _directory = Directory.CreateTempSubdirectory("nachos-evals-guard-").FullName;
     private readonly List<LiveSettings> _selected = [];
@@ -27,21 +29,40 @@ public sealed class LiveGuardTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
-    [Fact]
-    public async Task LiveMode_RefusesWithoutApproval()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task LiveMode_RefusesWithoutApproval_SayingItIsNotSet(string? approval)
     {
-        foreach (var approval in new[] { null, "", "not-approved", "AZURE-LIVE", "azure-live ", "yes" })
-        {
-            // Every setting is present, so the approval alone refuses.
-            var (exit, error) = await RunLiveAsync(approval, Deployed());
+        // Every setting is present, so the approval alone refuses.
+        var (exit, error) = await RunLiveAsync(approval, Deployed());
 
-            exit.ShouldBe(Program.LiveRefused);
-            error.ShouldContain(LiveGuard.ApprovalVariable);
-            error.ShouldNotContain("AzureOpenAI:");
-            LiveSettings.Approve(approval, Deployed(), out var refusals).ShouldBeNull();
-            refusals.ShouldHaveSingleItem().ShouldContain(LiveGuard.ApprovalVariable);
-        }
+        exit.ShouldBe(Program.LiveRefused);
+        error.ShouldContain(MissingApproval);
+        error.ShouldNotContain(InvalidApproval);
+        error.ShouldNotContain("AzureOpenAI:");
+        LiveSettings.Approve(approval, Deployed(), out var refusals).ShouldBeNull();
+        refusals.ShouldHaveSingleItem().ShouldContain(MissingApproval);
+        _selected.ShouldBeEmpty();
+        Directory.Exists(Output).ShouldBeFalse();
+    }
 
+    [Theory]
+    [InlineData("not-approved")]
+    [InlineData("AZURE-LIVE")]
+    [InlineData("azure-live ")]
+    [InlineData(" ")]
+    [InlineData("yes")]
+    public async Task LiveMode_RefusesAWrongApproval_SayingItIsSetButNotTheApprovalValue(string approval)
+    {
+        var (exit, error) = await RunLiveAsync(approval, Deployed());
+
+        exit.ShouldBe(Program.LiveRefused);
+        error.ShouldContain(InvalidApproval);
+        error.ShouldNotContain(MissingApproval);
+        error.ShouldNotContain("AzureOpenAI:");
+        LiveSettings.Approve(approval, Deployed(), out var refusals).ShouldBeNull();
+        refusals.ShouldHaveSingleItem().ShouldContain(InvalidApproval);
         _selected.ShouldBeEmpty();
         Directory.Exists(Output).ShouldBeFalse();
     }
@@ -83,7 +104,9 @@ public sealed class LiveGuardTests : IDisposable
         }
 
         exit.ShouldBe(Program.LiveRefused);
-        error.ToString().ShouldContain(LiveGuard.ApprovalVariable);
+        // The wrong-value diagnostic, not the missing one: only a Main that read the variable can produce it.
+        error.ToString().ShouldContain(InvalidApproval);
+        error.ToString().ShouldNotContain(MissingApproval);
         error.ToString().ShouldContain($"{LiveGuard.EndpointSetting} is not set.");
         Directory.Exists(Output).ShouldBeFalse();
     }

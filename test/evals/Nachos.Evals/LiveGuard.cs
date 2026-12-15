@@ -22,9 +22,15 @@ internal static class LiveGuard
     public static IReadOnlyList<string> Refusals(string? approval, IConfiguration configuration)
     {
         var refusals = new List<string>();
-        if (!string.Equals(approval, ApprovalValue, StringComparison.Ordinal))
+        // Separate messages, so a run that never read the variable cannot pass for one that read a wrong value. The value
+        // itself is not echoed: it is what the gate protects.
+        if (string.IsNullOrEmpty(approval))
         {
-            refusals.Add($"{ApprovalVariable} is not '{ApprovalValue}': live runs go through the owner-gated evals-live.yml workflow only.");
+            refusals.Add($"{ApprovalVariable} is not set: live runs go through the owner-gated evals-live.yml workflow only.");
+        }
+        else if (!string.Equals(approval, ApprovalValue, StringComparison.Ordinal))
+        {
+            refusals.Add($"{ApprovalVariable} is set but is not the approval value: live runs go through the owner-gated evals-live.yml workflow only.");
         }
 
         foreach (var setting in RequiredSettings)
