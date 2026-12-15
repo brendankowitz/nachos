@@ -122,6 +122,70 @@ public sealed class ResultsFileTests : IDisposable
         pricedMarkdown.ShouldContain("| deriver@1 | unknown model | 2 | 100 | 10 | not priced |");
     }
 
+    [Fact]
+    public async Task Report_RejectsOverwritingItsInput()
+    {
+        var (jsonPath, _) = await Sample(EvalMode.Live).WriteAsync(_directory, CancellationToken.None);
+        var pricingPath = await WritePricing("""{ "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 } }""");
+        var (pricedJsonPath, pricedMarkdownPath) = await EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None);
+        var pricedJson = await File.ReadAllTextAsync(pricedJsonPath);
+        var pricedMarkdown = await File.ReadAllTextAsync(pricedMarkdownPath);
+
+        // Re-pricing <run-id>.priced.json in place would write <run-id>.priced.json over it.
+        var error = await Should.ThrowAsync<ArgumentException>(() => EvalResults.ReportAsync(pricedJsonPath, pricingPath, CancellationToken.None));
+        error.Message.ShouldContain("run-0001.priced.json");
+        (await File.ReadAllTextAsync(pricedJsonPath)).ShouldBe(pricedJson);
+        (await File.ReadAllTextAsync(pricedMarkdownPath)).ShouldBe(pricedMarkdown);
+
+        // So would a results file kept under the summary's name, and on Windows a path differing only in case.
+        var misnamed = Path.Combine(_directory, "run-0001.priced.md");
+        await File.WriteAllTextAsync(misnamed, pricedJson);
+        await Should.ThrowAsync<ArgumentException>(() => EvalResults.ReportAsync(misnamed, pricingPath, CancellationToken.None));
+        (await File.ReadAllTextAsync(misnamed)).ShouldBe(pricedJson);
+        if (OperatingSystem.IsWindows())
+        {
+            await Should.ThrowAsync<ArgumentException>(() => EvalResults.ReportAsync(pricedJsonPath.ToUpperInvariant(), pricingPath, CancellationToken.None));
+        }
+    }
+
+    [Fact]
+    public async Task Report_RepricesAPricedRun()
+    {
+        var recorded = Sample(EvalMode.Live);
+        recorded = recorded with { Usage = [recorded.Usage[0] with { Model = "gpt-mini-model" }, .. recorded.Usage.Skip(1)] };
+        var (jsonPath, _) = await recorded.WriteAsync(_directory, CancellationToken.None);
+        var oldPricing = await WritePricing("""
+            {
+              "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 },
+              "gpt-mini-model": { "input_per_million": 1, "output_per_million": 1 }
+            }
+            """);
+        var (firstPricedPath, _) = await EvalResults.ReportAsync(jsonPath, oldPricing, CancellationToken.None);
+        var stalePath = Path.Combine(_directory, "run-0001.stale-prices.json");
+        File.Move(firstPricedPath, stalePath);
+        var stale = await File.ReadAllTextAsync(stalePath);
+        EvalResults.FromJson(stale).Usage.Select(row => row.Cost).ShouldBe([0.00011m, 0.0029m, 0.018m]);
+        var newPricing = await WritePricing("""{ "gpt-test-model": { "input_per_million": 5, "output_per_million": 20 } }""");
+
+        var (pricedPath, pricedMarkdownPath) = await EvalResults.ReportAsync(stalePath, newPricing, CancellationToken.None);
+
+        Path.GetFileName(pricedPath).ShouldBe("run-0001.priced.json");
+        (await File.ReadAllTextAsync(stalePath)).ShouldBe(stale);
+        var priced = EvalResults.FromJson(await File.ReadAllTextAsync(pricedPath));
+        // Stale prices are replaced, and a model the new file does not list is no longer priced.
+        priced.Usage.Select(row => row.Cost).ShouldBe([null, 0.0058m, 0.036m]);
+        var markdown = await File.ReadAllTextAsync(pricedMarkdownPath);
+        markdown.ShouldContain("| deriver@1 | gpt-mini-model | 2 | 100 | 10 | not priced |");
+        markdown.ShouldContain("| 0.0418 (excludes not-priced rows) |");
+    }
+
+    private async Task<string> WritePricing(string json)
+    {
+        var path = Path.Combine(_directory, $"pricing-{Guid.NewGuid():N}.json");
+        await File.WriteAllTextAsync(path, json);
+        return path;
+    }
+
     private static readonly DateTimeOffset Started = new(2026, 12, 15, 1, 0, 0, TimeSpan.Zero);
 
     private static EvalResults Sample(EvalMode mode)

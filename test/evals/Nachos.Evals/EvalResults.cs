@@ -107,18 +107,41 @@ internal sealed record EvalResults(
     /// <summary>
     /// The <c>report</c> operation: re-prices the recorded run at <paramref name="resultsPath"/> with the pricing file at
     /// <paramref name="pricingPath"/> and writes <c>&lt;run-id&gt;.priced.json</c> and <c>.priced.md</c> beside it, leaving
-    /// the recorded run untouched.
+    /// the recorded run untouched. A run priced before is re-priced as written: every cost is replaced, and a model the
+    /// pricing file does not list is no longer priced.
     /// </summary>
     /// <exception cref="InvalidDataException">The results or the pricing file is invalid.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="resultsPath"/> is one of the files the report would write, such as a <c>&lt;run-id&gt;.priced.json</c>
+    /// re-priced in place; nothing is written.
+    /// </exception>
     public static async Task<(string JsonPath, string MarkdownPath)> ReportAsync(string resultsPath, string pricingPath, CancellationToken ct)
     {
         var recorded = FromJson(await File.ReadAllTextAsync(resultsPath, ct).ConfigureAwait(false));
         var priced = recorded.Reprice(PricingFile.Load(pricingPath));
-        var directory = Path.GetDirectoryName(Path.GetFullPath(resultsPath))!;
-        return await priced.WriteAsync(directory, $"{recorded.RunId}.priced", ct).ConfigureAwait(false);
+        recorded.RequireFileSafeRunId();
+        var input = Path.GetFullPath(resultsPath);
+        var baseName = $"{recorded.RunId}.priced";
+        var (jsonPath, markdownPath) = OutputPaths(Path.GetDirectoryName(input)!, baseName);
+
+        // Compared ignoring case, as the default file systems of Windows and macOS do, so no spelling of the input is overwritten.
+        if (string.Equals(input, jsonPath, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(input, markdownPath, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException(
+                $"Re-pricing '{resultsPath}' would overwrite it with {Path.GetFileName(jsonPath)} and {Path.GetFileName(markdownPath)}; "
+                + "copy it to another name and report that copy.",
+                nameof(resultsPath));
+        }
+
+        return await priced.WriteAsync(Path.GetDirectoryName(input)!, baseName, ct).ConfigureAwait(false);
     }
 
-    private async Task<(string JsonPath, string MarkdownPath)> WriteAsync(string directory, string baseName, CancellationToken ct)
+    private static (string JsonPath, string MarkdownPath) OutputPaths(string directory, string baseName) =>
+        (Path.GetFullPath(Path.Combine(directory, $"{baseName}.json")), Path.GetFullPath(Path.Combine(directory, $"{baseName}.md")));
+
+    /// <exception cref="InvalidDataException">The run id cannot name a file.</exception>
+    private void RequireFileSafeRunId()
     {
         var problems = new List<string>();
         EvalCorpus.RequireName(problems, "run_id", RunId);
@@ -126,10 +149,13 @@ internal sealed record EvalResults(
         {
             throw new InvalidDataException(problems[0]);
         }
+    }
 
+    private async Task<(string JsonPath, string MarkdownPath)> WriteAsync(string directory, string baseName, CancellationToken ct)
+    {
+        RequireFileSafeRunId();
         Directory.CreateDirectory(directory);
-        var jsonPath = Path.Combine(directory, $"{baseName}.json");
-        var markdownPath = Path.Combine(directory, $"{baseName}.md");
+        var (jsonPath, markdownPath) = OutputPaths(directory, baseName);
         await File.WriteAllTextAsync(jsonPath, ToJson(), ct).ConfigureAwait(false);
         await File.WriteAllTextAsync(markdownPath, ToMarkdown(), ct).ConfigureAwait(false);
         return (jsonPath, markdownPath);
