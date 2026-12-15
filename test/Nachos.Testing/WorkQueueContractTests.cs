@@ -328,15 +328,28 @@ public abstract class WorkQueueContractTests : IAsyncLifetime
         observers[batch[2].PublicId].ShouldBe(["alice", "bob", "dave"]);
     }
 
-    [Fact]
-    public async Task Append_LeaveAndRejoin_ObserversAndPerspectiveSearchFollowTheSameWindows()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Append_LeaveAndRejoin_ObserversAndPerspectiveSearchFollowTheSameWindows(bool leaveByRosterOmission)
     {
         var (store, clock) = await NewStoreAsync();
-        var (workspace, session) = await ArrangeAsync(store, new() { ["alice"] = Observing() });
+        var bobConfig = new SessionPeerConfig();
+        var (workspace, session) = await ArrangeAsync(store, new() { ["alice"] = Observing(), ["bob"] = bobConfig });
         var first = await SayAsync(store, workspace, session, "bob", "stork in the first window");
         clock.Advance(TimeSpan.FromHours(1));
-        await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+        if (leaveByRosterOmission)
+        {
+            await store.Sessions.SetPeersAsync(workspace, session, new Dictionary<string, SessionPeerConfig> { ["bob"] = bobConfig }, Ct);
+        }
+        else
+        {
+            await store.Sessions.RemovePeersAsync(workspace, session, ["alice"], Ct);
+        }
+
         var gap = await SayAsync(store, workspace, session, "bob", "stork in the gap", createdAt: Start);
+        (await SeenByAsync(store, workspace, "alice", "stork")).ShouldBe(["stork in the first window"]);
+
         clock.Advance(TimeSpan.FromHours(1));
         await store.Sessions.AddPeersAsync(workspace, session, new Dictionary<string, SessionPeerConfig> { ["alice"] = Observing() }, Ct);
         var second = await SayAsync(store, workspace, session, "bob", "stork in the second window");
