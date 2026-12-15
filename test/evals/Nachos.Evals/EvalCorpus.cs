@@ -367,6 +367,9 @@ internal sealed record EvalQuestion(
             return null;
         }
 
+        var hasProperties = schema.ModelSchema.TryGetProperty("properties", out var properties)
+            && properties.ValueKind == JsonValueKind.Object;
+
         if (AnswerValues is not null)
         {
             // Every value the question asks for is gold, so an answer wrong in any one of them is scored wrong. The values asked
@@ -386,7 +389,7 @@ internal sealed record EvalQuestion(
                 }
             }
 
-            if (schema.ModelSchema.TryGetProperty("properties", out var properties))
+            if (hasProperties)
             {
                 foreach (var property in properties.EnumerateObject())
                 {
@@ -395,12 +398,25 @@ internal sealed record EvalQuestion(
                         problems.Add($"answer_values has no value for '{property.Name}'.");
                     }
                 }
+
+                foreach (var answerValue in AnswerValues)
+                {
+                    if (!properties.TryGetProperty(answerValue.Key, out _))
+                    {
+                        problems.Add($"answer_values names undeclared root property '{answerValue.Key}'.");
+                    }
+                }
             }
 
             if (schema.Validate(AnswerValues.ToJsonString()) is not StructuredOutputResult.Valid)
             {
                 problems.Add("answer_values does not match response_format.");
             }
+        }
+
+        if (structured && (!hasProperties || !properties.EnumerateObject().Any()))
+        {
+            problems.Add("response_format.properties: the root object must declare at least one property.");
         }
 
         return schema;

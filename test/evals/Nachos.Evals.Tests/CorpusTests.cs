@@ -270,6 +270,44 @@ public sealed class CorpusTests
             .Message.ShouldContain("answer_values has no value for 'likes_spicy'");
     }
 
+    [Fact]
+    public void Parse_RejectsStructuredQuestionWithoutRootProperties()
+    {
+        const string id = "hp-food-constraints";
+        const string answer = """{"favorite_drink":"tea"}""";
+        var corpus = JsonNode.Parse(File.ReadAllText(Path.Combine(CorporaDirectory, "household-preferences.json")))!.AsObject();
+        var question = Question(corpus, id);
+        question["response_format"] = new JsonObject { ["type"] = "object" };
+        question["answer_values"] = JsonNode.Parse(answer)!.AsObject();
+        Steps(corpus, id).RemoveAt(3);
+        Steps(corpus, id)[2]!["answer"] = answer;
+        Expected(corpus, id)["answer_contains"] = "tea";
+
+        var error = Should.Throw<InvalidDataException>(() => EvalCorpus.Parse(corpus.ToJsonString()));
+
+        error.Message.ShouldContain(id);
+        error.Message.ShouldContain("response_format.properties");
+    }
+
+    [Fact]
+    public void Parse_RejectsAnswerValuesForUndeclaredRootProperty()
+    {
+        const string id = "hp-food-constraints";
+        var corpus = JsonNode.Parse(File.ReadAllText(Path.Combine(CorporaDirectory, "household-preferences.json")))!.AsObject();
+        var question = Question(corpus, id);
+        question["answer_values"]!["unrequested"] = "value";
+        var step = Steps(corpus, id)[3]!.AsObject();
+        var answer = JsonNode.Parse(step["answer"]!.GetValue<string>())!.AsObject();
+        answer["unrequested"] = "value";
+        step["answer"] = answer.ToJsonString();
+
+        var error = Should.Throw<InvalidDataException>(() => EvalCorpus.Parse(corpus.ToJsonString()));
+
+        error.Message.ShouldContain(id);
+        error.Message.ShouldContain("answer_values");
+        error.Message.ShouldContain("unrequested");
+    }
+
     [Theory]
     [InlineData("anyOf")]
     [InlineData("oneOf")]
