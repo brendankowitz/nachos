@@ -24,7 +24,8 @@
 #     Nachos__Auth__*; the CLI gets only the signing secret variable).
 #   * build steps (dotnet build, dotnet msbuild -getProperty) see the runtime list plus, only when set, package-feed
 #     access: HTTP_PROXY, HTTPS_PROXY, NO_PROXY, ALL_PROXY and their lower-case forms, SSL_CERT_FILE, SSL_CERT_DIR,
-#     REQUESTS_CA_BUNDLE, NUGET_PACKAGES, NUGET_HTTP_CACHE_PATH, DOTNET_NUGET_SIGNATURE_VERIFICATION, DOTNET_CLI_HOME.
+#     REQUESTS_CA_BUNDLE, NUGET_PACKAGES, NUGET_HTTP_CACHE_PATH, DOTNET_NUGET_SIGNATURE_VERIFICATION, DOTNET_CLI_HOME,
+#     and on Git Bash the Windows profile directories needed by NuGet.
 #     Never Nachos__*, ConnectionStrings__*, SQLAZURECONNSTR_*, SQLCONNSTR_*, AZURE_*, ASPNETCORE_*, DOTNET_ENVIRONMENT,
 #     DOTNET_STARTUP_HOOKS, APPLICATIONINSIGHTS_* or OTEL_*.
 #   * builds also never reuse shared build servers, MSBuild worker nodes or the Roslyn compiler server
@@ -111,6 +112,9 @@ hermetic_exec() {
 
 # What a build step may additionally see (package-feed access only), when the caller has it set.
 build_environment="HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy no_proxy all_proxy SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE NUGET_PACKAGES NUGET_HTTP_CACHE_PATH DOTNET_NUGET_SIGNATURE_VERIFICATION DOTNET_CLI_HOME"
+case "$(uname -s)" in
+  MINGW*|MSYS*) build_environment+=" USERPROFILE APPDATA LOCALAPPDATA ProgramData" ;;
+esac
 
 # Build once; the output paths are asked of MSBuild rather than guessed. Builds never reuse shared build servers, MSBuild
 # worker nodes or the Roslyn compiler server: a worker started earlier keeps the environment it was started with, so
