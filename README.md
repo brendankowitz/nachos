@@ -123,6 +123,12 @@ dotnet test Nachos.slnx -c Release
 
 SQL Server tests start containers, so Docker must be running. Infrastructure tests that compile Bicep need a Bicep CLI of 0.48.1 or later on `PATH`.
 
+### Run the memory evals
+
+The [memory eval harness](test/evals/README.md) runs synthetic conversations through Nachos. The scripted tests check the dialectic loop against expected answers, tool calls and token counts. The separate fake-AI smoke checks the console harness and its JSON and Markdown output. Neither is a memory-quality measurement, and both run without Azure credentials.
+
+See [Run the memory evals](https://brendankowitz.github.io/nachos/guides/run-evals/) for the offline commands, results and pricing. Live Azure OpenAI evals are owner-only; agents never run them. The first Nachos baseline gates the release tag, not the merge.
+
 ### Run the API locally
 
 Authentication is on by default. This demo turns it off **in `Development` only**, binds loopback, and uses the in-memory store because no SQL connection string is set. Data disappears when the process stops. Do not point it at real user data.
