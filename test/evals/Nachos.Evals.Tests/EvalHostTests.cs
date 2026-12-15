@@ -296,6 +296,63 @@ public sealed class EvalHostTests
     }
 
     [Fact]
+    public async Task Ingest_AServiceWhoseWorkAndStopBothFail_ReportsTheWorkFailureAndKeepsTheStopFailure()
+    {
+        // The stop's exception, of a type the runner does not map to a failed run, must not hide the work's fault: the work
+        // failure is reported, by service, as a failure the runner maps, with the stop's failure kept beside it.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var failing = new ShutdownFaultingService(workFaults: true, stopFails: true);
+        var host = CreateHost(failing, shutdownTimeout: TimeSpan.FromSeconds(30));
+        try
+        {
+            var error = await Should.ThrowAsync<InvalidOperationException>(
+                () => host.IngestAsync([], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None).WaitAsync(test.Token));
+
+            error.Message.ShouldStartWith($"{nameof(ShutdownFaultingService)}'s work failed");
+            error.Message.ShouldContain(ShutdownFaultingService.WorkFault);
+            error.Message.ShouldContain(ShutdownFaultingService.StopFault);
+            var both = error.InnerException.ShouldBeOfType<AggregateException>().InnerExceptions;
+            both.Count.ShouldBe(2);
+            both[0].ShouldBeOfType<InvalidOperationException>().InnerException.ShouldBeOfType<ShutdownFaultException>()
+                .Message.ShouldBe(ShutdownFaultingService.WorkFault);
+            both[1].ShouldBeOfType<ShutdownFaultException>().Message.ShouldBe(ShutdownFaultingService.StopFault);
+        }
+        finally
+        {
+            // The service was stopped and forgotten, so disposal reports nothing more and disposes the container.
+            await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+        }
+
+        failing.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task Ingest_AServiceWhoseStopFails_ReportsTheStopFailureByService()
+    {
+        // The work ends as a stopped work should, but the stop itself fails with an exception the runner does not map: the
+        // run cannot be trusted, so it is reported, by service, as a failure the runner maps.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var failing = new ShutdownFaultingService(workFaults: false, stopFails: true);
+        var host = CreateHost(failing, shutdownTimeout: TimeSpan.FromSeconds(30));
+        try
+        {
+            var error = await Should.ThrowAsync<InvalidOperationException>(
+                () => host.IngestAsync([], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None).WaitAsync(test.Token));
+
+            error.Message.ShouldStartWith($"{nameof(ShutdownFaultingService)}'s stop failed");
+            error.Message.ShouldContain(ShutdownFaultingService.StopFault);
+            error.InnerException.ShouldBeOfType<ShutdownFaultException>();
+            failing.ExecuteTask.ShouldNotBeNull().IsCanceled.ShouldBeTrue();
+        }
+        finally
+        {
+            await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+        }
+
+        failing.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
     public async Task Ingest_TakesAWorkCancelledByItsStopAsStopped()
     {
         // The usual way a BackgroundService ends: its stopping token cancels its wait, and the OperationCanceledException

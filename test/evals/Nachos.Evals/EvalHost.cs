@@ -169,8 +169,8 @@ internal sealed class EvalHost : IAsyncDisposable
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The host already ingested, a work item was dead-lettered, the reconciler gave up on an embedding, work was still
-    /// outstanding once the worker stopped, or a hosted service's work failed (<see cref="WorkFailure"/>); a failed work is
-    /// reported, by service, once every started service has been stopped.
+    /// outstanding once the worker stopped, or a hosted service's work or stop failed (<see cref="ShutdownFailure"/>); that
+    /// is reported, by service, once every started service has been stopped.
     /// </exception>
     public async Task IngestAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
     {
@@ -276,7 +276,7 @@ internal sealed class EvalHost : IAsyncDisposable
     /// disposal was. Either is left running, and a later disposal waits for it again.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// A hosted service's work failed (<see cref="WorkFailure"/>); every service was still stopped and then disposed.
+    /// A hosted service's work or stop failed (<see cref="ShutdownFailure"/>); every service was still stopped and then disposed.
     /// </exception>
     public async ValueTask DisposeAsync()
     {
@@ -306,7 +306,7 @@ internal sealed class EvalHost : IAsyncDisposable
     /// A service was still running at <paramref name="deadline"/>; it and the services started before it stay tracked, so
     /// disposal leaves the container undisposed, and its stop is left running for the next teardown to wait for.
     /// </exception>
-    /// <exception cref="InvalidOperationException">A service's work failed (<see cref="WorkFailure"/>).</exception>
+    /// <exception cref="InvalidOperationException">A service's work or stop failed (<see cref="ShutdownFailure"/>).</exception>
     private async Task StopStartedAsync(CancellationToken ct, CancellationToken deadline)
     {
         Task? failedStop = null;
@@ -337,8 +337,9 @@ internal sealed class EvalHost : IAsyncDisposable
     /// <summary>
     /// Stops <paramref name="service"/> with a token cancelled by <paramref name="ct"/> or <paramref name="deadline"/>, then
     /// waits for its work. It runs off the caller's thread: a stop that blocks before it returns a task would otherwise hold
-    /// the caller past any deadline. Faults if the stop itself failed, or else if the work failed (<see cref="WorkFailure"/>):
-    /// a <see cref="BackgroundService"/>'s stop returns normally however its work ended.
+    /// the caller past any deadline. Faults if the work failed (<see cref="WorkFailure"/>), since a
+    /// <see cref="BackgroundService"/>'s stop returns normally however its work ended, or if the stop failed
+    /// (<see cref="ShutdownFailure"/>).
     /// </summary>
     private Task StopAndJoinAsync(IHostedService service, CancellationToken ct, CancellationToken deadline)
     {
@@ -349,25 +350,55 @@ internal sealed class EvalHost : IAsyncDisposable
             {
                 // Read before the stop, after which any cancellation of the work counts as the stop's own.
                 var failedUnasked = WorkFailure(service, stopRequested: false);
+                Exception? stopFailure = null;
                 try
                 {
                     await service.StopAsync(stopping.Token).ConfigureAwait(false);
                 }
-                finally
+                catch (Exception ex)
                 {
-                    // A BackgroundService's stop returns once its token is cancelled, whether or not its work has ended.
-                    if (service is BackgroundService { ExecuteTask: { } work })
-                    {
-                        await work.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                    }
+                    // Reported, with the work's failure, once the work has ended.
+                    stopFailure = ex;
                 }
 
-                if ((failedUnasked ?? WorkFailure(service, stopRequested: true)) is { } failure)
+                // A BackgroundService's stop returns once its token is cancelled, whether or not its work has ended.
+                if (service is BackgroundService { ExecuteTask: { } work })
+                {
+                    await work.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
+
+                if (ShutdownFailure(service, failedUnasked ?? WorkFailure(service, stopRequested: true), stopFailure, ct) is { } failure)
                 {
                     throw failure;
                 }
             }
         }, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// How <paramref name="service"/>'s shutdown failed, or null if neither its work nor its stop did. A work failure is
+    /// reported first, with any stop failure kept beside it, so a failing stop cannot hide why the work ended. A stop failure
+    /// alone is an <see cref="InvalidOperationException"/> naming the service, which the runner reports as a failed run
+    /// whatever the stop threw, unless it is a cancellation by <paramref name="ct"/>: the caller asked for that, and it
+    /// propagates as the cancellation it is.
+    /// </summary>
+    private static Exception? ShutdownFailure(
+        IHostedService service, InvalidOperationException? workFailure, Exception? stopFailure, CancellationToken ct)
+    {
+        if (stopFailure is null)
+        {
+            return workFailure;
+        }
+
+        var stopFailed = $"{service.GetType().Name}'s stop failed: {stopFailure.GetType().Name}: {stopFailure.Message}";
+        if (workFailure is not null)
+        {
+            return new InvalidOperationException($"{workFailure.Message} Then {stopFailed}", new AggregateException(workFailure, stopFailure));
+        }
+
+        return stopFailure is OperationCanceledException && ct.IsCancellationRequested
+            ? stopFailure
+            : new InvalidOperationException(stopFailed, stopFailure);
     }
 
     /// <summary>
