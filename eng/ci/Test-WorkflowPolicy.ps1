@@ -131,6 +131,12 @@ $liveWorkflowFile = 'evals-live.yml'
 # job container, service container or step). Names are
 # compared case-insensitively because a Windows runner's environment is; run: text is checked so the approval
 # cannot be appended to $GITHUB_ENV, and env must be a literal mapping so an expression cannot hide it.
+function Assert-LiteralContainer {
+    param($Node, [string] $Context)
+    if ($Node -is [YamlDotNet.RepresentationModel.YamlMappingNode]) { return }
+    if ($Node -is [YamlDotNet.RepresentationModel.YamlScalarNode] -and -not $Node.Value.Contains('${{')) { return }
+    throw "$Context must be a literal image or mapping, so the policy can see its env."
+}
 function Assert-LiveApprovalReserved {
     param($Document, [string] $File)
     $reviewedEnv = $null
@@ -144,13 +150,22 @@ function Assert-LiveApprovalReserved {
         $job = $jobEntry.Value
         $scopes.Add(@{ Node = $job; Context = "job $($jobEntry.Key.Value)" })
         # A job container's env reaches every step run inside it; service env is reserved too, so no container
-        # started for another job carries the approval.
+        # started for another job carries the approval. An expression can evaluate to a whole definition, env
+        # included, so the container, the services map and each service must be literal; image: may still be one.
         if (HasKey $job 'container') {
-            $scopes.Add(@{ Node = (Child $job 'container'); Context = "job $($jobEntry.Key.Value) container" })
+            $container = Child $job 'container'
+            Assert-LiteralContainer $container "$File job $($jobEntry.Key.Value) container"
+            $scopes.Add(@{ Node = $container; Context = "job $($jobEntry.Key.Value) container" })
         }
-        if ((HasKey $job 'services') -and (Child $job 'services') -is [YamlDotNet.RepresentationModel.YamlMappingNode]) {
-            foreach ($serviceEntry in (Child $job 'services').Children.GetEnumerator()) {
-                $scopes.Add(@{ Node = $serviceEntry.Value; Context = "job $($jobEntry.Key.Value) service $($serviceEntry.Key.Value)" })
+        if (HasKey $job 'services') {
+            $services = Child $job 'services'
+            if ($services -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) {
+                throw "$File job $($jobEntry.Key.Value) services must be a literal mapping, so the policy can see every container env."
+            }
+            foreach ($serviceEntry in $services.Children.GetEnumerator()) {
+                $context = "job $($jobEntry.Key.Value) service $($serviceEntry.Key.Value)"
+                Assert-LiteralContainer $serviceEntry.Value "$File $context"
+                $scopes.Add(@{ Node = $serviceEntry.Value; Context = $context })
             }
         }
         if (-not (HasKey $job 'steps')) { continue }
@@ -183,7 +198,7 @@ function Assert-LiveApprovalReserved {
         }
     }
 }
-# Eight ways to set the live approval outside the reviewed run step; each must be rejected in every workflow.
+# Eleven ways to set the live approval outside the reviewed run step; each must be rejected in every workflow.
 function New-LiveApprovalMutations {
     param($Workflow, $Job, $Step)
     $envMap = { param([string] $Name, [string] $Value) $map = [YamlDotNet.RepresentationModel.YamlMappingNode]::new(); $map.Add($Name, $Value); return ,$map }
@@ -195,6 +210,8 @@ function New-LiveApprovalMutations {
     $service.Add('env', (& $envMap $liveApprovalVariable 'azure-live'))
     $services = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
     $services.Add('probe', $service)
+    $expressionServices = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
+    $expressionServices.Add('probe', '${{ fromJSON(vars.SERVICE) }}')
     return @(
         @{ Name = 'a job container env live approval'; Target = $Job; Apply = $setKey; Key = 'container'
             Value = $container; Expect = "container env declares $liveApprovalVariable" }
@@ -212,6 +229,24 @@ function New-LiveApprovalMutations {
             Value = (New-Scalar "echo '$liveApprovalVariable=azure-live' >> `"`$GITHUB_ENV`""); Expect = "run: mentions $liveApprovalVariable" }
         @{ Name = 'an expression-built workflow env'; Target = $Workflow; Apply = $setKey; Key = 'env'
             Value = (New-Scalar '${{ fromJSON(vars.EXTRA_ENV) }}'); Expect = 'env must be a literal mapping' }
+        @{ Name = 'an expression-built job container'; Target = $Job; Apply = $setKey; Key = 'container'
+            Value = (New-Scalar '${{ fromJSON(vars.CONTAINER) }}'); Expect = 'container must be a literal image or mapping' }
+        @{ Name = 'an expression-built services map'; Target = $Job; Apply = $setKey; Key = 'services'
+            Value = (New-Scalar '${{ fromJSON(vars.SERVICES) }}'); Expect = 'services must be a literal mapping' }
+        @{ Name = 'an expression-built service'; Target = $Job; Apply = $setKey; Key = 'services'
+            Value = $expressionServices; Expect = 'service probe must be a literal image or mapping' }
+    )
+}
+# Container shapes the reservation must still accept: literal image shorthand, and an expression under image:.
+function New-LiveApprovalVariants {
+    param($Job)
+    $imageExpression = { $map = [YamlDotNet.RepresentationModel.YamlMappingNode]::new(); $map.Add('image', '${{ vars.PROBE_IMAGE }}'); return ,$map }
+    $services = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
+    $services.Add('probe', (& $imageExpression))
+    return @(
+        @{ Name = 'a literal job container image'; Target = $Job; Apply = $setKey; Key = 'container'; Value = (New-Scalar 'ubuntu:24.04') }
+        @{ Name = 'a job container image expression'; Target = $Job; Apply = $setKey; Key = 'container'; Value = (& $imageExpression) }
+        @{ Name = 'a service image expression'; Target = $Job; Apply = $setKey; Key = 'services'; Value = $services }
     )
 }
 # The reviewed profile of the owner-gated live evals (plan Task 9, D17). A failed ref check must stop every
@@ -325,17 +360,20 @@ function Assert-Rejects {
     if ($null -eq $message) { throw "Policy guard missed $Name." }
     if (-not $message.Contains($Expect)) { throw "Policy guard rejected $Name for another reason: $message" }
 }
-# Applies one mutation in place, requires the policy to reject it with the expected message, restores the
-# mutated node's children and requires the restored document to pass again.
+# Applies one mutation in place, requires the policy to reject it with the expected message (or, with -Accept,
+# to pass on it), restores the mutated node's children and requires the restored document to pass again.
 function Test-Mutation {
-    param([hashtable] $Mutation, [scriptblock] $Policy)
+    param([hashtable] $Mutation, [scriptblock] $Policy, [switch] $Accept)
     $target = $Mutation.Target
     $isMapping = $target -is [YamlDotNet.RepresentationModel.YamlMappingNode]
     $saved = [Collections.Generic.List[object]]::new()
     foreach ($item in $target.Children.GetEnumerator()) { $saved.Add($item) }
     try {
         & $Mutation.Apply $target $Mutation
-        Assert-Rejects $Mutation.Name $Mutation.Expect $Policy
+        if ($Accept) {
+            try { & $Policy | Out-Null } catch { throw "Policy guard rejected accepted $($Mutation.Name): $($_.Exception.Message)" }
+        }
+        else { Assert-Rejects $Mutation.Name $Mutation.Expect $Policy }
     }
     finally {
         $target.Children.Clear()
@@ -386,6 +424,7 @@ function Assert-Policy {
 }
 $total = 0
 $mutants = 0
+$variants = 0
 $workflowDirectory = Join-Path $SourceRoot '.github/workflows'
 $workflowFiles = @(Get-ChildItem -Path (Join-Path $workflowDirectory '*') -File -Include *.yml,*.yaml | Sort-Object Name)
 if ($workflowFiles.Name -cnotcontains $liveWorkflowFile) {
@@ -565,6 +604,10 @@ foreach ($workflowFile in $workflowFiles) {
             Test-Mutation $mutation { Assert-LiveApprovalReserved $root $file }
             $mutants++
         }
+        foreach ($variant in (New-LiveApprovalVariants $job)) {
+            Test-Mutation $variant { Assert-LiveApprovalReserved $root $file } -Accept
+            $variants++
+        }
         # The same reviewed document under a differently cased name keeps neither exemption.
         $recased = 'Evals-Live.yml'
         Assert-Rejects "the live profile as $recased (OIDC)" "$recased job live cannot grant write, Pages or OIDC credentials" {
@@ -618,8 +661,13 @@ foreach ($workflowFile in $workflowFiles) {
             Test-Mutation $mutation { Assert-LiveApprovalReserved $root $file }
             $mutants++
         }
+        foreach ($variant in (New-LiveApprovalVariants $approvalProbe)) {
+            Test-Mutation $variant { Assert-LiveApprovalReserved $root $file } -Accept
+            $variants++
+        }
     }
     finally { [void] $jobs.Children.Remove((New-Scalar 'policy-approval-probe')) }
 }
 Write-Host "Parsed workflow policy scenarios: $total passed (local model, not hosted event execution)."
 Write-Host "Parsed-policy mutations rejected and restored: $mutants."
+Write-Host "Parsed-policy variants accepted and restored: $variants."
