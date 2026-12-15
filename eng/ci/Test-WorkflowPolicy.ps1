@@ -127,7 +127,8 @@ $liveApprovalVariable = 'NACHOS_EVALS_LIVE_APPROVED'
 # The one file the live profile, its mutations and its OIDC and approval exemptions bind to, matched
 # case-sensitively so a differently cased copy gets no exemption.
 $liveWorkflowFile = 'evals-live.yml'
-# Only the reviewed evals-live run step may declare the live approval or carry azure-live in env. Names are
+# Only the reviewed evals-live run step may declare the live approval or carry azure-live in env (workflow, job,
+# job container, service container or step). Names are
 # compared case-insensitively because a Windows runner's environment is; run: text is checked so the approval
 # cannot be appended to $GITHUB_ENV, and env must be a literal mapping so an expression cannot hide it.
 function Assert-LiveApprovalReserved {
@@ -142,6 +143,16 @@ function Assert-LiveApprovalReserved {
     foreach ($jobEntry in (Child $Document 'jobs').Children.GetEnumerator()) {
         $job = $jobEntry.Value
         $scopes.Add(@{ Node = $job; Context = "job $($jobEntry.Key.Value)" })
+        # A job container's env reaches every step run inside it; service env is reserved too, so no container
+        # started for another job carries the approval.
+        if (HasKey $job 'container') {
+            $scopes.Add(@{ Node = (Child $job 'container'); Context = "job $($jobEntry.Key.Value) container" })
+        }
+        if ((HasKey $job 'services') -and (Child $job 'services') -is [YamlDotNet.RepresentationModel.YamlMappingNode]) {
+            foreach ($serviceEntry in (Child $job 'services').Children.GetEnumerator()) {
+                $scopes.Add(@{ Node = $serviceEntry.Value; Context = "job $($jobEntry.Key.Value) service $($serviceEntry.Key.Value)" })
+            }
+        }
         if (-not (HasKey $job 'steps')) { continue }
         $steps = (Child $job 'steps').Children
         for ($index = 0; $index -lt $steps.Count; $index++) {
@@ -172,11 +183,23 @@ function Assert-LiveApprovalReserved {
         }
     }
 }
-# Six ways to set the live approval outside the reviewed run step; each must be rejected in every workflow.
+# Eight ways to set the live approval outside the reviewed run step; each must be rejected in every workflow.
 function New-LiveApprovalMutations {
     param($Workflow, $Job, $Step)
     $envMap = { param([string] $Name, [string] $Value) $map = [YamlDotNet.RepresentationModel.YamlMappingNode]::new(); $map.Add($Name, $Value); return ,$map }
+    $container = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
+    $container.Add('image', 'ubuntu:24.04')
+    $container.Add('env', (& $envMap $liveApprovalVariable 'azure-live'))
+    $service = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
+    $service.Add('image', 'ubuntu:24.04')
+    $service.Add('env', (& $envMap $liveApprovalVariable 'azure-live'))
+    $services = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
+    $services.Add('probe', $service)
     return @(
+        @{ Name = 'a job container env live approval'; Target = $Job; Apply = $setKey; Key = 'container'
+            Value = $container; Expect = "container env declares $liveApprovalVariable" }
+        @{ Name = 'a service container env live approval'; Target = $Job; Apply = $setKey; Key = 'services'
+            Value = $services; Expect = "service probe env declares $liveApprovalVariable" }
         @{ Name = 'a workflow env live approval'; Target = $Workflow; Apply = $setKey; Key = 'env'
             Value = (& $envMap $liveApprovalVariable 'azure-live'); Expect = "env declares $liveApprovalVariable" }
         @{ Name = 'a job env live approval, lowercased'; Target = $Job; Apply = $setKey; Key = 'env'
