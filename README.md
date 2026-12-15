@@ -16,7 +16,7 @@
 
 ---
 
-> **Status: pre-release source MVP (milestone M3).** No packages are published: no NuGet packages, no container images, no tagged release. Build it from this repository. The [documentation site](https://brendankowitz.github.io/nachos/) is published from `main`. Azure definitions in [`infra/`](infra) are validated offline only. The project is developed with AI agents under manual review, and it is a clean-room implementation of the [Honcho](https://honcho.dev) v3 API shape. No Honcho source is included; see [License](#-license) below.
+> **Status: pre-release source MVP (milestone M4).** No packages are published: no NuGet packages, no container images, no tagged release. Build it from this repository. The [documentation site](https://brendankowitz.github.io/nachos/) is published from `main`. Azure definitions in [`infra/`](infra) are validated offline only. The project is developed with AI agents under manual review, and it is a clean-room implementation of the [Honcho](https://honcho.dev) v3 API shape. No Honcho source is included; see [License](#-license) below.
 
 ---
 
@@ -26,7 +26,7 @@
 
 The same `INachosClient` surface is implemented in-process and over HTTP. Storage is either a non-durable in-memory provider or SQL Server, with the schema owned by a database project. Authentication fails closed unless you explicitly disable it for local development.
 
-A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. Dialectic chat, dreaming, webhooks, scopes and MCP answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
+A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. Workspace chat, dreaming, webhooks, scopes and MCP answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
 
 ## ✨ What works today
 
@@ -57,6 +57,16 @@ See [Memory formation](https://brendankowitz.github.io/nachos/concepts/memory-fo
 
 See [Search](https://brendankowitz.github.io/nachos/concepts/search/), [Session context](https://brendankowitz.github.io/nachos/concepts/session-context/) and [Delete sessions and workspaces](https://brendankowitz.github.io/nachos/guides/delete-data/).
 
+### 💬 Dialectic chat
+
+- **Ask a peer a question.** `POST /v3/workspaces/{id}/peers/{peer}/chat` answers from what the peer's observer knows, as `{"content": "..."}` or, with `"stream": true`, as server-sent events. `target` asks about another peer; `session_id` or a `filters` session allowlist narrows what may be read.
+- **Reasoning levels.** `reasoning_level` is `minimal`, `low` (the default), `medium`, `high` or `max`. Each level has its own model profile, tool-call budget and output cap, set under `Nachos:Dialectic:Levels`.
+- **A bounded tool loop.** The model can search conclusions and messages, read around a conclusion, grep messages, read a date range, and follow a reasoning chain, through seven tools. Nachos owns the loop (it uses `Microsoft.Extensions.AI`, not Agent Framework), and every read goes through the same visibility policy as search.
+- **Structured output and evidence.** `response_format` takes a JSON Schema (a conservative subset) and returns a validated JSON answer. `include_evidence` adds the conclusions, message references and tool calls the answer was based on. A structured answer that stays invalid after one retry is a `422`.
+- **Needs a chat model on the API host.** Without Azure OpenAI or the fake AI the route answers `503`. The chat runs in the API, not the worker. Workspace chat (`POST /v3/workspaces/{id}/chat`) is still `501`.
+
+See [Dialectic chat and reasoning levels](https://brendankowitz.github.io/nachos/concepts/dialectic-chat/).
+
 ### 🧩 Embeddable .NET library
 
 - In-process hosting with `AddNachos` and a scoped `INachosClient`.
@@ -85,7 +95,7 @@ These are specified and, where a route exists, return **501**:
 
 | Area | Staged surface |
 | --- | --- |
-| Reasoning | workspace and peer chat |
+| Reasoning | workspace chat (`POST /v3/workspaces/{id}/chat`) |
 | Sessions | clone, `messages/upload`; a create with nonempty `scopes` |
 | Scopes | create, list, get, status, and scope-session link, list, delete, remove |
 | Webhooks | list, create, test, delete |
@@ -160,6 +170,13 @@ Search and session context read the messages back. With the in-memory provider a
 ```bash
 curl -s -X POST http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1/search -H "Content-Type: application/json" -d '{"query":"hello"}'
 curl -s "http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1/context?tokens=500"
+```
+
+Dialectic chat answers about a peer from its conclusions. With the fake AI the answer quotes up to five of them, so it is a way to see the route work, not a memory-quality check. Ask once the conclusions above exist (`-N` keeps curl from buffering the stream):
+
+```bash
+curl -s -X POST http://127.0.0.1:5080/v3/workspaces/demo/peers/alice/chat -H "Content-Type: application/json" -d '{"query":"What do we know about alice?"}'
+curl -sN -X POST http://127.0.0.1:5080/v3/workspaces/demo/peers/alice/chat -H "Content-Type: application/json" -d '{"query":"What do we know about alice?","stream":true}'
 ```
 
 To call an authenticated server, configure a signing key and send a NachosKey minted with that same secret. See the [authentication guide](https://brendankowitz.github.io/nachos/guides/auth/).
@@ -273,7 +290,7 @@ The [Architecture](https://brendankowitz.github.io/nachos/architecture/) page ha
 | Project | Role |
 | --- | --- |
 | [`Nachos.Abstractions`](src/Nachos.Abstractions) | Domain records, request and response contracts, `INachosClient`, store interfaces, filters. |
-| [`Nachos.Core`](src/Nachos.Core) | In-process `INachosClient`, validation, configuration resolution, key issuing, token counting, the LLM layer, the Deriver and the worker loops. |
+| [`Nachos.Core`](src/Nachos.Core) | In-process `INachosClient`, validation, configuration resolution, key issuing, token counting, the LLM layer, the Deriver, the dialectic (chat) and the worker loops. |
 | [`Nachos.Hosting`](src/Nachos.Hosting) | `AddNachos(...)`, the provider builder, and the AI and worker builders (`UseAzureOpenAI`, `UseFakeAI`, `AddNachosWorker`). |
 | [`Nachos.DataLayer.InMemory`](src/DataLayer/Nachos.DataLayer.InMemory) | Non-durable provider for tests and development. |
 | [`Nachos.DataLayer.SqlServer`](src/DataLayer/Nachos.DataLayer.SqlServer) | SQL Server provider and the `SchemaDeployer`. |
@@ -290,7 +307,7 @@ The full design is in [`docs/superpowers/specs/2026-10-07-nachos-design.md`](doc
 
 ## ✅ Compatibility and limits
 
-A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScript (`@honcho-ai/sdk` 2.5.1) SDKs against Nachos from [`test/conformance`](test/conformance). That subset is not full conformance ([#11](https://github.com/brendankowitz/nachos/issues/11)). Legacy `/v2` is tracked in [#4](https://github.com/brendankowitz/nachos/issues/4). Intentional behavior differences are listed in section 9.4 of the design spec.
+A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScript (`@honcho-ai/sdk` 2.5.1) SDKs against Nachos from [`test/conformance`](test/conformance). That subset is not full conformance ([#11](https://github.com/brendankowitz/nachos/issues/11)). Dialectic chat is **wire-only** for both SDKs: four calls (`chat`, `chat_structured`, `chat_evidence` and `chat_stream_evidence`) pass through both, but plain `chat_stream` is unconfirmed in either SDK and tested only over raw HTTP. Legacy `/v2` is tracked in [#4](https://github.com/brendankowitz/nachos/issues/4). Intentional behavior differences are listed in section 9.4 of the design spec.
 
 | Limit | What you will see |
 | --- | --- |

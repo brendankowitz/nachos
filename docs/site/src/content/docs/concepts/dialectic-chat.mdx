@@ -1,0 +1,242 @@
+---
+title: Dialectic chat and reasoning levels
+description: Ask a peer a question and get an answer grounded in its conclusions and messages - five reasoning levels, a bounded tool loop, streaming, structured output and evidence, all under the visibility policy.
+sidebar:
+  order: 7
+---
+
+**Dialectic chat** answers a question about a peer. Instead of returning stored rows, as
+[search](/nachos/concepts/search/) does, it lets a chat model read what Nachos knows (the
+[conclusions](/nachos/concepts/memory-formation/) and the messages) and write an answer. It is the
+way an agent asks "what does this peer prefer?" or "what did we decide last week?".
+
+```bash
+curl -s -X POST http://127.0.0.1:5080/v3/workspaces/demo/peers/alice/chat \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What do we know about alice?", "reasoning_level": "low"}'
+```
+
+```json
+{ "content": "Alice prefers dark roast coffee." }
+```
+
+## The route
+
+`POST /v3/workspaces/{workspace_id}/peers/{peer_id}/chat`. The peer in the path is the
+**observer**: the answer is what that peer knows. `POST /v3/workspaces/{id}/chat` (workspace chat)
+still answers `501` until M6.
+
+| Field | Meaning |
+| --- | --- |
+| `query` | Required, 1 to 10,000 characters. |
+| `reasoning_level` | `minimal`, `low` (the default), `medium`, `high` or `max`. An explicit `null` is a `422`. |
+| `stream` | `true` answers as server-sent events (default `false`). `null` is a `422`. |
+| `response_format` | A JSON Schema object. The answer is JSON that matches it. See [Structured output](#structured-output). |
+| `include_evidence` | `true` adds the evidence the answer drew on (default `false`). `null` is a `422`. |
+| `target` | The peer being asked about. The observer is always the peer in the path. Omit it to ask about the observer itself. |
+| `session_id` | Reads only this session. |
+| `filters` | A session allowlist. See [What a chat can read](#what-a-chat-can-read). |
+| `scope` | Omitted or `null` only. Any other value is a `422` until scopes exist (M6). |
+
+A property name repeated at any depth of the body is a `422`.
+
+### Who may call it
+
+A workspace or admin key can chat as any peer. A **peer key** can chat only as its own peer, and
+only if that peer is an active member of `session_id` and of every session in the allowlist;
+otherwise the call is a `401`. A session-scoped key is a `401`. Errors resolve in a fixed order:
+the route's authentication (`401`), then the shape of the body (`422`), then peer membership
+(`401`), then the business outcomes below.
+
+## How a question is answered
+
+**Diagram key.** All boxes and arrows are built today. The dashed box marks the part that arrives
+later, and the label names the milestone.
+
+```mermaid
+flowchart TD
+  classDef planned stroke-dasharray: 5 5,color:#6b7280
+  req["query, level, options"] --> policy["Visibility policy: the sessions this chat may read"]
+  policy --> prefetch["Prefetch: explicit and higher-level conclusions, the peer card, session history"]
+  prefetch --> loop["Tool loop: up to the level's rounds of tool calls"]
+  loop --> early{"Answered already?"}
+  early -- "yes" --> answer["Answer"]
+  early -- "no" --> synth["Synthesis call: no tools, writes the answer"]
+  synth --> answer
+  loop -. "nothing was read" .-> null["content: null, no synthesis call"]
+  chain["Reasoning chains that include dreamed conclusions (planned, M5)"]:::planned -.-> loop
+```
+
+1. **Visibility policy.** The chat's policy is its session allowlist, or the one session
+   `session_id` names. Every read below goes through it.
+2. **Prefetch.** Before the model is called, Nachos reads the peer's explicit conclusions and its
+   higher-level (derived) conclusions, 10 of each at `minimal` and 25 of each at every other level,
+   and the peer card when the policy allows it. When the chat names a session (`session_id`), it also
+   reads that session's recent messages as history, whole messages only, within
+   `SessionHistoryTokens`. The history carries no summary.
+3. **Tool loop.** The model may call tools to read more, up to the level's round limit. Each tool
+   result is added to the conversation.
+4. **Answer.** If the model answers while it still has tool rounds, that answer is used. Otherwise
+   a separate **synthesis** call, with no tools, writes the answer from everything read.
+5. **Nothing to answer from.** If nothing at all was read, the answer is `{"content": null}` and no
+   synthesis call is made. This takes precedence over `response_format`.
+
+The loop belongs to Nachos. It is a plain non-streaming loop over `AIFunction` tools on
+`Microsoft.Extensions.AI`; it uses neither `FunctionInvokingChatClient` nor Agent Framework, which
+Nachos does not adopt for M4 (design spec section 11.1). Because the tools are plain functions, they
+do not change if a later milestone adopts an agent framework.
+
+## Reasoning levels
+
+Each level is a **profile**: how many tool rounds it may spend, which tools it offers, how many
+tokens a call may write, and which model it runs on.
+
+| Level | Tool rounds | Tools offered by default | Prefetch |
+| --- | --- | --- | --- |
+| `minimal` | 1 | `search_conclusions`, `search_messages` | 10 + 10 |
+| `low` (default) | 5 | all seven | 25 + 25 |
+| `medium` | 2 | all seven | 25 + 25 |
+| `high` | 4 | all seven | 25 + 25 |
+| `max` | 10 | all seven | 25 + 25 |
+
+The rounds are the defaults; change them under `Nachos:Dialectic:Levels`. The levels are not ordered
+by round count. Choose the model with each level's `Profile` (a key of `Llm:Profiles`); a level
+without one uses the profile of the `dialectic` agent, else the default profile. A profile that is
+not configured fails the first request that uses it, not startup.
+
+## What a chat can read
+
+Every input to the model passes through the same [visibility policy](/nachos/concepts/observation-model/)
+as search, in the observer's perspective: a message is readable only if the observer was a member of
+its session when it was sent.
+
+- `session_id` narrows the chat to one session.
+- `filters` is a **fail-closed session allowlist**. Only `session_id` is accepted, as a string, a
+  list, or `{"in": [...]}`, with at most 100 entries; any other key is a `422`. `session_id` must
+  be inside the allowlist. An empty allowlist, `{"session_id": []}`, reads nothing: the answer is
+  `{"content": null}` and no model is called.
+- Under an allowlist the higher-level conclusion read is skipped and no peer card is read, because
+  neither is tied to a session.
+
+## Tools
+
+| Tool | Reads |
+| --- | --- |
+| `search_conclusions` | Conclusions by meaning (needs an embedding model). |
+| `search_messages` | Messages, hybrid search (words and meaning). |
+| `get_conclusion_context` | A conclusion, and the messages around up to five of the messages it rests on. |
+| `grep_messages` | Messages containing a literal text, ignoring case, newest first. |
+| `get_messages_by_date_range` | Messages created in a time window. |
+| `search_messages_temporal` | The best-matching messages created in a time window. |
+| `get_reasoning_chain` | A conclusion followed by the conclusions it was drawn from, level by level. |
+
+Registering a tool is not the only filter. `search_conclusions` is dropped when no embedding model
+is configured, and `get_reasoning_chain` is dropped under a session allowlist. Until M5 (dreaming),
+`get_reasoning_chain` walks premises only. Set a level's `Tools` to a list of names to offer fewer,
+or to an empty list to offer none. A tool that throws fails the request with a `500`.
+
+## Streaming
+
+With `"stream": true` the answer is server-sent events (`Content-Type: text/event-stream`):
+
+```text
+data: {"delta":{"content":"Alice prefers "},"done":false}
+
+data: {"delta":{"content":"dark roast coffee."},"done":false}
+
+data: {"done":true}
+```
+
+- The tool loop does not stream. Only the **synthesis** call streams its tokens, and only when
+  `response_format` is not set. An answer given early in the loop, and a structured answer, arrive
+  as one delta.
+- Every error **before the first frame** is an ordinary JSON error with its status. A failure
+  **after** the first frame aborts the connection with no terminal frame, so a client treats a
+  stream that ends before `done: true` as a failure.
+- Evidence rides on the terminal frame (`{"done":true,"evidence":{...}}`), so a reader that only
+  collects the text deltas cannot see it. `StreamChatAsync` in the .NET client yields
+  `DialecticStreamFrame`, not strings, for that reason.
+
+## Structured output
+
+`response_format` takes a JSON Schema and the answer is a JSON string of an instance of it, in
+`content`.
+
+- Nachos asks the model for a JSON object and validates the result itself; it does not rely on a
+  provider-native schema mode.
+- Only a conservative **subset** of JSON Schema is accepted, and it is checked **before any model
+  call**. A schema outside it is a `422` located at `["body","response_format",...]`. The root must
+  be an object schema; `$ref` may only point into `$defs` or `definitions`, and a recursive `$ref`
+  is rejected. The schema is limited to a depth of 20, 500 nodes and 1 MiB.
+- If the answer does not validate, Nachos retries the synthesis **once**, when the whole retry
+  request still fits the input budget. An answer that is still invalid is a `422` with a `detail`
+  only. Honcho answers `500` here; Nachos deliberately does not, because the fault is the
+  caller's schema or the model's output, not the server.
+- A structured answer is buffered, validated, and then sent as a single delta when streaming.
+
+## Evidence
+
+With `"include_evidence": true` the response is
+`{"content": ..., "evidence": {...}}`:
+
+| Field | Contents |
+| --- | --- |
+| `conclusions` | `id`, `content`, `observer_id`, `observed_id`, `session_id`, `level`, `source_ids`, `created_at` of each conclusion supplied to the model. |
+| `messages` | `id`, `session_id`, `peer_id`, `created_at` of each message supplied to the model. The content is **not** repeated. |
+| `tool_calls` | `tool_name` and `tool_input` of every tool call that ran successfully. |
+| `reasoning_trace_id` | The W3C trace id (hex) of the chat's span, or `null`. |
+
+A row is listed only if it was actually supplied to the model, so evidence cannot name something the
+policy hid.
+
+## Failures
+
+| Status | When |
+| --- | --- |
+| `200` | The answer, including `{"content": null}`. |
+| `401` | The key is not allowed to chat as this peer or to read these sessions. |
+| `404` | The workspace or a named session does not exist. |
+| `422` | The body is invalid, a field the build does not support, a rejected schema, input that cannot fit the budget, or a structured answer that stays invalid. |
+| `500` | An unexpected failure, a tool that threw, or stored custom instructions over their limit. |
+| `503` | No chat model is configured, or an embedding call failed transiently. A transient failure sends `Retry-After: 30`. |
+
+The Nachos client **never retries** a chat and never sends an `Idempotency-Key`: a chat runs a
+model, so a replay costs money and may answer differently.
+
+## Configuration
+
+The settings live under `Nachos:Dialectic`; see the generated
+[options reference](/nachos/reference/options/) for the full list.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `CustomInstructions` | none | Text added to the instructions of every chat. |
+| `SessionHistoryTokens` | 4,000 (1 to 100,000) | The most tokens of session history a chat that names a session adds to the model's input. |
+| `MaxInputTokens` | 32,000 (10,000 to 1,000,000) | The most the input of any one model call of a chat may reach, measured with Nachos's own token counter (not the provider's). |
+| `Levels:<Level>` | see [Reasoning levels](#reasoning-levels) | `Profile`, `MaxToolIterations`, `MaxOutputTokens`, `Tools`. |
+
+`MaxInputTokens` is a **per-call** bound, not a cap on the sum of a request's repeated sends. The
+prefetch, the history and each tool result are charged against it before they are sent, and rows that
+do not fit are left out. A request whose fixed part (instructions and the tool list) cannot fit is a
+`422`. At startup, a host whose `MaxInputTokens` is below the smallest value that can work with the
+configured levels and tools refuses to start.
+
+Chat runs **synchronously on the API host**, not in the worker, so the API host needs a chat model
+(Azure OpenAI, or the fake AI) and, for semantic reads, an embedding model. See
+[Run the worker](/nachos/guides/run-the-worker/) and [Local embeddings](/nachos/guides/local-embeddings/).
+
+- A request never falls back to another provider once one has answered it (the fallback is pinned
+  per request), so an answer is never stitched from two models.
+- **Fake AI** answers a chat by quoting up to five conclusions it was given, never calls a tool,
+  and returns a minimal instance of a requested schema. It exercises the route offline and is not a
+  memory-quality mode.
+- Telemetry: the `Nachos.Dialectic` source and meter, a `nachos.dialectic.chat` span, and the
+  `nachos.dialectic.requests` counter.
+
+## Compatibility
+
+Both pinned SDKs (`honcho-ai` 2.5.1 and `@honcho-ai/sdk` 2.5.1) are **wire-only** for chat, and
+Nachos makes no conformance claim for them. Four calls, `chat`, `chat_structured`, `chat_evidence`
+and `chat_stream_evidence`, pass through both; plain `chat_stream` is unconfirmed in either SDK and
+tested only over raw HTTP. The first evaluation baseline is a release prerequisite, not a merge
+prerequisite.
