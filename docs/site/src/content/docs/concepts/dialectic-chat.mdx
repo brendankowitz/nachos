@@ -113,9 +113,14 @@ not configured fails the first request that uses it, not startup.
 
 ## What a chat can read
 
-Every input to the model passes through the same [visibility policy](/nachos/concepts/observation-model/)
-as search, in the observer's perspective: a message is readable only if the observer was a member of
-its session when it was sent.
+Chat history and message tools use the same
+[membership windows as peer-perspective search](/nachos/concepts/observation-model/#membership-windows).
+The observer is the route's `peer_id`, not `target`. Other peers' messages from
+earlier windows remain visible after a rejoin; messages that arrived in the gap
+stay hidden even if backdated. Legacy SQL messages that predate the sequence
+boundary still use the timestamp rule described in that guide.
+The observer's own messages in current or former sessions are visible regardless
+of the window. An allowlist narrows every message read, including the observer's own.
 
 - `session_id` alone acts as an allowlist containing just that session.
 - `filters` is a **fail-closed session allowlist**. Only `session_id` is accepted, as a string, a
