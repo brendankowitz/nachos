@@ -120,16 +120,12 @@ public sealed class EvalHostTests
     [Fact]
     public async Task Teardown_GivesUpOnAServiceThatIgnoresItsStopAtTheShutdownLimitAndDisposesNothing()
     {
-        // The limit covers the whole teardown, disposal included: ingestion's stop reports the stuck service once the limit
-        // expires, and disposal, sharing that limit, reports it again at once without disposing anything it may still use.
+        // The limit covers each teardown as a whole, the wait for the service's work included: ingestion's stop reports the
+        // stuck service once the limit expires, and disposal, waiting its own limit for the same work, reports it again
+        // without disposing anything it may still use.
         using var test = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var stuck = new StuckService();
-        var host = EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
-        {
-            nachos.UseFakeAI();
-            // A factory registration, so the container disposes it with the host.
-            nachos.Services.AddSingleton<IHostedService>(_ => stuck);
-        }, shutdownTimeout: TimeSpan.FromSeconds(1));
+        var host = CreateHost(stuck, shutdownTimeout: TimeSpan.FromSeconds(1));
         try
         {
             var stopError = await Should.ThrowAsync<TimeoutException>(
@@ -149,6 +145,113 @@ public sealed class EvalHostTests
         await stuck.ExecuteTask.ShouldNotBeNull().WaitAsync(test.Token);
         await host.DisposeAsync().AsTask().WaitAsync(test.Token);
         stuck.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task Teardown_GivesUpOnAStopThatBlocksItsCallerAtTheShutdownLimit()
+    {
+        // The stop blocks before it returns a task, so a host that invoked it on its own thread would never reach its deadline.
+        // Each teardown runs off the test's thread, so one that blocks fails this test rather than hanging it.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var blocking = new BlockingStopService();
+        var host = CreateHost(blocking, shutdownTimeout: TimeSpan.FromSeconds(1));
+        try
+        {
+            var stopError = await Should.ThrowAsync<TimeoutException>(() =>
+                Task.Run(() => host.IngestAsync([], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None)).WaitAsync(test.Token));
+            stopError.Message.ShouldContain(nameof(BlockingStopService));
+
+            var disposeError = await Should.ThrowAsync<TimeoutException>(() =>
+                Task.Run(() => host.DisposeAsync().AsTask()).WaitAsync(test.Token));
+            disposeError.Message.ShouldContain(nameof(BlockingStopService));
+            blocking.Disposed.ShouldBeFalse("the host disposed its services while a service's stop was still running");
+        }
+        finally
+        {
+            blocking.Release();
+        }
+
+        await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+        blocking.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task Teardown_GivesUpOnADisposalThatOutlivesTheShutdownLimit()
+    {
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var blocking = new BlockingDisposeService();
+        var host = CreateHost(blocking, shutdownTimeout: TimeSpan.FromSeconds(1));
+        await host.IngestAsync([], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None).WaitAsync(test.Token);
+        try
+        {
+            var error = await Should.ThrowAsync<TimeoutException>(() => Task.Run(() => host.DisposeAsync().AsTask()).WaitAsync(test.Token));
+            error.Message.ShouldContain("dispos");
+        }
+        finally
+        {
+            blocking.Release();
+        }
+
+        // A later disposal waits for the one still running rather than reporting the container disposed before it is.
+        await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+        blocking.DisposeCalls.ShouldBe(1);
+        blocking.Disposed.ShouldBeTrue();
+    }
+
+    /// <summary>A host running <paramref name="service"/> beside the worker, its stop following the worker's.</summary>
+    private static EvalHost CreateHost(IHostedService service, TimeSpan shutdownTimeout) =>
+        EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
+        {
+            nachos.UseFakeAI();
+            // A factory registration, so the container disposes it with the host.
+            nachos.Services.AddSingleton<IHostedService>(_ => service);
+        }, shutdownTimeout: shutdownTimeout);
+
+    /// <summary>A service whose stop blocks its caller's thread, ignoring its token, until <see cref="Release"/>.</summary>
+    private sealed class BlockingStopService : IHostedService, IDisposable
+    {
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _disposed;
+
+        public bool Disposed => _disposed;
+
+        public void Release() => _released.TrySetResult();
+
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken)
+        {
+            _released.Task.Wait(CancellationToken.None);
+            return Task.CompletedTask;
+        }
+
+        public void Dispose() => _disposed = true;
+    }
+
+    /// <summary>A service whose disposal blocks its caller's thread until <see cref="Release"/>.</summary>
+    private sealed class BlockingDisposeService : IHostedService, IDisposable
+    {
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _disposeCalls;
+        private volatile bool _disposed;
+
+        public int DisposeCalls => Volatile.Read(ref _disposeCalls);
+
+        /// <summary>True once a disposal has finished.</summary>
+        public bool Disposed => _disposed;
+
+        public void Release() => _released.TrySetResult();
+
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public void Dispose()
+        {
+            Interlocked.Increment(ref _disposeCalls);
+            _released.Task.Wait(CancellationToken.None);
+            _disposed = true;
+        }
     }
 
     /// <summary>A service whose work ignores its stopping token and runs until <see cref="Finish"/>.</summary>
