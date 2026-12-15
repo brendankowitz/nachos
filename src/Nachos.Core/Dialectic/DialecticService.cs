@@ -365,11 +365,12 @@ public sealed partial class DialecticService
     /// Budget item 2 (D10): the card, then the explicit rows, then the higher-level rows, best-ranked first, each admitted
     /// by its own count within half of what remains after the fixed part. The half bounds the rendered share too: the
     /// document's count less <paramref name="emptyDocumentTokens"/> (its count with no entry), which separators and
-    /// tokenization across entries can raise above the sum of their own counts; while it is over, the last-admitted
-    /// entry is removed (higher-level rows from the worst-ranked end, then explicit rows, then the card) and its charge
-    /// refunded.
+    /// tokenization across entries can raise above or lower below the sum of their own counts; while it is over, the
+    /// last-admitted entry is removed (higher-level rows from the worst-ranked end, then explicit rows, then the card).
+    /// The charge is then corrected from the admitted entries' own counts to the kept entries' rendered share, which is
+    /// within the half, so the session history, read next, has exactly what remains after them.
     /// </summary>
-    /// <returns>The tokens charged for the entries kept, each by its own count.</returns>
+    /// <returns>The tokens charged for the entries kept: their rendered share.</returns>
     private async Task<int> PrefetchAsync(
         DialecticRequest request,
         DialecticToolContext context,
@@ -394,8 +395,6 @@ public sealed partial class DialecticService
         var halfShare = budget.Remaining / 2;
         var share = halfShare;
         var charged = 0;
-        // Each admitted entry's charge, last admitted on top: the document holds only these entries, so it removes them in this order.
-        var charges = new Stack<int>();
         bool Admit(string json)
         {
             var tokens = _tokenCounter.Count(json);
@@ -406,7 +405,6 @@ public sealed partial class DialecticService
 
             share -= tokens;
             charged += tokens;
-            charges.Push(tokens);
             return true;
         }
 
@@ -431,17 +429,26 @@ public sealed partial class DialecticService
             }
         }
 
-        // With every entry removed the rendered share is zero, so this ends. A removed entry's charge is refunded now, so
-        // the session history, read next, has what remains after the kept entries.
-        while (Count([new ChatMessage(ChatRole.User, document.Render())]) - emptyDocumentTokens > halfShare)
+        // With every entry removed the rendered share is zero, so this ends.
+        int Rendered() => Count([new ChatMessage(ChatRole.User, document.Render())]) - emptyDocumentTokens;
+        var rendered = Rendered();
+        while (rendered > halfShare)
         {
             document.RemoveLast();
-            var refund = charges.Pop();
-            budget.Refund(refund);
-            charged -= refund;
+            rendered = Rendered();
         }
 
-        return charged;
+        // The admitted entries' own counts are returned and the kept entries' rendered share charged instead, so what the
+        // history is read against is what the document leaves. The share is within the half of what remained before the
+        // first entry, so it fits once the entries' own counts are returned.
+        budget.Refund(charged);
+        if (!budget.TryCharge(rendered))
+        {
+            throw new InvalidOperationException(
+                $"The prefetch's rendered share of {rendered} tokens did not fit the {budget.Remaining} tokens before it.");
+        }
+
+        return rendered;
     }
 
     private async Task<IReadOnlyList<ConclusionRecord>> RankAsync(
@@ -467,10 +474,11 @@ public sealed partial class DialecticService
     }
 
     /// <summary>
-    /// Budget item 3: the entries were charged one by one, and <paramref name="charged"/> is what the document holds of
-    /// the budget (its empty form and each admitted entry). The document is one text part, so it is counted whole and the
-    /// budget corrected to that count, removing the last-admitted entry (the oldest history message, then the worst-ranked
-    /// row, then the card) while it does not fit. With every entry removed it is the fixed part's document, which fits.
+    /// Budget item 3: the entries were charged before the document was assembled, and <paramref name="charged"/> is what
+    /// the document holds of the budget (its empty form, the card and prefetched rows at their rendered share, and each
+    /// history message by its own count). The document is one text part, so it is counted whole and the budget corrected
+    /// to that count, removing the last-admitted entry (the oldest history message, then the worst-ranked row, then the
+    /// card) while it does not fit. With every entry removed it is the fixed part's document, which fits.
     /// </summary>
     private ChatMessage CountWhole(InputBudget budget, InputDocument document, int charged)
     {

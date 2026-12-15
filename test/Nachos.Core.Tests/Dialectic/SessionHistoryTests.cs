@@ -130,6 +130,101 @@ public sealed class SessionHistoryTests
         answer.Evidence.Messages.Select(m => m.Id).ShouldBe([m2.PublicId, m3.PublicId, m4.PublicId]);
     }
 
+    /// <summary>
+    /// With tiktoken, the explicit rows render in fewer tokens inside the document than their own counts add up to, so
+    /// the prefetch's charge is corrected down to its rendered share before the history is read. Charged by the rows'
+    /// own counts, the history would see too little to take a message the whole document has room for.
+    /// </summary>
+    [Fact]
+    public async Task History_ReadAfterPrefetchChargedAtItsRenderedShare_FillsExactly()
+    {
+        var prompts = await DialecticPrompts.CaptureAsync();
+        using var f = await new DialecticFixture { WithEmbeddings = false }.SeedAsync();
+        var counter = f.Counter;
+        counter.ShouldBeOfType<TiktokenTokenCounter>();
+        var oldest = await f.Memory.AddAsync("first");
+        var middle = await f.Memory.AddAsync("first");
+        var newest = await f.Memory.AddAsync("first");
+        // Read without a generator, the explicit rows are newest first.
+        ConclusionRecord[] rows = [newest, middle, oldest];
+        var standalone = rows.Sum(row => DialecticPrompts.RowTokens(counter, row));
+        // At least as long as the rows, so half of the whole document holds them.
+        var message = await f.Memory.PostAsync("alice", string.Concat(Enumerable.Repeat(" hello", standalone)));
+        var instruction = PadFixedPart(f, counter);
+        const string query = "remember";
+        var emptyDocument = DialecticPrompts.Document(query, "low", "S1");
+        var fixedTokens = prompts.Fixed(counter, emptyDocument, f.Tools, instruction);
+        var rendered = Share(counter, Document(query, rows, []), emptyDocument);
+        var history = counter.Count(Row(message));
+        var whole = Share(counter, Document(query, rows, [message]), emptyDocument);
+        // The whole document fits exactly; the rows are admitted within half of it by their own counts.
+        var remaining = whole;
+        standalone.ShouldBeLessThanOrEqualTo(remaining / 2);
+        rendered.ShouldBeLessThan(standalone, "tiktoken merges across the rows' boundaries");
+        // Charged by the rows' own counts, the message would not fit what remains; charged by their rendered share, it does.
+        (remaining - standalone).ShouldBeLessThan(history);
+        (remaining - rendered).ShouldBeGreaterThanOrEqualTo(history);
+        f.Nachos.Dialectic.MaxInputTokens = fixedTokens + remaining;
+        f.Chat.EnqueueText("answer");
+
+        var answer = await f.AnswerAsync(DialecticFixture.Ask(query: query, sessionId: "S1"));
+
+        var request = f.Chat.Requests.ShouldHaveSingleItem();
+        var document = DialecticFixture.Document(request);
+        DialecticFixture.Ids(document["explicit_conclusions"]).ShouldBe(rows.Select(row => row.PublicId));
+        DialecticFixture.Ids(document["session"]!["messages"]).ShouldBe([message.PublicId]);
+        DialecticPrompts.Measure(counter, request).ShouldBe(f.Nachos.Dialectic.MaxInputTokens);
+        answer.Evidence.Messages.Select(m => m.Id).ShouldBe([message.PublicId]);
+    }
+
+    /// <summary>
+    /// With one token per character, the comma between two kept rows makes their rendered share one more than their own
+    /// counts; that token is charged before the history is read, so the reader does not take a message the whole
+    /// document then has to remove.
+    /// </summary>
+    [Fact]
+    public async Task History_ReadAfterPrefetchChargedAtItsRenderedShare_NoMessageOvercommitted()
+    {
+        var counter = new RecordingCharCounter();
+        var prompts = await DialecticPrompts.CaptureAsync();
+        using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
+        var older = await f.Memory.AddAsync(new string('o', 300));
+        var newer = await f.Memory.AddAsync(new string('n', 300));
+        var instruction = PadFixedPart(f);
+        var emptyDocument = DialecticPrompts.Document(DialecticFixture.Query, "low", "S1");
+        var fixedTokens = prompts.Fixed(counter, emptyDocument, f.Tools, instruction);
+        var standalone = DialecticPrompts.RowTokens(counter, newer) + DialecticPrompts.RowTokens(counter, older);
+        var rendered = standalone + 1;
+        Share(counter, Document(DialecticFixture.Query, [newer, older], []), emptyDocument).ShouldBe(rendered);
+        // Half of what remains holds both rows exactly, so the trim keeps both; the rest is the history's.
+        var remaining = 2 * rendered;
+        // Every alice row in a two-character session carries the same envelope around its content.
+        var rowOverhead = Tokens(await f.Memory.PostAsync("alice", "x", session: "S2")) - 1;
+        const string latestContent = "the latest message";
+        // Charged by the rows' own counts, the reader would have exactly room for the earlier message after the latest,
+        // and the whole document, with the comma between the two rows and the one between the two messages, would not.
+        var earlier = await f.Memory.PostAsync("alice",
+            new string('e', remaining - standalone - (rowOverhead + latestContent.Length) - rowOverhead));
+        var latest = await f.Memory.PostAsync("alice", latestContent);
+        (Tokens(latest) + Tokens(earlier)).ShouldBe(remaining - standalone);
+        f.Nachos.Dialectic.MaxInputTokens = fixedTokens + remaining;
+        f.Nachos.Dialectic.SessionHistoryTokens = remaining;
+        f.Chat.EnqueueText("answer");
+
+        var answer = await f.AnswerAsync(DialecticFixture.Ask(sessionId: "S1"));
+
+        var request = f.Chat.Requests.ShouldHaveSingleItem();
+        var document = DialecticFixture.Document(request);
+        DialecticFixture.Ids(document["explicit_conclusions"]).ShouldBe([newer.PublicId, older.PublicId]);
+        DialecticFixture.Ids(document["session"]!["messages"]).ShouldBe([latest.PublicId]);
+        DialecticPrompts.Measure(counter, request).ShouldBeLessThanOrEqualTo(f.Nachos.Dialectic.MaxInputTokens);
+        answer.Evidence.Messages.Select(m => m.Id).ShouldBe([latest.PublicId]);
+        // The reader measured the earlier message and left it out, so no document counted whole ever held it.
+        counter.Counted.ShouldContain(Row(earlier));
+        counter.Counted.Where(text => text.StartsWith("{\"query\":", StringComparison.Ordinal))
+            .ShouldAllBe(text => !text.Contains(earlier.PublicId));
+    }
+
     [Fact]
     public async Task History_TrimmedWhole_OldestRemovedFirst()
     {
@@ -273,6 +368,30 @@ public sealed class SessionHistoryTests
     private static string Row(MessageRecord message) => ToolProjection.Message(message).ToJsonString(DialecticPrompts.ModelText);
 
     private static int Tokens(MessageRecord message) => Counter.Count(Row(message));
+
+    /// <summary>The input document bob sends about alice in S1 at the low level, holding <paramref name="rows"/> and <paramref name="history"/>.</summary>
+    private static string Document(string query, IEnumerable<ConclusionRecord> rows, IEnumerable<MessageRecord> history)
+    {
+        var document = JsonNode.Parse(DialecticPrompts.Document(query, "low", "S1"))!.AsObject();
+        document["explicit_conclusions"] = new JsonArray(
+            [.. rows.Select(row => ToolProjection.Conclusion(new ProjectedConclusion(row, []), includeSourceIds: false))]);
+        document["session"]!["messages"] = new JsonArray([.. history.Select(ToolProjection.Message)]);
+        return document.ToJsonString(DialecticPrompts.ModelText);
+    }
+
+    /// <summary>What <paramref name="document"/> adds to <paramref name="emptyDocument"/>, each counted as the service counts the input document.</summary>
+    private static int Share(ITokenCounter counter, string document, string emptyDocument) =>
+        DialecticPrompts.Measure(counter, [new ChatMessage(ChatRole.User, document)])
+        - DialecticPrompts.Measure(counter, [new ChatMessage(ChatRole.User, emptyDocument)]);
+
+    /// <summary>A 10,000-token deployment instruction under <paramref name="counter"/>, so a budget a little above the fixed part is still a valid <c>MaxInputTokens</c>.</summary>
+    private static string PadFixedPart(DialecticFixture f, ITokenCounter counter)
+    {
+        var instruction = string.Concat(Enumerable.Repeat(" g", 10_000));
+        f.Nachos.Deriver.MaxCustomInstructionsTokens = counter.Count(instruction);
+        f.Nachos.CustomInstructions = instruction;
+        return instruction;
+    }
 
     /// <summary>A 6,000-token deployment instruction, so a budget a little above the fixed part is still a valid <c>MaxInputTokens</c>.</summary>
     private static string PadFixedPart(DialecticFixture f)
