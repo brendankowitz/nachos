@@ -726,6 +726,164 @@ public sealed class RetryBoundaryTests
         _delays.ShouldBeEmpty();
     }
 
+    // Chat runs a model, so its response headers can arrive long after the attempt timeout that bounds every other
+    // route; and it is never retried, so cutting it would only fail it. Only the caller's token and HttpClient.Timeout
+    // bound it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Chat_HeadersAfterTheAttemptTimeout_Succeed(bool stream)
+    {
+        var server = new HeldServer(_ => stream ? Sse(ChatSse) : StubHandler.Json(HttpStatusCode.OK, """{"content":"tea"}"""));
+        var client = Client(Retry(server, attemptTimeout: ChatAttemptTimeout));
+
+        var call = Chat(client, stream, CancellationToken.None);
+        try
+        {
+            await server.WaitForHoldAsync();
+            _time.Advance(ChatAttemptTimeout * 10);
+            await Task.Delay(50);
+            call.IsCompleted.ShouldBeFalse("chat was cut while its headers were still due");
+        }
+        finally
+        {
+            server.Release();
+        }
+
+        (await call.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBe("tea");
+        server.Attempts.ShouldBe(1);
+        _delays.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Chat_CallerCancellation_WhileAwaitingHeaders_StillCancels(bool stream)
+    {
+        using var cts = new CancellationTokenSource();
+        var server = new HeldServer(_ => stream ? Sse(ChatSse) : StubHandler.Json(HttpStatusCode.OK, """{"content":"tea"}"""));
+        var client = Client(Retry(server, attemptTimeout: ChatAttemptTimeout));
+
+        var call = Chat(client, stream, cts.Token);
+        try
+        {
+            await server.WaitForHoldAsync();
+            await cts.CancelAsync();
+
+            await Should.ThrowAsync<OperationCanceledException>(() => call.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            server.Release();
+        }
+
+        server.Attempts.ShouldBe(1);
+        _delays.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Chat_HttpClientTimeout_StillBoundsTheHeaders(bool stream)
+    {
+        var server = new HeldServer(_ => stream ? Sse(ChatSse) : StubHandler.Json(HttpStatusCode.OK, """{"content":"tea"}"""));
+        using var http = new HttpClient(Retry(server, attemptTimeout: ChatAttemptTimeout)) { Timeout = TimeSpan.FromMilliseconds(200) };
+        var client = new NachosHttpClient(http, new NachosClientOptions { BaseAddress = Base, ApiKey = "test-key" });
+
+        var call = Chat(client, stream, CancellationToken.None);
+        try
+        {
+            // Caught directly: Shouldly reports a canceled task as a fresh TaskCanceledException without the inner one.
+            Exception? caught = null;
+            try
+            {
+                await call.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (Exception ex)
+            {
+                caught = ex;
+            }
+
+            caught.ShouldBeOfType<TaskCanceledException>().InnerException.ShouldBeOfType<TimeoutException>();
+        }
+        finally
+        {
+            server.Release();
+        }
+
+        server.Attempts.ShouldBe(1);
+    }
+
+    // The chat exemption is chat's alone: a retryable route still has its late attempt cut and retried, and another
+    // never-retried route still surfaces the attempt timeout.
+    [Fact]
+    public async Task RetryableRoute_HeadersAfterTheAttemptTimeout_AttemptIsCutAndRetried()
+    {
+        var server = new HeldServer(_ => StubHandler.Json(HttpStatusCode.OK, MessageJson), heldAttempts: 1);
+        var call = Client(Retry(server, attemptTimeout: ChatAttemptTimeout)).GetMessageAsync("w1", "s1", "m1");
+        try
+        {
+            await server.WaitForHoldAsync();
+            _time.Advance(ChatAttemptTimeout);
+
+            (await call.WaitAsync(TimeSpan.FromSeconds(10))).Id.ShouldBe("m1");
+        }
+        finally
+        {
+            server.Release();
+        }
+
+        server.Attempts.ShouldBe(2);
+        _delays.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task NeverRetriedNonChatRoute_HeadersAfterTheAttemptTimeout_SurfaceAsTimeout()
+    {
+        var server = new HeldServer(_ => StubHandler.Json(HttpStatusCode.Created, "{}"));
+        var call = Client(Retry(server, attemptTimeout: ChatAttemptTimeout)).CreateKeyAsync("w1");
+        try
+        {
+            await server.WaitForHoldAsync();
+            _time.Advance(ChatAttemptTimeout);
+
+            var ex = await Should.ThrowAsync<HttpRequestException>(() => call.WaitAsync(TimeSpan.FromSeconds(10)));
+            ex.InnerException.ShouldBeOfType<TimeoutException>();
+        }
+        finally
+        {
+            server.Release();
+        }
+
+        server.Attempts.ShouldBe(1);
+        _delays.ShouldBeEmpty();
+    }
+
+    private static readonly TimeSpan ChatAttemptTimeout = TimeSpan.FromSeconds(5);
+
+    private const string ChatSse = "data: {\"delta\":{\"content\":\"tea\"},\"done\":false}\n\ndata: {\"done\":true}\n\n";
+
+    /// <summary>One chat call, JSON or streamed, as the answer's text.</summary>
+    private static async Task<string?> Chat(NachosHttpClient client, bool stream, CancellationToken ct)
+    {
+        var options = new Nachos.Abstractions.Contracts.DialecticOptions("q");
+        if (!stream)
+        {
+            return (await client.ChatAsync("w1", "alice", options, ct)).Content;
+        }
+
+        var text = new System.Text.StringBuilder();
+        await foreach (var frame in client.StreamChatAsync("w1", "alice", options, ct))
+        {
+            text.Append(frame.Delta?.Content);
+        }
+
+        return text.ToString();
+    }
+
+    private static HttpResponseMessage Sse(string body) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(body, System.Text.Encoding.UTF8, "text/event-stream") };
+
     private const string MessageJson =
         """{"id":"m1","content":"hi","peer_id":"alice","session_id":"s1","metadata":{},"created_at":"2026-10-08T12:00:00Z","workspace_id":"w1","token_count":1}""";
 
@@ -757,8 +915,11 @@ public sealed class RetryBoundaryTests
     private const int BufferLimit = 1024;
 
     private RetryHandler Retry(
-        HttpMessageHandler inner, Func<double>? jitter = null, long maxResponseBufferSize = RetryHandler.DefaultMaxResponseBufferSize) =>
-        new(_time, RecordDelay, jitter ?? (() => 0.5), maxResponseBufferSize) { InnerHandler = inner };
+        HttpMessageHandler inner,
+        Func<double>? jitter = null,
+        long maxResponseBufferSize = RetryHandler.DefaultMaxResponseBufferSize,
+        TimeSpan? attemptTimeout = null) =>
+        new(_time, RecordDelay, jitter ?? (() => 0.5), maxResponseBufferSize, attemptTimeout) { InnerHandler = inner };
 
     /// <summary>A 200 whose JSON body is padded with trailing spaces to exactly <paramref name="size"/> bytes.</summary>
     private static HttpResponseMessage Padded(string json, int size, bool lengthKnown)
@@ -786,6 +947,37 @@ public sealed class RetryBoundaryTests
         protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) => Task.CompletedTask;
 
         protected override bool TryComputeLength(out long length) => throw new IOException("connection reset before the body");
+    }
+
+    /// <summary>
+    /// A fake server that holds its first <c>heldAttempts</c> attempts before sending headers until <see cref="Release"/>
+    /// or until the token the handler passed down is cancelled; later attempts answer at once.
+    /// </summary>
+    private sealed class HeldServer(Func<int, HttpResponseMessage> respond, int heldAttempts = int.MaxValue) : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly SemaphoreSlim _held = new(0);
+        private int _attempts;
+
+        public int Attempts => Volatile.Read(ref _attempts);
+
+        public void Release() => _release.TrySetResult();
+
+        public async Task WaitForHoldAsync() =>
+            (await _held.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeTrue("no attempt was held");
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var attempt = Interlocked.Increment(ref _attempts);
+            attempt.ShouldBeLessThanOrEqualTo(StubHandler.RunawayLimit);
+            if (attempt <= heldAttempts)
+            {
+                _held.Release();
+                await _release.Task.WaitAsync(cancellationToken);
+            }
+
+            return respond(attempt);
+        }
     }
 
     /// <summary>Removes the Idempotency-Key before the retry handler sees the request (a "raw" caller).</summary>

@@ -103,7 +103,7 @@ public static class RetryClassifier
             return null;
         }
 
-        if (segments[^1] == "chat")
+        if (IsChat(segments))
         {
             return RetryCategory.Never;
         }
@@ -138,6 +138,14 @@ public static class RetryClassifier
 
         return null;
     }
+
+    /// <summary>
+    /// True for a chat route (any template whose last segment is <c>chat</c>, trailing slash ignored). Chat runs a model,
+    /// so besides never being replayed it is exempt from <see cref="RetryHandler"/>'s attempt timeout.
+    /// </summary>
+    internal static bool IsChat(string routeTemplate) => IsChat(Split(routeTemplate));
+
+    private static bool IsChat(string[] segments) => segments is [.., "chat"];
 
     private static string[] Split(string template) =>
         template.Split('/', StringSplitOptions.RemoveEmptyEntries);
