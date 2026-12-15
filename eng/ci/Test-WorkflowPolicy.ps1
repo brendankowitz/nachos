@@ -152,6 +152,10 @@ function Assert-EvalsLivePolicy {
     if (-not (HasKey $job 'environment') -or (Child $job 'environment') -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or
         (Scalar $job 'environment') -cne 'azure-live') { throw 'evals-live job environment must be exactly azure-live.' }
     Assert-KeySet $job @('name', 'runs-on', 'timeout-minutes', 'environment', 'permissions', 'steps') 'evals-live job'
+    $runner = Child $job 'runs-on'
+    if ($runner -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or $runner.Value -cne 'ubuntu-24.04') {
+        throw 'evals-live job must run on the reviewed ubuntu-24.04 runner.'
+    }
     Assert-ScalarMap (Child $job 'permissions') @{ 'contents' = 'read'; 'id-token' = 'write' } 'evals-live job permissions'
     $steps = (Child $job 'steps').Children
     for ($index = 0; $index -lt $steps.Count; $index++) {
@@ -425,6 +429,12 @@ foreach ($workflowFile in $workflowFiles) {
             }
             @{ Name = 'a dropped environment'; Target = $job; Apply = $removeKey; Key = 'environment'; Expect = 'environment must be exactly azure-live' }
             @{ Name = 'a changed environment'; Target = $job; Apply = $setKey; Key = 'environment'; Value = (New-Scalar 'production'); Expect = 'environment must be exactly azure-live' }
+            $runnerLabels = [YamlDotNet.RepresentationModel.YamlSequenceNode]::new()
+            $runnerLabels.Add('self-hosted')
+            $runnerLabels.Add('linux')
+            foreach ($runner in @((New-Scalar 'self-hosted'), (New-Scalar 'ubuntu-latest'), $runnerLabels)) {
+                @{ Name = "runs-on: $runner"; Target = $job; Apply = $setKey; Key = 'runs-on'; Value = $runner; Expect = 'must run on the reviewed ubuntu-24.04 runner' }
+            }
             @{ Name = 'a removed ref check'; Target = $steps; Apply = { param($Node) $Node.Children.RemoveAt(0) }; Expect = 'must be the main-only ref check' }
             @{ Name = 'azure/login before the ref check'; Target = $steps; Expect = 'must be the main-only ref check'; Apply = {
                 param($Node) $login = $Node.Children[3]; $Node.Children.RemoveAt(3); $Node.Children.Insert(0, $login) } }
