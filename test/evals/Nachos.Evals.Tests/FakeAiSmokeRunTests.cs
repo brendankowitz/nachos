@@ -5,8 +5,8 @@ using Azure;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Nachos.Core.Llm;
-using Nachos.Core.Worker;
 using Nachos.Hosting;
 using Shouldly;
 
@@ -163,28 +163,30 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         Directory.Exists(output).ShouldBeFalse();
     }
 
-    [Fact]
-    public async Task OfflineRun_AWorkerWhoseWorkFails_ExitsFailedWithoutResults()
+    [Theory]
+    [InlineData("work")]
+    [InlineData("stop")]
+    public async Task OfflineRun_AHostedServiceThatFailsOnceShutdownBegins_ExitsFailedWithoutResults(string failing)
     {
-        // The reviewer's case: a reconciler wait past Task.Delay's limit of about 49.7 days passes options validation, then
-        // faults the reconciler's work at its first wait. The memory is complete by then, so only the fault fails the run.
-        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["Reconciler:Interval"] = "50.00:00:00",
-            ["Reconciler:MaxInterval"] = "50.00:00:00",
-        }).Build();
-        var output = Path.Combine(_directory, "worker-failed");
+        // The service fails only once the run has seen its memory complete and asked the services to stop, so the failure
+        // cannot race the shutdown: either its work faults after its stopping token fires, or its stop throws an exception
+        // of a type the runner does not map. Either way the run cannot be trusted, so it fails and writes nothing.
+        var service = new ShutdownFaultingService(workFaults: failing == "work", stopFails: failing == "stop");
+        var output = Path.Combine(_directory, $"{failing}-failed");
         var (stdout, stderr) = (new StringWriter(), new StringWriter());
 
         var exit = await Program.RunAsync(
             ["--mode", "offline", "--corpora-dir", CorpusTests.CorporaDirectory, "--corpus", "team-project", "--levels", "low", "--out", output],
-            null, configuration, NoLiveAI, stdout, stderr, CancellationToken.None);
+            null, new ConfigurationBuilder().Build(), NoLiveAI, stdout, stderr, CancellationToken.None,
+            // A factory registration, so the container disposes it with the host.
+            services => services.AddSingleton<IHostedService>(_ => service));
 
         exit.ShouldBe(Program.Failed, stderr.ToString());
-        stderr.ToString().ShouldContain(nameof(ReconcilerService));
-        stderr.ToString().ShouldContain(nameof(ArgumentOutOfRangeException));
+        stderr.ToString().ShouldContain($"{nameof(ShutdownFaultingService)}'s {failing} failed");
+        stderr.ToString().ShouldContain(failing == "work" ? ShutdownFaultingService.WorkFault : ShutdownFaultingService.StopFault);
         stdout.ToString().ShouldBeEmpty();
         Directory.Exists(output).ShouldBeFalse();
+        service.Disposed.ShouldBeTrue();
     }
 
     private static IEnumerable<string> CorpusIds(JsonObject run) =>

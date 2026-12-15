@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using Azure;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Nachos.Abstractions;
 using Nachos.Core.Dialectic;
 using Nachos.Hosting;
@@ -64,8 +65,10 @@ internal static class Program
     /// <param name="liveApproval">The value of <see cref="LiveGuard.ApprovalVariable"/>.</param>
     /// <param name="configuration">The <c>AzureOpenAI</c> settings for live mode, and any host setting to override.</param>
     /// <param name="liveAI">The live run's AI, selected from the approved settings only (<see cref="EvalHost.AzureOpenAI"/>).</param>
+    /// <param name="addServices">Adds to the services of a run's host once its AI is selected; for tests only.</param>
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string? liveApproval, IConfiguration configuration,
-        Func<LiveSettings, Action<NachosBuilder>> liveAI, TextWriter output, TextWriter error, CancellationToken ct)
+        Func<LiveSettings, Action<NachosBuilder>> liveAI, TextWriter output, TextWriter error, CancellationToken ct,
+        Action<IServiceCollection>? addServices = null)
     {
         if (args is ["--help"] or ["-h"])
         {
@@ -82,7 +85,7 @@ internal static class Program
                 ? await UsageErrorAsync(error, problem).ConfigureAwait(false)
                 : report
                     ? await ReportAsync(options, output, error, ct).ConfigureAwait(false)
-                    : await RunEvalAsync(options, liveApproval, configuration, liveAI, output, error, ct).ConfigureAwait(false);
+                    : await RunEvalAsync(options, liveApproval, configuration, liveAI, addServices, output, error, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (IsFailure(ex) || IsProviderTimeout(ex, ct))
         {
@@ -128,8 +131,8 @@ internal static class Program
     }
 
     private static async Task<int> RunEvalAsync(Dictionary<string, string> options, string? liveApproval,
-        IConfiguration configuration, Func<LiveSettings, Action<NachosBuilder>> liveAI, TextWriter output, TextWriter error,
-        CancellationToken ct)
+        IConfiguration configuration, Func<LiveSettings, Action<NachosBuilder>> liveAI, Action<IServiceCollection>? addServices,
+        TextWriter output, TextWriter error, CancellationToken ct)
     {
         if (Missing(options, "--mode", "--corpora-dir", "--levels", "--out") is { } missing)
         {
@@ -196,7 +199,7 @@ internal static class Program
 
         var pricing = options.TryGetValue("--pricing", out var pricingPath) ? PricingFile.Load(pricingPath) : null;
         var settings = new EvalRunSettings(live, corpora, levels, pricing, GitSha(configuration));
-        var results = await EvalRunner.RunAsync(settings, configuration, liveAI, ct).ConfigureAwait(false);
+        var results = await EvalRunner.RunAsync(settings, configuration, liveAI, ct, addServices).ConfigureAwait(false);
         var (jsonPath, markdownPath) = await results.WriteAsync(options["--out"], ct).ConfigureAwait(false);
 
         await output.WriteLineAsync($"Run {results.RunId} ({EvalJson.Name(results.Mode)}): {results.Questions.Count} answers.")

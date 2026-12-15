@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Core.Dialectic;
@@ -37,11 +38,13 @@ internal static class EvalRunner
         $"{started.UtcDateTime:yyyyMMdd'T'HHmmss'Z'}-{RandomNumberGenerator.GetHexString(8, lowercase: true)}";
 
     /// <param name="liveAI">Selects a live run's AI from its approved settings, such as <see cref="EvalHost.AzureOpenAI"/>.</param>
+    /// <param name="addServices">Adds to the services of the run's host once its AI is selected; for tests only.</param>
     /// <exception cref="TimeoutException">The memory was not built in time (<see cref="QueueTimeout"/>).</exception>
     /// <exception cref="InvalidOperationException">A work item was dead-lettered, an embedding given up on, or the host failed.</exception>
     /// <exception cref="InvalidDataException">The judge's reply could not be read.</exception>
     public static async Task<EvalResults> RunAsync(
-        EvalRunSettings settings, IConfiguration configuration, Func<LiveSettings, Action<NachosBuilder>> liveAI, CancellationToken ct)
+        EvalRunSettings settings, IConfiguration configuration, Func<LiveSettings, Action<NachosBuilder>> liveAI, CancellationToken ct,
+        Action<IServiceCollection>? addServices = null)
     {
         var started = DateTimeOffset.UtcNow;
         var runId = NewRunId(started);
@@ -53,8 +56,12 @@ internal static class EvalRunner
             }
             : null;
 
-        await using var host = EvalHost.Create(
-            configuration, runId, settings.Live is null ? EvalHost.FakeAI : liveAI(settings.Live));
+        var useAI = settings.Live is null ? EvalHost.FakeAI : liveAI(settings.Live);
+        await using var host = EvalHost.Create(configuration, runId, nachos =>
+        {
+            useAI(nachos);
+            addServices?.Invoke(nachos.Services);
+        });
         // Before the memory is built, and kept attached while ingestion stops the worker, so the Deriver's calls, the
         // embeddings and every batch's dedup ratio, the last included, are recorded.
         using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, host.Embeddings);
