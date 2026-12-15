@@ -59,11 +59,15 @@ flowchart TD
   req["query, level, options"] --> policy["Visibility policy: the sessions this chat may read"]
   policy --> prefetch["Prefetch: explicit and higher-level conclusions, the peer card, session history"]
   prefetch --> loop["Tool loop: up to the level's rounds of tool calls"]
-  loop --> early{"Answered already?"}
+  loop --> read{"Was anything read?"}
+  read -- "no" --> null["content: null, no synthesis call"]
+  read -- "yes" --> format{"response_format set?"}
+  format -- "yes" --> structured["Tool-free synthesis, then validate against schema"]
+  format -- "no" --> early{"Did the loop answer early?"}
   early -- "yes" --> answer["Answer"]
-  early -- "no" --> synth["Synthesis call: no tools, writes the answer"]
+  early -- "no" --> synth["Tool-free synthesis"]
+  structured --> answer
   synth --> answer
-  loop -. "nothing was read" .-> null["content: null, no synthesis call"]
   chain["Reasoning chains that include dreamed conclusions (planned, M5)"]:::planned -.-> loop
 ```
 
@@ -76,8 +80,10 @@ flowchart TD
    `SessionHistoryTokens`. The history carries no summary.
 3. **Tool loop.** The model may call tools to read more, up to the level's round limit. Each tool
    result is added to the conversation.
-4. **Answer.** If the model answers while it still has tool rounds, that answer is used. Otherwise
-   a separate **synthesis** call, with no tools, writes the answer from everything read.
+4. **Answer.** If anything was read and `response_format` is set, a separate tool-free
+   **synthesis** call writes the answer, which Nachos validates against the schema. This applies
+   even if the loop answered early. Without `response_format`, Nachos uses an early loop answer if
+   there is one; otherwise, the synthesis call writes the answer from everything read.
 5. **Nothing to answer from.** If nothing at all was read, the answer is `{"content": null}` and no
    synthesis call is made. This takes precedence over `response_format`.
 
@@ -147,9 +153,10 @@ data: {"delta":{"content":"dark roast coffee."},"done":false}
 data: {"done":true}
 ```
 
-- The tool loop does not stream. Only the **synthesis** call streams its tokens, and only when
-  `response_format` is not set. An answer given early in the loop, and a structured answer, arrive
-  as one delta.
+- The tool loop does not stream. Without `response_format`, an early loop answer arrives as one
+  delta; otherwise, the **synthesis** call streams its tokens. With `response_format` and anything
+  read, Nachos never sends the loop's answer. It buffers and validates the synthesis result before
+  sending it as one delta.
 - Every error **before the first frame** is an ordinary JSON error with its status. A failure
   **after** the first frame aborts the connection with no terminal frame, so a client treats a
   stream that ends before `done: true` as a failure.
