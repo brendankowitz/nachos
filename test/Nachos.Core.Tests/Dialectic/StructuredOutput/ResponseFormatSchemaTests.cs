@@ -72,6 +72,24 @@ public sealed class ResponseFormatSchemaTests
     }
 
     [Fact]
+    public void ChatAdmission_AllowanceScalesWithSourceBytes()
+    {
+        ResponseFormatSchema.AdmissionAllowance(32).ShouldBe(65_536);
+        ResponseFormatSchema.AdmissionAllowance(1024).ShouldBe(393_216);
+        ResponseFormatSchema.AdmissionAllowance(2 * 1024).ShouldBe(786_432);
+        ResponseFormatSchema.AdmissionAllowance(ModelSchemaLimit).ShouldBe(402_653_184);
+    }
+
+    [Fact]
+    public void ChatAdmission_LargeDescriptionFitsTheSourceWorkAllowance()
+    {
+        var description = new string('a', 900 * 1024);
+        var schema = ResponseFormatSchema.ParseForChat(new JsonObject { ["type"] = "object", ["description"] = description });
+
+        schema.ModelSchema.GetProperty("description").GetString().ShouldBe(description);
+    }
+
+    [Fact]
     public void OpenApiAnnotations_IgnoredAtSchemaAndRefSitesButNotAsPropertyNames()
     {
         var schema = Parse("""

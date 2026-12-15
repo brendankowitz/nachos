@@ -4,8 +4,6 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Stores;
 using Nachos.Api.Endpoints;
 using Nachos.Api.Json;
-using Nachos.Core.Dialectic;
-using Nachos.Core.Dialectic.StructuredOutput;
 
 namespace Nachos.Api.Auth;
 
@@ -105,13 +103,9 @@ internal sealed class NachosAuthorizationHandler(IMemoryStore store, IConfigurat
         // checked first (a 422 through the exception handler), so no membership query runs for a malformed request; the
         // options are the route's own memoized binding, so both act on the same values. A target never changes the
         // observer, which is the route's peer_id, so any target passes.
-        var options = await ChatEndpoints.ReadOptionsAsync(http);
-        var request = DialecticRequestReader.Read(workspace, peer, options);
-        if (request.ResponseFormat is { } schema)
-        {
-            _ = ResponseFormatSchema.ParseForChat(schema);
-        }
-        foreach (var session in SessionAllowlist.NamedSessions(options))
+        var chat = await ChatEndpoints.ReadChatAsync(http);
+        var request = chat.Prepare(workspace, peer, http.RequestAborted);
+        foreach (var session in request.NamedSessions)
         {
             if (!await IsActiveMemberAsync(workspace, session, peer, http.RequestAborted)) return false;
         }

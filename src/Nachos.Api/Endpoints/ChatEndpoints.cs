@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
@@ -8,15 +9,18 @@ using Microsoft.OpenApi;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Json;
+using Nachos.Core;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.StructuredOutput;
+
+[assembly: InternalsVisibleTo("Nachos.Api.Tests")]
 
 namespace Nachos.Api.Endpoints;
 
 /// <summary><c>POST P/chat</c>: one JSON answer, or Server-Sent Events when the body sets <c>stream</c> (§9.1, D6).</summary>
 internal static partial class ChatEndpoints
 {
-    private static readonly object OptionsKey = new();
+    private static readonly object ChatKey = new();
     private const int MaxBodyBytes = 2 * 1024 * 1024;
 
     public static void MapChatEndpoints(this IEndpointRouteBuilder endpoints)
@@ -24,14 +28,25 @@ internal static partial class ChatEndpoints
         endpoints.MapPost("/v3/workspaces/{workspace_id}/peers/{peer_id}/chat",
             async (string workspace_id, string peer_id, HttpContext http, INachosClient client, ILoggerFactory loggers) =>
             {
-                var options = await ReadOptionsAsync(http);
+                var chat = await ReadChatAsync(http);
+                var options = chat.Options;
+                var ct = http.RequestAborted;
+                // Replacement clients keep the normal interface path. The built-in service can consume the
+                // admission result that peer authorization already prepared for this request.
+                var service = client as NachosService;
+                var prepared = service is null ? null : chat.Prepare(workspace_id, peer_id, ct);
                 if (!options.Stream)
                 {
-                    return (IResult)TypedResults.Ok(await client.ChatAsync(workspace_id, peer_id, options, http.RequestAborted));
+                    var answer = service is not null
+                        ? await service.ExecuteChatAsync(prepared!, ct)
+                        : await client.ChatAsync(workspace_id, peer_id, options, ct);
+                    return (IResult)TypedResults.Ok(answer);
                 }
 
-                await StreamAsync(http, client.StreamChatAsync(workspace_id, peer_id, options, http.RequestAborted),
-                    loggers.CreateLogger(typeof(ChatEndpoints).FullName!));
+                var frames = service is not null
+                    ? service.ExecuteChatStreamAsync(prepared!, ct)
+                    : client.StreamChatAsync(workspace_id, peer_id, options, ct);
+                await StreamAsync(http, frames, loggers.CreateLogger(typeof(ChatEndpoints).FullName!));
                 return Results.Empty;
             })
             .WithMetadata(new RequestSizeLimitAttribute(MaxBodyBytes))
@@ -69,11 +84,11 @@ internal static partial class ChatEndpoints
     /// The body is not a JSON object, repeats a property name or holds one that cannot be decoded (at the root, or inside
     /// a member, located at that member), or a member does not bind.
     /// </exception>
-    public static async Task<DialecticOptions> ReadOptionsAsync(HttpContext http)
+    public static async Task<BoundChat> ReadChatAsync(HttpContext http)
     {
-        if (http.Items.TryGetValue(OptionsKey, out var read))
+        if (http.Items.TryGetValue(ChatKey, out var read))
         {
-            return (DialecticOptions)read!;
+            return (BoundChat)read!;
         }
 
         if (http.Request.ContentLength > MaxBodyBytes)
@@ -105,25 +120,25 @@ internal static partial class ChatEndpoints
 
         http.Request.Body = buffer;
         buffer.Position = 0;
-        DialecticOptions options;
+        BoundChat chat;
         try
         {
             using var body = await RequestBody.ReadAsync(http.Request);
-            options = Bind(body);
+            chat = Bind(body);
         }
         finally
         {
             buffer.Position = 0;
         }
 
-        http.Items[OptionsKey] = options;
-        return options;
+        http.Items[ChatKey] = chat;
+        return chat;
     }
 
     private static BadHttpRequestException BodyTooLarge() =>
         new($"The chat body must not exceed {MaxBodyBytes} bytes.", StatusCodes.Status413PayloadTooLarge);
 
-    private static DialecticOptions Bind(RequestBody body)
+    private static BoundChat Bind(RequestBody body)
     {
         // The default parse accepts a repeated name, and a JsonObject bound from one throws when first read; names also
         // decode lazily, so a lone surrogate escape (\uD800) in a nested name would throw wherever it was first read. Every
@@ -143,9 +158,12 @@ internal static partial class ChatEndpoints
         {
             SessionAllowlist.CheckRaw(filters);
         }
+        int? sourceBytes = null;
         if (body.Root.TryGetProperty("response_format", out var format))
         {
-            ResponseFormatSchema.CheckSourceSize(JsonMarshal.GetRawUtf8Value(format).Length);
+            var bytes = JsonMarshal.GetRawUtf8Value(format).Length;
+            ResponseFormatSchema.CheckSourceSize(bytes);
+            sourceBytes = bytes;
         }
 
         foreach (var property in body.Root.EnumerateObject())
@@ -153,7 +171,18 @@ internal static partial class ChatEndpoints
             CheckNames(property.Value, property.Name);
         }
 
-        return body.As(NachosJsonContext.Default.DialecticOptions);
+        return new(body.As(NachosJsonContext.Default.DialecticOptions), sourceBytes);
+    }
+
+    // Authorization and the routed action run in order, and share this object only within the current HttpContext.
+    internal sealed class BoundChat(DialecticOptions options, int? responseFormatSourceBytes)
+    {
+        private PreparedChat? _prepared;
+
+        public DialecticOptions Options { get; } = options;
+
+        public PreparedChat Prepare(string workspace, string peer, CancellationToken ct) =>
+            _prepared ??= DialecticRequestReader.Prepare(workspace, peer, Options, responseFormatSourceBytes, ct);
     }
 
     // Recursion is bounded by the body's parse depth (RequestBody, 1000).

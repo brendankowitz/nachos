@@ -22,12 +22,19 @@ public static class SessionAllowlist
 
     internal static void CheckRaw(JsonElement filters)
     {
-        if (filters.ValueKind == JsonValueKind.Object && filters.TryGetProperty("session_id", out var sessions))
-        {
-            CheckRawEntries(sessions);
-        }
-
         CheckSize(JsonMarshal.GetRawUtf8Value(filters).Length);
+        try
+        {
+            if (filters.ValueKind == JsonValueKind.Object && filters.TryGetProperty("session_id", out var sessions))
+            {
+                CheckRawEntries(sessions);
+            }
+        }
+        catch (InvalidOperationException error) when (error is not ObjectDisposedException)
+        {
+            // JsonElement's property lookup can decode malformed escaped names before the binder's name walk.
+            throw Invalid(FiltersLocation, "Invalid JSON property name.", "json_invalid", error);
+        }
     }
 
     /// <summary>The distinct allowlisted session names in first-seen order; null when no allowlist is requested.</summary>
@@ -127,15 +134,18 @@ public static class SessionAllowlist
     /// <summary>
     /// <c>session_id</c> and every allowlisted id, distinct: every session the request names, for the caller's access check.
     /// </summary>
-    public static IReadOnlyList<string> NamedSessions(DialecticOptions options)
+    public static IReadOnlyList<string> NamedSessions(DialecticOptions options) =>
+        NamedSessions(options.SessionId, Parse(options.Filters));
+
+    internal static IReadOnlyList<string> NamedSessions(string? sessionId, IReadOnlyList<string>? allowlist)
     {
         List<string> named = [];
-        if (options.SessionId is not null)
+        if (sessionId is not null)
         {
-            named.Add(options.SessionId);
+            named.Add(sessionId);
         }
 
-        if (Parse(options.Filters) is { } allowlist)
+        if (allowlist is not null)
         {
             named.AddRange(allowlist);
         }

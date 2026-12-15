@@ -1,9 +1,11 @@
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
@@ -11,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Nachos.Abstractions.Stores;
 using Nachos.Api.Auth;
+using Nachos.Api.Endpoints;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
 using Nachos.Testing;
@@ -344,6 +347,36 @@ public sealed partial class ScopeMatrixTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Chat_PeerKey_ExecutesTheSchemaPreparedBeforeMembership(bool stream)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var accessor = host.Services.GetRequiredService<IHttpContextAccessor>();
+        calls.OnMembership = () =>
+        {
+            var read = ChatEndpoints.ReadChatAsync(accessor.HttpContext.ShouldNotBeNull());
+            read.IsCompletedSuccessfully.ShouldBeTrue();
+            // Authorization already prepared this schema. If execution reads mutable options again, it produces a 422.
+            read.Result.Options.ResponseFormat.ShouldNotBeNull()["type"] = "string";
+        };
+        using var request = new HttpRequestMessage(HttpMethod.Post, Chat)
+        {
+            Content = new StringContent(
+                $$$"""{"query":"q","session_id":"s1","stream":{{{(stream ? "true" : "false")}}},"response_format":{"type":"object"}}""",
+                Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new("Bearer", AuthHost.Key("peer"));
+
+        using var response = await host.Http.SendAsync(request);
+
+        ((int)response.StatusCode).ShouldBe(200);
+        calls.Count.ShouldBe(1);
+        response.Content.Headers.ContentType?.MediaType.ShouldBe(stream ? "text/event-stream" : "application/json");
+    }
+
+    [Theory]
     [InlineData("""{"query":"q","filters":{"session_id":"s1","session_id":"s2"}}""", "filters")]
     [InlineData("""{"query":"q","filters":{"session_id":{"in":["s1"],"in":["s2"]}}}""", "filters")]
     [InlineData("""{"query":"q","filters":{"session_id":"s1"},"filters":{"session_id":"s2"}}""", "filters")]
@@ -452,6 +485,7 @@ public sealed partial class ScopeMatrixTests
         {
             ServicesOverride = services =>
             {
+                services.AddHttpContextAccessor();
                 var descriptor = services.Single(service => service.ServiceType == typeof(IMemoryStore));
                 var create = descriptor.ImplementationFactory.ShouldNotBeNull();
                 services.Remove(descriptor);
@@ -473,6 +507,7 @@ public sealed partial class ScopeMatrixTests
     internal sealed class MembershipCalls
     {
         public int Count;
+        public Action? OnMembership;
     }
 
     /// <summary>Forwards a store, counting <see cref="ISessionStore.IsActiveMemberAsync"/> calls on its sessions.</summary>
@@ -496,7 +531,10 @@ public sealed partial class ScopeMatrixTests
             if (targetMethod.Name == "get_" + nameof(IMemoryStore.Sessions) && _inner is IMemoryStore store)
                 return Wrap(store.Sessions, _calls);
             if (targetMethod.Name == nameof(ISessionStore.IsActiveMemberAsync))
+            {
                 Interlocked.Increment(ref _calls.Count);
+                _calls.OnMembership?.Invoke();
+            }
             try
             {
                 return targetMethod.Invoke(_inner, args);

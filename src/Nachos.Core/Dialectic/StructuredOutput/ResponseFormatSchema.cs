@@ -29,8 +29,9 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 /// or at the offending path.
 /// </para>
 /// <para>
-/// <b>Work.</b> Each parse, validation or candidate search shares 402,653,184 weighted work units across visits,
-/// comparisons, serialization and cloning. Separately, normalization copies and default insertions are limited
+/// <b>Work.</b> Chat admission shares max(65,536, 384 × admitted source bytes) weighted units across visits,
+/// comparisons, serialization and cloning in its one parse. Other parses, output validation and candidate search
+/// keep their independent 402,653,184-unit allowance. Separately, normalization copies and default insertions are limited
 /// to 8,388,608 serialized UTF-8 bytes per operation. Neither charge is refunded for discarded alternatives.
 /// These are accounting limits, not guarantees about memory, elapsed time or acceptance of every in-size input.
 /// </para>
@@ -113,18 +114,22 @@ public sealed class ResponseFormatSchema
         }
     }
 
-    internal static ResponseFormatSchema ParseForChat(JsonObject responseFormat)
+    internal static long AdmissionAllowance(int admittedSourceBytes) => Math.Max(65_536L, 384L * admittedSourceBytes);
+
+    internal static ResponseFormatSchema ParseForChat(JsonObject responseFormat, int? rawSourceBytes = null)
     {
+        int sourceBytes;
         try
         {
-            CheckSourceSize(ChatJsonSize.Measure(responseFormat));
+            sourceBytes = rawSourceBytes ?? ChatJsonSize.Measure(responseFormat);
+            CheckSourceSize(sourceBytes);
         }
         catch (NachosValidationException ex)
         {
             throw Reject(Location, ex.Detail);
         }
 
-        return Parse(responseFormat);
+        return Parse(responseFormat, new NormalizationWork(allowance: AdmissionAllowance(sourceBytes)));
     }
 
     internal static ResponseFormatSchema Parse(JsonObject responseFormat, NormalizationWork work)
