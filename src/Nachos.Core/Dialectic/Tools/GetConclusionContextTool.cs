@@ -38,13 +38,13 @@ public sealed class GetConclusionContextTool(ConclusionService conclusions, Hybr
 
     public string Description =>
         "Returns a conclusion about the peer and the conversation it was drawn from: for each of up to five messages it "
-        + "rests on, oldest first, that message and the messages within radius positions of it in its session, in session "
+        + "rests on, oldest first,         that message and the messages within `radius` of its Seq in its session, in session "
         + "order. The windows follow one another rather than being merged into one sorted list, and a message in two "
         + "windows is listed once. Each message has its id, session, sender, creation time and content.";
 
     public JsonElement ParametersSchema { get; } = JsonElement.Parse(
         """
-        {"type":"object","properties":{"conclusion_id":{"type":"string","minLength":1,"maxLength":512,"description":"The id of the conclusion to put in context."},"radius":{"type":"integer","minimum":0,"maximum":5,"default":2,"description":"How many positions in its session before and after each source message to include."}},"required":["conclusion_id"],"additionalProperties":false}
+        {"type":"object","properties":{"conclusion_id":{"type":"string","minLength":1,"maxLength":512,"description":"The id of the conclusion to put in context."},"radius":{"type":"integer","minimum":0,"maximum":5,"default":2,"description":"How far from each source message's Seq, in its session, to include messages (Seq distance, before and after)."}},"required":["conclusion_id"],"additionalProperties":false}
         """);
 
     public async Task<ToolResult> InvokeAsync(DialecticToolContext context, JsonObject arguments, CancellationToken ct)

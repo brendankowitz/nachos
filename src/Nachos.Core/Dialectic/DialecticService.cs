@@ -438,6 +438,10 @@ public sealed partial class DialecticService
             rendered = Rendered();
         }
 
+        // A tokenizer merge across entry boundaries could make the document with entries count below the empty document;
+        // InputBudget.TryCharge rejects negatives.
+        rendered = Math.Max(0, rendered);
+
         // The admitted entries' own counts are returned and the kept entries' rendered share charged instead, so what the
         // history is read against is what the document leaves. The share is within the half of what remained before the
         // first entry, so it fits once the entries' own counts are returned.

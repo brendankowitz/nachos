@@ -217,6 +217,33 @@ public sealed class DialecticServiceTests
     }
 
     /// <summary>
+    /// Budget item 2: a tokenizer that merges across entry boundaries can count the document holding an entry below the
+    /// empty document. The rendered share is then clamped at zero rather than charged negative (which
+    /// <see cref="InputBudget.TryCharge"/> rejects), and the chat completes.
+    /// </summary>
+    [Fact]
+    public async Task Prefetch_DocumentWithEntryCountsBelowEmptyDocument_ChargesZeroShare()
+    {
+        using var f = await new DialecticFixture(new MergingDocumentCounter()).SeedAsync();
+        var row = await f.Memory.AddAsync(MergingDocumentCounter.Marker);
+        f.Chat.EnqueueText("answer");
+
+        var answer = await f.AnswerAsync();
+
+        answer.Content.ShouldBe("answer");
+        answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([row.PublicId]);
+    }
+
+    /// <summary>One token per character, except that an input document holding the marker (only an entry carries it) counts one.</summary>
+    private sealed class MergingDocumentCounter : ITokenCounter
+    {
+        public const string Marker = "merged-entry";
+
+        public int Count(string text) =>
+            text.StartsWith("{\"query\":", StringComparison.Ordinal) && text.Contains(Marker, StringComparison.Ordinal) ? 1 : text.Length;
+    }
+
+    /// <summary>
     /// The request outcome the chat span carries when it ends, as the <c>nachos.dialectic.requests</c> counter records
     /// it; only <c>failed</c> marks the span as an error.
     /// </summary>
