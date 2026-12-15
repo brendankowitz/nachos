@@ -66,6 +66,11 @@ public sealed class OpenApiContractTests : ApiTest
     [InlineData("SessionContext")]
     [InlineData("SessionSummaries")]
     [InlineData("Summary")]
+    [InlineData("DialecticOptions")]
+    [InlineData("Evidence")]
+    [InlineData("EvidenceObservation")]
+    [InlineData("EvidenceMessageRef")]
+    [InlineData("EvidenceToolCall")]
     public async Task Schemas_MatchManifestTypesNullabilityRequirednessAndBounds(string name)
     {
         var document = await Send(HttpMethod.Get, "/openapi/v1.json");

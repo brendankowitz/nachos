@@ -107,6 +107,11 @@ internal static class NachosOpenApi
         [typeof(WorkspaceMessageSearchOptions)] = ["query"],
         [typeof(QueueStatus)] = ["total_work_units", "completed_work_units", "in_progress_work_units", "pending_work_units"],
         [typeof(SessionQueueStatus)] = ["total_work_units", "completed_work_units", "in_progress_work_units", "pending_work_units"],
+        // The manifest requires no Evidence member, and of its items only the identity fields; the client fills the rest in.
+        [typeof(Evidence)] = [],
+        [typeof(EvidenceObservation)] = ["id", "content", "observer_id", "observed_id", "level", "created_at"],
+        [typeof(EvidenceMessageRef)] = ["id", "session_id", "peer_id", "created_at"],
+        [typeof(EvidenceToolCall)] = ["tool_name"],
     };
 
     private static void DescribeMemoryBounds(OpenApiSchema schema, string property)
