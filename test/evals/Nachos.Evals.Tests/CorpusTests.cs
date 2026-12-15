@@ -243,7 +243,30 @@ public sealed class CorpusTests
         { "answer_values on another kind", c => Question(c, "hp-milk")["answer_values"] = new JsonObject(), "only a structured one, has answer_values" },
         { "answer_values without a requested value", c => Question(c, "hp-food-constraints")["answer_values"]!.AsObject().Remove("likes_spicy"), "answer_values has no value for 'likes_spicy'" },
         { "answer_values outside response_format", c => Question(c, "hp-food-constraints")["answer_values"]!["likes_spicy"] = "yes", "answer_values does not match response_format" },
+        { "empty answer_values", c => { Question(c, "hp-food-constraints")["response_format"] = new JsonObject { ["type"] = "object" }; Question(c, "hp-food-constraints")["answer_values"] = new JsonObject(); }, "answer_values names no gold value" },
     };
+
+    [Fact]
+    public void Parse_ChecksAnswerValuesAgainstTheResolvedSchema()
+    {
+        var corpus = JsonNode.Parse(File.ReadAllText(Path.Combine(CorporaDirectory, "household-preferences.json")))!.AsObject();
+        var question = Question(corpus, "hp-food-constraints");
+        var constraints = question["response_format"]!.DeepClone().AsObject();
+        // Optional, so only the coverage check, not schema validation, can notice a gold value left out.
+        constraints["required"] = new JsonArray("allergy");
+        question["response_format"] = new JsonObject
+        {
+            ["$ref"] = "#/$defs/constraints",
+            ["$defs"] = new JsonObject { ["constraints"] = constraints },
+        };
+        EvalCorpus.Parse(corpus.ToJsonString()).Questions.Single(q => q.Id == "hp-food-constraints")
+            .AnswerValues!.Select(p => p.Key).ShouldBe(["allergy", "likes_spicy"]);
+
+        question["answer_values"]!.AsObject().Remove("likes_spicy");
+
+        Should.Throw<InvalidDataException>(() => EvalCorpus.Parse(corpus.ToJsonString()))
+            .Message.ShouldContain("answer_values has no value for 'likes_spicy'");
+    }
 
     [Fact]
     public void ToolContracts_CoverEveryDialecticTool()

@@ -369,12 +369,21 @@ internal sealed record EvalQuestion(
 
         if (AnswerValues is not null)
         {
-            // Every value the question asks for is gold, so an answer wrong in any one of them is scored wrong.
-            foreach (var (name, _) in ResponseFormat["properties"] as JsonObject ?? new JsonObject())
+            // Every value the question asks for is gold, so an answer wrong in any one of them is scored wrong. The values asked
+            // for are read from the resolved schema, where a root $ref is already inlined.
+            if (AnswerValues.Count == 0)
             {
-                if (!AnswerValues.ContainsKey(name))
+                problems.Add("answer_values names no gold value, so any JSON object would be scored correct.");
+            }
+
+            if (schema.ModelSchema.TryGetProperty("properties", out var properties))
+            {
+                foreach (var property in properties.EnumerateObject())
                 {
-                    problems.Add($"answer_values has no value for '{name}'.");
+                    if (!AnswerValues.ContainsKey(property.Name))
+                    {
+                        problems.Add($"answer_values has no value for '{property.Name}'.");
+                    }
                 }
             }
 
