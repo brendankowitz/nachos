@@ -122,6 +122,72 @@ $evalsRunCommand = @(
     'if [ "$CORPORA" != ''all'' ]; then corpus=(--corpus "$CORPORA"); fi',
     'dotnet run --project test/evals/Nachos.Evals -c Release -- --mode live --corpora-dir test/evals/corpora --levels "$LEVELS" --out artifacts/evals "${corpus[@]}"'
 ) -join "`n"
+# The harness's last live guard (D17): live mode needs this variable set to azure-live.
+$liveApprovalVariable = 'NACHOS_EVALS_LIVE_APPROVED'
+# Only the reviewed evals-live run step may declare the live approval or carry azure-live in env. Names are
+# compared case-insensitively because a Windows runner's environment is; run: text is checked so the approval
+# cannot be appended to $GITHUB_ENV, and env must be a literal mapping so an expression cannot hide it.
+function Assert-LiveApprovalReserved {
+    param($Document, [string] $File)
+    $reviewedEnv = $null
+    if ($File -ceq 'evals-live.yml') {
+        $reviewedStep = (Child (Child (Child $Document 'jobs') 'live') 'steps').Children[4]
+        $reviewedEnv = Child $reviewedStep 'env'
+    }
+    $scopes = [Collections.Generic.List[object]]::new()
+    $scopes.Add(@{ Node = $Document; Context = 'workflow' })
+    foreach ($jobEntry in (Child $Document 'jobs').Children.GetEnumerator()) {
+        $job = $jobEntry.Value
+        $scopes.Add(@{ Node = $job; Context = "job $($jobEntry.Key.Value)" })
+        if (-not (HasKey $job 'steps')) { continue }
+        $steps = (Child $job 'steps').Children
+        for ($index = 0; $index -lt $steps.Count; $index++) {
+            $scopes.Add(@{ Node = $steps[$index]; Context = "job $($jobEntry.Key.Value) step $($index + 1)"; IsStep = $true })
+        }
+    }
+    foreach ($scope in $scopes) {
+        $node = $scope.Node
+        if ($node -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) { continue }
+        if ($scope.ContainsKey('IsStep') -and (HasKey $node 'run') -and
+            (Scalar $node 'run').Contains($liveApprovalVariable, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "$File $($scope.Context) run: mentions $liveApprovalVariable; only the reviewed evals-live run step may set it."
+        }
+        if (-not (HasKey $node 'env')) { continue }
+        $envMap = Child $node 'env'
+        if ([object]::ReferenceEquals($envMap, $reviewedEnv)) { continue }
+        if ($envMap -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) {
+            throw "$File $($scope.Context) env must be a literal mapping, so the policy can see every variable it sets."
+        }
+        foreach ($entry in $envMap.Children.GetEnumerator()) {
+            if ($entry.Key.Value -ieq $liveApprovalVariable) {
+                throw "$File $($scope.Context) env declares $liveApprovalVariable; only the reviewed evals-live run step may set it."
+            }
+            if ($entry.Value -is [YamlDotNet.RepresentationModel.YamlScalarNode] -and
+                $entry.Value.Value.Contains('azure-live', [StringComparison]::OrdinalIgnoreCase)) {
+                throw "$File $($scope.Context) env sets azure-live; only the reviewed evals-live run step may carry the live approval."
+            }
+        }
+    }
+}
+# Six ways to set the live approval outside the reviewed run step; each must be rejected in every workflow.
+function New-LiveApprovalMutations {
+    param($Workflow, $Job, $Step)
+    $envMap = { param([string] $Name, [string] $Value) $map = [YamlDotNet.RepresentationModel.YamlMappingNode]::new(); $map.Add($Name, $Value); return ,$map }
+    return @(
+        @{ Name = 'a workflow env live approval'; Target = $Workflow; Apply = $setKey; Key = 'env'
+            Value = (& $envMap $liveApprovalVariable 'azure-live'); Expect = "env declares $liveApprovalVariable" }
+        @{ Name = 'a job env live approval, lowercased'; Target = $Job; Apply = $setKey; Key = 'env'
+            Value = (& $envMap $liveApprovalVariable.ToLowerInvariant() 'yes'); Expect = "env declares $liveApprovalVariable" }
+        @{ Name = 'a step env live approval'; Target = $Step; Apply = $setKey; Key = 'env'
+            Value = (& $envMap $liveApprovalVariable 'azure-live'); Expect = "env declares $liveApprovalVariable" }
+        @{ Name = 'azure-live under another env name'; Target = $Step; Apply = $setKey; Key = 'env'
+            Value = (& $envMap 'APPROVAL' 'azure-live'); Expect = 'env sets azure-live' }
+        @{ Name = 'a live approval appended to GITHUB_ENV'; Target = $Step; Apply = $setKey; Key = 'run'
+            Value = (New-Scalar "echo '$liveApprovalVariable=azure-live' >> `"`$GITHUB_ENV`""); Expect = "run: mentions $liveApprovalVariable" }
+        @{ Name = 'an expression-built workflow env'; Target = $Workflow; Apply = $setKey; Key = 'env'
+            Value = (New-Scalar '${{ fromJSON(vars.EXTRA_ENV) }}'); Expect = 'env must be a literal mapping' }
+    )
+}
 # The reviewed profile of the owner-gated live evals (plan Task 9, D17). A failed ref check must stop every
 # later step, before and after azure/login, so no OIDC token is requested for another ref and a failed run
 # uploads nothing. Hazards are checked before structure so each is rejected for its own reason.
@@ -196,7 +262,7 @@ function Assert-EvalsLivePolicy {
         'AzureOpenAI__Endpoint' = '${{ vars.AZURE_OPENAI_ENDPOINT }}'
         'AzureOpenAI__ChatDeployment' = '${{ vars.AZURE_OPENAI_CHAT_DEPLOYMENT }}'
         'AzureOpenAI__EmbeddingDeployment' = '${{ vars.AZURE_OPENAI_EMBEDDING_DEPLOYMENT }}'
-        'NACHOS_EVALS_LIVE_APPROVED' = 'azure-live'
+        $liveApprovalVariable = 'azure-live'
     } 'evals-live run step env'
     $command = BlockText $run 'run'
     if (-not $command.Contains('--levels "$LEVELS"')) { throw 'The evals-live run step must pass --levels "$LEVELS".' }
@@ -303,6 +369,7 @@ foreach ($workflowFile in $workflowFiles) {
     else { $total += Assert-Policy $root }
     Assert-TopPermissions $root $file
     Assert-JobCredentials $root $file
+    Assert-LiveApprovalReserved $root $file
     if ($file -eq 'docs-site.yml') {
         $jobs = Child $root 'jobs'
         foreach ($entry in $jobs.Children.GetEnumerator()) {
@@ -460,6 +527,10 @@ foreach ($workflowFile in $workflowFiles) {
             Test-Mutation $mutation { Assert-EvalsLivePolicy $root }
             $mutants++
         }
+        foreach ($mutation in (New-LiveApprovalMutations $root $job $steps.Children[5])) {
+            Test-Mutation $mutation { Assert-LiveApprovalReserved $root $file }
+            $mutants++
+        }
         continue
     }
     Write-Host "PASS ${file}: parsed main/PR/manual event and concurrency scenarios"
@@ -485,6 +556,12 @@ foreach ($workflowFile in $workflowFiles) {
     Test-Mutation @{ Name = 'id-token: write outside the reviewed jobs'; Target = (Child $root 'jobs'); Apply = $setKey; Key = 'policy-oidc-probe'
         Value = $oidcProbe; Expect = 'job policy-oidc-probe cannot grant write, Pages or OIDC credentials' } { Assert-JobCredentials $root $file }
     $mutants++
+    # Outside evals-live.yml no scope is exempt, so any job with steps proves the guard.
+    $stepJob = @((Child $root 'jobs').Children.Values | Where-Object { HasKey $_ 'steps' })[0]
+    foreach ($mutation in (New-LiveApprovalMutations $root $stepJob (Child $stepJob 'steps').Children[0])) {
+        Test-Mutation $mutation { Assert-LiveApprovalReserved $root $file }
+        $mutants++
+    }
 }
 Write-Host "Parsed workflow policy scenarios: $total passed (local model, not hosted event execution)."
 Write-Host "Parsed-policy mutations rejected and restored: $mutants."
