@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.OpenApi;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Core.Dialectic;
 
 namespace Nachos.Api.Json;
 
@@ -44,9 +45,27 @@ internal static class NachosOpenApi
             schema.MinLength = 1;
             schema.MaxLength = 65_535;
         }
-        else if (declaringType == typeof(Conclusion) && property!.Name == "level")
+        else if (declaringType == typeof(Conclusion) && property!.Name == "level" ||
+            declaringType == typeof(EvidenceObservation) && property!.Name == "level")
         {
             schema.Enum = [.. ConclusionLevels.Select(level => (JsonNode)level)];
+        }
+        else if (declaringType == typeof(DialecticOptions))
+        {
+            switch (property!.Name)
+            {
+                case "query":
+                    schema.MinLength = 1;
+                    schema.MaxLength = 10_000;
+                    break;
+                case "reasoning_level":
+                    schema.Enum = [.. ReasoningLevelNames.Select(level => (JsonNode)level)];
+                    break;
+                case "scope":
+                    DescribeMemoryBounds(schema, "scope");
+                    schema.Description = "Until M6, omit this field or send null. A non-null value returns HTTP 422.";
+                    break;
+            }
         }
         else if (declaringType == typeof(ConclusionQuery) || declaringType == typeof(PeerRepresentationGet))
         {
@@ -73,6 +92,10 @@ internal static class NachosOpenApi
     private static readonly string[] ConclusionLevels =
         [ConclusionLevelNames.Explicit, ConclusionLevelNames.Deductive, ConclusionLevelNames.Inductive, ConclusionLevelNames.Contradiction];
 
+    // The wire names DialecticRequestReader accepts, in order of effort.
+    private static readonly string[] ReasoningLevelNames =
+        [.. Enum.GetValues<ReasoningLevel>().Order().Select(ReasoningLevels.Name)];
+
     // Members the manifest marks optional although the records always carry them (responses) or default them (requests).
     private static readonly Dictionary<Type, string[]> WireRequired = new()
     {
@@ -85,6 +108,11 @@ internal static class NachosOpenApi
         [typeof(WorkspaceMessageSearchOptions)] = ["query"],
         [typeof(QueueStatus)] = ["total_work_units", "completed_work_units", "in_progress_work_units", "pending_work_units"],
         [typeof(SessionQueueStatus)] = ["total_work_units", "completed_work_units", "in_progress_work_units", "pending_work_units"],
+        // The manifest requires no Evidence member, and of its items only the identity fields; the client fills the rest in.
+        [typeof(Evidence)] = [],
+        [typeof(EvidenceObservation)] = ["id", "content", "observer_id", "observed_id", "level", "created_at"],
+        [typeof(EvidenceMessageRef)] = ["id", "session_id", "peer_id", "created_at"],
+        [typeof(EvidenceToolCall)] = ["tool_name"],
     };
 
     private static void DescribeMemoryBounds(OpenApiSchema schema, string property)

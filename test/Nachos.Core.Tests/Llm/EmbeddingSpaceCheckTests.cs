@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
@@ -189,6 +190,115 @@ public sealed class EmbeddingSpaceCheckTests
         check.Dispose();
 
         await check.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task StopThenDisposeWithAQueuedRecheck_NeverFaultsStop()
+    {
+        // StartAsync queues the recheck on the thread pool; Stop cancels it and Dispose follows before the queued delegate
+        // has run. The delegate must not read the (now disposed) cancellation source, or the recheck faults and so does Stop.
+        var store = FlakyStore(failures: int.MaxValue, new EmbeddingSpace(Fake, VectorSpace.Dimensions));
+        for (var i = 0; i < 500; i++)
+        {
+            var check = Check(new DeterministicEmbeddingGenerator(), store: store);
+            try
+            {
+                await check.StartAsync(default);
+                var stop = check.StopAsync(default);
+                check.Dispose();
+
+                await stop.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                check.Dispose();
+            }
+        }
+
+        _lifetime.Stopped.Task.IsCompleted.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void StopRacingDispose_NeverThrows()
+    {
+        // A host may dispose its services while it stops them (WebApplicationFactory does). Each iteration releases a StopAsync
+        // and a Dispose of a fresh instance together; many iterations are needed to hit the narrow window between the
+        // disposed check and the cancel.
+        const int Iterations = 20_000;
+        var checks = Enumerable.Range(0, Iterations).Select(_ => Check(new DeterministicEmbeddingGenerator())).ToArray();
+        var failures = new List<Exception>();
+        using var barrier = new Barrier(2);
+
+        void Record(Exception exception)
+        {
+            lock (failures)
+            {
+                failures.Add(exception);
+            }
+        }
+
+        // Every exception, including the barrier's, is recorded rather than escaping a raw thread; a worker that fails to
+        // rendezvous leaves the barrier so its partner is not stranded. Background threads cannot keep the test host alive.
+        Thread Worker(Action<EmbeddingSpaceCheck> act) => new(() =>
+        {
+            try
+            {
+                foreach (var check in checks)
+                {
+                    if (!barrier.SignalAndWait(TimeSpan.FromSeconds(30)))
+                    {
+                        throw new TimeoutException("barrier");
+                    }
+
+                    try
+                    {
+                        act(check);
+                    }
+                    catch (Exception exception)
+                    {
+                        Record(exception);
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                Record(exception);
+                try
+                {
+                    barrier.RemoveParticipant();
+                }
+                catch (Exception)
+                {
+                    // Already removed or disposed: nothing left to release.
+                }
+            }
+        })
+        {
+            IsBackground = true,
+        };
+
+        var stopper = Worker(check => check.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult());
+        var disposer = Worker(check => check.Dispose());
+
+        stopper.Start();
+        disposer.Start();
+        var overallTimeout = TimeSpan.FromMinutes(5);
+        var deadline = Stopwatch.StartNew();
+        var stopperDone = stopper.Join(overallTimeout);
+        var remaining = overallTimeout - deadline.Elapsed;
+        var disposerDone = disposer.Join(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero);
+
+        int failureCount;
+        string failureSummary;
+        lock (failures)
+        {
+            failureCount = failures.Count;
+            failureSummary = string.Join(Environment.NewLine, failures.Take(3));
+        }
+
+        stopperDone.ShouldBeTrue($"the stopping thread did not finish: {failureSummary}");
+        disposerDone.ShouldBeTrue($"the disposing thread did not finish: {failureSummary}");
+        failureCount.ShouldBe(0, failureSummary);
     }
 
     [Fact]

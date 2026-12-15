@@ -4,14 +4,20 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Filtering;
+using Nachos.Abstractions.Stores;
+using Nachos.Core.Configuration;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
+using Nachos.Core.Search;
 using Nachos.Core.Tests.Deriver;
 using Nachos.Core.Tests.Memory;
 using Nachos.DataLayer.InMemory;
+using NSubstitute;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Search;
@@ -202,5 +208,36 @@ public sealed class HybridSearchTests
         }
 
         (await SessionSearchAsync(f, $"{tooLong} lemon")).ShouldContain("lemon tart near the pie");
+    }
+
+    [Fact]
+    public async Task List_SecondCheckDropsHiddenRows()
+    {
+        // A store that ignores the filter it is given: the service must still return only what the policy allows.
+        var search = Substitute.For<IMessageSearch>();
+        var store = Substitute.For<IMemoryStore>();
+        store.Search.Returns(search);
+        var inS1 = new MessageRecord("m1", W, "S1", "alice", 1, "in S1", 2, [], DateTimeOffset.UnixEpoch);
+        var inS2 = inS1 with { PublicId = "m2", SessionName = "S2", Content = "in S2" };
+        var sent = new List<MessageSearchRequest>();
+        search.ListAsync(Arg.Do<MessageSearchRequest>(sent.Add), Arg.Any<MessageWindow>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<IReadOnlyList<MessageRecord>>([inS1, inS2]));
+        var service = new HybridSearchService(store, Options.Create(new NachosOptions()));
+        var request = new MessageSearchRequest(W, new MessageSearchScope.PeerPerspective("bob"), null);
+        var window = new MessageWindow.Time(null, null, NewestFirst: false);
+
+        var allowlisted = await service.ListAsync(request, window, 10, VisibilityPolicy.Create(["S1"], null), default);
+        var unrestricted = await service.ListAsync(request, window, 10, VisibilityPolicy.Unrestricted, default);
+
+        allowlisted.ShouldBe([inS1]);
+        unrestricted.ShouldBe([inS1, inS2]);
+        // The store was asked for the allowlisted sessions only, in the peer's perspective, with the caller's window and take.
+        sent[0].Scope.ShouldBe(request.Scope);
+        var narrowed = sent[0].Filter.ShouldBeOfType<FilterNode.Field>();
+        narrowed.Column.ShouldBe(FilterColumns.SessionId);
+        narrowed.Op.ShouldBe(FilterOp.In);
+        narrowed.Value!.AsArray().Select(v => v!.GetValue<string>()).ShouldBe(["S1"]);
+        sent[1].Filter.ShouldBeNull();
+        await search.Received(2).ListAsync(Arg.Any<MessageSearchRequest>(), window, 10, Arg.Any<CancellationToken>());
     }
 }

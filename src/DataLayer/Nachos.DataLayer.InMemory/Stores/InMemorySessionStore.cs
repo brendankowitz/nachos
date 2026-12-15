@@ -124,7 +124,7 @@ internal sealed class InMemorySessionStore(InMemoryState state) : ISessionStore
                 var listed = peers.Keys.ToHashSet(StringComparer.Ordinal);
                 foreach (var unlisted in session.ActiveMemberNames.Where(name => !listed.Contains(name)).ToList())
                 {
-                    session.Leave(unlisted, now);
+                    session.Leave(unlisted);
                 }
 
                 ActivatePeers(workspace, session, peers, now);
@@ -134,11 +134,11 @@ internal sealed class InMemorySessionStore(InMemoryState state) : ISessionStore
     public Task RemovePeersAsync(
         string workspaceName, string sessionName, IReadOnlyList<string> peerNames, CancellationToken ct) =>
         state.Run(
-            () => WithSession(workspaceName, sessionName, (_, session, now) =>
+            () => WithSession(workspaceName, sessionName, (_, session, _) =>
             {
                 foreach (var peerName in peerNames)
                 {
-                    session.Leave(peerName, now);
+                    session.Leave(peerName);
                 }
             }),
             ct);
@@ -214,7 +214,7 @@ internal sealed class InMemorySessionStore(InMemoryState state) : ISessionStore
         foreach (var (peerName, config) in peers)
         {
             workspace.GetOrAddPeer(peerName, now, state.NextOrder);
-            session.Activate(peerName, config, now);
+            session.Activate(peerName, config);
         }
     }
 

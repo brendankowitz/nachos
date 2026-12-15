@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { AuthenticationError, Honcho, ServerError } from '@honcho-ai/sdk';
+import { AuthenticationError, Honcho } from '@honcho-ai/sdk';
+import { loadExpectedCalls, sdkOrRaw, writeRecord } from './sdk-exceptions.mjs';
 
 const env = process.env;
 for (const name of ['NACHOS_BASE_URL', 'NACHOS_ADMIN_KEY']) {
@@ -270,16 +271,205 @@ test('session delete is accepted and blocks writes', async () => {
   await honcho.deleteWorkspace(workspaceId);
 });
 
-test('an unimplemented call surfaces 501 promptly', async () => {
-  const honcho = client(freshWorkspace(), { timeout: 3_000 });
-  const alice = await honcho.peer('alice');
+// The peer chat scenarios. The conformance host runs the offline fake AI: its deriver turns each message into a
+// conclusion with the message's own text, and its dialectic answer joins the prefetched conclusions, so the answer and
+// the evidence must name every seeded message. Each SDK call goes through `sdkOrRaw`: a fixture-confirmed call
+// (sdk-expected-calls.json) runs through the SDK with a raw-HTTP twin for the exception path; any other call is raw-HTTP
+// wire-only coverage. Terminal SSE frames are asserted on raw HTTP only, never through an SDK text iterator.
+//
+// No SDK source was read. Each SDK call below is cited to an example on a public Honcho docs page; the quoted snippets
+// come from the cited pages:
+// - chat: Chat page, Basic Usage, https://honcho.dev/docs/v3/documentation/features/chat#basic-usage:
+//   "`const answer = await peer.chat(query);`".
+// - chat_structured: Chat page, same URL: "`peer.chat(query, { responseFormat: ... })`".
+// - chat_evidence: Chat page, same URL: "`peer.chat("...", { includeEvidence: true })` returning `{ content, evidence }`".
+// - chat_stream_evidence: Evidence page, https://honcho.dev/docs/v3/documentation/features/advanced/evidence:
+//   "`peer.chatStream("...", { includeEvidence: true })`".
+// - chat_stream (Chat page: "`peer.chat(query, { stream: true })` then `responseStream.iter_text()`") is documented but
+//   not fixture-confirmed, so it has no SDK call here: one raw-HTTP request covers it, and a guard refuses a manifest entry.
+const CHAT_QUERY = 'What do you know about me?';
+const SEEDED = ['I like green tea', 'I walk to work'];
+const LIKES_SCHEMA = {
+  type: 'object',
+  properties: { likes: { type: 'string' }, count: { type: 'integer' } },
+  required: ['likes'],
+};
+const adminHeaders = { Authorization: `Bearer ${env.NACHOS_ADMIN_KEY}`, 'Content-Type': 'application/json' };
 
-  const started = performance.now();
-  await assert.rejects(alice.chat('What do you know about me?'), (error) => {
-    assert.ok(error instanceof ServerError, `expected ServerError, got ${error?.constructor?.name}`);
-    assert.equal(error.status, 501);
-    return true;
+const seedAndDrain = async (workspaceId) => {
+  const honcho = client(workspaceId);
+  const alice = await honcho.peer('alice');
+  const session = await honcho.session('s1');
+  await session.addPeers([alice]);
+  await session.addMessages(SEEDED.map((text) => alice.message(text)));
+
+  const deadline = performance.now() + 30_000;
+  for (;;) {
+    const status = await fetch(`${env.NACHOS_BASE_URL}/v3/workspaces/${workspaceId}/queue/status`, { headers: adminHeaders });
+    assert.equal(status.status, 200);
+    const units = await status.json();
+    if (units.total_work_units > 0 && units.pending_work_units === 0 && units.in_progress_work_units === 0) {
+      return alice;
+    }
+    assert.ok(performance.now() < deadline, `the deriver queue did not drain within 30s: ${JSON.stringify(units)}`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+};
+
+const rawChat = (workspaceId, body) =>
+  fetch(`${env.NACHOS_BASE_URL}/v3/workspaces/${workspaceId}/peers/alice/chat`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ query: CHAT_QUERY, ...body }),
+    signal: AbortSignal.timeout(30_000),
   });
+
+const rawJson = async (workspaceId, body = {}) => {
+  const response = await rawChat(workspaceId, { ...body, stream: false });
+  const text = await response.text();
+  assert.equal(response.status, 200, text);
+  assert.ok(response.headers.get('content-type')?.startsWith('application/json'), response.headers.get('content-type'));
+  return JSON.parse(text);
+};
+
+// Reads the SSE body strictly: every event is a single `data: <json>` line, every frame before the last is exactly
+// {"delta":{"content":<string>},"done":false}. Resolves to the concatenated delta text and the terminal frame.
+const rawStream = async (workspaceId, body = {}) => {
+  const response = await rawChat(workspaceId, { ...body, stream: true });
+  const text = await response.text();
+  assert.equal(response.status, 200, text);
+  assert.ok(response.headers.get('content-type')?.startsWith('text/event-stream'), response.headers.get('content-type'));
+  assert.ok(text.endsWith('\n\n'), `the stream does not end with a complete event: ${JSON.stringify(text.slice(-80))}`);
+  const frames = text
+    .slice(0, -2)
+    .split('\n\n')
+    .map((event) => {
+      assert.ok(event.startsWith('data: ') && !event.includes('\n'), `malformed SSE event: ${JSON.stringify(event)}`);
+      return JSON.parse(event.slice('data: '.length));
+    });
+  const terminal = frames.pop();
+  for (const frame of frames) {
+    assert.deepEqual(Object.keys(frame).sort(), ['delta', 'done'], JSON.stringify(frame));
+    assert.equal(frame.done, false);
+    assert.deepEqual(Object.keys(frame.delta), ['content'], JSON.stringify(frame));
+    assert.equal(typeof frame.delta.content, 'string');
+  }
+  return { text: frames.map((frame) => frame.delta.content).join(''), terminal };
+};
+
+const assertAnswer = (content) => {
+  assert.equal(typeof content, 'string');
+  for (const text of SEEDED) {
+    assert.ok(content.includes(text), `${JSON.stringify(text)} missing from the answer ${JSON.stringify(content)}`);
+  }
+};
+
+const assertLikes = (content) => {
+  const value = JSON.parse(content);
+  assert.ok(value !== null && typeof value === 'object' && !Array.isArray(value), content);
+  assert.equal(typeof value.likes, 'string', content);
+  if ('count' in value) {
+    assert.ok(Number.isInteger(value.count), content);
+  }
+};
+
+const assertEvidence = (conclusions) => {
+  const contents = conclusions.map((conclusion) => conclusion.content);
+  for (const text of SEEDED) {
+    assert.ok(contents.includes(text), `the evidence does not list the prefetched conclusions: ${JSON.stringify(contents)}`);
+  }
+};
+
+test('peer chat: JSON and stream', async () => {
+  const workspaceId = freshWorkspace();
+  const alice = await seedAndDrain(workspaceId);
+  const reference = await rawJson(workspaceId);
+  assert.ok(!('evidence' in reference), JSON.stringify(reference));
+  const answer = reference.content;
+  assertAnswer(answer);
+
+  const rawStreamPlain = async () => {
+    const { text, terminal } = await rawStream(workspaceId);
+    assert.equal(text, answer);
+    assert.deepEqual(terminal, { done: true });
+  };
+
+  await sdkOrRaw(
+    'typescript',
+    'chat',
+    async () => assert.equal(await alice.chat(CHAT_QUERY), answer),
+    async () => assert.equal((await rawJson(workspaceId)).content, answer),
+  );
+  // No SDK implementation exists for chat_stream, so listing it would make `sdkOrRaw` record the raw twin as an SDK pass.
+  assert.ok(
+    !loadExpectedCalls().has('typescript/chat_stream'),
+    'typescript chat_stream is listed in sdk-expected-calls.json but has no SDK call: add one citing the public docs first',
+  );
+  // The terminal frame of a plain stream is exactly {"done":true}, with no evidence: checked on raw HTTP.
+  await rawStreamPlain();
+});
+
+test('peer chat: structured and evidence', async () => {
+  const workspaceId = freshWorkspace();
+  const alice = await seedAndDrain(workspaceId);
+
+  await sdkOrRaw(
+    'typescript',
+    'chat_structured',
+    async () => assertLikes(await alice.chat(CHAT_QUERY, { responseFormat: LIKES_SCHEMA })),
+    async () => assertLikes((await rawJson(workspaceId, { response_format: LIKES_SCHEMA })).content),
+  );
+
+  const rawStreamEvidence = async () => {
+    const { text, terminal } = await rawStream(workspaceId, { include_evidence: true });
+    assertAnswer(text);
+    assert.deepEqual(Object.keys(terminal).sort(), ['done', 'evidence'], JSON.stringify(terminal));
+    assert.equal(terminal.done, true);
+    assertEvidence(terminal.evidence.conclusions);
+  };
+
+  await sdkOrRaw(
+    'typescript',
+    'chat_evidence',
+    async () => {
+      const result = await alice.chat(CHAT_QUERY, { includeEvidence: true });
+      assertAnswer(result.content);
+      assertEvidence(result.evidence.conclusions);
+    },
+    async () => {
+      const body = await rawJson(workspaceId, { include_evidence: true });
+      assertAnswer(body.content);
+      assertEvidence(body.evidence.conclusions);
+    },
+  );
+  await sdkOrRaw(
+    'typescript',
+    'chat_stream_evidence',
+    async () => {
+      const stream = await alice.chatStream(CHAT_QUERY, { includeEvidence: true });
+      let text = '';
+      for await (const chunk of stream) {
+        text += chunk;
+      }
+      assertAnswer(text);
+      // The evidence arrives with the terminal frame, so it is read only once the stream is drained.
+      assertEvidence(stream.evidence.conclusions);
+    },
+    rawStreamEvidence,
+  );
+  // The terminal frame of an evidence stream carries the evidence: checked on raw HTTP every time.
+  await rawStreamEvidence();
+});
+
+test('an unimplemented route surfaces 501 promptly', async () => {
+  // Raw HTTP: the 501 probe is a wire check, not an SDK call. Session clone is still unimplemented in this version.
+  const started = performance.now();
+  const response = await fetch(`${env.NACHOS_BASE_URL}/v3/workspaces/${freshWorkspace()}/sessions/s1/clone`, {
+    method: 'POST',
+    headers: adminHeaders,
+    signal: AbortSignal.timeout(3_000),
+  });
+  assert.equal(response.status, 501, await response.text());
   assert.ok(performance.now() - started < 3_000);
 });
 
@@ -329,5 +519,7 @@ test(
     assert.equal((await read(other.id)).status, 401);
 
     await assert.rejects(scoped.workspaces(), isAuthenticationError401);
+    // Named record, so the CI gate requires this scenario's denials by name rather than inferring them from counts.
+    writeRecord({ record: 'SCOPED-DENIAL', sdk: 'typescript', status: 'passed' });
   },
 );

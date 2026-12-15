@@ -30,7 +30,7 @@ internal sealed class RouteRequirements : IAuthorizationRequirement
         ("DELETE", W) or ("POST", W + "/search") or ("GET", W + "/jobs") or ("DELETE", S) => RouteAccess.Workspace,
         ("PUT", P) or ("POST", P + "/sessions") => RouteAccess.Peer,
         ("GET" or "PUT", P + "/card") or ("GET", P + "/context") or ("POST", P + "/representation")
-            or ("POST", P + "/search") => RouteAccess.Peer,
+            or ("POST", P + "/search") or ("POST", P + "/chat") => RouteAccess.Peer,
         ("PUT", S) or ("POST" or "PUT" or "DELETE" or "GET", S + "/peers")
             or ("GET" or "PUT", S + "/peers/{peer_id}/config")
             or ("POST", S + "/messages") or ("POST", S + "/messages/list")

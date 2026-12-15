@@ -66,6 +66,11 @@ public sealed class OpenApiContractTests : ApiTest
     [InlineData("SessionContext")]
     [InlineData("SessionSummaries")]
     [InlineData("Summary")]
+    [InlineData("DialecticOptions")]
+    [InlineData("Evidence")]
+    [InlineData("EvidenceObservation")]
+    [InlineData("EvidenceMessageRef")]
+    [InlineData("EvidenceToolCall")]
     public async Task Schemas_MatchManifestTypesNullabilityRequirednessAndBounds(string name)
     {
         var document = await Send(HttpMethod.Get, "/openapi/v1.json");
@@ -199,6 +204,57 @@ public sealed class OpenApiContractTests : ApiTest
         }
         References(response).ShouldBe(["#/components/schemas/" + schema]);
     }
+
+    [Fact]
+    public async Task PeerChat_200_AdvertisesJsonAnswerAndEventStreamFrames()
+    {
+        var document = await Send(HttpMethod.Get, "/openapi/v1.json");
+        var content = document.GetProperty("paths").GetProperty("/v3/workspaces/{workspace_id}/peers/{peer_id}/chat")
+            .GetProperty("post").GetProperty("responses").GetProperty("200").GetProperty("content");
+
+        content.EnumerateObject().Select(media => media.Name).Order().ShouldBe(["application/json", "text/event-stream"]);
+        References(content.GetProperty("application/json").GetProperty("schema"))
+            .ShouldBe(["#/components/schemas/DialecticResponse"]);
+        References(content.GetProperty("text/event-stream").GetProperty("schema"))
+            .ShouldBe(["#/components/schemas/DialecticStreamFrame"]);
+        foreach (var name in new[] { "DialecticResponse", "DialecticStreamFrame" })
+        {
+            document.GetProperty("components").GetProperty("schemas").TryGetProperty(name, out _).ShouldBeTrue(name);
+        }
+    }
+
+    [Fact]
+    public async Task DialecticEnums_Pinned()
+    {
+        var schemas = (await Send(HttpMethod.Get, "/openapi/v1.json")).GetProperty("components").GetProperty("schemas");
+
+        Enum(schemas.GetProperty("EvidenceObservation").GetProperty("properties").GetProperty("level"))
+            .ShouldBe(["explicit", "deductive", "inductive", "contradiction"]);
+        Enum(schemas.GetProperty("DialecticOptions").GetProperty("properties").GetProperty("reasoning_level"))
+            .ShouldBe(["minimal", "low", "medium", "high", "max"]);
+    }
+
+    [Fact]
+    public async Task DialecticScope_PreservesWireShapeAndDocumentsCurrentRestriction()
+    {
+        var document = await Send(HttpMethod.Get, "/openapi/v1.json");
+        var scope = document.GetProperty("components").GetProperty("schemas").GetProperty("DialecticOptions")
+            .GetProperty("properties").GetProperty("scope");
+
+        Types(document, scope).Order().ShouldBe(["array", "null", "string"]);
+        Types(document, scope.GetProperty("items")).ShouldBe(["string"]);
+        scope.GetProperty("minItems").GetInt32().ShouldBe(1);
+        scope.GetProperty("maxItems").GetInt32().ShouldBe(100);
+        var description = scope.GetProperty("description").GetString().ShouldNotBeNull();
+        description.ShouldContain("omit this field or send null");
+        description.ShouldContain("422");
+        // The string member has no length bound.
+        scope.TryGetProperty("minLength", out _).ShouldBeFalse();
+        scope.TryGetProperty("maxLength", out _).ShouldBeFalse();
+    }
+
+    private static string[] Enum(JsonElement schema) =>
+        [.. schema.GetProperty("enum").EnumerateArray().Select(value => value.GetString()!)];
 
     private static string SchemaName(string name) => name.StartsWith("Page_", StringComparison.Ordinal)
         ? "PageOf" + name[5..^1] : name;

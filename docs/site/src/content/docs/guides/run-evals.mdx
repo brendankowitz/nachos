@@ -1,0 +1,141 @@
+---
+title: Run the memory evals
+description: Run the offline Nachos memory checks, read and price their results, and learn how the owner gates live Azure OpenAI evals.
+---
+
+The memory eval harness runs synthetic conversations through an in-process Nachos host.
+It gives each corpus a fresh in-memory workspace, waits for the worker to finish deriving
+and embedding memories, then asks each question through
+[dialectic chat](/nachos/concepts/dialectic-chat/) with evidence enabled. The
+[eval harness README](https://github.com/brendankowitz/nachos/blob/main/test/evals/README.md)
+describes the corpora and the full command line.
+
+## Run offline
+
+Run these commands from the repository root. Once .NET dependencies are available, the
+evals themselves need no network access, Azure credentials or separate Nachos host.
+Neither check measures memory quality.
+
+1. **Scripted run.** The real Deriver builds memory with fake AI. `ScriptedChatClient`
+   then plays each question's script through the real dialectic loop at `low`. The tests
+   check expected outcomes, ordered tool calls and exact token totals per prompt.
+
+   ```sh
+   dotnet test test/evals/Nachos.Evals.Tests
+   ```
+
+2. **Fake-AI smoke.** Run the console app end to end with fake AI and deterministic
+   embeddings. This checks the harness and the results format, not the scripted answers.
+
+   ```sh
+   dotnet run --project test/evals/Nachos.Evals -- --mode offline --corpora-dir test/evals/corpora --levels low --out artifacts/evals
+   ```
+
+The console runs all corpora by default. Use `--corpus` with a comma-separated list such
+as `household-preferences,team-project` to run a subset. `--levels` takes a comma-separated
+list of `minimal`, `low`, `medium`, `high` and `max`; each question runs at every selected
+level. The console exits with `0` on success, `1` on run or report failure, `2` for
+invalid arguments and `3` if live mode is refused.
+
+## Run live (owner only)
+
+**Agents never run live mode.** They do not dispatch the workflow, set
+`NACHOS_EVALS_LIVE_APPROVED` or create, store or rotate its credentials. The owner's live
+run uses Azure OpenAI and a model judge to score answers and derived explicit conclusions.
+
+Before any dispatch, the owner configures the `azure-live` environment in repository
+**Settings > Environments**:
+
+- **Required reviewers:** require the owner. Leave **Prevent self-review** off so the
+  owner can approve a run they dispatched. If self-review is blocked, a second required
+  reviewer must approve the job.
+- **Deployment branches and tags:** choose **Selected branches and tags** and allow only
+  the `main` branch, with no tag rules. The workflow's own ref check is not a substitute:
+  it comes from the revision being dispatched.
+- **Administrator bypass:** turn off **Allow administrators to bypass configured
+  protection rules**. The restrictions apply to administrators and the owner too.
+
+Before the first dispatch, the owner must also configure an Azure federated identity
+that trusts GitHub Actions OIDC for this repository's `azure-live` environment and
+grant it the **Cognitive Services OpenAI User** role on the Azure OpenAI resource. See
+[design §18.3](https://github.com/brendankowitz/nachos/blob/main/docs/superpowers/specs/2026-10-07-nachos-design.md#183-azure-deployment-consent-owner-rule-normative).
+
+Set these six **environment variables** on `azure-live`. The workflow signs in as that
+identity through OIDC; no secret is needed.
+
+| Variable | Used for |
+| --- | --- |
+| `AZURE_CLIENT_ID` | Federated identity client ID. |
+| `AZURE_TENANT_ID` | Azure tenant ID for sign-in. |
+| `AZURE_SUBSCRIPTION_ID` | Azure subscription ID for sign-in. |
+| `AZURE_OPENAI_ENDPOINT` | Absolute HTTPS endpoint; passed as `AzureOpenAI__Endpoint`. |
+| `AZURE_OPENAI_CHAT_DEPLOYMENT` | Default chat deployment; passed as `AzureOpenAI__ChatDeployment`. |
+| `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` | Embedding deployment; passed as `AzureOpenAI__EmbeddingDeployment`. |
+
+Only the workflow's run step sets `NACHOS_EVALS_LIVE_APPROVED` to `azure-live`. Live mode
+refuses to start without that exact value, the HTTPS endpoint and both deployments.
+
+Each run requires three separate owner actions:
+
+1. Post an untagged consent comment on the issue or PR naming the action (a live eval run
+   of `evals-live.yml`) and the target (`azure-live`). Consent covers one run; a tagged
+   agent comment does not count.
+2. Dispatch `evals-live.yml` from `main`. The `corpora` input defaults to `all` and
+   `levels` defaults to `low`.
+3. Open the waiting `live` job and use **Review deployments** to approve it under the
+   environment's required-reviewer rule. The consent comment is not this approval.
+
+Owner-only dispatch and the consent comment are procedural rules, not GitHub checks.
+GitHub enforces the environment protections even if someone else with write access
+dispatches the workflow. Download `evals-live-results` after the run. The workflow does
+not pass a pricing file.
+
+## Read the results
+
+Each successful console run writes `<out>/<run-id>.json` and `<out>/<run-id>.md`. The
+Markdown summary is rendered from the same record; neither file is overwritten. The JSON
+uses `snake_case` and includes:
+
+| Field | What it records |
+| --- | --- |
+| Run metadata | ID, mode, Git SHA, timestamps, corpus IDs and versions, reasoning levels and prompt versions. `model_deployments` is null offline; live it records the guarded chat default and embedding deployment, not necessarily every model used. |
+| `metrics` | Accuracy by level and question kind, conclusion precision (live only), and mean worker dedup ratio (null if nothing was committed). Offline accuracy uses deterministic checks, not a model judge. |
+| `usage` | Calls, input and output tokens, incomplete-call count and optional cost, grouped by operation, prompt and model. Embeddings have no prompt and count input tokens only. |
+| `questions` | One row per question and level, with verdict, content, evidence counts and dialectic token totals. Missing usage makes those totals unknown. A structured answer that ends with an API `422` is incorrect with no content. |
+
+## Price a run
+
+Pricing is optional; without a pricing file, the summary says “not priced.” Keep the
+owner's pricing file out of Git. Key each entry by the exact value recorded in
+`usage[].model`, matched case-insensitively, with no deployment or alias fallback. The
+response's model name takes precedence over the configured chat model or requested
+embedding deployment, so use the recorded usage rows, not `model_deployments`.
+
+```json
+{
+  "my-chat-model": { "input_per_million": 2.5, "output_per_million": 10 },
+  "my-embedding-model": { "input_per_million": 0.02, "output_per_million": 0 }
+}
+```
+
+Pass the file to the console run with `--pricing`, or replace `RUN_ID` below to price an
+existing result without running the eval again:
+
+```sh
+dotnet run --project test/evals/Nachos.Evals -- report --results artifacts/evals/RUN_ID.json --pricing prices.json
+```
+
+`report` writes `RUN_ID.priced.json` and `RUN_ID.priced.md` next to the original and
+does not change it. Rows with an unlisted or unknown model, any incomplete calls
+(`incomplete_calls` greater than zero), or unknown completeness are not priced.
+Legacy rows without `incomplete_calls` have unknown completeness (`null`), not zero
+incomplete calls. Legacy rows without `operation` are read as chat. A cost covers only
+measured usage.
+
+## Record the release baseline
+
+The first Nachos live baseline gates the **release tag, not the merge**. After M4
+merges to `main`, the owner runs the workflow and the baseline is recorded in
+`research/m4-eval-baseline.md` from the downloaded artifact. Record tokens per prompt
+version and model, and say “not priced” if the owner did not supply pricing. The
+comparison against a pinned Honcho baseline is deferred.

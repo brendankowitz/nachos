@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Options;
 using Nachos.Abstractions.Contracts;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dialectic.Tools;
 
 namespace Nachos.Core.Configuration;
 
@@ -17,7 +19,7 @@ public sealed class NachosOptions
 
     public DreamConfiguration Dream { get; set; } = new();
 
-    public DialecticConfiguration Dialectic { get; set; } = new();
+    public DialecticSettings Dialectic { get; set; } = new();
 
     public string? CustomInstructions { get; set; }
 
@@ -112,12 +114,79 @@ public sealed class NachosOptions
             }
         }
 
+        AddDialecticErrors(errors);
         return errors;
+    }
+
+    private void AddDialecticErrors(List<string> errors)
+    {
+        if (Dialectic is null)
+        {
+            errors.Add("Dialectic and Dialectic.Levels are required.");
+            return;
+        }
+
+        if (Dialectic.SessionHistoryTokens is < 1 or > 100_000)
+        {
+            errors.Add("Dialectic.SessionHistoryTokens must be between 1 and 100,000.");
+        }
+
+        if (Dialectic.MaxInputTokens is < 10_000 or > 1_000_000)
+        {
+            errors.Add("Dialectic.MaxInputTokens must be between 10,000 and 1,000,000.");
+        }
+
+        if (Dialectic.Levels is null)
+        {
+            errors.Add("Dialectic and Dialectic.Levels are required.");
+            return;
+        }
+
+        foreach (var level in Enum.GetValues<ReasoningLevel>())
+        {
+            var path = $"Dialectic.Levels.{level}";
+            if (Dialectic.Levels.For(level) is not { } options)
+            {
+                errors.Add($"{path} is required.");
+                continue;
+            }
+
+            if (options.Profile is not null && string.IsNullOrWhiteSpace(options.Profile))
+            {
+                errors.Add($"{path}.Profile must not be blank.");
+            }
+
+            if (options.MaxToolIterations < 1)
+            {
+                errors.Add($"{path}.MaxToolIterations must be at least 1.");
+            }
+
+            if (options.MaxOutputTokens < 1)
+            {
+                errors.Add($"{path}.MaxOutputTokens must be at least 1, or empty for the profile's limit.");
+            }
+
+            if (options.Tools is null)
+            {
+                continue;
+            }
+
+            var allowed = level == ReasoningLevel.Minimal ? DialecticToolNames.Minimal : DialecticToolNames.All;
+            if (options.Tools.Any(tool => tool is null || !allowed.Contains(tool)))
+            {
+                errors.Add($"{path}.Tools may name only {string.Join(", ", allowed)}.");
+            }
+
+            if (options.Tools.Distinct(StringComparer.Ordinal).Count() != options.Tools.Length)
+            {
+                errors.Add($"{path}.Tools must not name a tool twice.");
+            }
+        }
     }
 
     internal WorkspaceConfiguration ToResourceConfiguration() =>
         new(Reasoning, PeerCard,
             new SummaryConfiguration(Summary.Enabled, Summary.MessagesPerShort, Summary.MessagesPerLong,
                 Summary.CustomInstructions),
-            Dream, Dialectic, CustomInstructions);
+            Dream, new DialecticConfiguration(Dialectic.CustomInstructions), CustomInstructions);
 }

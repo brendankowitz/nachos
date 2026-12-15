@@ -41,6 +41,7 @@ public sealed partial class WireCoverageTests : ApiTest
         "GET /v3/workspaces/{workspace_id}/sessions/{session_id}/context",
         "GET /v3/workspaces/{workspace_id}/sessions/{session_id}/summaries",
         "GET /v3/workspaces/{workspace_id}/jobs",
+        "POST /v3/workspaces/{workspace_id}/peers/{peer_id}/chat",
     };
 
     /// <summary>The routes M2 implemented: exactly these left the 501 list (plan Task 8).</summary>
@@ -67,15 +68,21 @@ public sealed partial class WireCoverageTests : ApiTest
         ("GET", "/v3/workspaces/{workspace_id}/jobs"),
     ];
 
+    /// <summary>The routes M4 implemented: exactly these left the 501 list (plan Task 8). <c>W/chat</c> stays 501 until M6.</summary>
+    private static readonly (string Method, string Path)[] M4Routes =
+    [
+        ("POST", "/v3/workspaces/{workspace_id}/peers/{peer_id}/chat"),
+    ];
+
     private static readonly string[] Extensions = ["POST /v3/admin/grants", "GET /v3/workspaces/{workspace_id}/jobs"];
 
     [Fact]
-    public void ImplementedSet_IsM1PlusExactlyTheM2AndM3Pairs()
+    public void ImplementedSet_IsM1PlusExactlyTheM2M3AndM4Pairs()
     {
         // M1 implemented 22 manifest routes plus the grants extension; every other manifest route must still answer 501
         // (EveryManifestRoute_IsMapped).
-        Implemented.Count.ShouldBe(23 + M2Routes.Length + M3Routes.Length);
-        M2Routes.Concat(M3Routes).ShouldAllBe(route => Implemented.Contains(route.Method + " " + route.Path));
+        Implemented.Count.ShouldBe(23 + M2Routes.Length + M3Routes.Length + M4Routes.Length);
+        M2Routes.Concat(M3Routes).Concat(M4Routes).ShouldAllBe(route => Implemented.Contains(route.Method + " " + route.Path));
         var manifest = Routes().Select(route => (string)route[0] + " " + (string)route[1]).ToHashSet(StringComparer.Ordinal);
         Implemented.Where(route => !Extensions.Contains(route)).ShouldAllBe(route => manifest.Contains(route));
         Extensions.ShouldAllBe(route => !manifest.Contains(route));
@@ -84,7 +91,7 @@ public sealed partial class WireCoverageTests : ApiTest
     public static TheoryData<string, string> ImplementedMemoryRouteData()
     {
         var data = new TheoryData<string, string>();
-        foreach (var (method, path) in M2Routes.Concat(M3Routes).Where(route => !Extensions.Contains(route.Method + " " + route.Path)))
+        foreach (var (method, path) in M2Routes.Concat(M3Routes).Concat(M4Routes).Where(route => !Extensions.Contains(route.Method + " " + route.Path)))
         {
             data.Add(method, path);
         }

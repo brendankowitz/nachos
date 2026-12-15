@@ -45,9 +45,9 @@ public sealed class FakeAiDeriverTests
 
         fixture.Services.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>()
             .GetService<DeterministicEmbeddingGenerator>().ShouldNotBeNull();
-        var chat = fixture.Services.GetRequiredService<NachosChatClients>().ForAgent("dialectic");
+        var chat = fixture.Services.GetRequiredService<NachosChatClients>().ForAgent("dream");
         var error = await Should.ThrowAsync<NotSupportedException>(
-            () => chat.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")], AgentCallTags.CreateOptions("dialectic", "W")));
+            () => chat.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")], AgentCallTags.CreateOptions("dream", "W")));
         error.Message.ShouldContain("UseFakeAI");
     }
 }

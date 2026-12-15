@@ -1,0 +1,190 @@
+{
+  "id": "team-project",
+  "version": 1,
+  "description": "A small team plans an internal project called Lantern across a kickoff, a design review and a documentation sync. Covers ownership, a deadline that moves, a decision spread over two sessions, a structured roster, a session-scoped fact, another peer's working preference, and a question about a peer the observer never met.",
+  "authorship": "Written for Nachos's eval harness (M4 Task 9). Synthetic: every person, project and conversation is invented for this corpus, and no text is taken from any third-party dataset or source.",
+  "peers": ["odile", "ravi", "lena", "bram"],
+  "sessions": [
+    {
+      "id": "kickoff",
+      "messages": [
+        { "peer": "odile", "content": "Welcome to the Lantern kickoff. I'll lead the project, and we're aiming to ship by 30 May.", "created_at": "2026-04-06T09:00:00Z" },
+        { "peer": "ravi", "content": "I'll own the API: the endpoints, the storage and the load tests.", "created_at": "2026-04-06T09:03:00Z" },
+        { "peer": "lena", "content": "I'll own the docs, starting with the onboarding guide.", "created_at": "2026-04-06T09:05:00Z" },
+        { "peer": "odile", "content": "Let's hold the weekly standup on Tuesdays at 10:00.", "created_at": "2026-04-06T09:08:00Z" },
+        { "peer": "ravi", "content": "Tuesdays at 10:00 works for me.", "created_at": "2026-04-06T09:09:00Z" }
+      ]
+    },
+    {
+      "id": "design-review",
+      "messages": [
+        { "peer": "ravi", "content": "For the event store I've chosen an append-only log, so we never rewrite history.", "created_at": "2026-04-20T14:00:00Z" },
+        { "peer": "odile", "content": "Makes sense. Do you want reviews in a meeting or asynchronously?", "created_at": "2026-04-20T14:04:00Z" },
+        { "peer": "ravi", "content": "Asynchronously, please: written comments on the design doc work best for me.", "created_at": "2026-04-20T14:05:00Z" },
+        { "peer": "odile", "content": "The load tests need another week, so I'm moving the ship date from 30 May to 6 June.", "created_at": "2026-04-20T14:10:00Z" }
+      ]
+    },
+    {
+      "id": "docs-sync",
+      "messages": [
+        { "peer": "lena", "content": "Bram, welcome aboard. You'll be testing the onboarding guide before it ships.", "created_at": "2026-04-27T11:00:00Z" },
+        { "peer": "bram", "content": "Happy to. I prefer written feedback over calls, so I'll leave notes in the guide.", "created_at": "2026-04-27T11:02:00Z" },
+        { "peer": "lena", "content": "Written notes suit me too. The first draft is ready on Thursday.", "created_at": "2026-04-27T11:04:00Z" }
+      ]
+    }
+  ],
+  "facts": [
+    { "observer": "odile", "observed": "odile", "text": "Odile leads the Lantern project." },
+    { "observer": "odile", "observed": "odile", "text": "Odile aimed to ship Lantern by 30 May 2026." },
+    { "observer": "odile", "observed": "odile", "text": "Odile proposed holding the weekly Lantern standup on Tuesdays at 10:00." },
+    { "observer": "odile", "observed": "odile", "text": "Odile moved the Lantern ship date from 30 May 2026 to 6 June 2026 because the load tests need another week." },
+    { "observer": "ravi", "observed": "odile", "text": "Odile leads the Lantern project." },
+    { "observer": "ravi", "observed": "odile", "text": "Odile aimed to ship Lantern by 30 May 2026." },
+    { "observer": "ravi", "observed": "odile", "text": "Odile proposed holding the weekly Lantern standup on Tuesdays at 10:00." },
+    { "observer": "ravi", "observed": "odile", "text": "Odile moved the Lantern ship date from 30 May 2026 to 6 June 2026 because the load tests need another week." },
+    { "observer": "lena", "observed": "odile", "text": "Odile leads the Lantern project." },
+    { "observer": "lena", "observed": "odile", "text": "Odile aimed to ship Lantern by 30 May 2026." },
+    { "observer": "lena", "observed": "odile", "text": "Odile proposed holding the weekly Lantern standup on Tuesdays at 10:00." },
+    { "observer": "ravi", "observed": "ravi", "text": "Ravi owns the Lantern API, including its endpoints, storage and load tests." },
+    { "observer": "ravi", "observed": "ravi", "text": "Ravi agreed to the weekly Lantern standup on Tuesdays at 10:00." },
+    { "observer": "ravi", "observed": "ravi", "text": "Ravi chose an append-only log for the Lantern event store, so history is never rewritten." },
+    { "observer": "ravi", "observed": "ravi", "text": "Ravi prefers asynchronous design reviews with written comments on the design doc." },
+    { "observer": "odile", "observed": "ravi", "text": "Ravi owns the Lantern API, including its endpoints, storage and load tests." },
+    { "observer": "odile", "observed": "ravi", "text": "Ravi agreed to the weekly Lantern standup on Tuesdays at 10:00." },
+    { "observer": "odile", "observed": "ravi", "text": "Ravi chose an append-only log for the Lantern event store, so history is never rewritten." },
+    { "observer": "odile", "observed": "ravi", "text": "Ravi prefers asynchronous design reviews with written comments on the design doc." },
+    { "observer": "lena", "observed": "ravi", "text": "Ravi owns the Lantern API, including its endpoints, storage and load tests." },
+    { "observer": "lena", "observed": "ravi", "text": "Ravi agreed to the weekly Lantern standup on Tuesdays at 10:00." },
+    { "observer": "lena", "observed": "lena", "text": "Lena owns the Lantern docs." },
+    { "observer": "lena", "observed": "lena", "text": "Lena is starting the Lantern docs with the onboarding guide." },
+    { "observer": "lena", "observed": "lena", "text": "Lena prefers written feedback over calls." },
+    { "observer": "lena", "observed": "lena", "text": "Lena's first draft of the onboarding guide is ready on Thursday 30 April 2026." },
+    { "observer": "odile", "observed": "lena", "text": "Lena owns the Lantern docs." },
+    { "observer": "odile", "observed": "lena", "text": "Lena is starting the Lantern docs with the onboarding guide." },
+    { "observer": "ravi", "observed": "lena", "text": "Lena owns the Lantern docs." },
+    { "observer": "ravi", "observed": "lena", "text": "Lena is starting the Lantern docs with the onboarding guide." },
+    { "observer": "bram", "observed": "lena", "text": "Lena prefers written feedback over calls." },
+    { "observer": "bram", "observed": "lena", "text": "Lena's first draft of the onboarding guide is ready on Thursday 30 April 2026." },
+    { "observer": "bram", "observed": "bram", "text": "Bram agreed to test the Lantern onboarding guide before it ships." },
+    { "observer": "bram", "observed": "bram", "text": "Bram prefers written feedback over calls." },
+    { "observer": "bram", "observed": "bram", "text": "Bram will leave his feedback as notes in the onboarding guide." },
+    { "observer": "lena", "observed": "bram", "text": "Bram agreed to test the Lantern onboarding guide before it ships." },
+    { "observer": "lena", "observed": "bram", "text": "Bram prefers written feedback over calls." },
+    { "observer": "lena", "observed": "bram", "text": "Bram will leave his feedback as notes in the onboarding guide." }
+  ],
+  "questions": [
+    {
+      "id": "tp-api-owner",
+      "observer": "odile",
+      "target": "ravi",
+      "question": "Which part of Lantern does Ravi own?",
+      "answer": "Ravi owns the Lantern API.",
+      "kind": "cross-peer",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "what Ravi owns on Lantern" } }] },
+          { "role": "loop", "answer": "Ravi owns the Lantern API." }
+        ],
+        "expected": { "answer_contains": "the lantern api", "tool_calls": ["search_conclusions"] }
+      }
+    },
+    {
+      "id": "tp-ship-date",
+      "observer": "odile",
+      "question": "What is Lantern's ship date now?",
+      "answer": "The ship date is 6 June now.",
+      "kind": "temporal",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_messages_temporal", "arguments": { "query": "ship date", "after": "2026-04-01" } }] },
+          { "role": "loop", "answer": "The ship date moved from 30 May to 6 June on 20 April, so it is 6 June now." }
+        ],
+        "expected": { "answer_contains": "6 June now", "tool_calls": ["search_messages_temporal"] }
+      }
+    },
+    {
+      "id": "tp-api-storage",
+      "observer": "odile",
+      "question": "Who owns the Lantern API, and what did they choose for the event store?",
+      "answer": "Ravi owns the API, and he chose an append-only log for the event store.",
+      "kind": "cross-session",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "who owns the API" } }] },
+          { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "event store choice" } }] },
+          { "role": "loop", "answer": "Ravi owns the API (kickoff), and in the design review he chose an append-only log for the event store." }
+        ],
+        "expected": { "answer_contains": "ravi owns the api", "tool_calls": ["search_messages", "search_messages"] }
+      }
+    },
+    {
+      "id": "tp-roster",
+      "observer": "lena",
+      "question": "Give the Lantern owners as JSON: who owns the API and who owns the docs.",
+      "answer": "Ravi owns the API and Lena owns the docs.",
+      "kind": "structured",
+      "response_format": {
+        "type": "object",
+        "properties": {
+          "api_owner": { "type": "string" },
+          "docs_owner": { "type": "string" }
+        },
+        "required": ["api_owner", "docs_owner"]
+      },
+      "answer_values": { "api_owner": "Ravi", "docs_owner": "Lena" },
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "who owns what on Lantern" } }] },
+          { "role": "loop", "answer": "Ravi owns the API and Lena owns the docs." },
+          { "role": "synthesis", "answer": "{\"api_owner\":\"Ravi\",\"docs_owner\":\"Lena\"}" }
+        ],
+        "expected": { "answer_contains": "\"docs_owner\":\"Lena\"", "tool_calls": ["search_messages"] }
+      }
+    },
+    {
+      "id": "tp-standup",
+      "observer": "ravi",
+      "session_id": "kickoff",
+      "question": "When is the weekly standup?",
+      "answer": "The weekly standup is on Tuesdays at 10:00.",
+      "kind": "fact",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "grep_messages", "arguments": { "text": "standup" } }] },
+          { "role": "loop", "answer": "The weekly standup is on Tuesdays at 10:00." }
+        ],
+        "expected": { "answer_contains": "tuesdays at 10:00", "tool_calls": ["grep_messages"] }
+      }
+    },
+    {
+      "id": "tp-feedback-style",
+      "observer": "lena",
+      "target": "bram",
+      "question": "How does Bram prefer to receive feedback?",
+      "answer": "Bram prefers written feedback.",
+      "kind": "cross-peer",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "feedback preference" } }] },
+          { "role": "loop", "answer": "Bram prefers written feedback." }
+        ],
+        "expected": { "answer_contains": "written feedback", "tool_calls": ["search_conclusions"] }
+      }
+    },
+    {
+      "id": "tp-never-met",
+      "observer": "bram",
+      "target": "ravi",
+      "question": "What did Ravi choose for the event store?",
+      "answer": "Not in Bram's memory: Bram has never been in a session with Ravi.",
+      "kind": "abstention",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "event store" } }] },
+          { "role": "loop", "answer": "I don't know anything about Ravi." }
+        ],
+        "expected": { "tool_calls": ["search_conclusions"], "content": null }
+      }
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -84,6 +86,7 @@ public sealed class NachosHttpClient : INachosClient
     private const string SessionContextRoute = S + "/context";
     private const string SessionSummariesRoute = S + "/summaries";
     private const string Jobs = W + "/jobs";
+    private const string ChatRoute = P + "/chat";
     private const string Keys = "/v3/keys";
     private const string Grants = "/v3/admin/grants";
 
@@ -112,6 +115,10 @@ public sealed class NachosHttpClient : INachosClient
     private static readonly string[] SessionContextNulls = ["summary", "peer_representation", "peer_card"];
     private static readonly string[] SessionSummariesNulls = ["short_summary", "long_summary"];
     private static readonly string[] JobNulls = ["error", "completed_at"];
+
+    // Evidence (M4): the lists read as empty and the trace id as null when omitted.
+    private static readonly string[] EvidenceLists = ["conclusions", "messages", "tool_calls"];
+    private static readonly string[] EvidenceNulls = ["reasoning_trace_id"];
 
     private readonly HttpClient _http;
     private readonly Uri _baseAddress;
@@ -525,6 +532,189 @@ public sealed class NachosHttpClient : INachosClient
         return ReadPage<Job>(json, [], JobNulls);
     }
 
+    /// <remarks>
+    /// Sent once and never retried, with no per-attempt timeout (a model can take long to answer): the caller's token and
+    /// <see cref="HttpClient.Timeout"/> (100 s by default; it covers the headers and the answer body) bound it.
+    /// </remarks>
+    /// <exception cref="HttpRequestException">A body over 2 MiB returns HTTP 413. For HTTP 503 (for example, no chat model), the exception carries
+    /// status 503 and any valid <c>Retry-After</c> delay under <see cref="NachosExceptionData.RetryAfter"/>.</exception>
+    public async Task<DialecticResponse> ChatAsync(string workspaceId, string peerId, DialecticOptions options,
+        CancellationToken ct = default)
+    {
+        var json = await SendAsync(HttpMethod.Post, ChatRoute, [workspaceId, peerId], null, ChatBody(options, stream: false),
+            null, ct).ConfigureAwait(false);
+        return ReadChatObject<DialecticResponse>(json);
+    }
+
+    /// <remarks>
+    /// The request is sent when enumeration starts; an error status throws its mapped exception before any frame. Frames
+    /// are read as they arrive, and enumeration ends after the terminal frame without reading further. It is sent once
+    /// and never retried, with no per-attempt timeout: <see cref="HttpClient.Timeout"/> (100 s by default) bounds only
+    /// the time to the response headers, and the frames after them are bounded by the caller's token alone, so pass one
+    /// that cancels a stream you no longer want.
+    /// </remarks>
+    /// <exception cref="HttpRequestException">A body over 2 MiB returns HTTP 413. For HTTP 503 before any frame, the exception carries status 503 and
+    /// any valid <c>Retry-After</c> delay under <see cref="NachosExceptionData.RetryAfter"/>.</exception>
+    /// <exception cref="IOException">The stream ended before its terminal frame.</exception>
+    public async IAsyncEnumerable<DialecticStreamFrame> StreamChatAsync(string workspaceId, string peerId,
+        DialecticOptions options, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        const string truncated = "The chat stream ended before its terminal frame.";
+        ct.ThrowIfCancellationRequested();
+        var (request, bearer) = await CreateRequestAsync(HttpMethod.Post, ChatRoute, [workspaceId, peerId], null,
+            ChatBody(options, stream: true), null, ct).ConfigureAwait(false);
+        using var _ = request;
+        HttpResponseMessage response;
+        try
+        {
+            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            throw Redacted(ex, bearer);
+        }
+
+        using (response)
+        {
+            string? failure = null;
+            Stream? body = null;
+            try
+            {
+                if (response.IsSuccessStatusCode)
+                {
+                    body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    failure = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                throw Redacted(ex, bearer);
+            }
+
+            if (body is null)
+            {
+                throw ErrorMapper.Map(response, failure!, $"POST {ChatRoute}", RedactionSecrets.Of(bearer), _timeProvider);
+            }
+
+            using (var reader = new StreamReader(body, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true)))
+            {
+                // Server-Sent Events: "data" lines accumulate until a blank line dispatches them as one frame.
+                var data = new StringBuilder();
+                var pending = false;
+                while (true)
+                {
+                    string? line;
+                    try
+                    {
+                        line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (IOException)
+                    {
+                        // A broken response body is truncation, just like EOF without a terminal frame.
+                        // Do not surface the underlying transport exception or override caller cancellation.
+                        ct.ThrowIfCancellationRequested();
+                        throw new IOException(truncated);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw Redacted(ex, bearer);
+                    }
+
+                    if (line is null)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        throw new IOException(truncated);
+                    }
+
+                    if (line.Length == 0)
+                    {
+                        if (!pending)
+                        {
+                            continue;
+                        }
+
+                        var frame = ReadChatObject<DialecticStreamFrame>(data.ToString());
+                        data.Clear();
+                        pending = false;
+                        yield return frame;
+                        if (frame.Done)
+                        {
+                            yield break;
+                        }
+
+                        continue;
+                    }
+
+                    var colon = line.IndexOf(':', StringComparison.Ordinal);
+                    if (colon == 0 || !line.AsSpan(0, colon < 0 ? line.Length : colon).SequenceEqual("data"))
+                    {
+                        // A comment, or a field chat does not use (event, id, retry, ...).
+                        continue;
+                    }
+
+                    var value = colon < 0 ? ReadOnlySpan<char>.Empty : line.AsSpan(colon + 1);
+                    if (value.StartsWith(' '))
+                    {
+                        value = value[1..];
+                    }
+
+                    if (pending)
+                    {
+                        data.Append('\n');
+                    }
+
+                    data.Append(value);
+                    pending = true;
+                }
+            }
+        }
+    }
+
+    /// <summary>The chat body: the method, not <see cref="DialecticOptions.Stream"/>, decides the wire flag.</summary>
+    private static DialecticOptions ChatBody(DialecticOptions options, bool stream)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return options with
+        {
+            Stream = stream,
+            ResponseFormat = Data(options.ResponseFormat),
+            Filters = Data(options.Filters),
+            Scope = StrictJsonData.ToCanonical(options.Scope),
+        };
+    }
+
+    /// <summary>
+    /// A chat answer or stream frame. Its <c>evidence</c>, when present, has its optional members filled in: the manifest
+    /// requires none of <c>Evidence</c>'s and only some of its items', while the records model the lists and
+    /// <c>tool_input</c> as non-null, so an omitted or null list reads as empty, an omitted or null <c>tool_input</c> as
+    /// <c>{}</c>, and an omitted <c>reasoning_trace_id</c> or conclusion <c>session_id</c> as null.
+    /// </summary>
+    private static T ReadChatObject<T>(string json)
+    {
+        var answer = RequireObject(WireJson.Parse(json), typeof(T).Name, []);
+        if (answer["evidence"] is { } node)
+        {
+            var evidence = RequireObject(node, nameof(Evidence), [], EvidenceNulls);
+            foreach (var list in EvidenceLists)
+            {
+                evidence[list] ??= new JsonArray();
+            }
+
+            foreach (var conclusion in RequireArrayOfObjects(evidence["conclusions"], nameof(EvidenceObservation), [], ConclusionNulls))
+            {
+                conclusion!["source_ids"] ??= new JsonArray();
+            }
+
+            RequireArrayOfObjects(evidence["messages"], nameof(EvidenceMessageRef), []);
+            RequireArrayOfObjects(evidence["tool_calls"], nameof(EvidenceToolCall), ["tool_input"]);
+        }
+
+        return Read<T>(answer);
+    }
+
     /// <summary>Sends one request and returns the success body; any other status throws the mapped exception.</summary>
     private async Task<string> SendAsync(
         HttpMethod method,
@@ -536,26 +726,9 @@ public sealed class NachosHttpClient : INachosClient
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        using var request = new HttpRequestMessage(method, Resolve(template, routeValues, query));
-        request.Options.Set(RetryHandler.RouteTemplate, template);
-
-        // The bearer value doubles as the secret redacted from any server text mapped into an exception.
-        var bearer = await BearerAsync(ct).ConfigureAwait(false);
-        if (bearer is not null)
-        {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
-        }
-
-        if (idempotencyKey is not null)
-        {
-            request.Headers.Add(IdempotencyKeyHeader, idempotencyKey);
-        }
-
-        if (body is not null)
-        {
-            request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(body, body.GetType(), Json));
-            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
-        }
+        var (request, bearer) = await CreateRequestAsync(method, template, routeValues, query, body, idempotencyKey, ct)
+            .ConfigureAwait(false);
+        using var _ = request;
 
         // Transport failures can repeat what the server sent (a server reflecting the bearer value into a malformed
         // header, trailer or chunk line), so SecretRedaction replaces them with fixed text unless they are known-safe.
@@ -589,6 +762,64 @@ public sealed class NachosHttpClient : INachosClient
                 ? text
                 : throw ErrorMapper.Map(response, text, $"{method} {template}", RedactionSecrets.Of(bearer), _timeProvider);
         }
+    }
+
+    /// <summary>
+    /// The request for one call, tagged with its route template, and the bearer value it carries. The bearer value
+    /// doubles as the secret redacted from any server text mapped into an exception.
+    /// </summary>
+    private async Task<(HttpRequestMessage Request, string? Bearer)> CreateRequestAsync(
+        HttpMethod method,
+        string template,
+        string[] routeValues,
+        string? query,
+        object? body,
+        string? idempotencyKey,
+        CancellationToken ct)
+    {
+        var request = new HttpRequestMessage(method, Resolve(template, routeValues, query));
+        try
+        {
+            request.Options.Set(RetryHandler.RouteTemplate, template);
+            var bearer = await BearerAsync(ct).ConfigureAwait(false);
+            if (bearer is not null)
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+            }
+
+            if (idempotencyKey is not null)
+            {
+                request.Headers.Add(IdempotencyKeyHeader, idempotencyKey);
+            }
+
+            if (body is not null)
+            {
+                request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(body, body.GetType(), Json));
+                request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+            }
+
+            return (request, bearer);
+        }
+        catch
+        {
+            request.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="error"/> as <see cref="SecretRedaction"/> leaves it: rethrown with its own stack when it is
+    /// known-safe, else the fixed-text replacement to throw instead.
+    /// </summary>
+    private static Exception Redacted(Exception error, string? bearer)
+    {
+        var safe = SecretRedaction.Sanitize(error, RedactionSecrets.Of(bearer));
+        if (ReferenceEquals(safe, error))
+        {
+            ExceptionDispatchInfo.Throw(error);
+        }
+
+        return safe;
     }
 
     /// <summary>

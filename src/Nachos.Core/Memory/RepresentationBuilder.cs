@@ -1,8 +1,6 @@
-using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
-using Nachos.Abstractions.Filtering;
 using Nachos.Abstractions.Stores;
 
 namespace Nachos.Core.Memory;
@@ -54,7 +52,7 @@ public sealed class RepresentationBuilder(
     {
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(query);
-        var filter = policy.Restrict(Collection(observerName, observedName, query.Filter));
+        var filter = policy.Restrict(ConclusionCollection.Filter(observerName, observedName, query.Filter));
         var sources = new List<IReadOnlyList<ConclusionRecord>>(3);
         if (query.SearchQuery is not null)
         {
@@ -75,13 +73,6 @@ public sealed class RepresentationBuilder(
             .ConfigureAwait(false)).Items);
 
         return new RankedRepresentation(Merge(sources, policy, query.MaxConclusions));
-    }
-
-    private static FilterNode.And Collection(string observerName, string observedName, FilterNode? filter)
-    {
-        FilterNode observer = new FilterNode.Field(FilterColumns.ObserverId, FilterOp.Eq, JsonValue.Create(observerName));
-        FilterNode observed = new FilterNode.Field(FilterColumns.ObservedId, FilterOp.Eq, JsonValue.Create(observedName));
-        return new FilterNode.And(filter is null ? [observer, observed] : [observer, observed, filter]);
     }
 
     private static List<(int Rank, ConclusionRecord Conclusion)> Merge(
