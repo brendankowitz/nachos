@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Nachos.Evals;
 
@@ -34,12 +35,25 @@ internal sealed record EvalResults(
 
     public string ToJson() => JsonSerializer.Serialize(this, EvalJson.Options);
 
+    /// <summary>
+    /// Reads a results file, including one recorded before usage rows named their operation: every row of such a run was a
+    /// chat row, so a row without <c>operation</c> is read as <see cref="UsageOperation.Chat"/>. Otherwise strict.
+    /// </summary>
     /// <exception cref="InvalidDataException">The JSON is not a results file.</exception>
     public static EvalResults FromJson(string json)
     {
         try
         {
-            return JsonSerializer.Deserialize<EvalResults>(json, EvalJson.Options)
+            var node = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false });
+            if (node is JsonObject run && run["usage"] is JsonArray rows)
+            {
+                foreach (var row in rows.OfType<JsonObject>().Where(row => !row.ContainsKey("operation")))
+                {
+                    row.Insert(0, "operation", EvalJson.Name(UsageOperation.Chat));
+                }
+            }
+
+            return JsonSerializer.Deserialize<EvalResults>(node, EvalJson.Options)
                 ?? throw new InvalidDataException("The results file is JSON null.");
         }
         catch (JsonException ex)

@@ -240,6 +240,49 @@ public sealed class ResultsFileTests : IDisposable
         markdown.ShouldContain("| 0.0418 (excludes not-priced rows) |");
     }
 
+    [Fact]
+    public async Task Report_RepricesARunRecordedBeforeUsageHadOperations()
+    {
+        // A run recorded before embeddings had rows of their own: every usage row was a chat row and named no operation.
+        var current = Sample(EvalMode.Live);
+        var legacy = JsonNode.Parse((current with { Usage = [.. current.Usage.Where(row => row.Operation == UsageOperation.Chat)] }).ToJson())!;
+        foreach (var row in legacy["usage"]!.AsArray())
+        {
+            row!.AsObject().Remove("operation").ShouldBeTrue();
+        }
+
+        var jsonPath = Path.Combine(_directory, "run-0001.json");
+        await File.WriteAllTextAsync(jsonPath, legacy.ToJsonString());
+        var pricingPath = await WritePricing("""{ "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 } }""");
+
+        var (pricedPath, pricedMarkdownPath) = await EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None);
+
+        var priced = EvalResults.FromJson(await File.ReadAllTextAsync(pricedPath));
+        priced.Usage.Select(row => (row.Operation, row.Prompt, row.Cost)).ShouldBe(
+        [
+            (UsageOperation.Chat, "deriver@1", null),
+            (UsageOperation.Chat, "dialectic-synthesis@1", 0.0029m),
+            (UsageOperation.Chat, "dialectic@1", 0.018m),
+        ]);
+        JsonNode.Parse(await File.ReadAllTextAsync(pricedPath))!["usage"]!.AsArray()
+            .ShouldAllBe(row => row!["operation"]!.GetValue<string>() == "chat");
+        (await File.ReadAllTextAsync(pricedMarkdownPath)).ShouldContain("| chat | dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | 0.018 |");
+    }
+
+    [Fact]
+    public void ResultsFile_IsReadStrictlyApartFromAMissingOperation()
+    {
+        var json = Sample(EvalMode.Live).ToJson();
+        var unknown = JsonNode.Parse(json)!;
+        unknown["usage"]![0]!["operation"] = "completion";
+        var duplicated = json.Replace("\"git_sha\":", "\"git_sha\": \"twice\",\n  \"git_sha\":", StringComparison.Ordinal);
+
+        EvalResults.FromJson(json).ToJson().ShouldBe(json);
+        Should.Throw<InvalidDataException>(() => EvalResults.FromJson(unknown.ToJsonString()));
+        Should.Throw<InvalidDataException>(() => EvalResults.FromJson(duplicated));
+        Should.Throw<InvalidDataException>(() => EvalResults.FromJson("null"));
+    }
+
     private async Task<string> WritePricing(string json)
     {
         var path = Path.Combine(_directory, $"pricing-{Guid.NewGuid():N}.json");

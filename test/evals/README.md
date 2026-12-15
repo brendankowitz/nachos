@@ -161,7 +161,8 @@ overwritten. The JSON (snake_case) holds:
   `eval-judge@1`. `operation: embeddings` rows, one per model with `prompt: null`, count every call of the run's embedding
   generator (the reconciler's, the Deriver's, the dialectic's query embeddings and the startup check's), from its
   `embeddings` spans: input tokens only, attributed to the response's model, else the requested one. `cost` is null when
-  not priced.
+  not priced. A run recorded before rows named their operation had only chat rows, so `report` reads a row without
+  `operation` as `chat`.
 - `questions`: one row per question and level, `{ corpus, question, kind, level, verdict, content, evidence, input_tokens,
   output_tokens }`, where `verdict` is `correct`, `incorrect` or `abstained`, `evidence` counts the conclusions, messages and
   tool calls the answer was built from, and the tokens are that question's dialectic calls. A structured answer that still
