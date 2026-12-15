@@ -94,7 +94,7 @@ internal sealed record EvalResults(
         foreach (var row in Usage)
         {
             md.Row(EvalJson.Name(row.Operation), row.Prompt is { } prompt ? Cell(prompt) : "none", Cell(row.Model), Number(row.Calls),
-                Number(row.InputTokens), Number(row.OutputTokens), Cost(row.Cost));
+                Number(row.InputTokens), Number(row.OutputTokens), RowCost(row));
         }
 
         md.Row("**Total**", "", "", Number(Usage.Sum(row => row.Calls)), Number(Usage.Sum(row => row.InputTokens)),
@@ -106,7 +106,7 @@ internal sealed record EvalResults(
         {
             md.Row(Cell(row.Corpus), Cell(row.Question), EvalJson.Name(row.Kind), Cell(row.Level), EvalJson.Name(row.Verdict),
                 Number(row.Evidence.Conclusions), Number(row.Evidence.Messages), Number(row.Evidence.ToolCalls),
-                Number(row.InputTokens), Number(row.OutputTokens));
+                Tokens(row.InputTokens), Tokens(row.OutputTokens));
         }
 
         return md.ToString();
@@ -260,6 +260,16 @@ internal sealed record EvalResults(
     private static string Cost(decimal? cost) =>
         cost is { } value ? value.ToString("0.########", CultureInfo.InvariantCulture) : "not priced";
 
+    /// <summary>The row's cost, or why it has none when its usage is incomplete.</summary>
+    private static string RowCost(UsageRow row) => row.IncompleteCalls switch
+    {
+        0 => Cost(row.Cost),
+        1 => "not priced: 1 call reported no usage",
+        var calls => $"not priced: {Number(calls)} calls reported no usage",
+    };
+
+    private static string Tokens(long? tokens) => tokens is { } value ? Number(value) : "unknown";
+
     private static string Percent(double share) => (share * 100).ToString("0.0", CultureInfo.InvariantCulture) + "%";
 
     private static string Number(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
@@ -312,15 +322,26 @@ internal sealed record PrecisionMetric(int Supported, int Total)
 }
 
 /// <param name="Prompt">The prompt the calls carried; null exactly for <see cref="UsageOperation.Embeddings"/>, which have none.</param>
+/// <param name="InputTokens">The tokens the calls reported; a call that reported none (see <paramref name="IncompleteCalls"/>) adds nothing.</param>
 /// <param name="Cost">Tokens × the pricing file's prices; null when not priced.</param>
+/// <param name="IncompleteCalls">
+/// How many of the calls left a token count unreported. Their usage is unknown, not 0, so a row with any is never priced.
+/// </param>
 internal sealed record UsageRow(
-    UsageOperation Operation, string? Prompt, string Model, int Calls, long InputTokens, long OutputTokens, decimal? Cost)
+    UsageOperation Operation, string? Prompt, string Model, int Calls, long InputTokens, long OutputTokens, decimal? Cost,
+    int IncompleteCalls = 0)
 {
-    /// <summary>This row priced from <paramref name="pricing"/>: not priced without a file or for a model it does not list.</summary>
-    public UsageRow Price(PricingFile? pricing) => this with { Cost = pricing?.CostOf(Model, InputTokens, OutputTokens) };
+    /// <summary>
+    /// This row priced from <paramref name="pricing"/>: not priced without a file, for a model it does not list, or when the
+    /// row is incomplete.
+    /// </summary>
+    public UsageRow Price(PricingFile? pricing) =>
+        this with { Cost = IncompleteCalls > 0 ? null : pricing?.CostOf(Model, InputTokens, OutputTokens) };
 }
 
 /// <param name="Content">The answer as returned; null when it was <c>content: null</c>.</param>
+/// <param name="InputTokens">The question's dialectic calls' input tokens; null when any of them reported none.</param>
+/// <param name="OutputTokens">The question's dialectic calls' output tokens; null when any of them reported none.</param>
 internal sealed record QuestionResult(
     string Corpus,
     string Question,
@@ -329,7 +350,7 @@ internal sealed record QuestionResult(
     AnswerVerdict Verdict,
     string? Content,
     EvidenceCounts Evidence,
-    long InputTokens,
-    long OutputTokens);
+    long? InputTokens,
+    long? OutputTokens);
 
 internal sealed record EvidenceCounts(int Conclusions, int Messages, int ToolCalls);

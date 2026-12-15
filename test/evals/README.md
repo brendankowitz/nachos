@@ -171,16 +171,21 @@ overwritten. The JSON (snake_case) holds:
   - `conclusion_precision`: `{ supported, total, precision }`, the share of derived explicit conclusions the judge found
     supported by the corpus `facts`; null offline.
   - `dedup_ratio_mean`: the mean of the worker's `nachos.dedup.ratio` over the run; null when nothing was committed.
-- `usage`: one row per operation, prompt and model, `{ operation, prompt, model, calls, input_tokens, output_tokens, cost }`.
+- `usage`: one row per operation, prompt and model, `{ operation, prompt, model, calls, input_tokens, output_tokens, cost,
+  incomplete_calls }`.
   `operation: chat` rows are read from every chat span of the run (`gen_ai.usage.*`, attributed to the response's model,
   else the answering profile's configured model, else "unknown model"). The loop's calls count under `dialectic@1`, the
   synthesis and its retry under `dialectic-synthesis@1`, the Deriver's under `deriver@1` and the judge's under
   `eval-judge@1`. `operation: embeddings` rows, one per model with `prompt: null`, count every call of the run's embedding
   generator (the reconciler's, the Deriver's, the dialectic's query embeddings and the startup check's), from its
   `embeddings` spans: input tokens only, attributed to the response's model, else the requested one. `cost` is null when
-  not priced. A run recorded before rows named their operation had only chat rows, so `report` reads a row without
-  `operation` as `chat`.
+  not priced. Tokens are what the calls reported: a call whose span has no `gen_ai.usage.input_tokens` (or, for chat, no
+  `gen_ai.usage.output_tokens`) adds nothing to them and is counted in `incomplete_calls` instead, and a row with any
+  incomplete call is never priced (the summary says "not priced: N calls reported no usage"), because its true usage is
+  unknown, not zero. A run recorded before rows named their operation had only chat rows, so `report` reads a row without
+  `operation` as `chat`; a row without `incomplete_calls` is read as complete.
 - `questions`: one row per question and level, `{ corpus, question, kind, level, verdict, content, evidence, input_tokens,
   output_tokens }`, where `verdict` is `correct`, `incorrect` or `abstained`, `evidence` counts the conclusions, messages and
-  tool calls the answer was built from, and the tokens are that question's dialectic calls. A structured answer that still
+  tool calls the answer was built from, and the tokens are that question's dialectic calls (null, shown as "unknown", when
+  any of them reported no count). A structured answer that still
   does not match its schema after the retry (the API's `422`) is `incorrect` with no content.

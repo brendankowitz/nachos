@@ -40,10 +40,10 @@ public sealed class ResultsFileTests : IDisposable
         var usage = json["usage"]!.AsArray();
         usage.Count.ShouldBe(4);
         usage[0]!.ToJsonString().ShouldBe(
-            """{"operation":"chat","prompt":"deriver@1","model":"unknown model","calls":2,"input_tokens":100,"output_tokens":10,"cost":null}""");
+            """{"operation":"chat","prompt":"deriver@1","model":"unknown model","calls":2,"input_tokens":100,"output_tokens":10,"cost":null,"incomplete_calls":0}""");
         // Embeddings carry no prompt: their own row, never counted under a prompt.
         usage[3]!.ToJsonString().ShouldBe(
-            """{"operation":"embeddings","prompt":null,"model":"embed-test-model","calls":4,"input_tokens":2000,"output_tokens":0,"cost":null}""");
+            """{"operation":"embeddings","prompt":null,"model":"embed-test-model","calls":4,"input_tokens":2000,"output_tokens":0,"cost":null,"incomplete_calls":0}""");
 
         var question = json["questions"]!.AsArray()[0]!.AsObject();
         question.Select(p => p.Key).ShouldBe(
@@ -243,12 +243,14 @@ public sealed class ResultsFileTests : IDisposable
     [Fact]
     public async Task Report_RepricesARunRecordedBeforeUsageHadOperations()
     {
-        // A run recorded before embeddings had rows of their own: every usage row was a chat row and named no operation.
+        // A run recorded before embeddings had rows of their own: every usage row was a chat row and named no operation (nor
+        // any incomplete calls, which were not yet counted).
         var current = Sample(EvalMode.Live);
         var legacy = JsonNode.Parse((current with { Usage = [.. current.Usage.Where(row => row.Operation == UsageOperation.Chat)] }).ToJson())!;
         foreach (var row in legacy["usage"]!.AsArray())
         {
             row!.AsObject().Remove("operation").ShouldBeTrue();
+            row.AsObject().Remove("incomplete_calls").ShouldBeTrue();
         }
 
         var jsonPath = Path.Combine(_directory, "run-0001.json");
@@ -267,6 +269,33 @@ public sealed class ResultsFileTests : IDisposable
         JsonNode.Parse(await File.ReadAllTextAsync(pricedPath))!["usage"]!.AsArray()
             .ShouldAllBe(row => row!["operation"]!.GetValue<string>() == "chat");
         (await File.ReadAllTextAsync(pricedMarkdownPath)).ShouldContain("| chat | dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | 0.018 |");
+    }
+
+    [Fact]
+    public async Task Report_NeverPricesAnIncompleteRow()
+    {
+        // One of the loop's calls reported no output tokens: its row keeps the tokens that were reported, says so, and is not
+        // priced, even though the pricing file lists its model; so is the question whose calls it was.
+        var sample = Sample(EvalMode.Live);
+        var recorded = sample with
+        {
+            Usage = [.. sample.Usage.Select(row => row.Prompt == "dialectic@1" ? row with { IncompleteCalls = 1 } : row)],
+            Questions = [sample.Questions[0] with { OutputTokens = null }, .. sample.Questions.Skip(1)],
+        };
+        var (jsonPath, _) = await recorded.WriteAsync(_directory, CancellationToken.None);
+        var pricingPath = await WritePricing("""{ "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 } }""");
+
+        var (pricedPath, pricedMarkdownPath) = await EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None);
+
+        var json = JsonNode.Parse(await File.ReadAllTextAsync(pricedPath))!;
+        json["usage"]![2]!.ToJsonString().ShouldBe(
+            """{"operation":"chat","prompt":"dialectic@1","model":"gpt-test-model","calls":6,"input_tokens":6000,"output_tokens":300,"cost":null,"incomplete_calls":1}""");
+        json["usage"]![1]!["cost"]!.GetValue<decimal>().ShouldBe(0.0029m);
+        json["questions"]![0]!["output_tokens"].ShouldBeNull();
+        var markdown = await File.ReadAllTextAsync(pricedMarkdownPath);
+        markdown.ShouldContain("| chat | dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | not priced: 1 call reported no usage |");
+        markdown.ShouldContain("| 0.0029 (excludes not-priced rows) |");
+        markdown.ShouldContain("| hp-milk | fact | low | correct | 2 | 1 | 1 | 1,200 | unknown |");
     }
 
     [Fact]

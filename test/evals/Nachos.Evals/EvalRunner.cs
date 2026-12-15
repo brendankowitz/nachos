@@ -131,8 +131,15 @@ internal static class EvalRunner
             verdict,
             response?.Content,
             new EvidenceCounts(evidence?.Conclusions.Count ?? 0, evidence?.Messages.Count ?? 0, evidence?.ToolCalls.Count ?? 0),
-            calls.Sum(call => call.InputTokens),
-            calls.Sum(call => call.OutputTokens));
+            Total(calls.Select(call => call.InputTokens)),
+            Total(calls.Select(call => call.OutputTokens)));
+    }
+
+    /// <summary>The sum, or null when any count is unknown: a partial sum would understate the question's tokens.</summary>
+    private static long? Total(IEnumerable<long?> tokens)
+    {
+        var counts = tokens.ToList();
+        return counts.Any(count => count is null) ? null : counts.Sum(count => count!.Value);
     }
 
     /// <summary>Judges every explicit conclusion derived for each corpus against that corpus's facts of the same pair.</summary>

@@ -141,6 +141,27 @@ public sealed class UsageRecorderTests
     }
 
     [Fact]
+    public async Task MissingTokenUsage_MarksTheRowIncomplete_AndNeverPricesIt()
+    {
+        var workspace = NewWorkspace();
+        var llm = Llm(("default", new ModelProfile { Model = "deploy-a" }));
+        // The second response reports its input tokens but not its output tokens, so the span has no output tag.
+        var provider = new ScriptedChatClient("model-a")
+            .EnqueueText("counted", Usage(100, 10))
+            .EnqueueText("half counted", new UsageDetails { InputTokenCount = 40 });
+        using var recorder = new UsageRecorder(llm, new WorkerMetrics(), embeddings: null);
+        using var clients = new NachosChatClients(llm, _ => provider, NullLogger.Instance);
+        await CallAsync(clients.ForAgent("dialectic"), workspace, Loop);
+        await CallAsync(clients.ForAgent("dialectic"), workspace, Loop);
+        var pricing = PricingFile.Parse("""{ "model-a": { "input_per_million": 2.5, "output_per_million": 10 } }""");
+
+        var row = UsageTotals.Of(CallsIn(recorder, workspace)).Rows(pricing).ShouldHaveSingleItem();
+
+        // The tokens that were reported are kept; the row says how many calls reported none, and is not priced as if 0.
+        row.ShouldBe(new UsageRow(UsageOperation.Chat, Loop, "model-a", 2, 140, 10, null, IncompleteCalls: 1));
+    }
+
+    [Fact]
     public async Task Cost_FromPricingFile()
     {
         var workspace = NewWorkspace();

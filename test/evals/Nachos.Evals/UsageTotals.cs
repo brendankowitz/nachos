@@ -41,13 +41,20 @@ internal sealed class UsageTotals
     ];
 
     private static UsageRow Row(UsageOperation operation, string? prompt, string model, TokenCount count, PricingFile? pricing) =>
-        new UsageRow(operation, prompt, model, count.Calls, count.InputTokens, count.OutputTokens, null).Price(pricing);
+        new UsageRow(operation, prompt, model, count.Calls, count.InputTokens, count.OutputTokens, null, count.IncompleteCalls)
+            .Price(pricing);
 
     private static Dictionary<TKey, TokenCount> Sum<TKey>(IReadOnlyList<LlmCall> calls, Func<LlmCall, TKey> key)
         where TKey : notnull =>
         calls.GroupBy(key).ToDictionary(
             group => group.Key,
-            group => new TokenCount(group.Count(), group.Sum(call => call.InputTokens), group.Sum(call => call.OutputTokens)));
+            group => new TokenCount(
+                group.Count(),
+                group.Sum(call => call.InputTokens ?? 0),
+                group.Sum(call => call.OutputTokens ?? 0),
+                group.Count(call => call.IsIncomplete)));
 }
 
-internal sealed record TokenCount(int Calls, long InputTokens, long OutputTokens);
+/// <param name="InputTokens">The input tokens the calls reported; a call that reported none adds nothing.</param>
+/// <param name="IncompleteCalls">How many of the calls left a token count unreported (<see cref="LlmCall.IsIncomplete"/>).</param>
+internal sealed record TokenCount(int Calls, long InputTokens, long OutputTokens, int IncompleteCalls = 0);

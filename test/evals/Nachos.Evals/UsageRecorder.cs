@@ -168,8 +168,9 @@ internal sealed class UsageRecorder : IDisposable
         return new LlmCall(UsageOperation.Embeddings, null, null, null, null, model, Tokens(span, InputTokensTag), 0);
     }
 
-    private static long Tokens(Activity span, string tag) =>
-        span.GetTagItem(tag) is { } value ? Convert.ToInt64(value, CultureInfo.InvariantCulture) : 0;
+    /// <summary>The tag's token count; null when the span has none, because the provider reported no usage for it.</summary>
+    private static long? Tokens(Activity span, string tag) =>
+        span.GetTagItem(tag) is { } value ? Convert.ToInt64(value, CultureInfo.InvariantCulture) : null;
 }
 
 /// <summary>What a model call did, which decides how its tokens are reported.</summary>
@@ -193,6 +194,12 @@ internal enum UsageOperation
 /// The response's model (<c>gen_ai.response.model</c>), else the <see cref="ModelProfile.Model"/> of <paramref name="Profile"/>
 /// (for embeddings, the requested model), else <see cref="UsageRecorder.UnknownModel"/>; never a profile name.
 /// </param>
+/// <param name="InputTokens">Null when the call reported no input tokens: unknown, never taken as 0.</param>
+/// <param name="OutputTokens">Null when a chat call reported no output tokens; always 0 for embeddings, which have none.</param>
 internal sealed record LlmCall(
-    UsageOperation Operation, string? Workspace, string? Agent, string? Prompt, string? Profile, string Model, long InputTokens,
-    long OutputTokens);
+    UsageOperation Operation, string? Workspace, string? Agent, string? Prompt, string? Profile, string Model, long? InputTokens,
+    long? OutputTokens)
+{
+    /// <summary>The call left a token count unreported, so its tokens are only partly known.</summary>
+    public bool IsIncomplete => InputTokens is null || OutputTokens is null;
+}
