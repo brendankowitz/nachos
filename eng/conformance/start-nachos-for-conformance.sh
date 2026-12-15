@@ -226,6 +226,17 @@ status=0
 python_dir="$repo_root/test/conformance/python"
 typescript_dir="$repo_root/test/conformance/typescript"
 
+# The suites append one JSON line per SDK call to NACHOS_SDK_RESULTS. A caller-supplied path is passed through
+# unchanged (not truncated, printed or deleted); otherwise the launcher owns an empty file in its work directory,
+# which the EXIT trap removes with the directory.
+sdk_results_owned=0
+if [[ -z "${NACHOS_SDK_RESULTS:-}" ]]; then
+  NACHOS_SDK_RESULTS="$work_dir/sdk-results.jsonl"
+  : > "$NACHOS_SDK_RESULTS"
+  sdk_results_owned=1
+fi
+export NACHOS_SDK_RESULTS
+
 echo "== Python (honcho-ai) ==" >&2
 if python3 -m venv "$work_dir/venv" &&
    "$work_dir/venv/bin/python" -m pip install -q --disable-pip-version-check --require-hashes -r "$python_dir/requirements.lock"; then
@@ -239,6 +250,12 @@ if (cd "$typescript_dir" && npm ci --ignore-scripts --no-audit --no-fund --silen
   (cd "$typescript_dir" && set -a && . "$env_file" && set +a && node --test --test-reporter=spec) || status=1
 else
   echo "error: installing the TypeScript suite failed" >&2; status=1
+fi
+
+# Printed even when a suite failed; the suites' exit status is kept.
+if ((sdk_results_owned)); then
+  echo "== SDK call records =="
+  cat "$NACHOS_SDK_RESULTS" || true
 fi
 
 exit "$status"
