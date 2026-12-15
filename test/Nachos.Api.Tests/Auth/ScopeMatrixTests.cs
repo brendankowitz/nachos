@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Nachos.Abstractions.Stores;
 using Nachos.Api.Auth;
 using Nachos.Core.Llm;
+using Nachos.Core.Memory;
 using Nachos.Testing;
 using Shouldly;
 
@@ -335,6 +336,34 @@ public sealed partial class ScopeMatrixTests
         using var _ = host;
         var error = await host.Send("POST", Chat, body, AuthHost.Key("peer"), 422);
         Location(error).ShouldBe(["body", field]);
+        calls.Count.ShouldBe(0);
+    }
+
+    // Each body names s2, of which the peer is not a member, so a membership query would deny it with 401: the 422 shows
+    // that shape is checked first. Field errors carry a location; domain errors (scope, malformed ids) a string detail.
+    [Theory]
+    [InlineData("""{"query":"","session_id":"s2"}""", "body/query", null)]
+    [InlineData("""{"query":"q","session_id":"s2","reasoning_level":"extreme"}""", "body/reasoning_level", null)]
+    [InlineData("""{"query":"q","session_id":"s2","scope":"s2"}""", null, VisibilityPolicy.ScopeNotSupported)]
+    [InlineData("""{"query":"q","session_id":"s2","filters":{"session_id":["s1"]}}""", "body/session_id", null)]
+    [InlineData("""{"query":"q","session_id":"s2","target":"not an id"}""", null,
+        "target must be 1–512 ASCII letters, digits, '_' or '-'.")]
+    [InlineData("""{"query":"q","session_id":"s2","response_format":{"type":"string"}}""", "body/response_format/type", null)]
+    [InlineData("""{"query":"q","session_id":"s2","response_format":{"\uD800":1}}""", "body/response_format", null)]
+    [InlineData("""{"query":"q","session_id":"s2","filters":{"session_id":{"\uD800":["s2"]}}}""", "body/filters", null)]
+    public async Task Chat_PeerKey_ShapeErrors_422BeforeMembership(string body, string? location, string? detail)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var error = await host.Send("POST", Chat, body, AuthHost.Key("peer"), 422);
+        if (location is not null)
+        {
+            Location(error).ShouldBe(location.Split('/'));
+        }
+        else
+        {
+            error.GetProperty("detail").GetString().ShouldBe(detail);
+        }
         calls.Count.ShouldBe(0);
     }
 
