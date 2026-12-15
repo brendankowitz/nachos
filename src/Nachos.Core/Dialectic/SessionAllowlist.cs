@@ -54,14 +54,12 @@ public static class SessionAllowlist
             CheckEntries(filters);
             canonical = StrictJsonData.ToCanonical(filters)!.AsObject();
         }
-        catch (NachosValidationException error)
+        catch (Exception error) when (error is (NachosValidationException or ArgumentException or InvalidOperationException)
+            and not ObjectDisposedException)
         {
-            throw Invalid(FiltersLocation, "filters must be valid JSON data without repeated names.", "value_error", error);
-        }
-        catch (Exception error) when (error is (ArgumentException or InvalidOperationException) and not ObjectDisposedException)
-        {
-            // Inspecting a lazy JsonObject can decode invalid property names before strict canonicalization.
-            throw Invalid(FiltersLocation, "filters must be valid JSON data without repeated names.", "value_error", error);
+            throw Invalid(FiltersLocation, error is NachosValidationException invalid
+                ? invalid.Detail
+                : "filters must be valid JSON data without repeated names.", "value_error", error);
         }
 
         JsonNode? sessions = null;
@@ -134,9 +132,6 @@ public static class SessionAllowlist
     /// <summary>
     /// <c>session_id</c> and every allowlisted id, distinct: every session the request names, for the caller's access check.
     /// </summary>
-    public static IReadOnlyList<string> NamedSessions(DialecticOptions options) =>
-        NamedSessions(options.SessionId, Parse(options.Filters));
-
     internal static IReadOnlyList<string> NamedSessions(string? sessionId, IReadOnlyList<string>? allowlist)
     {
         List<string> named = [];

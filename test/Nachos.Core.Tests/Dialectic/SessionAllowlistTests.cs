@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
@@ -9,6 +10,40 @@ namespace Nachos.Core.Tests.Dialectic;
 
 public sealed class SessionAllowlistTests
 {
+    [Theory]
+    [InlineData(false, 100)]
+    [InlineData(false, 101)]
+    [InlineData(true, 100)]
+    [InlineData(true, 101)]
+    public void RawAllowlist_ChecksCountBeforeBinding(bool useIn, int count)
+    {
+        var array = "[" + string.Join(",", Enumerable.Repeat("\"s\"", count)) + "]";
+        var sessions = useIn ? "{\"in\":" + array + "}" : array;
+        using var document = JsonDocument.Parse("{\"session_id\":" + sessions + "}");
+
+        if (count == 100)
+        {
+            SessionAllowlist.CheckRaw(document.RootElement);
+            return;
+        }
+
+        var detail = Should.Throw<RequestValidationException>(() => SessionAllowlist.CheckRaw(document.RootElement))
+            .Errors.ShouldHaveSingleItem();
+        detail.Loc.ShouldBe(["body", "filters", "session_id"]);
+        detail.Type.ShouldBe("too_long");
+    }
+
+    [Fact]
+    public void InvalidFilterString_PreservesValidationDetail()
+    {
+        var filters = new JsonObject { ["session_id"] = "\uD800" };
+
+        var detail = Should.Throw<RequestValidationException>(() => SessionAllowlist.Parse(filters)).Errors.ShouldHaveSingleItem();
+
+        detail.Loc.ShouldBe(["body", "filters"]);
+        detail.Msg.ShouldContain("unpaired surrogate");
+    }
+
     private static JsonObject Filters(string json) => JsonNode.Parse(json)!.AsObject();
 
     private static ValidationError Rejected(string json)
@@ -143,10 +178,10 @@ public sealed class SessionAllowlistTests
     [Fact]
     public void NamedSessions_IncludesSessionId()
     {
-        SessionAllowlist.NamedSessions(new("q", SessionId: "s", Filters: Filters("""{"session_id":["a","s","b"]}""")))
+        SessionAllowlist.NamedSessions("s", ["a", "s", "b"])
             .ShouldBe(["s", "a", "b"]);
-        SessionAllowlist.NamedSessions(new("q", SessionId: "s")).ShouldBe(["s"]);
-        SessionAllowlist.NamedSessions(new("q", Filters: Filters("""{"session_id":"a"}"""))).ShouldBe(["a"]);
-        SessionAllowlist.NamedSessions(new("q")).ShouldBeEmpty();
+        SessionAllowlist.NamedSessions("s", null).ShouldBe(["s"]);
+        SessionAllowlist.NamedSessions(null, ["a"]).ShouldBe(["a"]);
+        SessionAllowlist.NamedSessions(null, null).ShouldBeEmpty();
     }
 }
