@@ -12,7 +12,7 @@ namespace Nachos.Abstractions.Contracts;
 /// <param name="SessionId">Restricts the answer to one session.</param>
 /// <param name="Target">The observed peer; the peer itself when null.</param>
 /// <param name="Filters">A session allowlist: <c>{"session_id": id | [ids] | {"in": [ids]}}</c>.</param>
-/// <param name="Scope">A scope id or a list of them. Scopes are not supported yet, so any value is a 422.</param>
+/// <param name="Scope">A scope id or a list of them. Until M6, omit it or pass null; any non-null value is a 422.</param>
 public sealed record DialecticOptions(
     [property: JsonPropertyName("query")] string Query,
     [property: JsonPropertyName("reasoning_level")] string ReasoningLevel = "low",

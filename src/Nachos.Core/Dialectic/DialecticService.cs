@@ -132,7 +132,8 @@ public sealed partial class DialecticService
     /// <summary>Answers <paramref name="request"/>; <paramref name="format"/> is its parsed <c>response_format</c>, if any.</summary>
     /// <exception cref="NotFoundException">The workspace or the named session does not exist.</exception>
     /// <exception cref="ServiceUnavailableException">This host has no chat model, or a transient embedding failure
-    /// occurred in <c>search_conclusions</c>, <c>search_messages</c>, or <c>search_messages_temporal</c>.</exception>
+    /// occurred during prefetch or in <c>search_conclusions</c>, <c>search_messages</c>, or
+    /// <c>search_messages_temporal</c>.</exception>
     /// <exception cref="RequestValidationException">The query or the schema does not fit the model input budget; no model was called.</exception>
     /// <exception cref="NachosValidationException">The model's answer did not match <paramref name="format"/>.</exception>
     /// <exception cref="InvalidOperationException">
