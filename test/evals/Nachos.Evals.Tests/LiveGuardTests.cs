@@ -161,6 +161,13 @@ public sealed class LiveGuardTests : IDisposable
         setup.ShouldContain("**Deployment branches and tags**");
         setup.ShouldContain("`main`");
         setup.ShouldContain("not a substitute");
+        // An administrator could otherwise deploy past both rules; the owner usually is one.
+        setup.ShouldContain("**Administrator bypass**: off");
+        setup.ShouldContain("Allow administrators to bypass configured protection rules");
+        // The owner dispatches and approves the same run, which GitHub's self-review prevention would forbid.
+        setup.ShouldContain("**Prevent self-review**");
+        // The consent comment and the owner-only dispatch are procedure: nothing in GitHub enforces them.
+        setup.ShouldContain("not enforced by GitHub");
     }
 
     private string Output => Path.Combine(_directory, "out");

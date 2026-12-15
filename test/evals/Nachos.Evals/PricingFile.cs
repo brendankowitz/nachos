@@ -3,8 +3,9 @@ using System.Text.Json;
 namespace Nachos.Evals;
 
 /// <summary>
-/// The owner's prices, <c>{ "&lt;model or deployment&gt;": { "input_per_million": n, "output_per_million": n } }</c>,
-/// supplied at run or report time and never committed. Model names match ignoring case.
+/// The owner's prices, <c>{ "&lt;model&gt;": { "input_per_million": n, "output_per_million": n } }</c>, supplied at run or
+/// report time and never committed. A name matches a usage row's model, as recorded, ignoring case; nothing maps a model to
+/// a deployment alias, so a price listed under a deployment name applies only to rows that recorded that name.
 /// </summary>
 internal sealed class PricingFile
 {

@@ -16,7 +16,10 @@ internal enum EvalMode
 /// <c>&lt;run-id&gt;.md</c>, so the two always agree.
 /// </summary>
 /// <param name="RunId">Names the run's files, so it is restricted to <c>[a-zA-Z0-9_-]</c>.</param>
-/// <param name="ModelDeployments">The live run's deployments by role (<c>chat</c>, <c>embedding</c>); null offline.</param>
+/// <param name="ModelDeployments">
+/// The live run's approved deployments by role (<c>chat</c>, <c>embedding</c>); null offline. <c>chat</c> is the default a
+/// profile without its own model uses, not every deployment the run called (<see cref="UsageRow.Model"/> shows those).
+/// </param>
 internal sealed record EvalResults(
     string RunId,
     EvalMode Mode,

@@ -162,6 +162,25 @@ public sealed class UsageRecorderTests
     }
 
     [Fact]
+    public async Task Cost_KeyedByTheReportedModelOnly_NeverByTheDeploymentAlias()
+    {
+        // The response names model-a; the profile's deployment is deploy-a. A price listed under the deployment does not apply.
+        var workspace = NewWorkspace();
+        var llm = Llm(("default", new ModelProfile { Model = "deploy-a" }));
+        var provider = new ScriptedChatClient("model-a").EnqueueText("ok", Usage(1_000, 100));
+        using var recorder = new UsageRecorder(llm, new WorkerMetrics(), embeddings: null);
+        using var clients = new NachosChatClients(llm, _ => provider, NullLogger.Instance);
+        await CallAsync(clients.ForAgent("dialectic"), workspace, Loop);
+        var totals = UsageTotals.Of(CallsIn(recorder, workspace));
+
+        var byDeployment = PricingFile.Parse("""{ "deploy-a": { "input_per_million": 1, "output_per_million": 1 } }""");
+        var byModel = PricingFile.Parse("""{ "model-a": { "input_per_million": 1, "output_per_million": 1 } }""");
+
+        totals.Rows(byDeployment).ShouldHaveSingleItem().Cost.ShouldBeNull();
+        totals.Rows(byModel).ShouldHaveSingleItem().Cost.ShouldBe(0.0011m);
+    }
+
+    [Fact]
     public async Task Cost_FromPricingFile()
     {
         var workspace = NewWorkspace();

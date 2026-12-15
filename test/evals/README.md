@@ -94,19 +94,28 @@ exactly `azure-live`, `AzureOpenAI:Endpoint` is an absolute https URI, and `Azur
 `AzureOpenAI:EmbeddingDeployment` are set. Only settings that passed both checks (`LiveSettings`) can select
 Azure OpenAI, and the run uses exactly those values.
 
+`AzureOpenAI:ChatDeployment` is the guarded default, not a list of every deployment the run may call: a model profile with
+no `Model` of its own is given the chat deployment, but a profile configured with one (`Llm:Profiles:<name>:Model`, from the
+run's environment) keeps it, and the agents routed to that profile call that deployment instead. The results record the
+guarded deployments in `model_deployments`, and what actually answered in `usage[].model`.
+
 The owner runs it by dispatching `.github/workflows/evals-live.yml` from `main` (inputs `corpora`, default `all`, and `levels`,
 default `low`). Its single job runs in the `azure-live` GitHub environment.
 
-**Before the first dispatch**, the owner sets both of these protection rules on `azure-live` (repository Settings >
-Environments > `azure-live`), and keeps them for every later dispatch. They are what binds a live run (D17):
+**Before the first dispatch**, the owner sets these protection rules on `azure-live` (repository Settings > Environments >
+`azure-live`), and keeps them for every later dispatch. They are what binds a live run (D17):
 
 - **Required reviewers**: the owner, so every job in `azure-live` waits for the owner's approval of that run before it
-  starts, and so before any credential is issued.
+  starts, and so before any credential is issued. Leave **Prevent self-review** cleared: the owner both dispatches the run
+  and approves its job, and with that setting on GitHub refuses the dispatcher's own approval (the run would then need a
+  second required reviewer to approve it).
 - **Deployment branches and tags**: "Selected branches and tags", with `main` as the only rule, so a job dispatched from any
   other branch or tag cannot use the environment: it fails before it starts, without the environment's variables.
+- **Administrator bypass**: off. Clear "Allow administrators to bypass configured protection rules", so that no one, the
+  owner and every other repository administrator included, can run a job in `azure-live` past the two rules above.
 
 The workflow's own first step, which refuses any ref but `refs/heads/main`, is not a substitute: it lives in the workflow
-revision being dispatched, so a branch that changes the workflow can change the check. Do not dispatch until both rules are
+revision being dispatched, so a branch that changes the workflow can change the check. Do not dispatch until all three are
 in place.
 
 The owner also creates these **environment variables** on `azure-live` (no secret is needed: `azure/login` uses OIDC):
@@ -128,22 +137,32 @@ directory is uploaded as an artifact, and the owner may price it afterwards (opt
 1. **Consent comment.** Before dispatching, post an untagged comment on the issue or PR that names the action (a live eval
    run of `evals-live.yml`) and the target (`azure-live`). It covers that one run; a changed action or target needs a new
    comment. A tagged agent comment never counts.
-2. **Dispatch** `.github/workflows/evals-live.yml` from `main` (see above).
+2. **Dispatch** `.github/workflows/evals-live.yml` from `main` (see above). Only the owner dispatches it.
 3. **Approve the waiting job.** The `live` job waits in GitHub for the `azure-live` required reviewer: open the run, choose
    Review deployments, and approve it. The comment is not this approval, and this approval is not the comment.
+
+Only the third act is a GitHub control. The consent comment and the rule that only the owner dispatches are this procedure's
+own rules, not enforced by GitHub: anyone with write access can dispatch the workflow, and no check reads the comment. What
+GitHub enforces is the environment's rules above, so a dispatch by anyone else still waits for the owner's approval.
 
 Then download the `evals-live-results` artifact, and, if you want a cost, price it (below).
 
 ## Pricing a run
 
 Pricing is optional. Prices are the owner's and are never committed; without a pricing file the report
-says "not priced". A pricing file maps a model or deployment name (matched ignoring case) to its prices
-per million tokens:
+says "not priced". A pricing file maps a model name to its prices per million tokens. The name is matched,
+ignoring case, against a usage row's `model` exactly as the run recorded it, with no other lookup: there is
+no fallback from that name to a deployment name or alias. A chat row's `model` is the model the response named
+(`gen_ai.response.model`; Azure OpenAI usually names the underlying model and version there, not the deployment),
+and only when the response named none is it the answering profile's configured model, which in a live run is
+the chat deployment unless the profile sets its own. An embeddings row's `model` is likewise the response's model,
+else the requested embedding deployment. So read the `model` values from the recorded run's `usage` and price
+each of those:
 
 ```json
 {
-  "my-chat-deployment": { "input_per_million": 2.5, "output_per_million": 10 },
-  "my-embedding-deployment": { "input_per_million": 0.02, "output_per_million": 0 }
+  "my-chat-model": { "input_per_million": 2.5, "output_per_million": 10 },
+  "my-embedding-model": { "input_per_million": 0.02, "output_per_million": 0 }
 }
 ```
 
@@ -154,7 +173,8 @@ dotnet run --project test/evals/Nachos.Evals -- report --results <run-id>.json -
 ```
 
 `report` writes `<run-id>.priced.json` and `<run-id>.priced.md` beside the recorded run and never changes it. A model the file
-does not list, and "unknown model", are reported as not priced.
+does not list, "unknown model", and a row with `incomplete_calls` are reported as not priced. A cost covers measured usage
+only.
 
 ## Results
 
@@ -163,7 +183,9 @@ overwritten. The JSON (snake_case) holds:
 
 - `run_id`, `mode` (`offline` or `live`), `git_sha` (`GITHUB_SHA`, else the working tree's `HEAD`), `started_at`,
   `completed_at`, `corpora` (`id` and `version` of each), `levels`, `prompts` (every prompt id and version the run's chat
-  calls carried, such as `dialectic@1`), and `model_deployments` (`chat` and `embedding`; null offline).
+  calls carried, such as `dialectic@1`), and `model_deployments` (live: `chat` and `embedding`, the deployments the live
+  guard approved; `chat` is the default every profile without its own `Model` uses, not necessarily every deployment the
+  run called, which `usage[].model` shows; null offline).
 - `metrics`:
   - `accuracy`: `by_level` and `by_kind`, each row `{ key, correct, total, accuracy }`. Offline, an answer is correct by
     normalized containment of its `answer_contains` (every gold value for a structured answer), and an abstention is correct
