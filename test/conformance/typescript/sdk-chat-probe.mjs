@@ -152,9 +152,14 @@ async function probe(peer) {
     (got) => [...(got.content === ANSWER ? [] : [`content ${JSON.stringify(got.content)}`]),
               ...(evidenceMatches(got.evidence) ? [] : [`evidence ${JSON.stringify(plain(got.evidence))}`])]));
   out.push(await runCall('chat_stream_evidence',
-    'peer.chatStream(query, { includeEvidence: true }), drained with iter_text(), then .evidence', true,
+    'peer.chatStream(query, { includeEvidence: true }), drained by ordinary iteration, then .evidence', true,
     { include_evidence: true },
-    async () => { const s = await peer.chatStream(QUERY, { includeEvidence: true }); const text = await drain(s); return { text, evidence: s.evidence }; },
+    async () => {
+      const s = await peer.chatStream(QUERY, { includeEvidence: true });
+      let text = '';
+      for await (const part of s) text += part; // ordinary iteration drains it; evidence is read after draining
+      return { text, evidence: s.evidence };
+    },
     (got) => [...(got.text === ANSWER ? [] : [`text ${JSON.stringify(got.text)}`]),
               ...(evidenceMatches(got.evidence) ? [] : [`evidence ${JSON.stringify(plain(got.evidence))}`])]));
   return out;

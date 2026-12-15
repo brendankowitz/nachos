@@ -230,10 +230,10 @@ def probe(fixture: Fixture) -> list[dict]:
 
     def stream_evidence():
         stream = peer.chat_stream(QUERY, include_evidence=True)
-        text = "".join(stream.iter_text())  # drain first; evidence is read after draining
+        text = "".join(stream)  # ordinary iteration drains it; evidence is read after draining
         return text, stream.evidence
     out.append(run_call(fixture, "chat_stream_evidence",
-                        "peer.chat_stream(query, include_evidence=True), drained with .iter_text(), then .evidence",
+                        "peer.chat_stream(query, include_evidence=True), drained by ordinary iteration, then .evidence",
                         True, {"include_evidence": True}, stream_evidence,
                         lambda got: ([] if got[0] == ANSWER else [f"text {got[0]!r}"]) +
                                     ([] if evidence_matches(got[1]) else [f"evidence {plain(got[1])!r}"])))
