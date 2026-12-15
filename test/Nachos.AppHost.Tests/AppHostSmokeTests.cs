@@ -131,7 +131,7 @@ public sealed class AppHostSmokeTests
 
         using var sse = await client.PostAsJsonAsync(chat, new { query, reasoning_level = "minimal", stream = true }, cts.Token);
         sse.StatusCode.ShouldBe(HttpStatusCode.OK);
-        sse.Content.Headers.ContentType?.MediaType.ShouldBe("text/event-stream");
+        sse.Content.Headers.ContentType.ShouldNotBeNull().MediaType.ShouldBe("text/event-stream");
         var body = await sse.Content.ReadAsStringAsync(cts.Token);
         body.ShouldEndWith("\n\n");
         var frames = body[..^2].Split("\n\n").Select(frame =>
