@@ -85,10 +85,12 @@ reads) fails the run. Then it asks every question at every level through `Nachos
 ## Running live (owner only)
 
 Live mode uses Azure OpenAI through `UseAzureOpenAI` and `DefaultAzureCredential`, and `LlmJudge` (prompt
-`Prompts/eval-judge.v1.md`) grades each answer that is not scored without it (a `content: null` answer is scored as offline, and a structured answer that ends as the API's `422` is `incorrect`) and every derived explicit conclusion. It refuses to start, before building
-anything, unless `NACHOS_EVALS_LIVE_APPROVED` is exactly `azure-live`, `AzureOpenAI:Endpoint` is an absolute https URI, and
-`AzureOpenAI:ChatDeployment` and `AzureOpenAI:EmbeddingDeployment` are set. Only settings that passed both checks
-(`LiveSettings`) can select Azure OpenAI, and the run uses exactly those values.
+`Prompts/eval-judge.v1.md`) grades each answer that is not scored without it (a `content: null` answer is
+scored as offline, and a structured answer that ends as the API's `422` is `incorrect`) and every derived
+explicit conclusion. It refuses to start, before building anything, unless `NACHOS_EVALS_LIVE_APPROVED` is
+exactly `azure-live`, `AzureOpenAI:Endpoint` is an absolute https URI, and `AzureOpenAI:ChatDeployment` and
+`AzureOpenAI:EmbeddingDeployment` are set. Only settings that passed both checks (`LiveSettings`) can select
+Azure OpenAI, and the run uses exactly those values.
 
 The owner runs it by dispatching `.github/workflows/evals-live.yml` from `main` (inputs `corpora`, default `all`, and `levels`,
 default `low`). Its single job runs in the `azure-live` GitHub environment.
@@ -132,8 +134,9 @@ Then download the `evals-live-results` artifact, and, if you want a cost, price 
 
 ## Pricing a run
 
-Pricing is optional. Prices are the owner's and are never committed; without a pricing file the report says "not priced". A pricing file maps a model or deployment name (matched ignoring case) to its
-prices per million tokens:
+Pricing is optional. Prices are the owner's and are never committed; without a pricing file the report
+says "not priced". A pricing file maps a model or deployment name (matched ignoring case) to its prices
+per million tokens:
 
 ```json
 {
