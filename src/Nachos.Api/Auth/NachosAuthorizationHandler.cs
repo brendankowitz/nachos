@@ -4,6 +4,8 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Stores;
 using Nachos.Api.Endpoints;
 using Nachos.Api.Json;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dialectic.StructuredOutput;
 
 namespace Nachos.Api.Auth;
 
@@ -11,6 +13,7 @@ internal sealed class NachosAuthorizationHandler(IMemoryStore store, IConfigurat
     : AuthorizationHandler<RouteRequirements>
 {
     private const string SessionContextTemplate = "/v3/workspaces/{workspace_id}/sessions/{session_id}/context";
+    private const string ChatTemplate = "/v3/workspaces/{workspace_id}/peers/{peer_id}/chat";
 
     protected override async Task HandleRequirementAsync(AuthorizationHandlerContext context, RouteRequirements requirement)
     {
@@ -30,6 +33,15 @@ internal sealed class NachosAuthorizationHandler(IMemoryStore store, IConfigurat
             ? await ReadWorkspaceAsync(http) : http.Request.RouteValues["workspace_id"] as string;
         if (workspace is null || (!principal.AllWorkspaces && !principal.Workspaces.Contains(workspace))) return;
         if (principal.Peer is null && principal.Session is null) { context.Succeed(requirement); return; }
+        if (template == ChatTemplate)
+        {
+            if (principal.Peer is not null && principal.Peer == http.Request.RouteValues["peer_id"] as string &&
+                await PeerKeyMayChatAsync(http, workspace, principal.Peer))
+            {
+                context.Succeed(requirement);
+            }
+            return;
+        }
         if (access == RouteAccess.Peer && principal.Peer is not null &&
             principal.Peer == http.Request.RouteValues["peer_id"] as string)
         {
@@ -81,6 +93,27 @@ internal sealed class NachosAuthorizationHandler(IMemoryStore store, IConfigurat
         {
             if (named != session && !await IsActiveMemberAsync(workspace, named, peer, http.RequestAborted))
                 return false;
+        }
+        return true;
+    }
+
+    private async Task<bool> PeerKeyMayChatAsync(HttpContext http, string workspace, string peer)
+    {
+        // P/chat under a peer-scoped key (Step 0 evidence, Honcho's chat docs): "a peer-scoped key can only name sessions
+        // its peer is an active member of — both the session_id and every session in a session allowlist. Naming any
+        // other session returns 401. Workspace and admin keys pass the allowlist through as given." The body's shape is
+        // checked first (a 422 through the exception handler), so no membership query runs for a malformed request; the
+        // options are the route's own memoized binding, so both act on the same values. A target never changes the
+        // observer, which is the route's peer_id, so any target passes.
+        var options = await ChatEndpoints.ReadOptionsAsync(http);
+        var request = DialecticRequestReader.Read(workspace, peer, options);
+        if (request.ResponseFormat is { } schema)
+        {
+            _ = ResponseFormatSchema.Parse(schema);
+        }
+        foreach (var session in SessionAllowlist.NamedSessions(options))
+        {
+            if (!await IsActiveMemberAsync(workspace, session, peer, http.RequestAborted)) return false;
         }
         return true;
     }

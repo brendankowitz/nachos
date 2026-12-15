@@ -333,4 +333,24 @@ public interface INachosClient
         string? senderId = null,
         string? sessionId = null,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Answers <paramref name="options"/>' query from what <paramref name="peerId"/> knows (<c>POST P/chat</c>), as one
+    /// JSON answer. The method, not <see cref="DialecticOptions.Stream"/>, decides that the answer is not streamed. The
+    /// content is null when nothing was read; the evidence is present only when it was asked for. Never retried.
+    /// </summary>
+    /// <exception cref="RequestValidationException">The request or its <c>response_format</c> is invalid, or the query or schema does not fit the model input budget; no model was called.</exception>
+    /// <exception cref="NachosValidationException">A scope was named, or the model's answer did not match <c>response_format</c>.</exception>
+    /// <exception cref="NotFoundException">The workspace or the named session does not exist.</exception>
+    /// <exception cref="ServiceUnavailableException">The host has no chat model, or a semantic read could not embed the query.</exception>
+    Task<DialecticResponse> ChatAsync(string workspaceId, string peerId, DialecticOptions options, CancellationToken ct = default);
+
+    /// <summary>
+    /// As <see cref="ChatAsync"/>, streamed whatever <see cref="DialecticOptions.Stream"/> says: content deltas, then one
+    /// terminal frame (<see cref="DialecticStreamFrame.Done"/>) that carries the evidence when it was asked for. Every error
+    /// <see cref="ChatAsync"/> throws is thrown before the first frame; a failure after it ends the enumeration with an
+    /// exception and no terminal frame. Never retried.
+    /// </summary>
+    IAsyncEnumerable<DialecticStreamFrame> StreamChatAsync(string workspaceId, string peerId, DialecticOptions options,
+        CancellationToken ct = default);
 }

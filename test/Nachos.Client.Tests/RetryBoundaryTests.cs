@@ -672,6 +672,60 @@ public sealed class RetryBoundaryTests
         _delays.ShouldBeEmpty();
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task Chat_Json_OneAttempt(HttpStatusCode status)
+    {
+        var stub = new StubHandler((_, _) => Error(status));
+
+        var error = await Should.ThrowAsync<HttpRequestException>(
+            () => Client(Retry(stub)).ChatAsync("w1", "alice", new Nachos.Abstractions.Contracts.DialecticOptions("q")));
+
+        error.StatusCode.ShouldBe(status);
+        stub.Requests.Count.ShouldBe(1);
+        stub.Requests[0].RouteTemplate.ShouldBe("/v3/workspaces/{workspace_id}/peers/{peer_id}/chat");
+        stub.Requests[0].IdempotencyKey.ShouldBeNull();
+        _delays.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task Chat_Stream_OneAttempt(HttpStatusCode status)
+    {
+        var stub = new StubHandler((_, _) => Error(status));
+
+        var error = await Should.ThrowAsync<HttpRequestException>(async () =>
+        {
+            await foreach (var _ in Client(Retry(stub)).StreamChatAsync("w1", "alice", new Nachos.Abstractions.Contracts.DialecticOptions("q")))
+            {
+            }
+        });
+
+        error.StatusCode.ShouldBe(status);
+        stub.Requests.Count.ShouldBe(1);
+        _delays.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Chat_Stream_TransportFailure_OneAttempt()
+    {
+        var stub = new StubHandler((_, _) => throw new HttpRequestException("connection reset"));
+
+        await Should.ThrowAsync<HttpRequestException>(async () =>
+        {
+            await foreach (var _ in Client(Retry(stub)).StreamChatAsync("w1", "alice", new Nachos.Abstractions.Contracts.DialecticOptions("q")))
+            {
+            }
+        });
+
+        stub.Requests.Count.ShouldBe(1);
+        _delays.ShouldBeEmpty();
+    }
+
     private const string MessageJson =
         """{"id":"m1","content":"hi","peer_id":"alice","session_id":"s1","metadata":{},"created_at":"2026-10-08T12:00:00Z","workspace_id":"w1","token_count":1}""";
 

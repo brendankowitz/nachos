@@ -200,6 +200,36 @@ public sealed class OpenApiContractTests : ApiTest
         References(response).ShouldBe(["#/components/schemas/" + schema]);
     }
 
+    [Fact]
+    public async Task DialecticEnums_Pinned()
+    {
+        var schemas = (await Send(HttpMethod.Get, "/openapi/v1.json")).GetProperty("components").GetProperty("schemas");
+
+        Enum(schemas.GetProperty("EvidenceObservation").GetProperty("properties").GetProperty("level"))
+            .ShouldBe(["explicit", "deductive", "inductive", "contradiction"]);
+        Enum(schemas.GetProperty("DialecticOptions").GetProperty("properties").GetProperty("reasoning_level"))
+            .ShouldBe(["minimal", "low", "medium", "high", "max"]);
+    }
+
+    [Fact]
+    public async Task Scope_ArrayBounds_Pinned()
+    {
+        var document = await Send(HttpMethod.Get, "/openapi/v1.json");
+        var scope = document.GetProperty("components").GetProperty("schemas").GetProperty("DialecticOptions")
+            .GetProperty("properties").GetProperty("scope");
+
+        Types(document, scope).Order().ShouldBe(["array", "null", "string"]);
+        Types(document, scope.GetProperty("items")).ShouldBe(["string"]);
+        scope.GetProperty("minItems").GetInt32().ShouldBe(1);
+        scope.GetProperty("maxItems").GetInt32().ShouldBe(100);
+        // The string member has no length bound.
+        scope.TryGetProperty("minLength", out _).ShouldBeFalse();
+        scope.TryGetProperty("maxLength", out _).ShouldBeFalse();
+    }
+
+    private static string[] Enum(JsonElement schema) =>
+        [.. schema.GetProperty("enum").EnumerateArray().Select(value => value.GetString()!)];
+
     private static string SchemaName(string name) => name.StartsWith("Page_", StringComparison.Ordinal)
         ? "PageOf" + name[5..^1] : name;
 

@@ -1,9 +1,18 @@
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Nachos.Abstractions.Stores;
 using Nachos.Api.Auth;
+using Nachos.Core.Llm;
+using Nachos.Testing;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Auth;
@@ -65,6 +74,12 @@ public sealed partial class ScopeMatrixTests
         new("POST", S + "/search", """{"query":"seed"}""", "member"),
         new("GET", S + "/context", null, "member"),
         new("GET", S + "/summaries", null, "member"),
+        // M4 row (plan Task 8 Step 0). Documented: "A peer-scoped key acts on its own peer"; "It cannot ... act on other
+        // peers"; "A session-scoped key is confined to its own session and cannot reach peer routes." The body rule ("On the
+        // chat endpoint, a peer-scoped key can only name sessions its peer is an active member of ... Naming any other
+        // session returns 401. Workspace and admin keys pass the allowlist through as given.") is pinned by the Chat_* cases.
+        // W/chat stays 501 until M6 ("requires a workspace- or admin-level key").
+        new("POST", P + "/chat", """{"query":"q"}""", "peer"),
     ];
 
     internal static Route[] AllRoutes()
@@ -190,6 +205,260 @@ public sealed partial class ScopeMatrixTests
         (await host.Send("POST", "/v3/workspaces/A/conclusions/list", "{}", workspace, 200)).GetProperty("total").GetInt32().ShouldBe(0);
         (await host.Send("GET", "/v3/workspaces/B/conclusions/" + id, null, admin, 200))
             .GetProperty("content").GetString().ShouldBe("belongs to B");
+    }
+
+    private const string Chat = "/v3/workspaces/A/peers/p1/chat";
+
+    [Fact]
+    public async Task Chat_PeerKey_OtherPeer_401()
+    {
+        using var host = new AuthHost();
+        await host.Seed();
+        await host.Send("POST", "/v3/workspaces/A/peers/p2/chat", """{"query":"q"}""", AuthHost.Key("peer"), 401);
+    }
+
+    [Fact]
+    public async Task Chat_PeerKey_NonMemberSessionId_401()
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        await host.Send("POST", Chat, """{"query":"q","session_id":"s2"}""", AuthHost.Key("peer"), 401);
+        calls.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Chat_PeerKey_MissingSession_401()
+    {
+        using var host = new AuthHost();
+        await host.Seed();
+        await host.Send("POST", Chat, """{"query":"q","session_id":"missing"}""", AuthHost.Key("peer"), 401);
+        await host.Send("POST", Chat, """{"query":"q","filters":{"session_id":["s1","missing"]}}""", AuthHost.Key("peer"), 401);
+    }
+
+    [Theory]
+    [InlineData("""{"query":"q","filters":{"session_id":["s1","s2"]}}""")]
+    [InlineData("""{"query":"q","filters":{"session_id":"s2"}}""")]
+    [InlineData("""{"query":"q","filters":{"session_id":{"in":["s2"]}}}""")]
+    [InlineData("""{"query":"q","session_id":"s1","filters":{"session_id":["s1","s2"]}}""")]
+    public async Task Chat_PeerKey_NonMemberAllowlist_401(string body)
+    {
+        var (host, _) = await CountingHost();
+        using var __ = host;
+        await host.Send("POST", Chat, body, AuthHost.Key("peer"), 401);
+        // The member-only allowlist passes, so the denial is the non-member session's.
+        await host.Send("POST", Chat, """{"query":"q","filters":{"session_id":["s1"]}}""", AuthHost.Key("peer"), 200);
+    }
+
+    [Fact]
+    public async Task Chat_WrongWorkspaceKey_401()
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        await host.Send("POST", Chat, """{"query":"q"}""", AuthHost.Key("other"), 401);
+        calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("""{"query":null}""")]
+    [InlineData("""{"query":"q","filters":{"session_id":5}}""")]
+    public async Task Chat_WrongWorkspaceKey_MalformedBody_401(string body)
+    {
+        // Route-level key checks precede any body read (plan Task 8, precedence step 1).
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        await host.Send("POST", Chat, body, AuthHost.Key("other"), 401);
+        await host.Send("POST", "/v3/workspaces/A/peers/p2/chat", body, AuthHost.Key("peer"), 401);
+        calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData("{", new object[] { "body" })]
+    [InlineData("""{"query":null}""", new object[] { "body", "query" })]
+    [InlineData("""{"query":"q","stream":null}""", new object[] { "body", "stream" })]
+    [InlineData("""{"query":"q","include_evidence":null}""", new object[] { "body", "include_evidence" })]
+    public async Task Chat_PeerKey_MalformedBody_422(string body, object[] location)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var error = await host.Send("POST", Chat, body, AuthHost.Key("peer"), 422);
+        Location(error).ShouldBe(location.Select(segment => segment.ToString()).ToArray());
+        calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData("""{"query":"q"}""")]
+    [InlineData("{")]
+    [InlineData("""{"query":"q","session_id":"s1"}""")]
+    public async Task Chat_SessionKey_401(string body)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        await host.Send("POST", Chat, body, AuthHost.Key("session"), 401);
+        calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData("""{"query":"q","session_id":"s2","filters":{"session_id":5}}""", new object[] { "body", "filters", "session_id" })]
+    [InlineData("""{"query":"q","session_id":"s2","filters":{"session_id":{"in":"s2"}}}""", new object[] { "body", "filters", "session_id", "in" })]
+    [InlineData("""{"query":"q","session_id":"s2","filters":5}""", new object[] { "body", "filters" })]
+    public async Task Chat_PeerKey_MalformedFilters_422BeforeMembership(string body, object[] location)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var error = await host.Send("POST", Chat, body, AuthHost.Key("peer"), 422);
+        Location(error).ShouldBe(location.Select(segment => segment.ToString()).ToArray());
+        calls.Count.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task Chat_PeerKey_Over100DuplicateEntries_422BeforeMembership()
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var entries = string.Join(",", Enumerable.Repeat("\"s2\"", 101));
+        var error = await host.Send("POST", Chat, "{\"query\":\"q\",\"filters\":{\"session_id\":[" + entries + "]}}", AuthHost.Key("peer"), 422);
+        Location(error).ShouldBe(["body", "filters", "session_id"]);
+        error.GetProperty("detail")[0].GetProperty("type").GetString().ShouldBe("too_long");
+        calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData("""{"query":"q","filters":{"session_id":"s1","session_id":"s2"}}""", "filters")]
+    [InlineData("""{"query":"q","filters":{"session_id":{"in":["s1"],"in":["s2"]}}}""", "filters")]
+    [InlineData("""{"query":"q","filters":{"session_id":"s1"},"filters":{"session_id":"s2"}}""", "filters")]
+    [InlineData("""{"query":"q","response_format":{"type":"object","type":"object"}}""", "response_format")]
+    [InlineData("""{"query":"q","session_id":"s1","session_id":"s2"}""", "session_id")]
+    public async Task Chat_PeerKey_DuplicateNames_422BeforeMembership(string body, string field)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var error = await host.Send("POST", Chat, body, AuthHost.Key("peer"), 422);
+        Location(error).ShouldBe(["body", field]);
+        calls.Count.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task Chat_PeerKey_FiltersExtraField_422()
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var error = await host.Send("POST", Chat, """{"query":"q","filters":{"session_id":"s1","peer_id":"p1"}}""",
+            AuthHost.Key("peer"), 422);
+        Location(error).ShouldBe(["body", "filters", "peer_id"]);
+        error.GetProperty("detail")[0].GetProperty("type").GetString().ShouldBe("extra_forbidden");
+        calls.Count.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task Chat_PeerKey_TargetOtherPeer_ObserverPerspectiveOnly()
+    {
+        var scripted = new ScriptedChatClient()
+            .EnqueueToolCall("search_messages", new JsonObject { ["query"] = "tea" })
+            .EnqueueText("They like tea.");
+        using var host = new AuthHost { ServicesOverride = services => UseChatClient(services, scripted) };
+        await host.Seed();
+        var admin = AuthHost.Key("admin");
+        await host.Send("POST", "/v3/workspaces/A/sessions/s1/peers", """{"p2":{}}""", admin, 200);
+        await host.Send("POST", "/v3/workspaces/A/sessions/s1/messages",
+            """{"messages":[{"content":"I drink tea daily","peer_id":"p2"},{"content":"tea noted","peer_id":"p1"}]}""", admin, 201);
+        await host.Send("POST", "/v3/workspaces/A/sessions", """{"id":"s3","peers":{"p2":{}}}""", admin, 200);
+        await host.Send("POST", "/v3/workspaces/A/sessions/s3/messages",
+            """{"messages":[{"content":"only-target tea secret","peer_id":"p2"}]}""", admin, 201);
+        await host.Send("POST", "/v3/workspaces/A/conclusions", """
+            {"conclusions":[{"content":"p1 thinks p2 likes tea","observer_id":"p1","observed_id":"p2"},
+                            {"content":"own-view tea fact","observer_id":"p2","observed_id":"p2"}]}
+            """, admin, 201);
+
+        var answer = await host.Send("POST", Chat, """{"query":"what does p2 drink?","target":"p2","include_evidence":true}""",
+            AuthHost.Key("peer"), 200);
+
+        answer.GetProperty("content").GetString().ShouldBe("They like tea.");
+        var evidence = answer.GetProperty("evidence");
+        var messages = evidence.GetProperty("messages").EnumerateArray().ToArray();
+        messages.ShouldNotBeEmpty();
+        messages.ShouldAllBe(message => message.GetProperty("session_id").GetString() == "s1");
+        evidence.GetProperty("conclusions").EnumerateArray()
+            .ShouldAllBe(conclusion => conclusion.GetProperty("observer_id").GetString() == "p1");
+        var sent = string.Join("\n", scripted.Requests.SelectMany(request => request.Messages).Select(message => message.Text));
+        sent.ShouldNotContain("only-target");
+        sent.ShouldNotContain("own-view");
+    }
+
+    [Fact]
+    public async Task Chat_WorkspaceKey_AllowlistPassesAsGiven()
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        await host.Send("POST", Chat, """{"query":"q","session_id":"s2","filters":{"session_id":["s1","s2"]}}""",
+            AuthHost.Key("workspace"), 200);
+        await host.Send("POST", Chat, """{"query":"q","filters":{"session_id":["s2"]}}""", AuthHost.Key("admin"), 200);
+        calls.Count.ShouldBe(0);
+    }
+
+    /// <summary>A seeded host whose store counts membership queries; <c>s2</c> holds only <c>p2</c>.</summary>
+    private static async Task<(AuthHost Host, MembershipCalls Calls)> CountingHost()
+    {
+        var calls = new MembershipCalls();
+        var host = new AuthHost
+        {
+            ServicesOverride = services =>
+            {
+                var descriptor = services.Single(service => service.ServiceType == typeof(IMemoryStore));
+                var create = descriptor.ImplementationFactory.ShouldNotBeNull();
+                services.Remove(descriptor);
+                services.AddSingleton(provider => MembershipCountingProxy.Wrap((IMemoryStore)create(provider), calls));
+            },
+        };
+        await host.Seed();
+        await host.Send("POST", "/v3/workspaces/A/sessions", """{"id":"s2","peers":{"p2":{}}}""", AuthHost.Key("admin"), 200);
+        calls.Count = 0;
+        return (host, calls);
+    }
+
+    private static void UseChatClient(IServiceCollection services, IChatClient client) =>
+        ChatApiTest.UseChatClient(services, client);
+
+    private static string[] Location(JsonElement error) =>
+        [.. error.GetProperty("detail")[0].GetProperty("loc").EnumerateArray().Select(segment => segment.ToString())];
+
+    internal sealed class MembershipCalls
+    {
+        public int Count;
+    }
+
+    /// <summary>Forwards a store, counting <see cref="ISessionStore.IsActiveMemberAsync"/> calls on its sessions.</summary>
+    public class MembershipCountingProxy : DispatchProxy
+    {
+        private object _inner = null!;
+        private MembershipCalls _calls = null!;
+
+        internal static T Wrap<T>(T inner, MembershipCalls calls) where T : class
+        {
+            var proxy = Create<T, MembershipCountingProxy>();
+            var counting = (MembershipCountingProxy)(object)proxy;
+            counting._inner = inner;
+            counting._calls = calls;
+            return proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            ArgumentNullException.ThrowIfNull(targetMethod);
+            if (targetMethod.Name == "get_" + nameof(IMemoryStore.Sessions) && _inner is IMemoryStore store)
+                return Wrap(store.Sessions, _calls);
+            if (targetMethod.Name == nameof(ISessionStore.IsActiveMemberAsync))
+                Interlocked.Increment(ref _calls.Count);
+            try
+            {
+                return targetMethod.Invoke(_inner, args);
+            }
+            catch (TargetInvocationException error) when (error.InnerException is not null)
+            {
+                ExceptionDispatchInfo.Capture(error.InnerException).Throw();
+                throw;
+            }
+        }
     }
 
     internal static string Concrete(string template, string message = "message") =>

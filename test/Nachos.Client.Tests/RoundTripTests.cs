@@ -39,6 +39,12 @@ public sealed class RoundTripTests
     /// <summary>Admin operations asserted individually below instead of compared with the in-process client.</summary>
     private static readonly string[] AdminOperations = [nameof(INachosClient.CreateKeyAsync), nameof(INachosClient.AddGrantAsync)];
 
+    /// <summary>
+    /// Chat needs a chat model on both sides, so it is compared by <see cref="Chat_HttpMatchesInProcess"/> on a harness
+    /// whose in-process client has the fake AI the server runs by default.
+    /// </summary>
+    private static readonly string[] ChatOperations = [nameof(INachosClient.ChatAsync), nameof(INachosClient.StreamChatAsync)];
+
     private static readonly Scenario[] Scenarios =
     [
         new(
@@ -446,10 +452,82 @@ public sealed class RoundTripTests
     {
         var operations = typeof(INachosClient).GetMethods().Select(m => m.Name)
             .Distinct().Order().ToArray();
-        var covered = Scenarios.SelectMany(s => s.Covers).Concat(AdminOperations).ToHashSet();
+        var covered = Scenarios.SelectMany(s => s.Covers).Concat(AdminOperations).Concat(ChatOperations).ToHashSet();
 
         operations.Where(o => !covered.Contains(o)).ShouldBeEmpty("INachosClient operations without a round trip");
         covered.Where(c => !operations.Contains(c)).ShouldBeEmpty("covered names that are not operations");
+    }
+
+    /// <summary>
+    /// Both chat operations give the same answer, frames and evidence over HTTP as in process, including the 404s and
+    /// the 422 of an invalid query. Evidence is compared by content and counts: conclusion ids are generated per side and
+    /// the trace id depends on each host's activity listeners.
+    /// </summary>
+    [Fact]
+    public async Task Chat_HttpMatchesInProcess()
+    {
+        using var harness = new RoundTripHarness(inProcessFakeAI: true);
+        var http = new Steps(harness.Http, Side.Http, () => harness.Wire.Requests.Count);
+        var inProcess = new Steps(harness.InProcess, Side.InProcess);
+
+        foreach (var s in new[] { http, inProcess })
+        {
+            await s.Do("workspace", c => c.GetOrCreateWorkspaceAsync("w"));
+            await s.Do("alice", c => c.GetOrCreatePeerAsync("w", "alice"));
+            await s.Do("session", c => c.GetOrCreateSessionAsync("w", "s", peers: new Dictionary<string, SessionPeerConfig> { ["alice"] = new() }));
+            await s.Do("nothing known yet", async c => Project(await c.ChatAsync("w", "alice", new DialecticOptions("what does alice drink?", IncludeEvidence: true))));
+            await s.Do("conclusions", async c => (await c.CreateConclusionsAsync("w", [
+                new ConclusionCreate("alice likes green tea", "alice", "alice", "s"),
+                new ConclusionCreate("alice dislikes coffee", "alice", "alice"),
+            ])).Count);
+            var question = new DialecticOptions("what does alice drink?", "minimal", IncludeEvidence: true);
+            await s.Do("chat", async c => Project(await c.ChatAsync("w", "alice", question)));
+            await s.Do("chat without evidence", async c => Project(await c.ChatAsync("w", "alice", question with { IncludeEvidence = false })));
+            await s.Do("chat in the session", async c => Project(await c.ChatAsync("w", "alice", question with { SessionId = "s" })));
+            await s.Do("structured", async c => Project(await c.ChatAsync("w", "alice", question with
+            {
+                ResponseFormat = Obj("""{"type":"object","properties":{"drink":{"type":"string"}},"required":["drink"],"additionalProperties":false}"""),
+            })));
+            await s.Do("stream", async c => await ProjectStream(c.StreamChatAsync("w", "alice", question)));
+            await s.Do("stream without evidence", async c => await ProjectStream(c.StreamChatAsync("w", "alice", question with { IncludeEvidence = false })));
+            await s.Do("missing peer", async c => Project(await c.ChatAsync("w", "nobody", question)));
+            await s.Do("missing session", async c => Project(await c.ChatAsync("w", "alice", question with { SessionId = "nope" })));
+            await s.Do("stream in a missing workspace", async c => await ProjectStream(c.StreamChatAsync("missing", "alice", question)));
+        }
+
+        http.Entries.Count.ShouldBe(inProcess.Entries.Count);
+        for (var i = 0; i < http.Entries.Count; i++)
+        {
+            http.Entries[i].ShouldBe(inProcess.Entries[i], $"step {i}: HTTP vs in-process");
+        }
+
+        http.Entries.ShouldContain(e => e.StartsWith("chat => ", StringComparison.Ordinal) && e.Contains("green tea", StringComparison.Ordinal));
+        foreach (var steps in new[] { http, inProcess })
+        {
+            ChatOperations.Where(op => !steps.Called.Contains(op)).ShouldBeEmpty();
+        }
+
+        http.Sent.Where(step => step.Requests != 1).Select(step => $"{step.Label}: {step.Requests}").ShouldBeEmpty("requests per step");
+    }
+
+    private static object Project(DialecticResponse response) => new { response.Content, Evidence = Project(response.Evidence) };
+
+    private static object? Project(Evidence? evidence) => evidence is null ? null : new
+    {
+        Conclusions = evidence.Conclusions.Select(c => new { c.Content, c.ObserverId, c.ObservedId, c.SessionId, c.Level, c.SourceIds.Count }).ToArray(),
+        Messages = evidence.Messages.Count,
+        ToolCalls = evidence.ToolCalls.Select(call => call.ToolName).ToArray(),
+    };
+
+    private static async Task<object> ProjectStream(IAsyncEnumerable<DialecticStreamFrame> stream)
+    {
+        var frames = new List<object>();
+        await foreach (var frame in stream)
+        {
+            frames.Add(new { frame.Delta?.Content, frame.Done, Evidence = Project(frame.Evidence) });
+        }
+
+        return frames;
     }
 
     [Fact]

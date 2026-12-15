@@ -1,0 +1,421 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
+using Nachos.Core.Configuration;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dialectic.Tools;
+using Nachos.Core.Llm;
+using Nachos.Core.Memory;
+using Nachos.Core.Tokens;
+using Nachos.Core.Worker;
+using Nachos.Testing;
+using Shouldly;
+
+namespace Nachos.Api.Tests;
+
+/// <summary><c>POST P/chat</c> as JSON (<c>stream: false</c>): outcomes, locations and what reaches the model.</summary>
+public sealed class ChatEndpointTests : ChatApiTest
+{
+    [Fact]
+    public async Task Json_ReturnsContentAndOptionalEvidence()
+    {
+        Model = new ScriptedChatClient().EnqueueText("Alice likes tea.").EnqueueText("Alice likes tea.");
+        await SeedPeers();
+        await Conclude("Alice likes tea");
+
+        var plain = await ChatRaw("""{"query":"what does alice drink?"}""");
+        plain.Status.ShouldBe(HttpStatusCode.OK);
+        plain.ContentType.ShouldBe("application/json");
+        plain.Text.ShouldBe("""{"content":"Alice likes tea."}""");
+
+        var withEvidence = await Post(Chat, """{"query":"what does alice drink?","include_evidence":true}""");
+        withEvidence.GetProperty("content").GetString().ShouldBe("Alice likes tea.");
+        var evidence = withEvidence.GetProperty("evidence");
+        evidence.GetProperty("conclusions").EnumerateArray().Select(c => c.GetProperty("content").GetString())
+            .ShouldContain("Alice likes tea");
+        evidence.GetProperty("messages").ValueKind.ShouldBe(JsonValueKind.Array);
+        evidence.GetProperty("tool_calls").ValueKind.ShouldBe(JsonValueKind.Array);
+    }
+
+    [Theory]
+    [InlineData("""{"query":"anything?"}""")]
+    [InlineData("""{"query":"anything?","response_format":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}}""")]
+    public async Task NothingRead_ContentNullPresent(string body)
+    {
+        await SeedPeers();
+
+        var response = await ChatRaw(body);
+
+        response.Status.ShouldBe(HttpStatusCode.OK);
+        response.Text.ShouldBe("""{"content":null}""");
+    }
+
+    [Theory]
+    [InlineData("""{"query":""}""", new object[] { "body", "query" })]
+    [InlineData("""{"query":null}""", new object[] { "body", "query" })]
+    [InlineData("""{"query":"q","reasoning_level":"extreme"}""", new object[] { "body", "reasoning_level" })]
+    [InlineData("""{"query":"q","reasoning_level":"LOW"}""", new object[] { "body", "reasoning_level" })]
+    [InlineData("""{"query":"q","session_id":"s3","filters":{"session_id":["s1","s2"]}}""", new object[] { "body", "session_id" })]
+    [InlineData("""{"query":"q","response_format":{"type":"string"}}""", new object[] { "body", "response_format", "type" })]
+    [InlineData("""{"query":"q","stream":null}""", new object[] { "body", "stream" })]
+    [InlineData("""{"query":"q","include_evidence":null}""", new object[] { "body", "include_evidence" })]
+    [InlineData("""{"query":"q","filters":{"session_id":"s","peer_id":"alice"}}""", new object[] { "body", "filters", "peer_id" })]
+    [InlineData("""{"query":"q","filters":5}""", new object[] { "body", "filters" })]
+    [InlineData("""{"query":"q","query":"r"}""", new object[] { "body", "query" })]
+    [InlineData("""{"query":"q","response_format":{"type":"object","type":"object"}}""", new object[] { "body", "response_format" })]
+    [InlineData("[]", new object[] { "body" })]
+    [InlineData("{", new object[] { "body" })]
+    public async Task Validation422_Locations(string body, object[] location)
+    {
+        await SeedPeers();
+
+        Location(await Post(Chat, body, 422), location);
+    }
+
+    [Fact]
+    public async Task Validation422_QueryOverTenThousandCharacters()
+    {
+        await SeedPeers();
+
+        Location(await Post(Chat, $$"""{"query":"{{new string('a', 10_001)}}"}""", 422), "body", "query");
+        (await ChatRaw($$"""{"query":"{{new string('a', 10_000)}}"}""")).Status.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Theory]
+    [InlineData("\"s\"")]
+    [InlineData("[\"s\"]")]
+    [InlineData("[]")]
+    public async Task Scope_NonNull_422NotSupported(string scope)
+    {
+        await SeedPeers();
+
+        var error = await Post(Chat, $$"""{"query":"q","scope":{{scope}}}""", 422);
+
+        Problem(error, 422, JsonValueKind.String);
+        error.GetProperty("detail").GetString().ShouldBe(VisibilityPolicy.ScopeNotSupported);
+    }
+
+    [Theory]
+    [InlineData("""{"query":"q"}""")]
+    [InlineData("""{"query":"q","scope":null}""")]
+    public async Task Scope_OmittedOrNull_200(string body)
+    {
+        await SeedPeers();
+
+        (await ChatRaw(body)).Status.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingWorkspace_404(bool stream)
+    {
+        var response = await ChatRaw($$"""{"query":"q","stream":{{(stream ? "true" : "false")}}}""",
+            "/v3/workspaces/nope/peers/alice/chat");
+
+        response.Status.ShouldBe(HttpStatusCode.NotFound);
+        response.ContentType.ShouldBe("application/json");
+    }
+
+    [Fact]
+    public async Task UnexpectedToolException_500()
+    {
+        Model = new ScriptedChatClient().EnqueueToolCall("search_messages", new JsonObject { ["query"] = "tea" });
+        Services = services =>
+        {
+            var real = services.Single(d => d.ServiceType == typeof(IDialecticTool) && d.ImplementationType == typeof(SearchMessagesTool));
+            services.Remove(real);
+            services.AddScoped<IDialecticTool>(provider =>
+                new FailingTool(ActivatorUtilities.CreateInstance<SearchMessagesTool>(provider)));
+        };
+        await SeedPeers();
+        await Conclude("Alice likes tea");
+
+        var response = await ChatRaw("""{"query":"what does alice drink?"}""");
+
+        response.Status.ShouldBe(HttpStatusCode.InternalServerError);
+        response.ContentType.ShouldBe("application/json");
+        response.Text.ShouldNotContain("tool exploded");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NoChatModel_503(bool stream)
+    {
+        NoModel = true;
+        await SeedPeers();
+
+        var response = await ChatRaw($$"""{"query":"q","stream":{{(stream ? "true" : "false")}}}""");
+
+        response.Status.ShouldBe(HttpStatusCode.ServiceUnavailable);
+        response.ContentType.ShouldBe("application/json");
+        JsonDocument.Parse(response.Text).RootElement.GetProperty("detail").GetString().ShouldNotBeNull()
+            .ShouldContain("no chat model");
+    }
+
+    /// <summary>
+    /// D22 through HTTP, on a host whose token counter counts characters, with a 5,000-token instruction limit and
+    /// <c>MaxInputTokens</c> at the floor that limit gives.
+    /// </summary>
+    [Theory]
+    [InlineData(false, "query")]
+    [InlineData(true, "query")]
+    [InlineData(false, "response_format")]
+    [InlineData(true, "response_format")]
+    [InlineData(false, "stored")]
+    [InlineData(true, "stored")]
+    public async Task InputBudgetOverflow_422Or500_NoModelCall(bool stream, string overflow)
+    {
+        const int limit = 5_000;
+        Model = new ScriptedChatClient();
+        Settings["Nachos:Deriver:MaxCustomInstructionsTokens"] = limit.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        Services = services => services.Replace(ServiceDescriptor.Singleton<ITokenCounter>(new CharacterCounter()));
+        Settings["Nachos:Dialectic:MaxInputTokens"] = "1000000";
+        long floor;
+        using (var probe = CreateFactory())
+        await using (var scope = probe.Services.CreateAsyncScope())
+        {
+            floor = DialecticService.MinimumInputTokens(new CharacterCounter(),
+                [.. scope.ServiceProvider.GetServices<IDialecticTool>()],
+                probe.Services.GetRequiredService<IOptions<NachosOptions>>().Value);
+        }
+
+        Settings["Nachos:Dialectic:MaxInputTokens"] = floor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        await SeedPeers();
+        var workspaceInstruction = overflow == "stored" ? new string('i', limit + 2_000) : new string('i', limit);
+        await Host!.Services.GetRequiredService<IMemoryStore>().Workspaces.UpdateAsync("w", null, new JsonObject
+        {
+            ["custom_instructions"] = workspaceInstruction,
+            ["dialectic"] = new JsonObject { ["custom_instructions"] = new string('d', limit) },
+        }, CancellationToken.None);
+
+        var schema = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject { ["a"] = new JsonObject { ["type"] = "string", ["description"] = new string('x', 3_000) } },
+            ["required"] = new JsonArray("a"),
+            ["additionalProperties"] = false,
+        };
+        var request = new JsonObject { ["query"] = overflow == "query" ? new string('q', 9_000) : "q", ["stream"] = stream };
+        if (overflow == "response_format")
+        {
+            request["response_format"] = schema;
+        }
+
+        var body = request.ToJsonString();
+
+        var response = await ChatRaw(body);
+
+        response.ContentType.ShouldBe("application/json");
+        response.Text.ShouldNotStartWith("data:");
+        if (overflow == "stored")
+        {
+            response.Status.ShouldBe(HttpStatusCode.InternalServerError);
+        }
+        else
+        {
+            response.Status.ShouldBe(HttpStatusCode.UnprocessableEntity, response.Text);
+            Location(JsonDocument.Parse(response.Text).RootElement, "body", overflow);
+        }
+
+        Model.Requests.Count.ShouldBe(0);
+    }
+
+    /// <summary>Review Focus 4: an optional non-nullable member the fake model omits stays omitted, and the answer validates.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Structured_OptionalNonNullable_OmittedAndValid(bool stream)
+    {
+        await SeedPeers();
+        await Conclude("Alice likes tea");
+        const string Schema = """{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name"],"additionalProperties":false}""";
+
+        var response = await ChatRaw($$"""{"query":"who is alice?","response_format":{{Schema}},"stream":{{(stream ? "true" : "false")}}}""");
+
+        response.Status.ShouldBe(HttpStatusCode.OK, response.Text);
+        var content = stream
+            ? string.Concat(Frames(response.Text).Select(frame => frame["delta"]?["content"]?.GetValue<string>()))
+            : JsonNode.Parse(response.Text)!["content"]!.GetValue<string>();
+        var answer = JsonNode.Parse(content).ShouldBeOfType<JsonObject>();
+        answer["name"].ShouldNotBeNull().GetValueKind().ShouldBe(JsonValueKind.String);
+        answer.ContainsKey("age").ShouldBeFalse();
+        answer.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task History_ExcludesPreJoinMessages()
+    {
+        Model = new ScriptedChatClient().EnqueueText("ok");
+        await SeedPeers();
+        await Post(S + "/peers", """{"bob":{}}""");
+        await Post(M, """{"messages":[{"content":"pre-join-marker","peer_id":"bob"}]}""", 201);
+        await Post(S + "/peers", """{"alice":{}}""");
+        await Post(M, """{"messages":[{"content":"post-join-marker","peer_id":"bob"}]}""", 201);
+
+        await Post(Chat, """{"query":"what happened?","session_id":"s"}""");
+
+        var sent = Sent(Model);
+        sent.ShouldContain("post-join-marker");
+        sent.ShouldNotContain("pre-join-marker");
+    }
+
+    [Fact]
+    public async Task History_ExcludesMessagesAfterLeave()
+    {
+        Model = new ScriptedChatClient().EnqueueText("ok");
+        await SeedPeers();
+        await Post(S + "/peers", """{"alice":{},"bob":{}}""");
+        await Post(M, """{"messages":[{"content":"while-present-marker","peer_id":"bob"}]}""", 201);
+        await Send(HttpMethod.Delete, S + "/peers", """["alice"]""");
+        await Post(M, """{"messages":[{"content":"after-leave-marker","peer_id":"bob"}]}""", 201);
+
+        await Post(Chat, """{"query":"what happened?","session_id":"s"}""");
+
+        var sent = Sent(Model);
+        sent.ShouldContain("while-present-marker");
+        sent.ShouldNotContain("after-leave-marker");
+    }
+
+    [Fact]
+    public async Task History_ConfinedByAllowlist()
+    {
+        Model = new ScriptedChatClient()
+            .EnqueueToolCall("grep_messages", new JsonObject { ["text"] = "tea-marker" })
+            .EnqueueText("ok");
+        await SeedPeers();
+        await Post(S + "/peers", """{"alice":{},"bob":{}}""");
+        await Post(W + "/sessions", """{"id":"s2","peers":{"alice":{},"bob":{}}}""");
+        await Post(M, """{"messages":[{"content":"allowed tea-marker","peer_id":"bob"}]}""", 201);
+        await Post(W + "/sessions/s2/messages", """{"messages":[{"content":"denied tea-marker","peer_id":"bob"}]}""", 201);
+
+        var answer = await Post(Chat, """{"query":"tea?","filters":{"session_id":["s"]},"include_evidence":true}""");
+
+        var sent = Sent(Model);
+        sent.ShouldContain("allowed tea-marker");
+        sent.ShouldNotContain("denied tea-marker");
+        var messages = answer.GetProperty("evidence").GetProperty("messages").EnumerateArray().ToArray();
+        messages.ShouldNotBeEmpty();
+        messages.ShouldAllBe(message => message.GetProperty("session_id").GetString() == "s");
+    }
+
+    private sealed class FailingTool(IDialecticTool inner) : IDialecticTool
+    {
+        public string Name => inner.Name;
+
+        public string Description => inner.Description;
+
+        public JsonElement ParametersSchema => inner.ParametersSchema;
+
+        public Task<ToolResult> InvokeAsync(DialecticToolContext context, JsonObject arguments, CancellationToken ct) =>
+            throw new InvalidOperationException("tool exploded");
+    }
+
+    private sealed class CharacterCounter : ITokenCounter
+    {
+        public int Count(string text) => text.Length;
+    }
+}
+
+/// <summary>
+/// A memory host for chat tests. Set <see cref="Model"/>, <see cref="NoModel"/>, <see cref="Settings"/> or
+/// <see cref="Services"/> before the first request: the host is built then.
+/// </summary>
+public abstract class ChatApiTest : MemoryApiTest
+{
+    protected const string Chat = Alice + "/chat";
+
+    /// <summary>The chat model; <see langword="null"/> keeps the host's fake model.</summary>
+    protected ScriptedChatClient? Model { get; set; }
+
+    /// <summary>Removes the chat model (and the Deriver, which needs one).</summary>
+    protected bool NoModel { get; set; }
+
+    protected Dictionary<string, string?> Settings { get; } = [];
+
+    protected Action<IServiceCollection>? Services { get; set; }
+
+    /// <summary>The host behind <see cref="ApiTest.Client"/>, once it is built.</summary>
+    protected WebApplicationFactory<Program>? Host { get; private set; }
+
+    protected override HttpClient CreateClient() => (Host = CreateFactory()).CreateClient();
+
+    protected WebApplicationFactory<Program> CreateFactory()
+    {
+        var settings = new Dictionary<string, string?>(Settings);
+        return Factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(settings));
+            builder.ConfigureTestServices(services =>
+            {
+                services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(new DeterministicEmbeddingGenerator());
+                if (NoModel)
+                {
+                    services.RemoveAll<NachosChatClients>();
+                    services.RemoveAll<IWorkHandler>();
+                }
+                else if (Model is { } model)
+                {
+                    UseChatClient(services, model);
+                }
+
+                Services?.Invoke(services);
+            });
+        });
+    }
+
+    internal static void UseChatClient(IServiceCollection services, IChatClient client)
+    {
+        services.RemoveAll<NachosChatClients>();
+        services.AddSingleton(new NachosChatClients(
+            new LlmOptions { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } }, _ => client,
+            NullLogger.Instance));
+    }
+
+    protected async Task<ChatResponseText> ChatRaw(string body, string path = Chat)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, path)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json"),
+        };
+        using var response = await Client.SendAsync(request);
+        return new ChatResponseText(response.StatusCode, response.Content.Headers.ContentType?.MediaType,
+            response.Headers.CacheControl?.ToString(), await response.Content.ReadAsStringAsync());
+    }
+
+    /// <summary>The JSON payloads of a complete SSE body's <c>data:</c> frames, in order.</summary>
+    protected static JsonObject[] Frames(string body)
+    {
+        body.ShouldEndWith("\n\n");
+        return body[..^2].Split("\n\n").Select(frame =>
+        {
+            frame.ShouldStartWith("data: ");
+            return JsonNode.Parse(frame["data: ".Length..]).ShouldBeOfType<JsonObject>();
+        }).ToArray();
+    }
+
+    /// <summary>Everything sent to the model: message text and tool results.</summary>
+    protected static string Sent(ScriptedChatClient model) => string.Join("\n", model.Requests
+        .SelectMany(request => request.Messages)
+        .SelectMany(message => message.Contents)
+        .Select(content => content switch
+        {
+            TextContent text => text.Text,
+            FunctionResultContent result => result.Result?.ToString(),
+            _ => null,
+        }));
+
+    protected sealed record ChatResponseText(HttpStatusCode Status, string? ContentType, string? CacheControl, string Text);
+}
