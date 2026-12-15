@@ -207,7 +207,7 @@ policy hid.
 | --- | --- |
 | `200` | The answer, including `{"content": null}`. |
 | `401` | The key is not allowed to chat as this peer or to read these sessions. Under a peer key, this includes a named session that does not exist. |
-| `404` | The workspace does not exist, or a workspace or admin key names a missing session. |
+| `404` | The workspace does not exist or, under a workspace or admin key, `session_id` names a missing session. |
 | `422` | The body is invalid, a field is unsupported, the schema is rejected, the fixed input cannot fit the budget, or a structured answer is invalid and the retry fails validation or cannot fit. |
 | `500` | An unexpected failure, a tool that threw, or stored custom instructions over their limit. |
 | `503` | No chat model is configured, or an embedding call failed transiently. A transient failure sends `Retry-After: 30`. |
