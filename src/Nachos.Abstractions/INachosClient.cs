@@ -342,15 +342,20 @@ public interface INachosClient
     /// <exception cref="RequestValidationException">The request or its <c>response_format</c> is invalid, or the query or schema does not fit the model input budget; no model was called.</exception>
     /// <exception cref="NachosValidationException">A scope was named, or the model's answer did not match <c>response_format</c>.</exception>
     /// <exception cref="NotFoundException">The workspace or the named session does not exist.</exception>
-    /// <exception cref="ServiceUnavailableException">The host has no chat model, or a semantic read could not embed the query.</exception>
+    /// <exception cref="ServiceUnavailableException">In process: the host has no chat model, or a semantic read could not embed the query.</exception>
+    /// <exception cref="HttpRequestException">Over HTTP, those failures have status 503. If the response includes a
+    /// valid <c>Retry-After</c>, the delay is stored in the exception's data under <c>NachosExceptionData.RetryAfter</c>.</exception>
     Task<DialecticResponse> ChatAsync(string workspaceId, string peerId, DialecticOptions options, CancellationToken ct = default);
 
     /// <summary>
     /// As <see cref="ChatAsync"/>, streamed whatever <see cref="DialecticOptions.Stream"/> says: content deltas, then one
-    /// terminal frame (<see cref="DialecticStreamFrame.Done"/>) that carries the evidence when it was asked for. Every error
-    /// <see cref="ChatAsync"/> throws is thrown before the first frame; a failure after it ends the enumeration with an
-    /// exception and no terminal frame. Never retried.
+    /// terminal frame (<see cref="DialecticStreamFrame.Done"/>) that carries the evidence when it was asked for. Errors
+    /// before the first frame follow the <see cref="ChatAsync"/> mappings; a failure after streaming starts ends the
+    /// enumeration with an exception and no terminal frame. Never retried.
     /// </summary>
+    /// <exception cref="ServiceUnavailableException">In process: the host has no chat model, or a semantic read could not embed the query before streaming starts.</exception>
+    /// <exception cref="HttpRequestException">Over HTTP, those pre-stream failures have status 503. If the response
+    /// includes a valid <c>Retry-After</c>, the delay is stored in the exception's data under <c>NachosExceptionData.RetryAfter</c>.</exception>
     IAsyncEnumerable<DialecticStreamFrame> StreamChatAsync(string workspaceId, string peerId, DialecticOptions options,
         CancellationToken ct = default);
 }

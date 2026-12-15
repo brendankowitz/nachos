@@ -4,10 +4,14 @@ using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Core.Llm;
+using Nachos.Core.Worker;
 using Shouldly;
 
 namespace Nachos.Client.Tests;
@@ -511,6 +515,47 @@ public sealed class RoundTripTests
     }
 
     private static object Project(DialecticResponse response) => new { response.Content, Evidence = Project(response.Evidence) };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Chat_WithoutModel_ReportsServiceUnavailableOnBothClients(bool stream)
+    {
+        using var harness = new RoundTripHarness(configureServer: builder => builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<NachosChatClients>();
+            services.RemoveAll<IWorkHandler>();
+        }));
+        foreach (var client in new[] { harness.Http, harness.InProcess })
+        {
+            await client.GetOrCreateWorkspaceAsync("w");
+            await client.GetOrCreatePeerAsync("w", "alice");
+        }
+
+        var before = harness.Wire.Requests.Count;
+        var local = await Should.ThrowAsync<ServiceUnavailableException>(() => Chat(harness.InProcess));
+        local.Message.ShouldContain("no chat model");
+        local.RetryAfter.ShouldBeNull();
+        var http = await Should.ThrowAsync<HttpRequestException>(() => Chat(harness.Http));
+        http.StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
+        http.Message.ShouldContain(local.Message);
+        NachosExceptionData.TryGetRetryAfter(http, out _).ShouldBeFalse();
+        harness.Wire.Requests.Skip(before).ShouldBe(["POST /v3/workspaces/w/peers/alice/chat"]);
+
+        async Task Chat(INachosClient client)
+        {
+            var options = new DialecticOptions("q");
+            if (stream)
+            {
+                await using var frames = client.StreamChatAsync("w", "alice", options).GetAsyncEnumerator();
+                await frames.MoveNextAsync();
+            }
+            else
+            {
+                await client.ChatAsync("w", "alice", options);
+            }
+        }
+    }
 
     private static object? Project(Evidence? evidence) => evidence is null ? null : new
     {
