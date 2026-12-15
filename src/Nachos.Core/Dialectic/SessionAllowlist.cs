@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
@@ -18,6 +20,16 @@ public static class SessionAllowlist
     private static readonly object[] FiltersLocation = ["body", "filters"];
     private static readonly object[] SessionLocation = ["body", "filters", "session_id"];
 
+    internal static void CheckRaw(JsonElement filters)
+    {
+        if (filters.ValueKind == JsonValueKind.Object && filters.TryGetProperty("session_id", out var sessions))
+        {
+            CheckRawEntries(sessions);
+        }
+
+        CheckSize(JsonMarshal.GetRawUtf8Value(filters).Length);
+    }
+
     /// <summary>The distinct allowlisted session names in first-seen order; null when no allowlist is requested.</summary>
     /// <exception cref="RequestValidationException">The filters are not a valid allowlist; the location names the offender.</exception>
     public static IReadOnlyList<string>? Parse(JsonObject? filters)
@@ -31,10 +43,17 @@ public static class SessionAllowlist
         JsonObject canonical;
         try
         {
+            CheckEntries(filters);
+            CheckSize(ChatJsonSize.Measure(filters));
             canonical = StrictJsonData.ToCanonical(filters)!.AsObject();
         }
         catch (NachosValidationException error)
         {
+            throw Invalid(FiltersLocation, "filters must be valid JSON data without repeated names.", "value_error", error);
+        }
+        catch (Exception error) when (error is (ArgumentException or InvalidOperationException) and not ObjectDisposedException)
+        {
+            // Inspecting a lazy JsonObject can decode invalid property names before strict canonicalization.
             throw Invalid(FiltersLocation, "filters must be valid JSON data without repeated names.", "value_error", error);
         }
 
@@ -52,6 +71,57 @@ public static class SessionAllowlist
         }
 
         return named ? Distinct(ReadSessions(sessions)) : null;
+    }
+
+    private static void CheckEntries(JsonObject filters)
+    {
+        foreach (var (key, value) in filters)
+        {
+            if (key != "session_id") continue;
+            if (value is JsonObject wrapper)
+            {
+                foreach (var (name, members) in wrapper)
+                {
+                    if (name == "in") CheckEntries(members);
+                }
+            }
+            else
+            {
+                CheckEntries(value);
+            }
+            return;
+        }
+    }
+
+    private static void CheckEntries(JsonNode? value)
+    {
+        if (value is JsonArray array) CheckCount(array.Count);
+        if (value is JsonValue scalar && scalar.TryGetValue<JsonElement>(out var element)) CheckRawEntries(element);
+    }
+
+    private static void CheckRawEntries(JsonElement sessions)
+    {
+        if (sessions.ValueKind == JsonValueKind.Object && sessions.TryGetProperty("in", out var members))
+        {
+            sessions = members;
+        }
+        if (sessions.ValueKind == JsonValueKind.Array) CheckCount(sessions.GetArrayLength());
+    }
+
+    private static void CheckCount(int count)
+    {
+        if (count > MaxEntries)
+        {
+            throw Invalid(SessionLocation, $"At most {MaxEntries} sessions may be named.", "too_long");
+        }
+    }
+
+    private static void CheckSize(int bytes)
+    {
+        if (bytes > ChatJsonSize.MaxMemberBytes)
+        {
+            throw Invalid(FiltersLocation, $"filters must not exceed {ChatJsonSize.MaxMemberBytes} UTF-8 bytes.", "too_long");
+        }
     }
 
     /// <summary>
@@ -102,10 +172,7 @@ public static class SessionAllowlist
 
     private static List<string> ReadIds(JsonArray list, object[] location)
     {
-        if (list.Count > MaxEntries)
-        {
-            throw Invalid(SessionLocation, $"At most {MaxEntries} sessions may be named.", "too_long");
-        }
+        CheckCount(list.Count);
 
         List<string> ids = new(list.Count);
         for (var index = 0; index < list.Count; index++)

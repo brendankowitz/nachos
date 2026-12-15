@@ -109,7 +109,7 @@ internal sealed class NachosAuthorizationHandler(IMemoryStore store, IConfigurat
         var request = DialecticRequestReader.Read(workspace, peer, options);
         if (request.ResponseFormat is { } schema)
         {
-            _ = ResponseFormatSchema.Parse(schema);
+            _ = ResponseFormatSchema.ParseForChat(schema);
         }
         foreach (var session in SessionAllowlist.NamedSessions(options))
         {

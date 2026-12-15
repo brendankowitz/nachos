@@ -3,6 +3,8 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.StructuredOutput;
 
+[assembly: InternalsVisibleTo("Nachos.Api")]
+
 namespace Nachos.Core;
 
 public sealed partial class NachosService
@@ -43,6 +45,6 @@ public sealed partial class NachosService
         ct.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(options);
         var request = DialecticRequestReader.Read(workspaceId, peerId, options);
-        return (request, request.ResponseFormat is { } schema ? ResponseFormatSchema.Parse(schema) : null);
+        return (request, request.ResponseFormat is { } schema ? ResponseFormatSchema.ParseForChat(schema) : null);
     }
 }

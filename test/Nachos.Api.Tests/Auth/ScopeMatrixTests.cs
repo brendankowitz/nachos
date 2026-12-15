@@ -312,15 +312,34 @@ public sealed partial class ScopeMatrixTests
         calls.Count.ShouldBe(0);
     }
 
-    [Fact]
-    public async Task Chat_PeerKey_Over100DuplicateEntries_422BeforeMembership()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Chat_PeerKey_Over100DuplicateEntries_422BeforeMembership(bool useIn)
     {
         var (host, calls) = await CountingHost();
         using var _ = host;
-        var entries = string.Join(",", Enumerable.Repeat("\"s2\"", 101));
-        var error = await host.Send("POST", Chat, "{\"query\":\"q\",\"filters\":{\"session_id\":[" + entries + "]}}", AuthHost.Key("peer"), 422);
+        var entries = "[" + string.Join(",", Enumerable.Repeat("\"s2\"", 101)) + "]";
+        var allowlist = useIn ? "{\"in\":" + entries + "}" : entries;
+        var error = await host.Send("POST", Chat, "{\"query\":\"q\",\"filters\":{\"session_id\":" + allowlist + "}}", AuthHost.Key("peer"), 422);
         Location(error).ShouldBe(["body", "filters", "session_id"]);
         error.GetProperty("detail")[0].GetProperty("type").GetString().ShouldBe("too_long");
+        calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData("response_format", """{"type":"object","title":""", """}""")]
+    [InlineData("filters", """{"other":""", """}""")]
+    public async Task Chat_PeerKey_OversizedMember_422BeforeMembership(string member, string prefix, string suffix)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var body = "{\"query\":\"q\",\"session_id\":\"s2\",\"" + member + "\":" + prefix
+            + "\"" + new string('é', 512 * 1024) + "\"" + suffix + "}";
+
+        await host.Send("POST", Chat, body, AuthHost.Key("session"), 401);
+        var error = await host.Send("POST", Chat, body, AuthHost.Key("peer"), 422);
+        Location(error).ShouldBe(["body", member]);
         calls.Count.ShouldBe(0);
     }
 

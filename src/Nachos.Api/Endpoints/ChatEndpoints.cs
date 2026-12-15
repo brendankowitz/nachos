@@ -1,10 +1,15 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.OpenApi;
 using Microsoft.OpenApi;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Json;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dialectic.StructuredOutput;
 
 namespace Nachos.Api.Endpoints;
 
@@ -12,6 +17,7 @@ namespace Nachos.Api.Endpoints;
 internal static partial class ChatEndpoints
 {
     private static readonly object OptionsKey = new();
+    private const int MaxBodyBytes = 2 * 1024 * 1024;
 
     public static void MapChatEndpoints(this IEndpointRouteBuilder endpoints)
     {
@@ -28,6 +34,7 @@ internal static partial class ChatEndpoints
                     loggers.CreateLogger(typeof(ChatEndpoints).FullName!));
                 return Results.Empty;
             })
+            .WithMetadata(new RequestSizeLimitAttribute(MaxBodyBytes))
             .Accepts<DialecticOptions>("application/json")
             .Produces<DialecticResponse>(StatusCodes.Status200OK, "application/json")
             // A second Produces for the same status replaces the first media type, so the frames are added alongside it.
@@ -35,7 +42,7 @@ internal static partial class ChatEndpoints
             .WithDescription("With stream: true the answer is Server-Sent Events: one data: frame per content delta, then a " +
                 "terminal frame {\"done\":true} carrying the evidence when include_evidence is set. Every error before the " +
                 "first frame is a normal JSON error; a failure after it aborts the connection without a terminal frame. " +
-                "Any scope value is a 422 until scopes land (M6). Under a peer-scoped key, the key's peer must be peer_id " +
+                "A non-null scope is a 422 until scopes land (M6); explicit null is accepted. Under a peer-scoped key, the key's peer must be peer_id " +
                 "and an active member of session_id and of every session in the filters allowlist; otherwise the answer is " +
                 "401. A session-scoped key is 401. Not retried by the Nachos client.");
     }
@@ -69,9 +76,33 @@ internal static partial class ChatEndpoints
             return (DialecticOptions)read!;
         }
 
+        if (http.Request.ContentLength > MaxBodyBytes)
+        {
+            throw BodyTooLarge();
+        }
+
         var buffer = new MemoryStream();
         http.Response.RegisterForDispose(buffer);
-        await http.Request.Body.CopyToAsync(buffer, http.RequestAborted);
+        // Routing applies the server feature before authorization. Also enforce the limit when a host lacks a
+        // writable size feature (including TestServer), without relying on Content-Length being supplied.
+        var chunk = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            while (true)
+            {
+                var room = MaxBodyBytes - (int)buffer.Length;
+                var readBytes = await http.Request.Body.ReadAsync(chunk.AsMemory(0, Math.Min(chunk.Length, room + 1)),
+                    http.RequestAborted);
+                if (readBytes == 0) break;
+                if (readBytes > room) throw BodyTooLarge();
+                buffer.Write(chunk, 0, readBytes);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk, clearArray: true);
+        }
+
         http.Request.Body = buffer;
         buffer.Position = 0;
         DialecticOptions options;
@@ -89,6 +120,9 @@ internal static partial class ChatEndpoints
         return options;
     }
 
+    private static BadHttpRequestException BodyTooLarge() =>
+        new($"The chat body must not exceed {MaxBodyBytes} bytes.", StatusCodes.Status413PayloadTooLarge);
+
     private static DialecticOptions Bind(RequestBody body)
     {
         // The default parse accepts a repeated name, and a JsonObject bound from one throws when first read; names also
@@ -103,8 +137,20 @@ internal static partial class ChatEndpoints
             {
                 throw Duplicate(name);
             }
+        }
 
-            CheckNames(property.Value, name);
+        if (body.Root.TryGetProperty("filters", out var filters))
+        {
+            SessionAllowlist.CheckRaw(filters);
+        }
+        if (body.Root.TryGetProperty("response_format", out var format))
+        {
+            ResponseFormatSchema.CheckSourceSize(JsonMarshal.GetRawUtf8Value(format).Length);
+        }
+
+        foreach (var property in body.Root.EnumerateObject())
+        {
+            CheckNames(property.Value, property.Name);
         }
 
         return body.As(NachosJsonContext.Default.DialecticOptions);

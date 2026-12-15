@@ -61,6 +61,49 @@ public sealed class ChatEndpointTests : ChatApiTest
         response.Text.ShouldBe("""{"content":null}""");
     }
 
+    [Fact]
+    public async Task SchemaSource_AtRawUtf8Limit_AcceptsIgnoredTitle()
+    {
+        const string prefix = "{\"type\":\"object\",\"title\":\"";
+        const string suffix = "\"}";
+        var remaining = 1024 * 1024 - prefix.Length - suffix.Length;
+        var schema = prefix + new string('é', remaining / 2) + new string('a', remaining % 2) + suffix;
+        await SeedPeers();
+
+        var response = await ChatRaw("{\"query\":\"q\",\"response_format\":" + schema + "}");
+
+        response.Status.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChatBody_EnforcesTwoMiBLimit(bool knownLength)
+    {
+        await SeedPeers();
+        const string chat = """{"query":"q"}""";
+        var atLimit = chat.PadRight(2 * 1024 * 1024);
+        (await ChatRaw(atLimit)).Status.ShouldBe(HttpStatusCode.OK);
+
+        using HttpContent content = knownLength
+            ? new StringContent(atLimit + " ", Encoding.UTF8, "application/json")
+            : new UnknownLengthJson(atLimit + " ");
+        using var response = await Client.PostAsync(Chat, content);
+        response.StatusCode.ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+    }
+
+    private sealed class UnknownLengthJson(string text) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            stream.WriteAsync(Encoding.UTF8.GetBytes(text)).AsTask();
+    }
+
     [Theory]
     [InlineData("""{"query":""}""", new object[] { "body", "query" })]
     [InlineData("""{"query":null}""", new object[] { "body", "query" })]

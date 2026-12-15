@@ -105,6 +105,28 @@ public sealed class ResponseFormatSchema
     /// <exception cref="RequestValidationException">The schema is malformed or outside the subset (422).</exception>
     public static ResponseFormatSchema Parse(JsonObject responseFormat) => Parse(responseFormat, new NormalizationWork());
 
+    internal static void CheckSourceSize(int bytes)
+    {
+        if (bytes > ChatJsonSize.MaxMemberBytes)
+        {
+            throw Reject(Location, $"the response_format source is larger than {ChatJsonSize.MaxMemberBytes} UTF-8 bytes", "unsupported");
+        }
+    }
+
+    internal static ResponseFormatSchema ParseForChat(JsonObject responseFormat)
+    {
+        try
+        {
+            CheckSourceSize(ChatJsonSize.Measure(responseFormat));
+        }
+        catch (NachosValidationException ex)
+        {
+            throw Reject(Location, ex.Detail);
+        }
+
+        return Parse(responseFormat);
+    }
+
     internal static ResponseFormatSchema Parse(JsonObject responseFormat, NormalizationWork work)
     {
         try

@@ -55,6 +55,23 @@ public sealed class ResponseFormatSchemaTests
     }
 
     [Fact]
+    public void ChatSchemaSource_CountsUtf8EvenForIgnoredTitle()
+    {
+        const string empty = """{"type":"object","title":""}""";
+        var remaining = 1024 * 1024 - empty.Length;
+        var title = new string('é', remaining / 2) + new string('a', remaining % 2);
+        var schema = new JsonObject { ["type"] = "object", ["title"] = title };
+
+        ResponseFormatSchema.ParseForChat(schema).ModelSchema.GetRawText().ShouldBe("""{"type":"object"}""");
+
+        schema["title"] = title + "a";
+        var detail = Should.Throw<RequestValidationException>(() => ResponseFormatSchema.ParseForChat(schema))
+            .Errors.ShouldHaveSingleItem();
+        detail.Loc.ShouldBe(Root);
+        detail.Type.ShouldBe("unsupported");
+    }
+
+    [Fact]
     public void OpenApiAnnotations_IgnoredAtSchemaAndRefSitesButNotAsPropertyNames()
     {
         var schema = Parse("""

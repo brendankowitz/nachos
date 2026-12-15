@@ -115,6 +115,17 @@ public sealed class SessionAllowlistTests
         SessionAllowlist.Parse(Filters("""{"session_id":["a","b","a"]}""")).ShouldBe(["a", "b"]);
 
     [Fact]
+    public void WholeFilters_TooLargeEvenWithUnsupportedKey()
+    {
+        var filters = new JsonObject { ["other"] = new string('é', 512 * 1024) };
+
+        var error = Should.Throw<RequestValidationException>(() => SessionAllowlist.Parse(filters)).Errors.ShouldHaveSingleItem();
+
+        error.Loc.ShouldBe(["body", "filters"]);
+        error.Type.ShouldBe("too_long");
+    }
+
+    [Fact]
     public void NamedSessions_IncludesSessionId()
     {
         SessionAllowlist.NamedSessions(new("q", SessionId: "s", Filters: Filters("""{"session_id":["a","s","b"]}""")))
