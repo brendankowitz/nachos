@@ -39,7 +39,7 @@ public sealed class CorpusTests
 
                 question.Offline.ShouldNotBeNull(where);
                 question.Offline.Steps.ShouldNotBeEmpty(where);
-                question.Offline.ToolCalls.ShouldAllBe(call => DialecticToolNames.All.Contains(call.Tool));
+                question.Offline.ToolCalls.ShouldAllBe(call => DialecticToolContracts.Problems(call.Tool, call.Arguments, question.SessionId != null).Count == 0, where);
                 (question.ResponseFormat is not null).ShouldBe(question.Kind == QuestionKind.Structured, where);
 
                 // The scripted answer is the one the scripted run returns, so it must score as the question expects.
@@ -151,7 +151,34 @@ public sealed class CorpusTests
         { "null step", c => Steps(c, "hp-milk").Insert(0, null), "questions[0].offline.steps[0] is null" },
         { "null call", c => Steps(c, "hp-allergy")[0]!["calls"]!.AsArray().Add(null), "questions[2].offline.steps[0].calls[1] is null" },
         { "null expected tool call", c => Expected(c, "hp-never-met")["tool_calls"]!.AsArray().Add(null), "questions[6].offline.expected.tool_calls[1] is null" },
+        { "unknown argument", c => Arguments(c, "hp-milk")["limit"] = 5, "step 1 calls search_conclusions: unknown argument 'limit'" },
+        { "missing required argument", c => Arguments(c, "hp-milk").Remove("query"), "search_conclusions: query is required" },
+        { "argument of the wrong type", c => Arguments(c, "hp-milk")["query"] = 5, "query must be a string of 1 to 1000 characters" },
+        { "empty string argument", c => Arguments(c, "hp-milk")["query"] = "", "query must be a string of 1 to 1000 characters" },
+        { "string argument too long", c => Arguments(c, "hp-cooking-oil")["text"] = new string('a', 201), "text must be a string of 1 to 200 characters" },
+        { "integer argument out of range", c => Arguments(c, "hp-allergy")["top_k"] = 26, "top_k must be an integer from 1 to 25" },
+        { "fractional integer argument", c => Arguments(c, "hp-allergy")["top_k"] = 2.5, "top_k must be an integer from 1 to 25" },
+        { "integer argument as a string", c => Arguments(c, "hp-allergy")["top_k"] = "5", "top_k must be an integer from 1 to 25" },
+        { "null optional argument", c => Arguments(c, "hp-allergy")["top_k"] = null, "top_k must be an integer from 1 to 25" },
+        { "boolean argument of the wrong type", c => Arguments(c, "hp-saturday-chat")["newest_first"] = "yes", "newest_first must be true or false" },
+        { "time window with neither end", c => { Arguments(c, "hp-saturday-chat").Remove("after"); Arguments(c, "hp-saturday-chat").Remove("before"); }, "give after, before or both" },
+        { "time window end not ISO 8601", c => Arguments(c, "hp-saturday-chat")["after"] = "last week", "after must be an ISO 8601 date or date-time" },
+        { "time window end not a string", c => Arguments(c, "hp-saturday-chat")["before"] = 20260308, "before must be a string" },
+        { "empty time window", c => Arguments(c, "hp-saturday-chat")["before"] = "2026-03-07T00:00:00Z", "after must be earlier than before" },
+        { "reversed time window", c => Arguments(c, "hp-saturday-chat")["before"] = "2026-03-06", "after must be earlier than before" },
+        { "temporal search without a window", c => FirstCall(c, "hp-milk")["tool"] = "search_messages_temporal", "search_messages_temporal: give after, before or both" },
+        { "reasoning chain under a session_id", c => { FirstCall(c, "hp-cooking-oil")["tool"] = "get_reasoning_chain"; FirstCall(c, "hp-cooking-oil")["arguments"] = new JsonObject { ["conclusion_id"] = "c1" }; }, "get_reasoning_chain is not offered to a question with a session_id" },
     };
+
+    [Fact]
+    public void ToolContracts_CoverEveryDialecticTool()
+    {
+        DialecticToolContracts.Names.Order(StringComparer.Ordinal).ShouldBe(DialecticToolNames.All.Order(StringComparer.Ordinal));
+        DialecticToolContracts.Problems(DialecticToolNames.GetConclusionContext, new JsonObject { ["conclusion_id"] = "c1", ["radius"] = 0 }, sessionScoped: true)
+            .ShouldBeEmpty();
+        DialecticToolContracts.Problems(DialecticToolNames.GetMessagesByDateRange, JsonNode.Parse("""{"before":"2026-03-08T09:30:00+02:00","limit":25.0,"newest_first":true}""")!.AsObject(), sessionScoped: false)
+            .ShouldBeEmpty();
+    }
 
     private static JsonArray Sessions(JsonObject corpus) => corpus["sessions"]!.AsArray();
 
@@ -165,6 +192,8 @@ public sealed class CorpusTests
     private static JsonObject Expected(JsonObject corpus, string id) => Script(corpus, id)["expected"]!.AsObject();
 
     private static JsonObject FirstCall(JsonObject corpus, string id) => Steps(corpus, id)[0]!["calls"]![0]!.AsObject();
+
+    private static JsonObject Arguments(JsonObject corpus, string id) => FirstCall(corpus, id)["arguments"]!.AsObject();
 
     private static JsonObject LoopCall(string tool) => new()
     {

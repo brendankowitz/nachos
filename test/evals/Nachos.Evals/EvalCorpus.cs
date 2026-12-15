@@ -4,7 +4,6 @@ using Nachos.Abstractions;
 using Nachos.Core.Configuration;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.StructuredOutput;
-using Nachos.Core.Dialectic.Tools;
 
 namespace Nachos.Evals;
 
@@ -300,7 +299,7 @@ internal sealed record EvalQuestion(
 
         var formatMatchesKind = (Kind == QuestionKind.Structured) == (ResponseFormat is not null);
         var schema = SchemaProblems(problems);
-        var scriptProblems = Offline.Problems(Kind, schema).ToList();
+        var scriptProblems = Offline.Problems(Kind, schema, SessionId is not null).ToList();
         problems.AddRange(scriptProblems);
         if (scriptProblems.Count == 0 && formatMatchesKind && (ResponseFormat is null || schema is not null))
         {
@@ -412,7 +411,8 @@ internal sealed record OfflineScript(IReadOnlyList<ScriptStep> Steps, ExpectedOu
     /// one always is (and retried only after an invalid answer), and an abstention ends without one.
     /// </summary>
     /// <param name="schema">The parsed response format of a structured question; null when it has none or it did not parse.</param>
-    internal IEnumerable<string> Problems(QuestionKind kind, ResponseFormatSchema? schema)
+    /// <param name="sessionScoped">Whether the question has a <c>session_id</c>, which narrows the tools the loop offers.</param>
+    internal IEnumerable<string> Problems(QuestionKind kind, ResponseFormatSchema? schema, bool sessionScoped)
     {
         if (Steps.Count == 0)
         {
@@ -437,9 +437,9 @@ internal sealed record OfflineScript(IReadOnlyList<ScriptStep> Steps, ExpectedOu
 
             foreach (var call in step.Calls ?? [])
             {
-                if (!DialecticToolNames.All.Contains(call.Tool, StringComparer.Ordinal))
+                foreach (var problem in DialecticToolContracts.Problems(call.Tool, call.Arguments, sessionScoped))
                 {
-                    yield return $"step {i + 1} calls unknown tool '{call.Tool}'.";
+                    yield return $"step {i + 1} calls {call.Tool}: {problem}";
                 }
             }
         }
