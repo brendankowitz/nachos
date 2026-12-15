@@ -1,5 +1,6 @@
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Core.Dialectic.StructuredOutput;
 using Nachos.Core.Memory;
 using Nachos.Core.Validation;
 
@@ -12,7 +13,22 @@ public static class DialecticRequestReader
 
     /// <exception cref="NachosValidationException">An id is malformed, or <c>scope</c> is set (scopes are not supported yet).</exception>
     /// <exception cref="RequestValidationException">A field is invalid; the location names it.</exception>
-    public static DialecticRequest Read(string workspaceId, string peerId, DialecticOptions options)
+    internal static DialecticRequest Read(string workspaceId, string peerId, DialecticOptions options) =>
+        Read(workspaceId, peerId, options, out _);
+
+    internal static PreparedChat Prepare(string workspaceId, string peerId, DialecticOptions options,
+        int? responseFormatSourceBytes = null, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(options);
+        var request = Read(workspaceId, peerId, options, out var allowlist);
+        var format = request.ResponseFormat is { } schema ? ResponseFormatSchema.ParseForChat(schema, responseFormatSourceBytes) : null;
+        // After admission, execution needs the parsed format, not a reference to the caller's mutable JSON.
+        return new(request with { ResponseFormat = null }, format, SessionAllowlist.NamedSessions(request.SessionName, allowlist));
+    }
+
+    private static DialecticRequest Read(string workspaceId, string peerId, DialecticOptions options,
+        out IReadOnlyList<string>? allowlist)
     {
         IdValidator.Validate(workspaceId, "workspace_id");
         IdValidator.Validate(peerId, "peer_id");
@@ -29,7 +45,8 @@ public static class DialecticRequestReader
         CheckQuery(options.Query);
         var level = ReasoningLevels.Parse(options.ReasoningLevel)
             ?? throw Invalid(["body", "reasoning_level"], "Input should be 'minimal', 'low', 'medium', 'high' or 'max'", "enum");
-        var effective = Effective(options.SessionId, SessionAllowlist.Parse(options.Filters));
+        allowlist = SessionAllowlist.Parse(options.Filters);
+        var effective = Effective(options.SessionId, allowlist);
         // Any scope is rejected by the policy, so which ids it named does not matter.
         var policy = VisibilityPolicy.Create(effective, options.Scope is null ? null : []);
         return new(workspaceId, peerId, options.Target ?? peerId, options.Query, level, options.SessionId,
@@ -80,3 +97,6 @@ public static class DialecticRequestReader
     private static RequestValidationException Invalid(IReadOnlyList<object> location, string message, string type) =>
         new([new ValidationError(location, message, type)]);
 }
+
+/// <summary>One chat admission result shared by authorization and execution, with no mutable options reference.</summary>
+internal sealed record PreparedChat(DialecticRequest Request, ResponseFormatSchema? Format, IReadOnlyList<string> NamedSessions);

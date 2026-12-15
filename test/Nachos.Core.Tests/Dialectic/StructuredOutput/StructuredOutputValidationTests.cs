@@ -37,11 +37,13 @@ public sealed class StructuredOutputValidationTests
         Invalid(schema, """{"pet":{"kind":"fish"}}""").ShouldContain("$.pet");
     }
 
-    [Fact]
-    public void PydanticV2_DiscriminatedUnion_UsesConstNotDiscriminatorMetadata()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PydanticV2_DiscriminatedUnion_UsesConstNotDiscriminatorMetadata(bool chatAdmission)
     {
         // Hand-written in the shape of a Pydantic v2 model with a discriminated Cat | Dog field.
-        var schema = Schema("""
+        const string document = """
             {
               "$defs": {
                 "Cat": {
@@ -70,7 +72,8 @@ public sealed class StructuredOutputValidationTests
               },
               "required":["pet"],"title":"Model","type":"object"
             }
-            """);
+            """;
+        var schema = chatAdmission ? ResponseFormatSchema.ParseForChat(JsonNode.Parse(document)!.AsObject()) : Schema(document);
 
         var model = schema.ModelSchema.GetRawText();
         model.ShouldNotContain("discriminator");

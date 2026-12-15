@@ -38,7 +38,7 @@ public sealed class GetConclusionContextTool(ConclusionService conclusions, Hybr
 
     public string Description =>
         "Returns a conclusion about the peer and the conversation it was drawn from: for each of up to five messages it "
-        + "rests on, oldest first,         that message and the messages within `radius` of its Seq in its session, in session "
+        + "rests on, oldest first, that message and the messages within `radius` of its Seq in its session, in session "
         + "order. The windows follow one another rather than being merged into one sorted list, and a message in two "
         + "windows is listed once. Each message has its id, session, sender, creation time and content.";
 

@@ -60,6 +60,8 @@ internal sealed class WorkLimitException : Exception
 /// One non-refundable ledger per operation. The 8 MiB ceiling counts only serialized normalization copies
 /// and inserted defaults. The separate weighted allowance charges 16 units per visit, linear text/number
 /// work and 128 per cloned non-null node for JsonNode, backing storage and collection slots.
+/// Chat admission caps source bytes separately, budgets inlining and rendering at 16,777,216 units and
+/// scopes each default check to a smaller allowance on that same ledger.
 /// At 384 units per allowed output byte, a two-byte array entry gets 768 units. The highest observed
 /// marginal cost in the compact single-branch fixtures is about 520 units per entry (parse a default,
 /// compare, copy, recheck and render), projecting to about 272 million units at 1 MiB. This estimate
@@ -72,6 +74,7 @@ internal sealed class NormalizationWork(JsonSerializerOptions? options = null, l
     // Cache only schema defaults: retaining trial inputs here would keep discarded trees alive.
     private Dictionary<(string Name, JsonNode? Value), long>? _memberSizes;
     private long _remaining = MaxBytes;
+    private long _minimumRemaining;
 
     public JsonSerializerOptions? Options { get; } = options;
 
@@ -79,13 +82,28 @@ internal sealed class NormalizationWork(JsonSerializerOptions? options = null, l
 
     public void Spend(long units)
     {
-        if (units > Remaining)
+        if (units > Remaining - _minimumRemaining)
         {
-            Remaining = 0;
+            Remaining = _minimumRemaining;
             throw new WorkLimitException();
         }
 
         Remaining -= units;
+    }
+
+    // Narrow the weighted allowance without resetting the shared copy-byte ledger or refunding work.
+    public T WithAllowance<T>(long units, Func<T> operation)
+    {
+        var previousMinimum = _minimumRemaining;
+        _minimumRemaining = Math.Max(previousMinimum, Remaining - units);
+        try
+        {
+            return operation();
+        }
+        finally
+        {
+            _minimumRemaining = previousMinimum;
+        }
     }
 
     public void Visit(string? text = null) => Spend(16L + (text?.Length ?? 0));

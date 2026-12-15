@@ -61,9 +61,9 @@ See [Search](https://brendankowitz.github.io/nachos/concepts/search/), [Session 
 
 - **Ask a peer a question.** `POST /v3/workspaces/{id}/peers/{peer}/chat` answers from what the peer's observer knows, as `{"content": "..."}` or, with `"stream": true`, as server-sent events. `target` asks about another peer; `session_id` or a `filters` session allowlist narrows what may be read.
 - **Reasoning levels.** `reasoning_level` is `minimal`, `low` (the default), `medium`, `high` or `max`. Each level has its own model profile, tool-call budget and output cap, set under `Nachos:Dialectic:Levels`.
-- **A bounded tool loop.** The model can search conclusions and messages, read around a conclusion, grep messages, read a date range, and follow a reasoning chain, through seven tools. Nachos owns the loop (it uses `Microsoft.Extensions.AI`, not Agent Framework), and every read goes through the same visibility policy as search.
+- **A bounded tool loop.** The model can search conclusions and messages, read around a conclusion, grep messages, read a date range, and request a reasoning chain, through seven tools. In M4 a reasoning chain contains only the requested conclusion. Nachos owns the loop (it uses `Microsoft.Extensions.AI`, not Agent Framework), and every read goes through the same visibility policy as search.
 - **Structured output and evidence.** `response_format` takes a JSON Schema (a conservative subset) and returns a validated JSON answer. `include_evidence` adds the conclusions, message references and tool calls the answer was based on. A structured answer that stays invalid after one retry is a `422`.
-- **Needs a chat model on the API host.** Without Azure OpenAI or the fake AI the route answers `503`. The chat runs in the API, not the worker. Workspace chat (`POST /v3/workspaces/{id}/chat`) is still `501`.
+- **Needs a chat model on the API host.** The chat runs in the API, not the worker. Outside Development, the shipped API requires Azure OpenAI configuration or explicit fake AI at startup. Workspace chat (`POST /v3/workspaces/{id}/chat`) is still `501`.
 
 See [Dialectic chat and reasoning levels](https://brendankowitz.github.io/nachos/concepts/dialectic-chat/).
 
@@ -103,7 +103,7 @@ These are specified and, where a route exists, return **501**:
 
 The exact method and path pairs live in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs).
 
-Options on implemented routes that need a staged feature return **422** "... is not supported in this Nachos version" rather than being ignored: `cursor` pagination on every list route (including `jobs`), `scope_id` on `POST /v3/keys`, `include_scopes`, `scope` and `in_no_scope` on the session list, and the conclusion filter fields `source_ids` and `source_message_ids`. A request that omits them, or sends `include_scopes=false`, `"scope": null` or `"in_no_scope": false`, is accepted. Any `scope` on workspace search, session context or a peer representation is also a `422`, until scopes land.
+Options on implemented routes that need a staged feature return **422** "... is not supported in this Nachos version" rather than being ignored: `cursor` pagination on every list route (including `jobs`), `scope_id` on `POST /v3/keys`, `include_scopes`, `scope` and `in_no_scope` on the session list, and the conclusion filter fields `source_ids` and `source_message_ids`. A request that omits them, or sends `include_scopes=false`, `"scope": null` or `"in_no_scope": false`, is accepted. Until scopes land, a non-null `scope` is also a `422` on workspace search, session context, peer representation, and peer chat (`POST /v3/workspaces/{id}/peers/{peer_id}/chat`).
 
 The conclusion filter field `times_derived` is a Nachos extension: Honcho's public filter documentation does not list it.
 

@@ -1,9 +1,11 @@
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
@@ -11,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Nachos.Abstractions.Stores;
 using Nachos.Api.Auth;
+using Nachos.Api.Endpoints;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
 using Nachos.Testing;
@@ -312,16 +315,84 @@ public sealed partial class ScopeMatrixTests
         calls.Count.ShouldBe(0);
     }
 
-    [Fact]
-    public async Task Chat_PeerKey_Over100DuplicateEntries_422BeforeMembership()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Chat_PeerKey_Over100DuplicateEntries_422BeforeMembership(bool useIn)
     {
         var (host, calls) = await CountingHost();
         using var _ = host;
-        var entries = string.Join(",", Enumerable.Repeat("\"s2\"", 101));
-        var error = await host.Send("POST", Chat, "{\"query\":\"q\",\"filters\":{\"session_id\":[" + entries + "]}}", AuthHost.Key("peer"), 422);
+        var entries = "[" + string.Join(",", Enumerable.Repeat("\"s2\"", 101)) + "]";
+        var allowlist = useIn ? "{\"in\":" + entries + "}" : entries;
+        var error = await host.Send("POST", Chat, "{\"query\":\"q\",\"filters\":{\"session_id\":" + allowlist + "}}", AuthHost.Key("peer"), 422);
         Location(error).ShouldBe(["body", "filters", "session_id"]);
         error.GetProperty("detail")[0].GetProperty("type").GetString().ShouldBe("too_long");
         calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData("response_format", """{"type":"object","title":""", """}""")]
+    [InlineData("filters", """{"other":""", """}""")]
+    public async Task Chat_PeerKey_OversizedMember_422BeforeMembership(string member, string prefix, string suffix)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var body = "{\"query\":\"q\",\"session_id\":\"s2\",\"" + member + "\":" + prefix
+            + "\"" + new string('é', 512 * 1024) + "\"" + suffix + "}";
+
+        await host.Send("POST", Chat, body, AuthHost.Key("session"), 401);
+        var error = await host.Send("POST", Chat, body, AuthHost.Key("peer"), 422);
+        Location(error).ShouldBe(["body", member]);
+        calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData(0, 200, 1)]
+    [InlineData(1, 422, 0)]
+    public async Task Chat_PeerKey_CountsWhitespaceInFilterSource(int extraBytes, int status, int membershipCalls)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        const string filter = """{"session_id":"s1"}""";
+        var padded = filter.Insert(1, new string(' ', 64 * 1024 - filter.Length + extraBytes));
+
+        var response = await host.Send("POST", Chat, """{"query":"q","filters":""" + padded + "}", AuthHost.Key("peer"), status);
+
+        calls.Count.ShouldBe(membershipCalls);
+        if (status == 422)
+        {
+            Location(response).ShouldBe(["body", "filters"]);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Chat_PeerKey_ExecutesTheSchemaPreparedBeforeMembership(bool stream)
+    {
+        var (host, calls) = await CountingHost();
+        using var _ = host;
+        var accessor = host.Services.GetRequiredService<IHttpContextAccessor>();
+        calls.OnMembership = () =>
+        {
+            var read = ChatEndpoints.ReadChatAsync(accessor.HttpContext.ShouldNotBeNull());
+            read.IsCompletedSuccessfully.ShouldBeTrue();
+            // Authorization already prepared this schema. If execution reads mutable options again, it produces a 422.
+            read.Result.Options.ResponseFormat.ShouldNotBeNull()["type"] = "string";
+        };
+        using var request = new HttpRequestMessage(HttpMethod.Post, Chat)
+        {
+            Content = new StringContent(
+                $$$"""{"query":"q","session_id":"s1","stream":{{{(stream ? "true" : "false")}}},"response_format":{"type":"object"}}""",
+                Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new("Bearer", AuthHost.Key("peer"));
+
+        using var response = await host.Http.SendAsync(request);
+
+        ((int)response.StatusCode).ShouldBe(200);
+        calls.Count.ShouldBe(1);
+        response.Content.Headers.ContentType?.MediaType.ShouldBe(stream ? "text/event-stream" : "application/json");
     }
 
     [Theory]
@@ -433,6 +504,7 @@ public sealed partial class ScopeMatrixTests
         {
             ServicesOverride = services =>
             {
+                services.AddHttpContextAccessor();
                 var descriptor = services.Single(service => service.ServiceType == typeof(IMemoryStore));
                 var create = descriptor.ImplementationFactory.ShouldNotBeNull();
                 services.Remove(descriptor);
@@ -454,6 +526,7 @@ public sealed partial class ScopeMatrixTests
     internal sealed class MembershipCalls
     {
         public int Count;
+        public Action? OnMembership;
     }
 
     /// <summary>Forwards a store, counting <see cref="ISessionStore.IsActiveMemberAsync"/> calls on its sessions.</summary>
@@ -477,7 +550,10 @@ public sealed partial class ScopeMatrixTests
             if (targetMethod.Name == "get_" + nameof(IMemoryStore.Sessions) && _inner is IMemoryStore store)
                 return Wrap(store.Sessions, _calls);
             if (targetMethod.Name == nameof(ISessionStore.IsActiveMemberAsync))
+            {
                 Interlocked.Increment(ref _calls.Count);
+                _calls.OnMembership?.Invoke();
+            }
             try
             {
                 return targetMethod.Invoke(_inner, args);

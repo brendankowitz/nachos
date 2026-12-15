@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using Nachos.Abstractions.Contracts;
 using Nachos.Core.Dialectic;
-using Nachos.Core.Dialectic.StructuredOutput;
 
 namespace Nachos.Core;
 
@@ -16,11 +15,14 @@ public sealed partial class NachosService
     /// <exception cref="Nachos.Abstractions.NotFoundException">The workspace or the named session does not exist.</exception>
     /// <exception cref="Nachos.Abstractions.ServiceUnavailableException">This host has no chat model, or a semantic read could not embed the query.</exception>
     public async Task<DialecticResponse> ChatAsync(string workspaceId, string peerId, DialecticOptions options,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        await ExecuteChatAsync(DialecticRequestReader.Prepare(workspaceId, peerId, options, ct: ct), ct).ConfigureAwait(false);
+
+    internal async Task<DialecticResponse> ExecuteChatAsync(PreparedChat chat, CancellationToken ct)
     {
-        var (request, format) = ReadChat(workspaceId, peerId, options, ct);
-        var answer = await dialectic.AnswerAsync(request, format, ct).ConfigureAwait(false);
-        return new DialecticResponse(answer.Content, request.IncludeEvidence ? answer.Evidence : null);
+        ct.ThrowIfCancellationRequested();
+        var answer = await dialectic.AnswerAsync(chat.Request, chat.Format, ct).ConfigureAwait(false);
+        return new DialecticResponse(answer.Content, chat.Request.IncludeEvidence ? answer.Evidence : null);
     }
 
     /// <summary>
@@ -30,19 +32,20 @@ public sealed partial class NachosService
     public async IAsyncEnumerable<DialecticStreamFrame> StreamChatAsync(string workspaceId, string peerId,
         DialecticOptions options, [EnumeratorCancellation] CancellationToken ct = default)
     {
-        var (request, format) = ReadChat(workspaceId, peerId, options, ct);
-        await foreach (var frame in dialectic.StreamAsync(request, format, ct).ConfigureAwait(false))
+        var chat = DialecticRequestReader.Prepare(workspaceId, peerId, options, ct: ct);
+        await foreach (var frame in ExecuteChatStreamAsync(chat, ct).ConfigureAwait(false))
         {
-            yield return frame.Done && !request.IncludeEvidence ? frame with { Evidence = null } : frame;
+            yield return frame;
         }
     }
 
-    private static (DialecticRequest Request, ResponseFormatSchema? Format) ReadChat(
-        string workspaceId, string peerId, DialecticOptions options, CancellationToken ct)
+    internal async IAsyncEnumerable<DialecticStreamFrame> ExecuteChatStreamAsync(PreparedChat chat,
+        [EnumeratorCancellation] CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        ArgumentNullException.ThrowIfNull(options);
-        var request = DialecticRequestReader.Read(workspaceId, peerId, options);
-        return (request, request.ResponseFormat is { } schema ? ResponseFormatSchema.Parse(schema) : null);
+        await foreach (var frame in dialectic.StreamAsync(chat.Request, chat.Format, ct).ConfigureAwait(false))
+        {
+            yield return frame.Done && !chat.Request.IncludeEvidence ? frame with { Evidence = null } : frame;
+        }
     }
 }

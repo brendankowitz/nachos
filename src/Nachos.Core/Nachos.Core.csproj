@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Nachos.Abstractions\Nachos.Abstractions.csproj" />
+    <InternalsVisibleTo Include="Nachos.Api" />
     <InternalsVisibleTo Include="Nachos.Core.Tests" />
     <InternalsVisibleTo Include="Nachos.Hosting" />
   </ItemGroup>

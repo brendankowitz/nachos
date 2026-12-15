@@ -19,6 +19,19 @@ public sealed class DialecticRequestReaderTests
     [Fact]
     public void ReasoningLevelAbsent_IsLow() => Read(new("q")).Level.ShouldBe(ReasoningLevel.Low);
 
+    [Fact]
+    public void PreparingAgainWithMutatedOptionsDoesNotReuseEarlierSchema()
+    {
+        var options = new DialecticOptions("q", ResponseFormat: new JsonObject { ["type"] = "object" });
+        var prepared = DialecticRequestReader.Prepare("w", "p", options);
+
+        options.ResponseFormat!["type"] = "string";
+
+        prepared.Format.ShouldNotBeNull().ModelSchema.GetProperty("type").GetString().ShouldBe("object");
+        Should.Throw<RequestValidationException>(() => DialecticRequestReader.Prepare("w", "p", options))
+            .Errors.ShouldHaveSingleItem().Loc.ShouldBe(["body", "response_format", "type"]);
+    }
+
     [Theory]
     [InlineData("minimal", ReasoningLevel.Minimal)]
     [InlineData("low", ReasoningLevel.Low)]

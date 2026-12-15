@@ -536,6 +536,8 @@ public sealed class NachosHttpClient : INachosClient
     /// Sent once and never retried, with no per-attempt timeout (a model can take long to answer): the caller's token and
     /// <see cref="HttpClient.Timeout"/> (100 s by default; it covers the headers and the answer body) bound it.
     /// </remarks>
+    /// <exception cref="HttpRequestException">A body over 2 MiB returns HTTP 413. For HTTP 503 (for example, no chat model), the exception carries
+    /// status 503 and any valid <c>Retry-After</c> delay under <see cref="NachosExceptionData.RetryAfter"/>.</exception>
     public async Task<DialecticResponse> ChatAsync(string workspaceId, string peerId, DialecticOptions options,
         CancellationToken ct = default)
     {
@@ -551,10 +553,13 @@ public sealed class NachosHttpClient : INachosClient
     /// the time to the response headers, and the frames after them are bounded by the caller's token alone, so pass one
     /// that cancels a stream you no longer want.
     /// </remarks>
+    /// <exception cref="HttpRequestException">A body over 2 MiB returns HTTP 413. For HTTP 503 before any frame, the exception carries status 503 and
+    /// any valid <c>Retry-After</c> delay under <see cref="NachosExceptionData.RetryAfter"/>.</exception>
     /// <exception cref="IOException">The stream ended before its terminal frame.</exception>
     public async IAsyncEnumerable<DialecticStreamFrame> StreamChatAsync(string workspaceId, string peerId,
         DialecticOptions options, [EnumeratorCancellation] CancellationToken ct = default)
     {
+        const string truncated = "The chat stream ended before its terminal frame.";
         ct.ThrowIfCancellationRequested();
         var (request, bearer) = await CreateRequestAsync(HttpMethod.Post, ChatRoute, [workspaceId, peerId], null,
             ChatBody(options, stream: true), null, ct).ConfigureAwait(false);
@@ -606,6 +611,13 @@ public sealed class NachosHttpClient : INachosClient
                     {
                         line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
                     }
+                    catch (IOException)
+                    {
+                        // A broken response body is truncation, just like EOF without a terminal frame.
+                        // Do not surface the underlying transport exception or override caller cancellation.
+                        ct.ThrowIfCancellationRequested();
+                        throw new IOException(truncated);
+                    }
                     catch (Exception ex)
                     {
                         throw Redacted(ex, bearer);
@@ -613,7 +625,8 @@ public sealed class NachosHttpClient : INachosClient
 
                     if (line is null)
                     {
-                        throw new IOException("The chat stream ended before its terminal frame.");
+                        ct.ThrowIfCancellationRequested();
+                        throw new IOException(truncated);
                     }
 
                     if (line.Length == 0)

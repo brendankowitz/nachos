@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -59,6 +60,63 @@ public sealed class ChatEndpointTests : ChatApiTest
 
         response.Status.ShouldBe(HttpStatusCode.OK);
         response.Text.ShouldBe("""{"content":null}""");
+    }
+
+    [Theory]
+    [InlineData(0, HttpStatusCode.OK)]
+    [InlineData(1, HttpStatusCode.UnprocessableEntity)]
+    public async Task SchemaSource_EnforcesRawUtf8LimitOnIgnoredTitle(int extraBytes, HttpStatusCode status)
+    {
+        const string prefix = "{\"type\":\"object\",\"title\":\"";
+        const string suffix = "\"}";
+        var remaining = 256 * 1024 - prefix.Length - suffix.Length + extraBytes;
+        var schema = prefix + new string('é', remaining / 2) + new string('a', remaining % 2) + suffix;
+        await SeedPeers();
+
+        var response = await ChatRaw("{\"query\":\"q\",\"response_format\":" + schema + "}");
+
+        response.Status.ShouldBe(status);
+        if (status == HttpStatusCode.UnprocessableEntity)
+        {
+            using var error = JsonDocument.Parse(response.Text);
+            error.RootElement.GetProperty("detail")[0].GetProperty("loc").EnumerateArray()
+                .Select(segment => segment.GetString()).ShouldBe(["body", "response_format"]);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChatBody_EnforcesTwoMiBLimit(bool knownLength)
+    {
+        await SeedPeers();
+        const string chat = """{"query":"q"}""";
+        var atLimit = chat.PadRight(2 * 1024 * 1024);
+
+        (await Post(atLimit)).ShouldBe(HttpStatusCode.OK);
+        (await Post(atLimit + " ")).ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+
+        async Task<HttpStatusCode> Post(string body)
+        {
+            using HttpContent content = knownLength
+                ? new StringContent(body, Encoding.UTF8, "application/json")
+                : new UnknownLengthJson(body);
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            using var response = await Client.PostAsync(Chat, content);
+            return response.StatusCode;
+        }
+    }
+
+    private sealed class UnknownLengthJson(string text) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            stream.WriteAsync(Encoding.UTF8.GetBytes(text)).AsTask();
     }
 
     [Theory]

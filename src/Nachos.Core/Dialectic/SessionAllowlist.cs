@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
@@ -14,9 +16,27 @@ public static class SessionAllowlist
 {
     /// <summary>Most entries one request may submit, counted before duplicates collapse.</summary>
     public const int MaxEntries = 100;
+    private const int MaxSourceBytes = 64 * 1024;
 
     private static readonly object[] FiltersLocation = ["body", "filters"];
     private static readonly object[] SessionLocation = ["body", "filters", "session_id"];
+
+    internal static void CheckRaw(JsonElement filters)
+    {
+        CheckSize(JsonMarshal.GetRawUtf8Value(filters).Length);
+        try
+        {
+            if (filters.ValueKind == JsonValueKind.Object && filters.TryGetProperty("session_id", out var sessions))
+            {
+                CheckRawEntries(sessions);
+            }
+        }
+        catch (InvalidOperationException error) when (error is not ObjectDisposedException)
+        {
+            // JsonElement's property lookup can decode malformed escaped names before the binder's name walk.
+            throw Invalid(FiltersLocation, "Invalid JSON property name.", "json_invalid", error);
+        }
+    }
 
     /// <summary>The distinct allowlisted session names in first-seen order; null when no allowlist is requested.</summary>
     /// <exception cref="RequestValidationException">The filters are not a valid allowlist; the location names the offender.</exception>
@@ -31,11 +51,17 @@ public static class SessionAllowlist
         JsonObject canonical;
         try
         {
+            CheckSize(ChatJsonSize.Measure(filters, MaxSourceBytes));
+            CheckEntries(filters);
             canonical = StrictJsonData.ToCanonical(filters)!.AsObject();
         }
-        catch (NachosValidationException error)
+        catch (Exception error) when (error is (NachosValidationException or ArgumentException or InvalidOperationException)
+            and not ObjectDisposedException)
         {
-            throw Invalid(FiltersLocation, "filters must be valid JSON data without repeated names.", "value_error", error);
+            // Lazy JsonNode containers can throw while materializing repeated names or invalid escaped text.
+            throw Invalid(FiltersLocation, error is NachosValidationException invalid
+                ? invalid.Detail
+                : "filters must be valid JSON data without repeated names.", "value_error", error);
         }
 
         JsonNode? sessions = null;
@@ -54,18 +80,69 @@ public static class SessionAllowlist
         return named ? Distinct(ReadSessions(sessions)) : null;
     }
 
+    private static void CheckEntries(JsonObject filters)
+    {
+        foreach (var (key, value) in filters)
+        {
+            if (key != "session_id") continue;
+            if (value is JsonObject wrapper)
+            {
+                foreach (var (name, members) in wrapper)
+                {
+                    if (name == "in") CheckEntries(members);
+                }
+            }
+            else
+            {
+                CheckEntries(value);
+            }
+            return;
+        }
+    }
+
+    private static void CheckEntries(JsonNode? value)
+    {
+        if (value is JsonArray array) CheckCount(array.Count);
+        if (value is JsonValue scalar && scalar.TryGetValue<JsonElement>(out var element)) CheckRawEntries(element);
+    }
+
+    private static void CheckRawEntries(JsonElement sessions)
+    {
+        if (sessions.ValueKind == JsonValueKind.Object && sessions.TryGetProperty("in", out var members))
+        {
+            sessions = members;
+        }
+        if (sessions.ValueKind == JsonValueKind.Array) CheckCount(sessions.GetArrayLength());
+    }
+
+    private static void CheckCount(int count)
+    {
+        if (count > MaxEntries)
+        {
+            throw Invalid(SessionLocation, $"At most {MaxEntries} sessions may be named.", "too_long");
+        }
+    }
+
+    private static void CheckSize(int bytes)
+    {
+        if (bytes > MaxSourceBytes)
+        {
+            throw Invalid(FiltersLocation, $"filters must not exceed {MaxSourceBytes} UTF-8 bytes.", "too_long");
+        }
+    }
+
     /// <summary>
     /// <c>session_id</c> and every allowlisted id, distinct: every session the request names, for the caller's access check.
     /// </summary>
-    public static IReadOnlyList<string> NamedSessions(DialecticOptions options)
+    internal static IReadOnlyList<string> NamedSessions(string? sessionId, IReadOnlyList<string>? allowlist)
     {
         List<string> named = [];
-        if (options.SessionId is not null)
+        if (sessionId is not null)
         {
-            named.Add(options.SessionId);
+            named.Add(sessionId);
         }
 
-        if (Parse(options.Filters) is { } allowlist)
+        if (allowlist is not null)
         {
             named.AddRange(allowlist);
         }
@@ -102,10 +179,7 @@ public static class SessionAllowlist
 
     private static List<string> ReadIds(JsonArray list, object[] location)
     {
-        if (list.Count > MaxEntries)
-        {
-            throw Invalid(SessionLocation, $"At most {MaxEntries} sessions may be named.", "too_long");
-        }
+        CheckCount(list.Count);
 
         List<string> ids = new(list.Count);
         for (var index = 0; index < list.Count; index++)

@@ -55,6 +55,210 @@ public sealed class ResponseFormatSchemaTests
     }
 
     [Fact]
+    public void ChatSchemaSource_CountsUtf8EvenForIgnoredTitle()
+    {
+        const string empty = """{"type":"object","title":""}""";
+        var remaining = 256 * 1024 - empty.Length;
+        var title = new string('é', remaining / 2) + new string('a', remaining % 2);
+        var schema = new JsonObject { ["type"] = "object", ["title"] = title };
+
+        ResponseFormatSchema.ParseForChat(schema).ModelSchema.GetRawText().ShouldBe("""{"type":"object"}""");
+
+        schema["title"] = title + "a";
+        var detail = Should.Throw<RequestValidationException>(() => ResponseFormatSchema.ParseForChat(schema))
+            .Errors.ShouldHaveSingleItem();
+        detail.Loc.ShouldBe(Root);
+        detail.Type.ShouldBe("unsupported");
+    }
+
+    [Fact]
+    public void ChatAdmission_AcceptsCatalogNearTheSourceLimit()
+    {
+        var catalog = Catalog();
+        var document = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject { ["product"] = catalog },
+        };
+        Encoding.UTF8.GetByteCount(document.ToJsonString()).ShouldBeInRange(250 * 1024, 256 * 1024);
+
+        var model = ResponseFormatSchema.ParseForChat(document).ModelSchema;
+
+        model.GetProperty("properties").GetProperty("product").GetProperty("enum").GetArrayLength().ShouldBe(23_800);
+    }
+
+    [Fact]
+    public void ChatAdmission_CapsRenderingARepeatedCatalog()
+    {
+        var document = Obj("""
+            {"type":"object","properties":{
+              "primary":{"$ref":"#/$defs/Product"},
+              "secondary":{"$ref":"#/$defs/Product"},
+              "replacement":{"$ref":"#/$defs/Product"},
+              "accessory":{"$ref":"#/$defs/Product"}},"$defs":{}}
+            """);
+        document["$defs"]!["Product"] = Catalog();
+        var work = new NormalizationWork();
+        var initial = work.Remaining;
+        var publicSchema = ResponseFormatSchema.Parse(document, work);
+        var publicUnits = initial - work.Remaining;
+        publicUnits.ShouldBeGreaterThan(16_777_216L);
+        publicSchema.ModelSchema.GetProperty("properties").GetProperty("accessory").GetProperty("enum")
+            .GetArrayLength().ShouldBe(23_800);
+
+        var error = Should.Throw<RequestValidationException>(() => ResponseFormatSchema.ParseForChat(document))
+            .Errors.ShouldHaveSingleItem();
+        error.Loc.ShouldBe(Root);
+        error.Type.ShouldBe("unsupported");
+        error.Msg.ShouldBe("structured output work limit exceeded");
+    }
+
+    private static JsonObject Catalog() => new()
+    {
+        ["type"] = "string",
+        ["enum"] = new JsonArray(Enumerable.Range(0, 23_800).Select(i => (JsonNode?)$"sku{i:D5}").ToArray()),
+    };
+
+    [Theory]
+    [InlineData(2, 16_384)]
+    [InlineData(255, 16_384)]
+    [InlineData(256, 16_384)]
+    [InlineData(257, 16_448)]
+    public void ChatAdmission_DefaultAllowanceScalesAfterTheFloor(int bytes, long expected)
+    {
+        ResponseFormatSchema.AdmissionDefaultAllowance(bytes).ShouldBe(expected);
+    }
+
+    [Fact]
+    public void ChatAdmission_DefaultAllowanceGuardsCopyingAnInsertedDefault()
+    {
+        var document = Obj("""{"type":"object","properties":{"status":{"type":"string","default":"ready"}},"default":{}}""");
+
+        // The scalar default is valid. The object can also be validated with a fresh allowance,
+        // but the smaller allowance cannot pay to clone the inserted string and finish checking.
+        var error = Should.Throw<RequestValidationException>(() =>
+            ResponseFormatSchema.ParseForChat(document, defaultAllowance: _ => 210)).Errors.ShouldHaveSingleItem();
+        error.Loc.ShouldBe(Root);
+        error.Type.ShouldBe("unsupported");
+        error.Msg.ShouldBe("structured output work limit exceeded");
+
+        var schema = ResponseFormatSchema.ParseForChat(document, defaultAllowance: _ => 512);
+        schema.ModelSchema.GetProperty("default").GetProperty("status").GetString().ShouldBe("ready");
+    }
+
+    [Fact]
+    public void ChatAdmission_AcceptsReusableDeliveryDefinitions()
+    {
+        var document = Obj("""
+            {"type":"object","properties":{},"$defs":{"Delivery":{
+              "type":"object","properties":{
+                "mode":{"enum":["standard","express","pickup"],"default":"standard"},
+                "notifications":{"type":"boolean","default":true}},
+              "default":{},"description":"Delivery preferences for this location."}}}
+            """);
+        var properties = document["properties"]!.AsObject();
+        for (var i = 0; i < 32; i++)
+        {
+            properties[$"location{i}"] = Obj("""{"$ref":"#/$defs/Delivery"}""");
+        }
+
+        var model = ResponseFormatSchema.ParseForChat(document).ModelSchema;
+        model.GetProperty("properties").EnumerateObject().Count().ShouldBe(properties.Count);
+        model.GetProperty("properties").GetProperty("location31").GetProperty("default").GetRawText()
+            .ShouldBe("""{"mode":"standard","notifications":true}""");
+
+        // A fresh allowance applies to each check, not once for all of the inlined defaults.
+        ResponseFormatSchema.ParseForChat(document, defaultAllowance: _ => 1_024).ModelSchema.GetRawText()
+            .ShouldBe(model.GetRawText());
+    }
+
+    [Fact]
+    public void ReusedDefinition_ChargesAnAnnotationOnlyOnce()
+    {
+        var document = Obj("""
+            {"type":"object","properties":{"shipping":{"$ref":"#/$defs/Address"}},
+             "$defs":{"Address":{"type":"string"}}}
+            """);
+        var address = document["$defs"]!["Address"]!.AsObject();
+        var shippingOnly = AnnotationCost();
+
+        var properties = document["properties"]!.AsObject();
+        properties["billing"] = Obj("""{"$ref":"#/$defs/Address"}""");
+        properties["returns"] = Obj("""{"$ref":"#/$defs/Address"}""");
+
+        shippingOnly.ShouldBeGreaterThan(0);
+        AnnotationCost().ShouldBe(shippingOnly);
+
+        long AnnotationCost()
+        {
+            var baseline = new NormalizationWork();
+            var plain = ResponseFormatSchema.Parse(document, baseline);
+            address["x-display-label"] = "Address";
+            var annotated = new NormalizationWork();
+            var schema = ResponseFormatSchema.Parse(document, annotated);
+            address.Remove("x-display-label");
+            schema.ModelSchema.GetRawText().ShouldBe(plain.ModelSchema.GetRawText());
+            return baseline.Remaining - annotated.Remaining;
+        }
+    }
+
+    [Fact]
+    public void ChatAdmission_AcceptsAFullSetOfDocumentedFields()
+    {
+        var document = Obj("""{"type":"object","properties":{},"$defs":{"Field":{"type":"string"}}}""");
+        var description = new string('a', 2_000);
+        document["$defs"]!["Field"]!["description"] = description;
+        var properties = document["properties"]!.AsObject();
+        for (var i = 0; i < 499; i++)
+        {
+            properties[$"field{i}"] = Obj("""{"$ref":"#/$defs/Field"}""");
+        }
+
+        var model = ResponseFormatSchema.ParseForChat(document).ModelSchema.GetProperty("properties");
+        model.EnumerateObject().Count().ShouldBe(499);
+        model.GetProperty("field498").GetProperty("description").GetString().ShouldBe(description);
+    }
+
+    [Fact]
+    public void ChatAdmission_AcceptsRepeatedGroupsOfDocumentedFields()
+    {
+        var document = Obj("""
+            {"type":"object","properties":{},"$defs":{
+              "Group":{"type":"object","properties":{}},
+              "Field":{"type":"string"}}}
+            """);
+        var definitions = document["$defs"]!.AsObject();
+        var description = new string('a', 700);
+        definitions["Field"]!["description"] = description;
+        var fields = definitions["Group"]!["properties"]!.AsObject();
+        for (var i = 0; i < 22; i++)
+        {
+            fields[$"field{i}"] = Obj("""{"$ref":"#/$defs/Field"}""");
+        }
+
+        var groups = document["properties"]!.AsObject();
+        for (var i = 0; i < 21; i++)
+        {
+            groups[$"group{i}"] = Obj("""{"$ref":"#/$defs/Group"}""");
+        }
+
+        var model = ResponseFormatSchema.ParseForChat(document).ModelSchema.GetProperty("properties");
+        model.EnumerateObject().Count().ShouldBe(21);
+        var expandedFields = model.GetProperty("group20").GetProperty("properties");
+        expandedFields.EnumerateObject().Count().ShouldBe(22);
+        expandedFields.GetProperty("field21").GetProperty("description").GetString().ShouldBe(description);
+    }
+
+    [Fact]
+    public void ChatAdmission_LargeDescriptionFitsTheSourceWorkAllowance()
+    {
+        var description = new string('a', 250 * 1024);
+        var schema = ResponseFormatSchema.ParseForChat(new JsonObject { ["type"] = "object", ["description"] = description });
+
+        schema.ModelSchema.GetProperty("description").GetString().ShouldBe(description);
+    }
+
+    [Fact]
     public void OpenApiAnnotations_IgnoredAtSchemaAndRefSitesButNotAsPropertyNames()
     {
         var schema = Parse("""
