@@ -532,6 +532,10 @@ public sealed class NachosHttpClient : INachosClient
         return ReadPage<Job>(json, [], JobNulls);
     }
 
+    /// <remarks>
+    /// Sent once and never retried, with no per-attempt timeout (a model can take long to answer): the caller's token and
+    /// <see cref="HttpClient.Timeout"/> (100 s by default; it covers the headers and the answer body) bound it.
+    /// </remarks>
     public async Task<DialecticResponse> ChatAsync(string workspaceId, string peerId, DialecticOptions options,
         CancellationToken ct = default)
     {
@@ -542,7 +546,10 @@ public sealed class NachosHttpClient : INachosClient
 
     /// <remarks>
     /// The request is sent when enumeration starts; an error status throws its mapped exception before any frame. Frames
-    /// are read as they arrive, and enumeration ends after the terminal frame without reading further.
+    /// are read as they arrive, and enumeration ends after the terminal frame without reading further. It is sent once
+    /// and never retried, with no per-attempt timeout: <see cref="HttpClient.Timeout"/> (100 s by default) bounds only
+    /// the time to the response headers, and the frames after them are bounded by the caller's token alone, so pass one
+    /// that cancels a stream you no longer want.
     /// </remarks>
     /// <exception cref="IOException">The stream ended before its terminal frame.</exception>
     public async IAsyncEnumerable<DialecticStreamFrame> StreamChatAsync(string workspaceId, string peerId,
