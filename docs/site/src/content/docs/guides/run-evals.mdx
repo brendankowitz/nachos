@@ -57,12 +57,17 @@ Before any dispatch, the owner configures the `azure-live` environment in reposi
 - **Administrator bypass:** turn off **Allow administrators to bypass configured
   protection rules**. The restrictions apply to administrators and the owner too.
 
-Set these six **environment variables** on `azure-live`. The workflow signs in through
-OIDC; no secret is needed.
+Before the first dispatch, the owner must also configure an Azure federated identity
+that trusts GitHub Actions OIDC for this repository's `azure-live` environment and
+grant it the **Cognitive Services OpenAI User** role on the Azure OpenAI resource. See
+[design §18.3](https://github.com/brendankowitz/nachos/blob/main/docs/superpowers/specs/2026-10-07-nachos-design.md#183-azure-deployment-consent-owner-rule-normative).
+
+Set these six **environment variables** on `azure-live`. The workflow signs in as that
+identity through OIDC; no secret is needed.
 
 | Variable | Used for |
 | --- | --- |
-| `AZURE_CLIENT_ID` | Federated identity client ID. The identity needs the Cognitive Services OpenAI User role on the resource. |
+| `AZURE_CLIENT_ID` | Federated identity client ID. |
 | `AZURE_TENANT_ID` | Azure tenant ID for sign-in. |
 | `AZURE_SUBSCRIPTION_ID` | Azure subscription ID for sign-in. |
 | `AZURE_OPENAI_ENDPOINT` | Absolute HTTPS endpoint; passed as `AzureOpenAI__Endpoint`. |
