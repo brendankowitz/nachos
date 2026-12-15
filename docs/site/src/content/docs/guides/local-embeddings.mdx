@@ -5,7 +5,7 @@ title: Run Nachos with local embeddings
 Nachos can embed text with a small sentence-embedding model that runs inside the API and
 worker processes, on the CPU, through ONNX Runtime. No embedding service, key or network
 call is needed once the model is on disk. It is an option beside Azure OpenAI, not a
-replacement: chat (the Deriver and the summarizer) still needs a chat model, or the
+replacement: chat (the Deriver, the summarizer and [dialectic chat](/nachos/concepts/dialectic-chat/)) still needs a chat model, or the
 [fake AI](/nachos/concepts/memory-formation/), which is not memory quality.
 
 ## The models

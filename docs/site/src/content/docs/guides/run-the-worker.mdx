@@ -8,6 +8,11 @@ embeds message chunks for search, and runs deletion jobs. With SQL Server it is
 not run it: the API runs the same loops itself. Read [Memory formation](/nachos/concepts/memory-formation/)
 first for what the loops do.
 
+The worker does not answer chat. [Dialectic chat](/nachos/concepts/dialectic-chat/) runs
+synchronously on the API host, so the API needs a chat model (or the fake AI) as well, and
+`503` is what a chat gets without one. With SQL Server, give the API the same Azure OpenAI
+settings as the worker (see below).
+
 ## Prerequisites
 
 - **A database with the M3 schema.** The worker never deploys the schema. The schema
@@ -51,7 +56,7 @@ worker with the same values:
 
 The API needs them too: it embeds the text of `conclusions/query` and of
 API-created conclusions with the same model the worker uses, or the vectors would not be
-comparable. Authentication uses `DefaultAzureCredential`: managed identity in Azure, your
+comparable, and it is the host that runs dialectic chat, so it calls the chat deployment as well. Authentication uses `DefaultAzureCredential`: managed identity in Azure, your
 `az login` locally. Grant that identity the **Cognitive Services OpenAI User** role on the
 account. To run the AppHost against Azure OpenAI, set `AzureOpenAI:Endpoint` (and the
 deployments) in the AppHost's user secrets or environment; it then passes them to both hosts

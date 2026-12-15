@@ -29,7 +29,7 @@ flowchart TB
     direction LR
     auth["Auth: NachosKey or Entra token"] --> gate["Validation, idempotency, write admission"]
   end
-  core["Nachos.Core: messages, memory reads, search, context, deletion"]
+  core["Nachos.Core: messages, memory reads, search, context, dialectic chat, deletion"]
   worker["Worker host: queue consumer (Deriver, Summarizer, deletion jobs) and reconciler"]
   store["Storage contracts: IMemoryStore"]
   ai["AI providers: chat and embeddings"]
@@ -57,7 +57,7 @@ flowchart TB
   token, checks the key's reach against the route, validates the body, replays idempotent
   requests, and refuses writes under a resource that is being deleted. See [Authentication](/nachos/guides/auth/).
 - **Core.** The memory operations: messages, conclusions, representations, peer cards, search,
-  session context and deletion. Every read that returns memory passes through one visibility
+  session context, dialectic chat and deletion. Every read that returns memory passes through one visibility
   policy (see [Observation model](/nachos/concepts/observation-model/#who-can-read-what)).
 - **Storage.** One set of contracts with two providers. SQL Server is the durable one; the
   in-memory provider keeps the same queue, lease and fencing rules, for tests and quick starts.
@@ -66,15 +66,16 @@ flowchart TB
 
 ## Who calls a model
 
-Only two kinds of work call a chat model, and both run in the worker. Embeddings are needed in
-more places, including on the request path to embed a search query.
+Three kinds of work call a chat model. The Deriver and the Summarizer run in the worker;
+[dialectic chat](/nachos/concepts/dialectic-chat/) answers a request, so it runs on the API host.
+Embeddings are needed in more places, including on the request path to embed a search query.
 
 ```mermaid
 flowchart LR
   classDef planned stroke-dasharray: 5 5,color:#6b7280
   deriver["Deriver: facts about a peer"]
   summarizer["Summarizer: short and long summaries"]
-  dialectic["Dialectic chat (planned, M4)"]:::planned
+  dialectic["Dialectic chat: peer questions, on the API host"]
   dream["Dreaming (planned, M5)"]:::planned
   reconciler["Reconciler: chunks and conclusions"]
   reads["Search and semantic reads: the query"]
@@ -84,11 +85,12 @@ flowchart LR
   embedBackends["Azure OpenAI embedding deployment, a local ONNX model, or the fake AI"]
   deriver --> chat
   summarizer --> chat
-  dialectic -.-> chat
+  dialectic --> chat
   dream -.-> chat
   deriver --> embed
   reconciler --> embed
   reads --> embed
+  dialectic --> embed
   chat --> chatBackends
   embed --> embedBackends
 ```
@@ -121,7 +123,8 @@ flowchart LR
   policy --> list["Conclusions list and query"]
   policy --> search["Search: workspace, session, peer"]
   policy --> sctx["Session context"]
-  policy -.-> chat["Peer and workspace chat (planned, M4 and M6)"]:::planned
+  policy --> chat["Peer chat: an answer written from what the policy allows"]
+  policy -.-> wchat["Workspace chat (planned, M6)"]:::planned
 ```
 
 | Output | Route | Built from |
@@ -131,6 +134,7 @@ flowchart LR
 | Conclusions | `POST .../conclusions/list` and `.../conclusions/query` | Conclusions, filtered, or nearest to a query |
 | Search | `POST .../search` on a workspace, session or peer | Messages, by [hybrid search](/nachos/concepts/search/) |
 | Session context | `GET .../sessions/{id}/context` | Messages, a summary, and optionally a representation and card, within a [token budget](/nachos/concepts/session-context/) |
+| Peer chat | `POST /v3/workspaces/{id}/peers/{id}/chat` | A model's answer, written from conclusions and messages it reads through tools; JSON or server-sent events, optionally structured, with evidence. See [Dialectic chat](/nachos/concepts/dialectic-chat/) |
 
 ## Deployment
 
@@ -194,7 +198,7 @@ takes an existing endpoint.
 | Project | Responsibility |
 | --- | --- |
 | `Nachos.Abstractions` | Wire contracts, domain records, `INachosClient`, and the storage contracts (stores, work queue, search). Depends only on the .NET base library. |
-| `Nachos.Core` | Memory operations, the Deriver, Summarizer and deletion handlers, the queue consumer and reconciler, hybrid search, session context, and the visibility policy. Never references SQL types. |
+| `Nachos.Core` | Memory operations, the Deriver, Summarizer and deletion handlers, the dialectic (peer chat and its tools), the queue consumer and reconciler, hybrid search, session context, and the visibility policy. Never references SQL types. |
 | `Nachos.Hosting` | `AddNachos()` and `AddNachosWorker()`: composition, AI provider selection and startup checks. |
 | `Nachos.DataLayer.SqlServer` | The SQL Server provider: EF Core for query mapping, SqlClient for vectors, full-text, the queue and leases, and the schema deployer. |
 | `Nachos.DataLayer.SqlServer.Database` (and `.Sql2025`) | The database project that owns all DDL, built as two dacpacs, for Azure SQL and SQL Server 2025. |
@@ -207,12 +211,13 @@ takes an existing endpoint.
 
 ## What's built today
 
-| Built (M1 to M3) | Planned |
+| Built (M1 to M4) | Planned |
 | --- | --- |
-| Workspaces, peers, sessions, memberships, messages | Dialectic chat, `P/chat` (M4) |
-| Transactional queue, fenced leases, worker host, reconciler | Dreaming: deduction, induction, card refresh (M5) |
-| Deriver, deduplication, conclusions, representation, peer cards set by you | Scopes, workspace chat, webhooks, upload (M6) |
-| Summaries, hybrid search, session context, deletion jobs and `W/jobs` | MCP endpoint, approximate vector search, packaging (M7) |
+| Workspaces, peers, sessions, memberships, messages | Dreaming: deduction, induction, card refresh (M5) |
+| Transactional queue, fenced leases, worker host, reconciler | Scopes, workspace chat, webhooks, upload (M6) |
+| Deriver, deduplication, conclusions, representation, peer cards set by you | MCP endpoint, approximate vector search, packaging (M7) |
+| Summaries, hybrid search, session context, deletion jobs and `W/jobs` | |
+| [Dialectic chat](/nachos/concepts/dialectic-chat/), `P/chat`: reasoning levels, tools, streaming, structured output, evidence | |
 
 ## Design sources
 
