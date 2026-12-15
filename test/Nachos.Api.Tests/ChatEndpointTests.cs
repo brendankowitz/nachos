@@ -62,18 +62,26 @@ public sealed class ChatEndpointTests : ChatApiTest
         response.Text.ShouldBe("""{"content":null}""");
     }
 
-    [Fact]
-    public async Task SchemaSource_AtRawUtf8Limit_AcceptsIgnoredTitle()
+    [Theory]
+    [InlineData(0, HttpStatusCode.OK)]
+    [InlineData(1, HttpStatusCode.UnprocessableEntity)]
+    public async Task SchemaSource_EnforcesRawUtf8LimitOnIgnoredTitle(int extraBytes, HttpStatusCode status)
     {
         const string prefix = "{\"type\":\"object\",\"title\":\"";
         const string suffix = "\"}";
-        var remaining = 1024 * 1024 - prefix.Length - suffix.Length;
+        var remaining = 256 * 1024 - prefix.Length - suffix.Length + extraBytes;
         var schema = prefix + new string('é', remaining / 2) + new string('a', remaining % 2) + suffix;
         await SeedPeers();
 
         var response = await ChatRaw("{\"query\":\"q\",\"response_format\":" + schema + "}");
 
-        response.Status.ShouldBe(HttpStatusCode.OK);
+        response.Status.ShouldBe(status);
+        if (status == HttpStatusCode.UnprocessableEntity)
+        {
+            using var error = JsonDocument.Parse(response.Text);
+            error.RootElement.GetProperty("detail")[0].GetProperty("loc").EnumerateArray()
+                .Select(segment => segment.GetString()).ShouldBe(["body", "response_format"]);
+        }
     }
 
     [Theory]

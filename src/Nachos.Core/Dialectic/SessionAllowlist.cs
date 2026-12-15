@@ -16,6 +16,7 @@ public static class SessionAllowlist
 {
     /// <summary>Most entries one request may submit, counted before duplicates collapse.</summary>
     public const int MaxEntries = 100;
+    private const int MaxSourceBytes = 64 * 1024;
 
     private static readonly object[] FiltersLocation = ["body", "filters"];
     private static readonly object[] SessionLocation = ["body", "filters", "session_id"];
@@ -50,7 +51,7 @@ public static class SessionAllowlist
         JsonObject canonical;
         try
         {
-            CheckSize(ChatJsonSize.Measure(filters));
+            CheckSize(ChatJsonSize.Measure(filters, MaxSourceBytes));
             CheckEntries(filters);
             canonical = StrictJsonData.ToCanonical(filters)!.AsObject();
         }
@@ -123,9 +124,9 @@ public static class SessionAllowlist
 
     private static void CheckSize(int bytes)
     {
-        if (bytes > ChatJsonSize.MaxMemberBytes)
+        if (bytes > MaxSourceBytes)
         {
-            throw Invalid(FiltersLocation, $"filters must not exceed {ChatJsonSize.MaxMemberBytes} UTF-8 bytes.", "too_long");
+            throw Invalid(FiltersLocation, $"filters must not exceed {MaxSourceBytes} UTF-8 bytes.", "too_long");
         }
     }
 

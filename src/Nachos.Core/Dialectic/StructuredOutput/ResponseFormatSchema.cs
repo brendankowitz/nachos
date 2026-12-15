@@ -60,6 +60,7 @@ public sealed class ResponseFormatSchema
     private const int MaxNodes = 500;
     private const int MaxJsonDepth = 64;
     private const int MaxSchemaBytes = SchemaNode.MaxSerializedBytes;
+    private const int MaxChatSourceBytes = 256 * 1024;
     private const int MaxResolutionSteps = 50_000;
     private const long AdmissionInliningWorkLimit = 16 * 1024 * 1024;
 
@@ -111,14 +112,14 @@ public sealed class ResponseFormatSchema
 
     internal static void CheckSourceSize(int bytes)
     {
-        if (bytes > ChatJsonSize.MaxMemberBytes)
+        if (bytes > MaxChatSourceBytes)
         {
-            throw Reject(Location, $"the response_format source is larger than {ChatJsonSize.MaxMemberBytes} UTF-8 bytes", "unsupported");
+            throw Reject(Location, $"the response_format source is larger than {MaxChatSourceBytes} UTF-8 bytes", "unsupported");
         }
     }
 
     internal static long AdmissionAllowance(int admittedSourceBytes) =>
-        Math.Clamp(384L * admittedSourceBytes, 65_536L, 384L * MaxSchemaBytes);
+        Math.Clamp(384L * admittedSourceBytes, 65_536L, 384L * MaxChatSourceBytes);
 
     internal static long AdmissionDefaultAllowance(long defaultBytes) => Math.Max(16_384L, 64 * defaultBytes);
 
@@ -128,7 +129,7 @@ public sealed class ResponseFormatSchema
         int sourceBytes;
         try
         {
-            sourceBytes = rawSourceBytes ?? ChatJsonSize.Measure(responseFormat);
+            sourceBytes = rawSourceBytes ?? ChatJsonSize.Measure(responseFormat, MaxChatSourceBytes);
             CheckSourceSize(sourceBytes);
         }
         catch (NachosValidationException ex)

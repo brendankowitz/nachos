@@ -354,7 +354,7 @@ public sealed partial class ScopeMatrixTests
         var (host, calls) = await CountingHost();
         using var _ = host;
         const string filter = """{"session_id":"s1"}""";
-        var padded = filter.Insert(1, new string(' ', 1024 * 1024 - filter.Length + extraBytes));
+        var padded = filter.Insert(1, new string(' ', 64 * 1024 - filter.Length + extraBytes));
 
         var response = await host.Send("POST", Chat, """{"query":"q","filters":""" + padded + "}", AuthHost.Key("peer"), status);
 

@@ -12,14 +12,12 @@ namespace Nachos.Core.Dialectic;
 /// <summary>Counts chat JSON without serializing the tree or invoking converters attached to JsonValue.</summary>
 internal static class ChatJsonSize
 {
-    public const int MaxMemberBytes = 1024 * 1024;
-
-    public static int Measure(JsonNode node)
+    public static int Measure(JsonNode node, int limit)
     {
-        var remaining = MaxMemberBytes;
+        var remaining = limit;
         try
         {
-            return Count(node, 0, ref remaining) ? MaxMemberBytes - remaining : MaxMemberBytes + 1;
+            return Count(node, 0, ref remaining) ? limit - remaining : limit + 1;
         }
         catch (Exception error) when (error is (InvalidOperationException or ArgumentException) and not ObjectDisposedException)
         {

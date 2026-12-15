@@ -58,7 +58,7 @@ public sealed class ResponseFormatSchemaTests
     public void ChatSchemaSource_CountsUtf8EvenForIgnoredTitle()
     {
         const string empty = """{"type":"object","title":""}""";
-        var remaining = 1024 * 1024 - empty.Length;
+        var remaining = 256 * 1024 - empty.Length;
         var title = new string('é', remaining / 2) + new string('a', remaining % 2);
         var schema = new JsonObject { ["type"] = "object", ["title"] = title };
 
@@ -76,8 +76,8 @@ public sealed class ResponseFormatSchemaTests
     {
         ResponseFormatSchema.AdmissionAllowance(170).ShouldBe(65_536);
         ResponseFormatSchema.AdmissionAllowance(171).ShouldBe(65_664);
-        ResponseFormatSchema.AdmissionAllowance(ModelSchemaLimit).ShouldBe(402_653_184);
-        ResponseFormatSchema.AdmissionAllowance(ModelSchemaLimit + 1).ShouldBe(402_653_184);
+        ResponseFormatSchema.AdmissionAllowance(256 * 1024).ShouldBe(100_663_296);
+        ResponseFormatSchema.AdmissionAllowance(256 * 1024 + 1).ShouldBe(100_663_296);
     }
 
     [Theory]
@@ -213,7 +213,7 @@ public sealed class ResponseFormatSchemaTests
     [Fact]
     public void ChatAdmission_LargeDescriptionFitsTheSourceWorkAllowance()
     {
-        var description = new string('a', 900 * 1024);
+        var description = new string('a', 250 * 1024);
         var schema = ResponseFormatSchema.ParseForChat(new JsonObject { ["type"] = "object", ["description"] = description });
 
         schema.ModelSchema.GetProperty("description").GetString().ShouldBe(description);

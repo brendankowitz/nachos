@@ -150,6 +150,26 @@ public sealed class SessionAllowlistTests
         SessionAllowlist.Parse(Filters("""{"session_id":["a","b","a"]}""")).ShouldBe(["a", "b"]);
 
     [Fact]
+    public void WholeFilters_CountsEscapedUtf8InSessionIds()
+    {
+        const string prefix = """{"session_id":[""";
+        const string suffix = "]}";
+        var emptyIds = string.Join(",", Enumerable.Repeat("\"\"", 100));
+        var escapedLetters = (64 * 1024 - prefix.Length - emptyIds.Length - suffix.Length) / 6;
+        var ids = Enumerable.Range(0, 100).Select(i =>
+            string.Concat(Enumerable.Repeat(@"\u0073", escapedLetters / 100 + (i < escapedLetters % 100 ? 1 : 0)))).ToArray();
+        string Json() => prefix + string.Join(",", ids.Select(id => "\"" + id + "\"")) + suffix;
+
+        Json().Length.ShouldBe(64 * 1024);
+        SessionAllowlist.Parse(Filters(Json())).ShouldBe([new string('s', 109), new string('s', 108)]);
+
+        ids[0] += "s";
+        var error = Should.Throw<RequestValidationException>(() => SessionAllowlist.Parse(Filters(Json()))).Errors.ShouldHaveSingleItem();
+        error.Loc.ShouldBe(["body", "filters"]);
+        error.Type.ShouldBe("too_long");
+    }
+
+    [Fact]
     public void WholeFilters_TooLargeEvenWithUnsupportedKey()
     {
         var filters = new JsonObject { ["other"] = new string('é', 512 * 1024) };

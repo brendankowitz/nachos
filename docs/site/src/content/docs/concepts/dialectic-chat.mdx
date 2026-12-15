@@ -38,9 +38,9 @@ still answers `501` until M6.
 | `filters` | A session allowlist. See [What a chat can read](#what-a-chat-can-read). |
 | `scope` | Omitted or `null` only. Any other value is a `422` until scopes exist (M6). |
 
-The HTTP request body is capped at 2 MiB. Within it, `response_format` and
-`filters` each have a 1 MiB source limit before validation, including ignored
-schema annotations.
+The HTTP request body is capped at 2 MiB. Before binding, `response_format` is
+limited to 256 KiB and `filters` to 64 KiB of raw UTF-8, including ignored schema
+annotations. In-process chat applies the same limits to compact UTF-8 JSON.
 
 A property name repeated at any depth of the body is a `422`.
 
