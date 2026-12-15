@@ -68,7 +68,7 @@ Nachos.Evals report --results <run-id>.json --pricing <path>
 - Without `--corpus` every corpus in the directory runs. `--levels` takes any of `minimal`, `low`, `medium`, `high`, `max`;
   every question is asked at every level given.
 - Exit codes: `0` succeeded, `1` the run or report failed (message on standard error; in a live run this includes a model
-  provider error or an Azure authentication failure), `2` invalid arguments, `3` live mode refused.
+  provider error or timeout or an Azure authentication failure), `2` invalid arguments, `3` live mode refused.
 - Configuration comes from environment variables (`AzureOpenAI__Endpoint` is `AzureOpenAI:Endpoint`). The harness's own host
   settings make every Deriver unit due at once and run the worker one unit at a time (`Nachos:Deriver:EligibilityTokens=1`,
   `Nachos:Deriver:MaxAge=00:00:00`, `Worker:MaxConcurrency=1`, short worker and reconciler polls); an environment variable

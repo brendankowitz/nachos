@@ -106,6 +106,7 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         "Azure.Core:CredentialUnavailableException",
         "request-failed",
         "http-request",
+        "http-timeout",
     ];
 
     [Theory]
@@ -118,6 +119,8 @@ public sealed class FakeAiSmokeRunTests : IDisposable
             "client-result" => new ClientResultException(message),
             "request-failed" => new RequestFailedException(403, message),
             "http-request" => new HttpRequestException(message),
+            // How HttpClient, under the OpenAI and Azure SDK pipelines, reports a request that ran out of time.
+            "http-timeout" => new TaskCanceledException(message, new TimeoutException(message)),
             // Azure.Identity and the newer Azure.Core both define the credential failures, so each is thrown in both forms.
             _ => AzureCredentialFailure(failure, message),
         };
@@ -142,6 +145,20 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         exit.ShouldBe(Program.Failed);
         stderr.ToString().ShouldContain(message);
         provider.JudgeCalls.ShouldBe(1);
+        Directory.Exists(output).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task OfflineRun_CanceledByTheCaller_PropagatesTheCancellation()
+    {
+        // The control for the timeout case above: a cancellation the caller asked for is not reported as a failed run.
+        using var cancel = new CancellationTokenSource();
+        await cancel.CancelAsync();
+        var output = Path.Combine(_directory, "canceled");
+
+        await Should.ThrowAsync<OperationCanceledException>(() => Program.RunAsync(
+            ["--mode", "offline", "--corpora-dir", CorpusTests.CorporaDirectory, "--levels", "low", "--out", output],
+            null, new ConfigurationBuilder().Build(), NoLiveAI, new StringWriter(), new StringWriter(), cancel.Token));
         Directory.Exists(output).ShouldBeFalse();
     }
 

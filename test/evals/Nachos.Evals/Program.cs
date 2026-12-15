@@ -84,7 +84,7 @@ internal static class Program
                     ? await ReportAsync(options, output, error, ct).ConfigureAwait(false)
                     : await RunEvalAsync(options, liveApproval, configuration, liveAI, output, error, ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (IsFailure(ex))
+        catch (Exception ex) when (IsFailure(ex) || IsProviderTimeout(ex, ct))
         {
             await error.WriteLineAsync($"error: {ex.Message}").ConfigureAwait(false);
             return Failed;
@@ -100,6 +100,14 @@ internal static class Program
         ex is InvalidDataException or IOException or UnauthorizedAccessException or TimeoutException or InvalidOperationException
             or NachosException or ArgumentException or ClientResultException or RequestFailedException or HttpRequestException
         || IsAzureAuthenticationFailure(ex);
+
+    /// <summary>
+    /// A cancellation the run did not ask for: how HttpClient, under the SDKs' pipelines, reports a provider call that timed
+    /// out (a <see cref="TaskCanceledException"/>, not a <see cref="TimeoutException"/>). One the caller asked for is not a
+    /// failure, and propagates.
+    /// </summary>
+    private static bool IsProviderTimeout(Exception ex, CancellationToken ct) =>
+        ex is OperationCanceledException && !ct.IsCancellationRequested;
 
     /// <summary>
     /// <c>Azure.Identity.AuthenticationFailedException</c>, or <c>CredentialUnavailableException</c> derived from it.
