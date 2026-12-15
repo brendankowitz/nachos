@@ -1,5 +1,10 @@
+using System.ClientModel;
+using System.Reflection;
 using System.Text.Json.Nodes;
+using Azure;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Nachos.Core.Llm;
 using Nachos.Hosting;
 using Shouldly;
@@ -92,8 +97,64 @@ public sealed class FakeAiSmokeRunTests : IDisposable
     internal static Action<NachosBuilder> NoLiveAI(LiveSettings settings) =>
         throw new InvalidOperationException("An offline run selected the live AI.");
 
+    public static TheoryData<string> ProviderFailures() =>
+    [
+        "client-result",
+        "Azure.Identity:AuthenticationFailedException",
+        "Azure.Identity:CredentialUnavailableException",
+        "Azure.Core:AuthenticationFailedException",
+        "Azure.Core:CredentialUnavailableException",
+        "request-failed",
+        "http-request",
+    ];
+
+    [Theory]
+    [MemberData(nameof(ProviderFailures))]
+    public async Task LiveRun_ProviderFailureInTheJudge_ExitsFailed(string failure)
+    {
+        const string message = "the provider failed this judge call";
+        Exception error = failure switch
+        {
+            "client-result" => new ClientResultException(message),
+            "request-failed" => new RequestFailedException(403, message),
+            "http-request" => new HttpRequestException(message),
+            // Azure.Identity and the newer Azure.Core both define the credential failures, so each is thrown in both forms.
+            _ => AzureCredentialFailure(failure, message),
+        };
+        // The fake AI answers the Deriver and the dialectic; only the judge's provider calls throw. No call leaves the process.
+        await using var fake = EvalHost.Create(new ConfigurationBuilder().Build(), "judge-failure-fake", EvalHost.FakeAI);
+        var provider = new FailingJudgeClient(fake.ChatClients, error);
+        Action<NachosBuilder> liveAI(LiveSettings _) => nachos => nachos.UseFakeAI().UseChatClient((_, _) => provider);
+        var output = Path.Combine(_directory, failure);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AzureOpenAI:Endpoint"] = "https://eval-judge-failure.invalid/",
+            ["AzureOpenAI:ChatDeployment"] = "chat-deployment",
+            ["AzureOpenAI:EmbeddingDeployment"] = "embedding-deployment",
+        }).Build();
+        var stderr = new StringWriter();
+
+        // Approved by parameter only; the process environment never holds the approval.
+        var exit = await Program.RunAsync(
+            ["--mode", "live", "--corpora-dir", CorpusTests.CorporaDirectory, "--corpus", "team-project", "--levels", "low", "--out", output],
+            LiveGuard.ApprovalValue, configuration, liveAI, new StringWriter(), stderr, CancellationToken.None);
+
+        exit.ShouldBe(Program.Failed);
+        stderr.ToString().ShouldContain(message);
+        provider.JudgeCalls.ShouldBe(1);
+        Directory.Exists(output).ShouldBeFalse();
+    }
+
     private static IEnumerable<string> CorpusIds(JsonObject run) =>
         run["corpora"]!.AsArray().Select(corpus => corpus!["id"]!.GetValue<string>());
+
+    /// <summary>"Azure.Identity:CredentialUnavailableException", say, built from that assembly's own definition.</summary>
+    private static Exception AzureCredentialFailure(string failure, string message)
+    {
+        var parts = failure.Split(':');
+        var type = Assembly.Load(parts[0]).GetType($"Azure.Identity.{parts[1]}", throwOnError: true)!;
+        return (Exception)Activator.CreateInstance(type, message)!;
+    }
 
     /// <summary>Runs the console app's offline mode into its own directory and returns the one results file it wrote.</summary>
     private async Task<JsonObject> RunAsync(string name, params string[] arguments)
@@ -113,5 +174,42 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         results["model_deployments"].ShouldBeNull();
         results["metrics"]!["conclusion_precision"].ShouldBeNull();
         return results;
+    }
+
+    /// <summary>
+    /// A provider that throws <paramref name="failure"/> for the judge and passes every other agent's call to the fake AI's
+    /// pipeline for that agent.
+    /// </summary>
+    private sealed class FailingJudgeClient(NachosChatClients fake, Exception failure) : IChatClient
+    {
+        private int _judgeCalls;
+
+        public int JudgeCalls => Volatile.Read(ref _judgeCalls);
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            Pipeline(options).GetResponseAsync(messages, options, cancellationToken);
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            Pipeline(options).GetStreamingResponseAsync(messages, options, cancellationToken);
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+
+        private IChatClient Pipeline(ChatOptions? options)
+        {
+            var agent = (string)options!.AdditionalProperties![AgentCallTags.AgentTag]!;
+            if (agent == LlmJudge.AgentName)
+            {
+                Interlocked.Increment(ref _judgeCalls);
+                throw failure;
+            }
+
+            return fake.ForAgent(agent);
+        }
     }
 }

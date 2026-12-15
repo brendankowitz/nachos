@@ -67,8 +67,8 @@ Nachos.Evals report --results <run-id>.json --pricing <path>
 
 - Without `--corpus` every corpus in the directory runs. `--levels` takes any of `minimal`, `low`, `medium`, `high`, `max`;
   every question is asked at every level given.
-- Exit codes: `0` succeeded, `1` the run or report failed (message on standard error), `2` invalid arguments, `3` live mode
-  refused.
+- Exit codes: `0` succeeded, `1` the run or report failed (message on standard error; in a live run this includes a model
+  provider error or an Azure authentication failure), `2` invalid arguments, `3` live mode refused.
 - Configuration comes from environment variables (`AzureOpenAI__Endpoint` is `AzureOpenAI:Endpoint`). The harness's own host
   settings make every Deriver unit due at once and run the worker one unit at a time (`Nachos:Deriver:EligibilityTokens=1`,
   `Nachos:Deriver:MaxAge=00:00:00`, `Worker:MaxConcurrency=1`, short worker and reconciler polls); an environment variable
@@ -76,8 +76,9 @@ Nachos.Evals report --results <run-id>.json --pricing <path>
 
 How a run works: one in-process host (`AddNachos` with the in-memory provider, `AddNachosWorker`) gets a fresh workspace per
 corpus. It creates the peers and the sessions with their members, appends every message with its `created_at`, starts the
-worker, and waits until `W/queue/status` shows no pending or in-progress work and nothing is left to embed (a timeout or a
-dead-lettered work item fails the run, as does an embedding the reconciler gave up on and marked failed, whose text would be missing from vector reads). Then it asks every question at every level through `NachosService.ChatAsync` with
+worker, and waits until `W/queue/status` shows no pending or in-progress work and nothing is left to embed. A timeout, a
+dead-lettered work item, or an embedding the reconciler gave up on and marked failed (its text would be missing from vector
+reads) fails the run. Then it asks every question at every level through `NachosService.ChatAsync` with
 `include_evidence: true`.
 
 ## Running live (owner only)

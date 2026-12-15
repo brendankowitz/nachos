@@ -1,6 +1,8 @@
+using System.ClientModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using Azure;
 using Microsoft.Extensions.Configuration;
 using Nachos.Abstractions;
 using Nachos.Core.Dialectic;
@@ -29,7 +31,8 @@ internal static class Program
         workflow runs it.
         report writes <run-id>.priced.json and <run-id>.priced.md beside the recorded run.
 
-        Exit codes: 0 succeeded, 1 the run or report failed, 2 invalid arguments, 3 live mode refused.
+        Exit codes: 0 succeeded, 1 the run or report failed (including a model provider or credential failure), 2 invalid
+        arguments, 3 live mode refused.
         """;
 
     private static readonly string[] RunOptions = ["--mode", "--corpora-dir", "--corpus", "--levels", "--out", "--pricing"];
@@ -81,12 +84,39 @@ internal static class Program
                     ? await ReportAsync(options, output, error, ct).ConfigureAwait(false)
                     : await RunEvalAsync(options, liveApproval, configuration, liveAI, output, error, ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or TimeoutException
-                                       or InvalidOperationException or NachosException or ArgumentException)
+        catch (Exception ex) when (IsFailure(ex))
         {
             await error.WriteLineAsync($"error: {ex.Message}").ConfigureAwait(false);
             return Failed;
         }
+    }
+
+    /// <summary>
+    /// A failure reported as <see cref="Failed"/>: bad input or output, a run that could not finish, or, in a live run, a
+    /// model provider or credential that failed a call (an OpenAI SDK, Azure or HTTP error, or an Azure authentication
+    /// failure). Anything else is a harness bug and is left to crash with its stack trace.
+    /// </summary>
+    private static bool IsFailure(Exception ex) =>
+        ex is InvalidDataException or IOException or UnauthorizedAccessException or TimeoutException or InvalidOperationException
+            or NachosException or ArgumentException or ClientResultException or RequestFailedException or HttpRequestException
+        || IsAzureAuthenticationFailure(ex);
+
+    /// <summary>
+    /// <c>Azure.Identity.AuthenticationFailedException</c>, or <c>CredentialUnavailableException</c> derived from it.
+    /// Azure.Identity and newer Azure.Core each define the type, and a credential throws its own assembly's, so it is
+    /// matched by name.
+    /// </summary>
+    private static bool IsAzureAuthenticationFailure(Exception ex)
+    {
+        for (var type = ex.GetType(); type is not null; type = type.BaseType)
+        {
+            if (type.FullName == "Azure.Identity.AuthenticationFailedException")
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static async Task<int> RunEvalAsync(Dictionary<string, string> options, string? liveApproval,
