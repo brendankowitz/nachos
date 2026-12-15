@@ -304,7 +304,7 @@ function Assert-JobCredentials {
     foreach ($entry in (Child $Document 'jobs').Children.GetEnumerator()) {
         $jobName = $entry.Key.Value
         $job = $entry.Value
-        $isReviewedDeploy = $File -ceq 'docs-site.yml' -and $jobName -ceq 'deploy'
+        $isReviewedDeploy = $File -eq 'docs-site.yml' -and $jobName -eq 'deploy'
         $isReviewedLive = $File -ceq $liveWorkflowFile -and $jobName -ceq 'live'
         if ((HasKey $job 'permissions') -and (GrantsCredential (Child $job 'permissions')) -and -not ($isReviewedDeploy -or $isReviewedLive)) {
             throw "$File job $jobName cannot grant write, Pages or OIDC credentials."
@@ -403,7 +403,7 @@ foreach ($workflowFile in $workflowFiles) {
     Assert-TopPermissions $root $file
     Assert-JobCredentials $root $file
     Assert-LiveApprovalReserved $root $file
-    if ($file -ceq 'docs-site.yml') {
+    if ($file -eq 'docs-site.yml') {
         $jobs = Child $root 'jobs'
         foreach ($entry in $jobs.Children.GetEnumerator()) {
             $jobName = $entry.Key.Value
@@ -596,6 +596,11 @@ foreach ($workflowFile in $workflowFiles) {
     Test-Mutation @{ Name = 'id-token: write outside the reviewed jobs'; Target = (Child $root 'jobs'); Apply = $setKey; Key = 'policy-oidc-probe'
         Value = $oidcProbe; Expect = 'job policy-oidc-probe cannot grant write, Pages or OIDC credentials' } { Assert-JobCredentials $root $file }
     $mutants++
+    if ($file -eq 'docs-site.yml') {
+        # The Pages exception matches its name case-insensitively, as it did before the live profile; only the
+        # live profile is bound to an exact case.
+        Assert-JobCredentials $root $file.ToUpperInvariant()
+    }
     # Outside evals-live.yml no scope is exempt, so any job with steps proves the guard.
     $stepJob = @((Child $root 'jobs').Children.Values | Where-Object { HasKey $_ 'steps' })[0]
     foreach ($mutation in (New-LiveApprovalMutations $root $stepJob (Child $stepJob 'steps').Children[0])) {
