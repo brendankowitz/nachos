@@ -42,28 +42,48 @@ public sealed class EvalHostTests
     {
         // The last batch's commit drains the queue but is held before the Deriver publishes its dedup sample, until the worker
         // stops. A host that took a drained queue as the end of ingestion would return with that sample still to come, and
-        // the run's mean would be missing it.
+        // the run's mean would be missing it. The held commit's lease is lost first, while the worker runs on, so a hold that
+        // ended on the lease's token rather than the worker's stop would let the sample out early.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var corpus = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory).Single(c => c.Id == "household-preferences");
         var store = new CommitPausingStore(new InMemoryMemoryStore(TimeProvider.System));
-        var host = EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), EvalHost.FakeAI, store);
+        // A short lease, so the lease keeper renews (and finds the held commit's lease lost) within a fraction of a second.
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Nachos:Deriver:LeaseDuration"] = "00:00:00.600" }).Build();
+        var host = EvalHost.Create(configuration, EvalRunner.NewRunId(DateTimeOffset.UtcNow), EvalHost.FakeAI, store);
         using var samples = new DedupSamples(host.WorkerMetrics);
         using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, embeddings: null);
         int samplesAtIngest;
         double? meanAtIngest;
+        // The store withholds the queue's status, so ingestion cannot see the drained queue and stop the worker yet.
+        var ingest = host.IngestAsync([corpus], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None);
         try
         {
-            await host.IngestAsync([corpus], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None);
+            await store.CommitHeld.WaitAsync(test.Token);
+            var samplesAtHold = samples.Count;
+            var holdEndedOnLeaseLoss = await store.LeaseLostWhileHeld.WaitAsync(test.Token);
+
+            holdEndedOnLeaseLoss.ShouldBeFalse("the held commit was released when its lease was lost, before the worker stopped");
+            store.HoldsEnded.ShouldBe(0);
+            samples.Count.ShouldBe(samplesAtHold, "the held batch's dedup sample was published before the worker stopped");
+            ingest.IsCompleted.ShouldBeFalse();
+
+            store.RevealQueueStatus();
+            await ingest.WaitAsync(test.Token);
             samplesAtIngest = samples.Count;
             meanAtIngest = recorder.DedupRatioMean;
         }
         finally
         {
-            // Stops the worker, releasing a batch still held after its commit.
+            store.RevealQueueStatus();
+            await ingest.WaitAsync(test.Token)
+                .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
             await host.DisposeAsync();
         }
 
-        store.HoldsReleasedByWatchdog.ShouldBe(0, "the held commit was let go by the watchdog, not by the worker stopping");
         store.PausedCommits.ShouldBe(1);
+        store.HoldsReleasedByWorkerStop.ShouldBe(1, "the held commit was not let go by the worker stopping");
+        store.HoldsReleasedByWatchdog.ShouldBe(0, "the held commit was let go by the watchdog, not by the worker stopping");
         samples.Count.ShouldBeGreaterThan(0);
         samplesAtIngest.ShouldBe(samples.Count, "a dedup sample was published after ingestion returned, too late for the run's mean");
         meanAtIngest.ShouldNotBeNull().ShouldBe(samples.Mean, 1e-12);
