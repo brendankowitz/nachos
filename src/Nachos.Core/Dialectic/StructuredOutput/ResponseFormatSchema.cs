@@ -29,9 +29,9 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 /// or at the offending path.
 /// </para>
 /// <para>
-/// <b>Work.</b> Chat admission charges the canonical source walk to max(65,536, 384 × admitted source bytes)
-/// weighted units and inlining and rendering to a separate 16,777,216 units. Default normalization draws from
-/// the same inlining ledger, with at most max(16,384, 64 × serialized default bytes) per check.
+/// <b>Work.</b> Chat admission caps source bytes before copying and budgets 16,777,216 weighted units for
+/// inlining and rendering. Default normalization draws from the same ledger, with at most
+/// max(16,384, 64 × serialized default bytes) per check.
 /// Other parses, output validation and candidate search retain their independent 402,653,184-unit allowance.
 /// Separately, normalization copies and default insertions are limited to 8,388,608 serialized UTF-8 bytes per
 /// operation. Neither charge is refunded for discarded alternatives.
@@ -118,41 +118,38 @@ public sealed class ResponseFormatSchema
         }
     }
 
-    internal static long AdmissionAllowance(int admittedSourceBytes) =>
-        Math.Clamp(384L * admittedSourceBytes, 65_536L, 384L * MaxChatSourceBytes);
-
     internal static long AdmissionDefaultAllowance(long defaultBytes) => Math.Max(16_384L, 64 * defaultBytes);
 
     internal static ResponseFormatSchema ParseForChat(
         JsonObject responseFormat, int? rawSourceBytes = null, Func<long, long>? defaultAllowance = null)
     {
-        int sourceBytes;
         try
         {
-            sourceBytes = rawSourceBytes ?? ChatJsonSize.Measure(responseFormat, MaxChatSourceBytes);
-            CheckSourceSize(sourceBytes);
+            CheckSourceSize(rawSourceBytes ?? ChatJsonSize.Measure(responseFormat, MaxChatSourceBytes));
         }
         catch (NachosValidationException ex)
         {
             throw Reject(Location, ex.Detail);
         }
 
-        // Repeated payloads can be cheap in the source yet legitimate in the expanded form. The parser
-        // checks the expanded node and byte limits during inlining, independently of the source walk.
         return Parse(responseFormat, new NormalizationWork(allowance: AdmissionInliningWorkLimit),
-            new NormalizationWork(allowance: AdmissionAllowance(sourceBytes)), defaultAllowance ?? AdmissionDefaultAllowance);
+            chargeSource: false, defaultAllowance ?? AdmissionDefaultAllowance);
     }
 
     internal static ResponseFormatSchema Parse(JsonObject responseFormat, NormalizationWork work) =>
-        Parse(responseFormat, work, work, null);
+        Parse(responseFormat, work, chargeSource: true);
 
     private static ResponseFormatSchema Parse(
-        JsonObject responseFormat, NormalizationWork work, NormalizationWork sourceWork, Func<long, long>? defaultAllowance)
+        JsonObject responseFormat, NormalizationWork work, bool chargeSource, Func<long, long>? defaultAllowance = null)
     {
         try
         {
             var canonical = StrictJsonData.ToCanonical(responseFormat)!.AsObject();
-            sourceWork.ChargeTree(canonical);
+            if (chargeSource)
+            {
+                work.ChargeTree(canonical);
+            }
+
             return new ResponseFormatSchema(new Parser(canonical, work, defaultAllowance).ParseRoot(), work);
         }
         catch (WorkLimitException ex)

@@ -58,6 +58,7 @@ public static class SessionAllowlist
         catch (Exception error) when (error is (NachosValidationException or ArgumentException or InvalidOperationException)
             and not ObjectDisposedException)
         {
+            // Lazy JsonNode containers can throw while materializing repeated names or invalid escaped text.
             throw Invalid(FiltersLocation, error is NachosValidationException invalid
                 ? invalid.Detail
                 : "filters must be valid JSON data without repeated names.", "value_error", error);

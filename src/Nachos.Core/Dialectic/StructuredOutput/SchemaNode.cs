@@ -60,6 +60,8 @@ internal sealed class WorkLimitException : Exception
 /// One non-refundable ledger per operation. The 8 MiB ceiling counts only serialized normalization copies
 /// and inserted defaults. The separate weighted allowance charges 16 units per visit, linear text/number
 /// work and 128 per cloned non-null node for JsonNode, backing storage and collection slots.
+/// Chat admission caps source bytes separately, budgets inlining and rendering at 16,777,216 units and
+/// scopes each default check to a smaller allowance on that same ledger.
 /// At 384 units per allowed output byte, a two-byte array entry gets 768 units. The highest observed
 /// marginal cost in the compact single-branch fixtures is about 520 units per entry (parse a default,
 /// compare, copy, recheck and render), projecting to about 272 million units at 1 MiB. This estimate

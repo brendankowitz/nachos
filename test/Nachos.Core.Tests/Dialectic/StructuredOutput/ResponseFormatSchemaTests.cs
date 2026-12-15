@@ -72,13 +72,52 @@ public sealed class ResponseFormatSchemaTests
     }
 
     [Fact]
-    public void ChatAdmission_AllowanceScalesWithSourceBytes()
+    public void ChatAdmission_AcceptsCatalogNearTheSourceLimit()
     {
-        ResponseFormatSchema.AdmissionAllowance(170).ShouldBe(65_536);
-        ResponseFormatSchema.AdmissionAllowance(171).ShouldBe(65_664);
-        ResponseFormatSchema.AdmissionAllowance(256 * 1024).ShouldBe(100_663_296);
-        ResponseFormatSchema.AdmissionAllowance(256 * 1024 + 1).ShouldBe(100_663_296);
+        var catalog = Catalog();
+        var document = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject { ["product"] = catalog },
+        };
+        Encoding.UTF8.GetByteCount(document.ToJsonString()).ShouldBeInRange(250 * 1024, 256 * 1024);
+
+        var model = ResponseFormatSchema.ParseForChat(document).ModelSchema;
+
+        model.GetProperty("properties").GetProperty("product").GetProperty("enum").GetArrayLength().ShouldBe(23_800);
     }
+
+    [Fact]
+    public void ChatAdmission_CapsRenderingARepeatedCatalog()
+    {
+        var document = Obj("""
+            {"type":"object","properties":{
+              "primary":{"$ref":"#/$defs/Product"},
+              "secondary":{"$ref":"#/$defs/Product"},
+              "replacement":{"$ref":"#/$defs/Product"},
+              "accessory":{"$ref":"#/$defs/Product"}},"$defs":{}}
+            """);
+        document["$defs"]!["Product"] = Catalog();
+        var work = new NormalizationWork();
+        var initial = work.Remaining;
+        var publicSchema = ResponseFormatSchema.Parse(document, work);
+        var publicUnits = initial - work.Remaining;
+        publicUnits.ShouldBeGreaterThan(16_777_216L);
+        publicSchema.ModelSchema.GetProperty("properties").GetProperty("accessory").GetProperty("enum")
+            .GetArrayLength().ShouldBe(23_800);
+
+        var error = Should.Throw<RequestValidationException>(() => ResponseFormatSchema.ParseForChat(document))
+            .Errors.ShouldHaveSingleItem();
+        error.Loc.ShouldBe(Root);
+        error.Type.ShouldBe("unsupported");
+        error.Msg.ShouldBe("structured output work limit exceeded");
+    }
+
+    private static JsonObject Catalog() => new()
+    {
+        ["type"] = "string",
+        ["enum"] = new JsonArray(Enumerable.Range(0, 23_800).Select(i => (JsonNode?)$"sku{i:D5}").ToArray()),
+    };
 
     [Theory]
     [InlineData(2, 16_384)]
