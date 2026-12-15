@@ -466,7 +466,10 @@ foreach ($workflowFile in $workflowFiles) {
     $oidcPermissions = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
     $oidcPermissions.Add('contents', 'read')
     $oidcPermissions.Add('id-token', 'write')
-    $firstJob = @((Child $root 'jobs').Children.Values)[0]
+    # An injected job, so the guard is proven on a job no exemption can name, whatever order the real jobs are in.
+    $oidcProbe = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
+    $oidcProbe.Add('runs-on', 'ubuntu-24.04')
+    $oidcProbe.Add('permissions', $oidcPermissions)
     $concurrency = Child $root 'concurrency'
     foreach ($mutation in @(
         @{ Name = 'non-main push'; Target = (Child (Child (Child $root 'on') 'push') 'branches'); Expect = 'Push must target main only.'
@@ -479,8 +482,8 @@ foreach ($workflowFile in $workflowFiles) {
         Test-Mutation $mutation { Assert-Policy $root }
         $mutants++
     }
-    Test-Mutation @{ Name = 'id-token: write outside the reviewed jobs'; Target = $firstJob; Apply = $setKey; Key = 'permissions'
-        Value = $oidcPermissions; Expect = 'cannot grant write, Pages or OIDC credentials' } { Assert-JobCredentials $root $file }
+    Test-Mutation @{ Name = 'id-token: write outside the reviewed jobs'; Target = (Child $root 'jobs'); Apply = $setKey; Key = 'policy-oidc-probe'
+        Value = $oidcProbe; Expect = 'job policy-oidc-probe cannot grant write, Pages or OIDC credentials' } { Assert-JobCredentials $root $file }
     $mutants++
 }
 Write-Host "Parsed workflow policy scenarios: $total passed (local model, not hosted event execution)."
