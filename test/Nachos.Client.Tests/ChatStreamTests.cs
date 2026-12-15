@@ -87,6 +87,21 @@ public sealed class ChatStreamTests
     }
 
     [Fact]
+    public async Task BodyReadIOException_AfterCallerCancels_ThrowsWithCallerToken()
+    {
+        using var caller = new CancellationTokenSource();
+        var stub = new StubHandler((_, _) => EventStream(new StreamContent(new BrokenStream(caller.Cancel))));
+        using var http = new HttpClient(new RetryHandler { InnerHandler = stub });
+        var client = new NachosHttpClient(http, Options);
+        await using var frames = client.StreamChatAsync("w1", "alice", new DialecticOptions("q"), caller.Token)
+            .GetAsyncEnumerator();
+
+        var error = await Should.ThrowAsync<OperationCanceledException>(() => frames.MoveNextAsync().AsTask());
+
+        error.CancellationToken.ShouldBe(caller.Token);
+    }
+
+    [Fact]
     public async Task KestrelAbortMidFrame_ThrowsTruncationWithoutTransportDetails()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
