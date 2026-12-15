@@ -148,6 +148,33 @@ public sealed class LiveGuardTests : IDisposable
         Directory.Exists(Output).ShouldBeFalse();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LiveMode_RefusesBeforeReadingTheCorpora(bool directoryExists)
+    {
+        // A corpora directory that is missing, or holds a corpus that cannot be parsed: reading it would fail the run with
+        // another exit code, so a refusal shows that the guard ran first and nothing was read.
+        var corpora = Path.Combine(_directory, "corpora");
+        if (directoryExists)
+        {
+            Directory.CreateDirectory(corpora);
+            await File.WriteAllTextAsync(Path.Combine(corpora, "broken.json"), "{ not a corpus");
+        }
+
+        var error = new StringWriter();
+        var exit = await Program.RunAsync(
+            [.. LiveArguments().Select(argument => argument == CorpusTests.CorporaDirectory ? corpora : argument)],
+            "not-approved", Deployed(), SelectLiveAI, new StringWriter(), error, CancellationToken.None);
+
+        exit.ShouldBe(Program.LiveRefused);
+        error.ToString().ShouldContain(InvalidApproval);
+        error.ToString().ShouldNotContain("corpora");
+        error.ToString().ShouldNotContain("broken");
+        _selected.ShouldBeEmpty();
+        Directory.Exists(Output).ShouldBeFalse();
+    }
+
     [Fact]
     public void OwnerSetup_RequiresTheEnvironmentControlsBeforeDispatch()
     {
