@@ -7,9 +7,10 @@ namespace Nachos.Evals.Tests;
 /// <summary>
 /// Live mode starts only from <see cref="LiveSettings"/>, which exist only once the approval and every Azure OpenAI setting
 /// passed, and the runner selects the live AI from those settings alone. Every run here is given a fake live AI that records
-/// being selected and builds nothing, so no test can make a network call. The approval value is only ever passed as a
-/// parameter: the process environment never holds it.
+/// being selected and builds nothing, except the one through <see cref="Program.Main"/>, which runs with no Azure OpenAI
+/// setting in its environment, so no test can make a network call. The process environment never holds the approval.
 /// </summary>
+[Collection(ProcessEnvironment.Name)]
 public sealed class LiveGuardTests : IDisposable
 {
     private const string Endpoint = "https://eval-guard.invalid/";
@@ -29,7 +30,7 @@ public sealed class LiveGuardTests : IDisposable
     [Fact]
     public async Task LiveMode_RefusesWithoutApproval()
     {
-        foreach (var approval in new[] { null, "", "AZURE-LIVE", "azure-live ", "yes" })
+        foreach (var approval in new[] { null, "", "not-approved", "AZURE-LIVE", "azure-live ", "yes" })
         {
             // Every setting is present, so the approval alone refuses.
             var (exit, error) = await RunLiveAsync(approval, Deployed());
@@ -41,19 +42,49 @@ public sealed class LiveGuardTests : IDisposable
             refusals.ShouldHaveSingleItem().ShouldContain(LiveGuard.ApprovalVariable);
         }
 
-        // Through Main, which reads the approval from the process environment: here a wrong value, never the right one.
-        var previous = Environment.GetEnvironmentVariable(LiveGuard.ApprovalVariable);
-        Environment.SetEnvironmentVariable(LiveGuard.ApprovalVariable, "not-approved");
+        _selected.ShouldBeEmpty();
+        Directory.Exists(Output).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Main_ChecksTheApprovalFromTheProcessEnvironment()
+    {
+        // Main supplies the real Azure AI, so it runs here only with no Azure OpenAI setting in its environment: live mode
+        // then refuses whatever approval Main reads, and the refusal shows that it read the environment's (a wrong value,
+        // never the right one).
+        var azure = Environment.GetEnvironmentVariables().Keys.Cast<string>()
+            .Where(name => name.StartsWith("AzureOpenAI", StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(name => name, Environment.GetEnvironmentVariable, StringComparer.Ordinal);
+        var approval = Environment.GetEnvironmentVariable(LiveGuard.ApprovalVariable);
+        var console = Console.Error;
+        var error = new StringWriter();
+        int exit;
         try
         {
-            (await Program.Main(LiveArguments())).ShouldBe(Program.LiveRefused);
+            foreach (var name in azure.Keys)
+            {
+                Environment.SetEnvironmentVariable(name, null);
+            }
+
+            LiveSettings.Approve(LiveGuard.ApprovalValue, new ConfigurationBuilder().AddEnvironmentVariables().Build(), out _)
+                .ShouldBeNull("no approval can reach Azure from this environment");
+            Environment.SetEnvironmentVariable(LiveGuard.ApprovalVariable, "not-approved");
+            Console.SetError(error);
+            exit = await Program.Main(LiveArguments());
         }
         finally
         {
-            Environment.SetEnvironmentVariable(LiveGuard.ApprovalVariable, previous);
+            Console.SetError(console);
+            Environment.SetEnvironmentVariable(LiveGuard.ApprovalVariable, approval);
+            foreach (var (name, value) in azure)
+            {
+                Environment.SetEnvironmentVariable(name, value);
+            }
         }
 
-        _selected.ShouldBeEmpty();
+        exit.ShouldBe(Program.LiveRefused);
+        error.ToString().ShouldContain(LiveGuard.ApprovalVariable);
+        error.ToString().ShouldContain($"{LiveGuard.EndpointSetting} is not set.");
         Directory.Exists(Output).ShouldBeFalse();
     }
 
