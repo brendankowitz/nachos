@@ -38,6 +38,10 @@ still answers `501` until M6.
 | `filters` | A session allowlist. See [What a chat can read](#what-a-chat-can-read). |
 | `scope` | Omitted or `null` only. Any other value is a `422` until scopes exist (M6). |
 
+The HTTP request body is capped at 2 MiB. Within it, `response_format` and
+`filters` each have a 1 MiB source limit before validation, including ignored
+schema annotations.
+
 A property name repeated at any depth of the body is a `422`.
 
 ### Who may call it
@@ -236,6 +240,7 @@ policy hid.
 | `200` | The answer, including `{"content": null}`. |
 | `401` | The key is not allowed to chat as this peer or to read these sessions. Under a peer key, this includes a named session that does not exist. |
 | `404` | The workspace does not exist or, under a workspace or admin key, `session_id` names a missing session. |
+| `413` | The HTTP request body exceeds 2 MiB. |
 | `422` | The body is invalid, a field is unsupported, the schema is rejected, the fixed input cannot fit the budget, or a structured answer is invalid and the retry fails validation or cannot fit. |
 | `500` | An unexpected failure (including an unexpected tool exception other than a transient embedding failure), or stored custom instructions over their limit. |
 | `503` | The service is running without a chat model, or an embedding call failed transiently. Only the transient embedding failure sends `Retry-After: 30`. |
