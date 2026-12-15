@@ -18,7 +18,8 @@
 # SQL, Key Vault, Entra, Azure, auth or telemetry setting cannot redirect or break the in-memory, offline run. That
 # includes the builds: building src/Nachos.Api runs its OpenAPI document generation, which starts the application's
 # startup code. Variables not on the lists below are dropped (unset; the signing secret never reaches a command line).
-#   * API and CLI (runtime) steps see: PATH, HOME, DOTNET_ROOT, LANG, LC_ALL, TMPDIR, DOTNET_CLI_TELEMETRY_OPTOUT=1,
+#   * API and CLI (runtime) steps see: PATH, HOME, DOTNET_ROOT, LANG, LC_ALL, TMPDIR, TEMP, TMP (the last two are what
+#     Windows Git Bash gives dotnet for scratch space), DOTNET_CLI_TELEMETRY_OPTOUT=1,
 #     DOTNET_NOLOGO=1, plus the synthetic settings this script sets itself (ASPNETCORE_ENVIRONMENT, ASPNETCORE_URLS,
 #     Nachos__Auth__*; the CLI gets only the signing secret variable).
 #   * build steps (dotnet build, dotnet msbuild -getProperty) see the runtime list plus, only when set, package-feed
@@ -95,7 +96,7 @@ fail() { echo "error: $*" >&2; exit 1; }
 # $1 names the extra variables to keep, space separated. Variables are unset rather than passed to `env -i` so that
 # the signing secret never appears on a command line, and exported shell functions are dropped too.
 hermetic_exec() {
-  local keep=" PATH HOME DOTNET_ROOT DOTNET_CLI_TELEMETRY_OPTOUT DOTNET_NOLOGO LANG LC_ALL TMPDIR $1 "
+  local keep=" PATH HOME DOTNET_ROOT DOTNET_CLI_TELEMETRY_OPTOUT DOTNET_NOLOGO LANG LC_ALL TMPDIR TEMP TMP $1 "
   shift
   local name
   for name in $(compgen -e); do
