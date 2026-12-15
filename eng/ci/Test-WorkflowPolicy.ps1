@@ -385,6 +385,14 @@ function Test-Mutation {
 }
 $setKey = { param($Node, $Mutation) $Node.Children[(New-Scalar $Mutation.Key)] = $Mutation.Value }
 $removeKey = { param($Node, $Mutation) [void] $Node.Children.Remove((New-Scalar $Mutation.Key)) }
+# An injected probe job takes an ID no real job uses, in any case, so it neither collides with nor replaces one.
+function New-ProbeJobId {
+    param($Document, [string] $Base)
+    $existing = @((Child $Document 'jobs').Children.Keys.Value)
+    $id = $Base
+    for ($suffix = 2; $existing -contains $id; $suffix++) { $id = "$Base-$suffix" }
+    return $id
+}
 function Assert-Policy {
     param($Document)
     $events = Child $Document 'on'
@@ -637,8 +645,9 @@ foreach ($workflowFile in $workflowFiles) {
         Test-Mutation $mutation { Assert-Policy $root }
         $mutants++
     }
-    Test-Mutation @{ Name = 'id-token: write outside the reviewed jobs'; Target = (Child $root 'jobs'); Apply = $setKey; Key = 'policy-oidc-probe'
-        Value = $oidcProbe; Expect = 'job policy-oidc-probe cannot grant write, Pages or OIDC credentials' } { Assert-JobCredentials $root $file }
+    $oidcProbeId = New-ProbeJobId $root 'policy-oidc-probe'
+    Test-Mutation @{ Name = 'id-token: write outside the reviewed jobs'; Target = (Child $root 'jobs'); Apply = $setKey; Key = $oidcProbeId
+        Value = $oidcProbe; Expect = "job $oidcProbeId cannot grant write, Pages or OIDC credentials" } { Assert-JobCredentials $root $file }
     $mutants++
     if ($file -eq 'docs-site.yml') {
         # The Pages exception matches its name case-insensitively, as it did before the live profile; only the
@@ -655,7 +664,8 @@ foreach ($workflowFile in $workflowFiles) {
     $approvalProbe.Add('runs-on', 'ubuntu-24.04')
     $approvalProbe.Add('steps', $probeSteps)
     $jobs = Child $root 'jobs'
-    $jobs.Add('policy-approval-probe', $approvalProbe)
+    $approvalProbeId = New-ProbeJobId $root 'policy-approval-probe'
+    $jobs.Add($approvalProbeId, $approvalProbe)
     try {
         foreach ($mutation in (New-LiveApprovalMutations $root $approvalProbe $probeStep)) {
             Test-Mutation $mutation { Assert-LiveApprovalReserved $root $file }
@@ -666,7 +676,7 @@ foreach ($workflowFile in $workflowFiles) {
             $variants++
         }
     }
-    finally { [void] $jobs.Children.Remove((New-Scalar 'policy-approval-probe')) }
+    finally { [void] $jobs.Children.Remove((New-Scalar $approvalProbeId)) }
 }
 Write-Host "Parsed workflow policy scenarios: $total passed (local model, not hosted event execution)."
 Write-Host "Parsed-policy mutations rejected and restored: $mutants."
