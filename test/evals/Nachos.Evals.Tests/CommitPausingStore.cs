@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
@@ -10,8 +11,9 @@ namespace Nachos.Evals.Tests;
 /// A store that holds the Deriver between its commit and its dedup sample: once a <see cref="IConclusionStore.CommitDerivationAsync"/>
 /// leaves its workspace with no pending or in-progress work, the commit is applied and then does not return until the
 /// worker is stopped. The Deriver publishes <c>nachos.dedup.ratio</c> only after the commit returns, so the queue already
-/// reads as drained while that batch's sample is still unpublished. While a commit is held its lease reads as lost, so
-/// the lease keeper cancels the commit's token at its next renewal, well before the worker stops.
+/// reads as drained while that batch's sample is still unpublished. Once a commit is held its lease reads as lost, so
+/// the lease keeper cancels the commit's token at its next renewal, well before the worker stops; never earlier, though
+/// the commit itself ends the lease, so the hold and its lease-loss observer are always in place when that token is cancelled.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -48,8 +50,10 @@ internal sealed class CommitPausingStore : IMemoryStore
     public Task CommitHeld => _conclusions.Held.Task;
 
     /// <summary>
-    /// Completes once a held commit's token is cancelled, its lease lost, while the commit is still held; true if the
-    /// hold's wait had already ended by then, as a wait that ends on the lease's token would have.
+    /// Completes once a held commit's token is first cancelled after its hold is set up, which until the worker stops only
+    /// its lease being lost does; true if the hold's wait had already ended by then, as a wait that ends on the lease's token
+    /// would have. It completes from the last-run of the callbacks registered on that token since the hold began, so any the
+    /// hold registered have run by then.
     /// </summary>
     public Task<bool> LeaseLostWhileHeld => _conclusions.LeaseLost.Task;
 
@@ -99,12 +103,13 @@ internal sealed class CommitPausingStore : IMemoryStore
     public bool IsUnavailableFailure(Exception exception) => _inner.IsUnavailableFailure(exception);
 
     /// <summary>
-    /// The work queue, recording the worker's stopping token from its acquisitions, reporting a revoked lease lost at its
-    /// renewal, and withholding its status until revealed.
+    /// The work queue, recording the worker's stopping token from its acquisitions, reporting a lease lost at its renewal
+    /// only once revoked, and withholding its status until revealed.
     /// </summary>
     private sealed class ControlledQueue(IWorkQueue inner) : IWorkQueue
     {
         private readonly TaskCompletionSource _statusRevealed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ConcurrentDictionary<(string WorkUnitKey, long FencingToken), bool> _committed = new();
         private volatile WorkLease? _revoked;
 
         /// <summary>The queue itself, its status never withheld.</summary>
@@ -115,6 +120,12 @@ internal sealed class CommitPausingStore : IMemoryStore
         /// exists, so a commit under that lease always reads it.
         /// </summary>
         public CancellationToken WorkerStopping { get; private set; }
+
+        /// <summary>
+        /// Marks <paramref name="lease"/> as committing, before its commit runs: the commit ends the lease, and from then on a
+        /// renewal that finds it ended reads it as still held until it is revoked.
+        /// </summary>
+        public void Committing(WorkLease lease) => _committed.TryAdd((lease.WorkUnitKey, lease.FencingToken), true);
 
         /// <summary>Makes every later renewal of <paramref name="lease"/> fail as a lease lost to another owner would.</summary>
         public void Revoke(WorkLease lease) => _revoked = lease;
@@ -131,10 +142,22 @@ internal sealed class CommitPausingStore : IMemoryStore
         public Task<WorkLease?> TryLeaseAsync(string workUnitKey, string owner, TimeSpan leaseDuration, CancellationToken ct) =>
             inner.TryLeaseAsync(workUnitKey, owner, leaseDuration, ct);
 
-        public Task RenewAsync(WorkLease lease, TimeSpan leaseDuration, CancellationToken ct) =>
-            _revoked is { } revoked && revoked.WorkUnitKey == lease.WorkUnitKey && revoked.FencingToken == lease.FencingToken
-                ? Task.FromException(new LeaseLostException(lease.WorkUnitKey))
-                : inner.RenewAsync(lease, leaseDuration, ct);
+        public async Task RenewAsync(WorkLease lease, TimeSpan leaseDuration, CancellationToken ct)
+        {
+            if (IsRevoked(lease))
+            {
+                throw new LeaseLostException(lease.WorkUnitKey);
+            }
+
+            try
+            {
+                await inner.RenewAsync(lease, leaseDuration, ct).ConfigureAwait(false);
+            }
+            catch (LeaseLostException) when (_committed.ContainsKey((lease.WorkUnitKey, lease.FencingToken)) && !IsRevoked(lease))
+            {
+                // Its commit ended it. Reporting that would cancel the commit's token while its hold is still being set up.
+            }
+        }
 
         public Task CompleteAsync(WorkLease lease, CancellationToken ct) => inner.CompleteAsync(lease, ct);
 
@@ -154,6 +177,9 @@ internal sealed class CommitPausingStore : IMemoryStore
             inner.GetBacklogAsync(taskTypes, ct);
 
         public Task<int> PruneSucceededAsync(TimeSpan retention, CancellationToken ct) => inner.PruneSucceededAsync(retention, ct);
+
+        private bool IsRevoked(WorkLease lease) =>
+            _revoked is { } revoked && revoked.WorkUnitKey == lease.WorkUnitKey && revoked.FencingToken == lease.FencingToken;
     }
 
     private sealed class PausingConclusionStore(IConclusionStore inner, ControlledQueue queue) : IConclusionStore
@@ -177,12 +203,7 @@ internal sealed class CommitPausingStore : IMemoryStore
 
         public async Task CommitDerivationAsync(WorkLease lease, DerivationChanges changes, CancellationToken ct)
         {
-            // The hold's wait, while it is set up. Registered before the commit, and so before anything the hold waits on: a
-            // token runs its callbacks synchronously, last-registered first, so a wait that ends on this token has already
-            // completed when this reads it.
-            Task? hold = null;
-            using var leaseLost = ct.Register(() => ReportLeaseLost(Volatile.Read(ref hold)));
-
+            queue.Committing(lease);
             await inner.CommitDerivationAsync(lease, changes, ct).ConfigureAwait(false);
             var status = await queue.Inner.GetStatusAsync(lease.Items[0].WorkspaceName!, null, null, null, CancellationToken.None)
                 .ConfigureAwait(false);
@@ -192,22 +213,21 @@ internal sealed class CommitPausingStore : IMemoryStore
             }
 
             Interlocked.Increment(ref _paused);
+            // The lease-loss observer, registered before anything the hold waits on: a token runs its callbacks synchronously,
+            // last-registered first, so a wait that ends on this token has completed when this reads it. It is never
+            // unregistered nor the wait cleared, since a wait ending in an earlier callback may resume this commit inline,
+            // on the thread running the callbacks, through to its end before this callback runs.
+            Task? hold = null;
+            _ = ct.Register(() => ReportLeaseLost(Volatile.Read(ref hold)));
             var workerStopping = queue.WorkerStopping;
             using var watchdog = new CancellationTokenSource(Watchdog);
             using var release = CancellationTokenSource.CreateLinkedTokenSource(workerStopping, watchdog.Token);
             var wait = Task.Delay(Timeout.InfiniteTimeSpan, release.Token);
             Volatile.Write(ref hold, wait);
+            // Only now can a renewal find the lease lost and cancel the commit's token.
             queue.Revoke(lease);
-            if (ct.IsCancellationRequested)
-            {
-                // Lost before the hold was set up, so the callback above may have found no wait to report on.
-                ReportLeaseLost(wait);
-            }
-
             Held.TrySetResult();
             await wait.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            // The hold is over, so a later cancel is no lease lost while held.
-            Volatile.Write(ref hold, null);
             if (workerStopping.IsCancellationRequested)
             {
                 Interlocked.Increment(ref _releasedByWorkerStop);

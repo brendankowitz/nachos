@@ -61,6 +61,8 @@ public sealed class EvalHostTests
         {
             await store.CommitHeld.WaitAsync(test.Token);
             var samplesAtHold = samples.Count;
+            // Completes only after any callback the hold registered on the commit's token has run, so a hold that ends on
+            // that token has ended by then.
             var holdEndedOnLeaseLoss = await store.LeaseLostWhileHeld.WaitAsync(test.Token);
 
             holdEndedOnLeaseLoss.ShouldBeFalse("the held commit was released when its lease was lost, before the worker stopped");
