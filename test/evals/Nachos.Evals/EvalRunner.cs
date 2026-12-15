@@ -3,14 +3,19 @@ using Microsoft.Extensions.Configuration;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Core.Dialectic;
+using Nachos.Hosting;
 
 namespace Nachos.Evals;
 
 /// <summary>One run's settings, as read from the command line.</summary>
+/// <param name="Live">The approved live settings of a live run; null for an offline run.</param>
 /// <param name="Levels">The reasoning levels to ask every question at, in the order asked.</param>
 /// <param name="GitSha">The revision being evaluated, recorded in the results.</param>
 internal sealed record EvalRunSettings(
-    EvalMode Mode, IReadOnlyList<EvalCorpus> Corpora, IReadOnlyList<string> Levels, PricingFile? Pricing, string GitSha);
+    LiveSettings? Live, IReadOnlyList<EvalCorpus> Corpora, IReadOnlyList<string> Levels, PricingFile? Pricing, string GitSha)
+{
+    public EvalMode Mode => Live is null ? EvalMode.Offline : EvalMode.Live;
+}
 
 /// <summary>
 /// Runs the corpora through Nachos hosted in-process (<see cref="EvalHost"/>): builds each corpus's memory, asks every
@@ -19,8 +24,8 @@ internal sealed record EvalRunSettings(
 /// </summary>
 /// <remarks>
 /// Offline, the fake AI answers and <see cref="AnswerScorer"/> scores; neither is a quality number. Live, Azure OpenAI answers
-/// and the <see cref="LlmJudge"/> grades, and also judges the derived explicit conclusions for precision. A live run must
-/// pass <see cref="LiveGuard"/> first; this class does not check it.
+/// and the <see cref="LlmJudge"/> grades, and also judges the derived explicit conclusions for precision. The live AI is
+/// selected only from <see cref="EvalRunSettings.Live"/>, which <see cref="LiveSettings.Approve"/> alone creates.
 /// </remarks>
 internal static class EvalRunner
 {
@@ -31,23 +36,25 @@ internal static class EvalRunner
     public static string NewRunId(DateTimeOffset started) =>
         $"{started.UtcDateTime:yyyyMMdd'T'HHmmss'Z'}-{RandomNumberGenerator.GetHexString(8, lowercase: true)}";
 
+    /// <param name="liveAI">Selects a live run's AI from its approved settings, such as <see cref="EvalHost.AzureOpenAI"/>.</param>
     /// <exception cref="TimeoutException">The memory was not built in time (<see cref="QueueTimeout"/>).</exception>
     /// <exception cref="InvalidOperationException">A work item was dead-lettered, or the host failed.</exception>
     /// <exception cref="InvalidDataException">The judge's reply could not be read.</exception>
-    public static async Task<EvalResults> RunAsync(EvalRunSettings settings, IConfiguration configuration, CancellationToken ct)
+    public static async Task<EvalResults> RunAsync(
+        EvalRunSettings settings, IConfiguration configuration, Func<LiveSettings, Action<NachosBuilder>> liveAI, CancellationToken ct)
     {
         var started = DateTimeOffset.UtcNow;
         var runId = NewRunId(started);
-        Dictionary<string, string>? deployments = settings.Mode == EvalMode.Live
+        Dictionary<string, string>? deployments = settings.Live is { } live
             ? new()
             {
-                ["chat"] = configuration["AzureOpenAI:ChatDeployment"]!,
-                ["embedding"] = configuration["AzureOpenAI:EmbeddingDeployment"]!,
+                ["chat"] = live.ChatDeployment,
+                ["embedding"] = live.EmbeddingDeployment,
             }
             : null;
 
         await using var host = EvalHost.Create(
-            configuration, runId, deployments is null ? EvalHost.FakeAI : EvalHost.AzureOpenAI(deployments["chat"]));
+            configuration, runId, settings.Live is null ? EvalHost.FakeAI : liveAI(settings.Live));
         // Before the memory is built, so the Deriver's calls and dedup ratios are recorded too.
         using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics);
         await host.IngestAsync(settings.Corpora, QueueTimeout(settings.Mode), ct).ConfigureAwait(false);

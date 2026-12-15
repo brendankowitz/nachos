@@ -4,6 +4,7 @@ using System.Globalization;
 using Microsoft.Extensions.Configuration;
 using Nachos.Abstractions;
 using Nachos.Core.Dialectic;
+using Nachos.Hosting;
 
 namespace Nachos.Evals;
 
@@ -23,8 +24,9 @@ internal static class Program
 
         A run asks every question of every selected corpus (every corpus in the directory without --corpus) at every level
         (minimal, low, medium, high, max) and writes <out>/<run-id>.json and <out>/<run-id>.md. Live mode refuses to start
-        unless NACHOS_EVALS_LIVE_APPROVED is 'azure-live' and AzureOpenAI:Endpoint, AzureOpenAI:ChatDeployment and
-        AzureOpenAI:EmbeddingDeployment are set; only the owner-gated evals-live.yml workflow runs it.
+        unless NACHOS_EVALS_LIVE_APPROVED is 'azure-live', AzureOpenAI:Endpoint is an absolute https URI, and
+        AzureOpenAI:ChatDeployment and AzureOpenAI:EmbeddingDeployment are set; only the owner-gated evals-live.yml
+        workflow runs it.
         report writes <run-id>.priced.json and <run-id>.priced.md beside the recorded run.
 
         Exit codes: 0 succeeded, 1 the run or report failed, 2 invalid arguments, 3 live mode refused.
@@ -48,7 +50,7 @@ internal static class Program
             // Environment variables are the configuration: AzureOpenAI__Endpoint is AzureOpenAI:Endpoint.
             var configuration = new ConfigurationBuilder().AddEnvironmentVariables().Build();
             return await RunAsync(args, Environment.GetEnvironmentVariable(LiveGuard.ApprovalVariable), configuration,
-                Console.Out, Console.Error, cancel.Token).ConfigureAwait(false);
+                EvalHost.AzureOpenAI, Console.Out, Console.Error, cancel.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -58,8 +60,9 @@ internal static class Program
 
     /// <param name="liveApproval">The value of <see cref="LiveGuard.ApprovalVariable"/>.</param>
     /// <param name="configuration">The <c>AzureOpenAI</c> settings for live mode, and any host setting to override.</param>
+    /// <param name="liveAI">The live run's AI, selected from the approved settings only (<see cref="EvalHost.AzureOpenAI"/>).</param>
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string? liveApproval, IConfiguration configuration,
-        TextWriter output, TextWriter error, CancellationToken ct)
+        Func<LiveSettings, Action<NachosBuilder>> liveAI, TextWriter output, TextWriter error, CancellationToken ct)
     {
         if (args is ["--help"] or ["-h"])
         {
@@ -76,7 +79,7 @@ internal static class Program
                 ? await UsageErrorAsync(error, problem).ConfigureAwait(false)
                 : report
                     ? await ReportAsync(options, output, error, ct).ConfigureAwait(false)
-                    : await RunEvalAsync(options, liveApproval, configuration, output, error, ct).ConfigureAwait(false);
+                    : await RunEvalAsync(options, liveApproval, configuration, liveAI, output, error, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or TimeoutException
                                        or InvalidOperationException or NachosException or ArgumentException)
@@ -87,7 +90,8 @@ internal static class Program
     }
 
     private static async Task<int> RunEvalAsync(Dictionary<string, string> options, string? liveApproval,
-        IConfiguration configuration, TextWriter output, TextWriter error, CancellationToken ct)
+        IConfiguration configuration, Func<LiveSettings, Action<NachosBuilder>> liveAI, TextWriter output, TextWriter error,
+        CancellationToken ct)
     {
         if (Missing(options, "--mode", "--corpora-dir", "--levels", "--out") is { } missing)
         {
@@ -117,15 +121,20 @@ internal static class Program
         }
 
         // Before anything is read or built, so a refused live run makes no network call.
-        if (mode == EvalMode.Live && LiveGuard.Refusals(liveApproval, configuration) is { Count: > 0 } refusals)
+        LiveSettings? live = null;
+        if (mode == EvalMode.Live)
         {
-            await error.WriteLineAsync("Live mode refused:").ConfigureAwait(false);
-            foreach (var refusal in refusals)
+            live = LiveSettings.Approve(liveApproval, configuration, out var refusals);
+            if (live is null)
             {
-                await error.WriteLineAsync($"- {refusal}").ConfigureAwait(false);
-            }
+                await error.WriteLineAsync("Live mode refused:").ConfigureAwait(false);
+                foreach (var refusal in refusals)
+                {
+                    await error.WriteLineAsync($"- {refusal}").ConfigureAwait(false);
+                }
 
-            return LiveRefused;
+                return LiveRefused;
+            }
         }
 
         var corpora = EvalCorpus.LoadDirectory(options["--corpora-dir"]);
@@ -148,8 +157,8 @@ internal static class Program
         }
 
         var pricing = options.TryGetValue("--pricing", out var pricingPath) ? PricingFile.Load(pricingPath) : null;
-        var settings = new EvalRunSettings(mode.Value, corpora, levels, pricing, GitSha(configuration));
-        var results = await EvalRunner.RunAsync(settings, configuration, ct).ConfigureAwait(false);
+        var settings = new EvalRunSettings(live, corpora, levels, pricing, GitSha(configuration));
+        var results = await EvalRunner.RunAsync(settings, configuration, liveAI, ct).ConfigureAwait(false);
         var (jsonPath, markdownPath) = await results.WriteAsync(options["--out"], ct).ConfigureAwait(false);
 
         await output.WriteLineAsync($"Run {results.RunId} ({EvalJson.Name(results.Mode)}): {results.Questions.Count} answers.")

@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
+using Nachos.Hosting;
 using Shouldly;
 
 namespace Nachos.Evals.Tests;
@@ -73,11 +74,15 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         var exit = await Program.RunAsync(
             ["--mode", "offline", "--corpora-dir", CorpusTests.CorporaDirectory, "--levels", "low", "--out",
              Path.Combine(_directory, "unknown"), "--corpus", "no-such-corpus"],
-            null, new ConfigurationBuilder().Build(), new StringWriter(), error, CancellationToken.None);
+            null, new ConfigurationBuilder().Build(), NoLiveAI, new StringWriter(), error, CancellationToken.None);
         exit.ShouldBe(Program.UsageError);
         error.ToString().ShouldContain("no-such-corpus");
         Directory.Exists(Path.Combine(_directory, "unknown")).ShouldBeFalse();
     }
+
+    /// <summary>The live AI of an offline run: never selected.</summary>
+    internal static Action<NachosBuilder> NoLiveAI(LiveSettings settings) =>
+        throw new InvalidOperationException("An offline run selected the live AI.");
 
     private static IEnumerable<string> CorpusIds(JsonObject run) =>
         run["corpora"]!.AsArray().Select(corpus => corpus!["id"]!.GetValue<string>());
@@ -89,7 +94,7 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         var (stdout, stderr) = (new StringWriter(), new StringWriter());
         var exit = await Program.RunAsync(
             ["--mode", "offline", "--corpora-dir", CorpusTests.CorporaDirectory, "--out", output, .. arguments],
-            null, new ConfigurationBuilder().Build(), stdout, stderr, CancellationToken.None);
+            null, new ConfigurationBuilder().Build(), NoLiveAI, stdout, stderr, CancellationToken.None);
 
         exit.ShouldBe(Program.Succeeded, stderr.ToString());
         var json = Directory.GetFiles(output, "*.json").ShouldHaveSingleItem();

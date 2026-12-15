@@ -67,18 +67,23 @@ internal sealed class EvalHost : IAsyncDisposable
     public NachosChatClients ChatClients => _services.GetRequiredService<NachosChatClients>();
 
     /// <summary>
-    /// Azure OpenAI through <c>DefaultAzureCredential</c> and the <c>AzureOpenAI</c> settings. A profile without a
-    /// <see cref="ModelProfile.Model"/> is given <paramref name="chatDeployment"/>, the deployment it calls anyway, so a call
-    /// whose response names no model is still attributed to one.
+    /// Azure OpenAI through <c>DefaultAzureCredential</c> and the approved <paramref name="live"/> settings, which replace any
+    /// <c>AzureOpenAI</c> configuration. A profile without a <see cref="ModelProfile.Model"/> is given the chat deployment,
+    /// the deployment it calls anyway, so a call whose response names no model is still attributed to one.
     /// </summary>
-    public static Action<NachosBuilder> AzureOpenAI(string chatDeployment) => nachos =>
+    public static Action<NachosBuilder> AzureOpenAI(LiveSettings live) => nachos =>
     {
-        nachos.UseAzureOpenAI(new DefaultAzureCredential(), _ => { });
+        nachos.UseAzureOpenAI(new DefaultAzureCredential(), azure =>
+        {
+            azure.Endpoint = live.Endpoint;
+            azure.ChatDeployment = live.ChatDeployment;
+            azure.EmbeddingDeployment = live.EmbeddingDeployment;
+        });
         nachos.Services.PostConfigure<LlmOptions>(llm =>
         {
             foreach (var profile in llm.Profiles.Values)
             {
-                profile.Model ??= chatDeployment;
+                profile.Model ??= live.ChatDeployment;
             }
         });
     };

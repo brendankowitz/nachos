@@ -81,8 +81,9 @@ dead-lettered work item fails the run). Then it asks every question at every lev
 
 Live mode uses Azure OpenAI through `UseAzureOpenAI` and `DefaultAzureCredential`, and `LlmJudge` (prompt
 `Prompts/eval-judge.v1.md`) grades every answer and every derived explicit conclusion. It refuses to start, before building
-anything, unless `NACHOS_EVALS_LIVE_APPROVED` is exactly `azure-live` and `AzureOpenAI:Endpoint`,
-`AzureOpenAI:ChatDeployment` and `AzureOpenAI:EmbeddingDeployment` are set.
+anything, unless `NACHOS_EVALS_LIVE_APPROVED` is exactly `azure-live`, `AzureOpenAI:Endpoint` is an absolute https URI, and
+`AzureOpenAI:ChatDeployment` and `AzureOpenAI:EmbeddingDeployment` are set. Only settings that passed both checks
+(`LiveSettings`) can select Azure OpenAI, and the run uses exactly those values.
 
 The owner runs it by dispatching `.github/workflows/evals-live.yml` from `main` (inputs `corpora`, default `all`, and `levels`,
 default `low`). Its single job runs in the `azure-live` GitHub environment, which the owner creates with these
