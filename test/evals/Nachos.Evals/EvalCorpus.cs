@@ -376,6 +376,16 @@ internal sealed record EvalQuestion(
                 problems.Add("answer_values names no gold value, so any JSON object would be scored correct.");
             }
 
+            // Properties declared inside a root anyOf/oneOf branch would escape the coverage check below, so the gold values
+            // would not be known to cover them; nested values may still use a union, e.g. for nullability.
+            foreach (var union in new[] { "anyOf", "oneOf" })
+            {
+                if (schema.ModelSchema.TryGetProperty(union, out _))
+                {
+                    problems.Add($"response_format.{union}: the root object must declare its properties directly, not in {union} branches, so every one is covered by answer_values.");
+                }
+            }
+
             if (schema.ModelSchema.TryGetProperty("properties", out var properties))
             {
                 foreach (var property in properties.EnumerateObject())

@@ -270,6 +270,30 @@ public sealed class CorpusTests
             .Message.ShouldContain("answer_values has no value for 'likes_spicy'");
     }
 
+    [Theory]
+    [InlineData("anyOf")]
+    [InlineData("oneOf")]
+    public void Parse_RejectsAnOptionalPropertyDeclaredInARootBranchOmittedFromGold(string union)
+    {
+        var corpus = JsonNode.Parse(File.ReadAllText(Path.Combine(CorporaDirectory, "household-preferences.json")))!.AsObject();
+        var question = Question(corpus, "hp-food-constraints");
+        var schema = question["response_format"]!.AsObject();
+        // likes_spicy moves into a branch, optional, and gold keeps only allergy: schema validation and the top-level
+        // coverage check would both pass, so the branch itself must be refused.
+        var spicy = schema["properties"]!["likes_spicy"]!.DeepClone();
+        schema["properties"]!.AsObject().Remove("likes_spicy");
+        schema["required"] = new JsonArray("allergy");
+        schema[union] = new JsonArray(
+            new JsonObject { ["properties"] = new JsonObject { ["likes_spicy"] = spicy } },
+            new JsonObject { ["properties"] = new JsonObject { ["dislikes_spicy"] = spicy.DeepClone() } });
+        question["answer_values"]!.AsObject().Remove("likes_spicy");
+
+        var error = Should.Throw<InvalidDataException>(() => EvalCorpus.Parse(corpus.ToJsonString()));
+
+        error.Message.ShouldContain("hp-food-constraints");
+        error.Message.ShouldContain($"response_format.{union}");
+    }
+
     [Fact]
     public void ToolContracts_CoverEveryDialecticTool()
     {
