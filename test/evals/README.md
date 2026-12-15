@@ -82,7 +82,7 @@ worker and the reconciler and waits for them to finish, because the Deriver publ
 commit that drains the queue; the usage recorder stays attached throughout, so the last batch's sample is counted. A timeout,
 a dead-lettered work item, or an embedding the reconciler gave up on and marked failed (its text would be missing from vector
 reads) fails the run, as soon as it is seen, as does work still outstanding once the worker has stopped. So does a hosted
-service (the worker or the reconciler) whose work faults, or is cancelled other than by its stop: it is seen at the next
+service (the worker or the reconciler) whose work faults, or is cancelled other than by its stop, or whose stop itself fails: it is seen at the next
 poll or when the services stop, and reported by name once every service has stopped; no results are written. Then it asks every
 question at every level through `NachosService.ChatAsync` with `include_evidence: true`.
 
