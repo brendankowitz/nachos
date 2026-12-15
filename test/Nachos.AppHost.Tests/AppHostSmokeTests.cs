@@ -91,6 +91,61 @@ public sealed class AppHostSmokeTests
     }
 
     /// <summary>
+    /// The M4 dialectic chat end to end through the real hosts and SQL Server: once the worker has derived conclusions
+    /// from two posted messages, <c>P/chat</c> answers from them as JSON (the fake AI quotes the conclusions it is given)
+    /// and as Server-Sent Events, whose frames end with the terminal <c>done</c> frame. The chat runs on the API host, so
+    /// the AppHost's fake AI has to reach it as well as the worker.
+    /// </summary>
+    [Fact]
+    public async Task PeerChat_AnswersWithFakeAI()
+    {
+        using var cts = new CancellationTokenSource(StartupTimeout + 2 * ConclusionTimeout);
+        await using var app = await StartAsync(cts.Token);
+        using var client = app.CreateHttpClient("api");
+
+        var workspace = $"smoke-{Guid.NewGuid():N}";
+        string[] contents = ["alice likes green tea", "alice keeps a jar of saffron in the pantry"];
+        (await client.PostAsJsonAsync("/v3/workspaces", new { id = workspace }, cts.Token)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await client.PostAsJsonAsync($"/v3/workspaces/{workspace}/sessions", new { id = "s" }, cts.Token)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        using var posted = await client.PostAsJsonAsync(
+            $"/v3/workspaces/{workspace}/sessions/s/messages",
+            new { messages = contents.Select(content => new { content, peer_id = "alice" }).ToArray() },
+            cts.Token);
+        posted.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        foreach (var content in contents)
+        {
+            await WaitForConclusionAsync(client, workspace, content, cts.Token);
+        }
+
+        var chat = $"/v3/workspaces/{workspace}/peers/alice/chat";
+        const string query = "what does alice like?";
+
+        using var json = await client.PostAsJsonAsync(chat, new { query, reasoning_level = "minimal" }, cts.Token);
+        json.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using var answer = JsonDocument.Parse(await json.Content.ReadAsStringAsync(cts.Token));
+        var text = answer.RootElement.GetProperty("content").GetString();
+        text.ShouldNotBeNull("the observer has conclusions to answer from");
+        text.ShouldContain(contents[0]);
+        text.ShouldContain(contents[1]);
+
+        using var sse = await client.PostAsJsonAsync(chat, new { query, reasoning_level = "minimal", stream = true }, cts.Token);
+        sse.StatusCode.ShouldBe(HttpStatusCode.OK);
+        sse.Content.Headers.ContentType?.MediaType.ShouldBe("text/event-stream");
+        var body = await sse.Content.ReadAsStringAsync(cts.Token);
+        body.ShouldEndWith("\n\n");
+        var frames = body[..^2].Split("\n\n").Select(frame =>
+        {
+            frame.ShouldStartWith("data: ");
+            return JsonSerializer.Deserialize<JsonElement>(frame["data: ".Length..]);
+        }).ToList();
+        frames[^1].GetProperty("done").GetBoolean().ShouldBeTrue("the stream ends with the terminal frame");
+        frames[..^1].ShouldAllBe(frame => !frame.GetProperty("done").GetBoolean());
+        string.Concat(frames[..^1].Select(frame => frame.GetProperty("delta").GetProperty("content").GetString()))
+            .ShouldContain(contents[0]);
+    }
+
+    /// <summary>
     /// The M3 read path end to end through the real hosts and SQL Server (with Full-Text Search): the worker embeds the
     /// twenty messages' chunks and writes a short summary (the default cadence is one per 20 messages), a message is found by
     /// session and workspace search, and the session context stays within its token budget while taking the newest messages.
