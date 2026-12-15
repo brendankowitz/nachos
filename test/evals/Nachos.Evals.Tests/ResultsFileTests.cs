@@ -296,7 +296,7 @@ public sealed class ResultsFileTests : IDisposable
             """;
         var jsonPath = Path.Combine(_directory, "run-0002.json");
         await File.WriteAllTextAsync(jsonPath, recorded);
-        var pricingPath = await WritePricing("""{ "embed-test-model": { "input_per_million": 0.02, "output_per_million": 0 } }""");
+        var pricingPath = await WritePricing("""{ "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 } }""");
 
         var (pricedPath, pricedMarkdownPath) = await EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None);
 

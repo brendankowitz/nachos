@@ -53,6 +53,7 @@ public sealed class EvalHostTests
         var host = EvalHost.Create(configuration, EvalRunner.NewRunId(DateTimeOffset.UtcNow), EvalHost.FakeAI, store);
         using var samples = new DedupSamples(host.WorkerMetrics);
         using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, embeddings: null);
+        int samplesAtHold;
         int samplesAtIngest;
         double? meanAtIngest;
         // The store withholds the queue's status, so ingestion cannot see the drained queue and stop the worker yet.
@@ -60,7 +61,7 @@ public sealed class EvalHostTests
         try
         {
             await store.CommitHeld.WaitAsync(test.Token);
-            var samplesAtHold = samples.Count;
+            samplesAtHold = samples.Count;
             // Completes only after any callback the hold registered on the commit's token has run, so a hold that ends on
             // that token has ended by then.
             var holdEndedOnLeaseLoss = await store.LeaseLostWhileHeld.WaitAsync(test.Token);
@@ -87,6 +88,7 @@ public sealed class EvalHostTests
         store.HoldsReleasedByWorkerStop.ShouldBe(1, "the held commit was not let go by the worker stopping");
         store.HoldsReleasedByWatchdog.ShouldBe(0, "the held commit was let go by the watchdog, not by the worker stopping");
         samples.Count.ShouldBeGreaterThan(0);
+        samplesAtIngest.ShouldBe(samplesAtHold + 1, "releasing the held commit did not publish exactly its batch's one dedup sample");
         samplesAtIngest.ShouldBe(samples.Count, "a dedup sample was published after ingestion returned, too late for the run's mean");
         meanAtIngest.ShouldNotBeNull().ShouldBe(samples.Mean, 1e-12);
     }
