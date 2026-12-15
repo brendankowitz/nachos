@@ -10,8 +10,10 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Core.Keys;
 using Nachos.Core.Llm;
 using Nachos.Core.Worker;
+using Nachos.Testing;
 using Shouldly;
 
 namespace Nachos.Client.Tests;
@@ -463,8 +465,8 @@ public sealed class RoundTripTests
     }
 
     /// <summary>
-    /// Both chat operations give the same answer, frames and evidence over HTTP as in process, including the 404s and
-    /// the 422 of an invalid query. Evidence is compared by content and counts: conclusion ids are generated per side and
+    /// Both chat operations give the same answer, frames, evidence and not-found outcomes over HTTP as in process.
+    /// Evidence is compared by content and counts: conclusion ids are generated per side and
     /// the trace id depends on each host's activity listeners.
     /// </summary>
     [Fact]
@@ -515,6 +517,54 @@ public sealed class RoundTripTests
     }
 
     private static object Project(DialecticResponse response) => new { response.Content, Evidence = Project(response.Evidence) };
+
+    [Fact]
+    public async Task StreamChat_InvalidQuery_ThrowsLocatedValidationOnFirstMove()
+    {
+        using var harness = new RoundTripHarness();
+        await harness.Http.GetOrCreateWorkspaceAsync("w");
+        await harness.Http.GetOrCreatePeerAsync("w", "alice");
+        var before = harness.Wire.Requests.Count;
+        await using var frames = harness.Http.StreamChatAsync("w", "alice", new DialecticOptions(""))
+            .GetAsyncEnumerator();
+
+        var error = await Should.ThrowAsync<RequestValidationException>(() => frames.MoveNextAsync().AsTask());
+
+        var validation = error.Errors.ShouldHaveSingleItem();
+        JsonSerializer.Serialize(validation.Loc, Compare).ShouldBe("""["body","query"]""");
+        validation.Type.ShouldBe("string_too_short");
+        validation.Msg.ShouldNotBeNullOrWhiteSpace();
+        harness.Wire.Requests.Skip(before).ShouldBe(["POST /v3/workspaces/w/peers/alice/chat"]);
+    }
+
+    [Fact]
+    public async Task StreamChat_PeerScopedKeyForAnotherPeer_ThrowsAuthOnFirstMove()
+    {
+        using var factory = new NachosApiFactory();
+        using var server = factory.WithAuth(new SigningKeyOptions
+        {
+            Keys = [new("test", "synthetic-client-round-trip-signing-key-only")],
+        });
+        using var scope = server.Services.CreateScope();
+        var seed = scope.ServiceProvider.GetRequiredService<INachosClient>();
+        await seed.GetOrCreateWorkspaceAsync("w");
+        await seed.GetOrCreatePeerAsync("w", "alice");
+        await seed.GetOrCreatePeerAsync("w", "bob");
+        var key = server.Services.GetRequiredService<IKeyIssuer>().Issue(new(false, "w", "alice", null, null));
+        using var http = server.CreateClient();
+        var client = new NachosHttpClient(http, new NachosClientOptions { BaseAddress = http.BaseAddress!, ApiKey = key });
+        var options = new DialecticOptions("q");
+        await using (var allowed = client.StreamChatAsync("w", "alice", options).GetAsyncEnumerator())
+        {
+            (await allowed.MoveNextAsync()).ShouldBeTrue();
+            allowed.Current.Done.ShouldBeTrue();
+        }
+
+        await using var denied = client.StreamChatAsync("w", "bob", options).GetAsyncEnumerator();
+        var error = await Should.ThrowAsync<AuthException>(() => denied.MoveNextAsync().AsTask());
+
+        error.Message.ShouldBe("Unauthorized");
+    }
 
     [Theory]
     [InlineData(false)]
