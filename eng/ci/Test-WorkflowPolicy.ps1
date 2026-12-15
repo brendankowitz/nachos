@@ -560,7 +560,8 @@ foreach ($workflowFile in $workflowFiles) {
             Test-Mutation $mutation { Assert-EvalsLivePolicy $root }
             $mutants++
         }
-        foreach ($mutation in (New-LiveApprovalMutations $root $job $steps.Children[5])) {
+        # Step probes target the ref check: an existing run-only step outside the reviewed run step's exemption.
+        foreach ($mutation in (New-LiveApprovalMutations $root $job $steps.Children[0])) {
             Test-Mutation $mutation { Assert-LiveApprovalReserved $root $file }
             $mutants++
         }
@@ -601,12 +602,24 @@ foreach ($workflowFile in $workflowFiles) {
         # live profile is bound to an exact case.
         Assert-JobCredentials $root $file.ToUpperInvariant()
     }
-    # Outside evals-live.yml no scope is exempt, so any job with steps proves the guard.
-    $stepJob = @((Child $root 'jobs').Children.Values | Where-Object { HasKey $_ 'steps' })[0]
-    foreach ($mutation in (New-LiveApprovalMutations $root $stepJob (Child $stepJob 'steps').Children[0])) {
-        Test-Mutation $mutation { Assert-LiveApprovalReserved $root $file }
-        $mutants++
+    # Outside evals-live.yml no scope is exempt. The probes go in an injected, schema-valid run-only job, so they
+    # neither depend on the workflow having inline steps nor add run: to a uses: step.
+    $probeStep = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
+    $probeStep.Add('run', 'true')
+    $probeSteps = [YamlDotNet.RepresentationModel.YamlSequenceNode]::new()
+    $probeSteps.Add($probeStep)
+    $approvalProbe = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
+    $approvalProbe.Add('runs-on', 'ubuntu-24.04')
+    $approvalProbe.Add('steps', $probeSteps)
+    $jobs = Child $root 'jobs'
+    $jobs.Add('policy-approval-probe', $approvalProbe)
+    try {
+        foreach ($mutation in (New-LiveApprovalMutations $root $approvalProbe $probeStep)) {
+            Test-Mutation $mutation { Assert-LiveApprovalReserved $root $file }
+            $mutants++
+        }
     }
+    finally { [void] $jobs.Children.Remove((New-Scalar 'policy-approval-probe')) }
 }
 Write-Host "Parsed workflow policy scenarios: $total passed (local model, not hosted event execution)."
 Write-Host "Parsed-policy mutations rejected and restored: $mutants."
