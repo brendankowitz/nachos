@@ -105,6 +105,56 @@ public sealed class MessageToolVisibilityNegativeTests
     }
 
     /// <summary>
+    /// A source the observer did not see contributes no window, even though a message bob did see is within its radius;
+    /// that message is returned only as part of a visible source's window.
+    /// </summary>
+    [Fact]
+    public async Task ConclusionContext_HiddenSource_NoWindowAroundIt()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        await f.Store.Sessions.GetOrCreateAsync(MemoryFixture.W, "S3", null, null,
+            new Dictionary<string, SessionPeerConfig> { ["alice"] = new() }, default);
+        var hidden = await f.PostAsync("alice", "said before bob joined", session: "S3");
+        await f.Store.Sessions.AddPeersAsync(MemoryFixture.W, "S3",
+            new Dictionary<string, SessionPeerConfig> { ["bob"] = new() }, default);
+        var neighbour = await f.PostAsync("alice", "said right after bob joined", session: "S3");
+        var tool = MessageToolKit.ConclusionContext(f);
+        var hiddenOnly = await MessageToolKit.ConcludeAsync(f, "alice speaks before bob", [hidden.PublicId]);
+        var both = await MessageToolKit.ConcludeAsync(f, "alice speaks around bob", [hidden.PublicId, neighbour.PublicId]);
+
+        var fromHidden = await MessageToolKit.InvokeAsync(tool, new() { ["conclusion_id"] = hiddenOnly.PublicId, ["radius"] = 5 });
+        var fromBoth = await MessageToolKit.InvokeAsync(tool, new() { ["conclusion_id"] = both.PublicId, ["radius"] = 5 });
+
+        neighbour.Seq.ShouldBe(hidden.Seq + 1);
+        fromHidden.Conclusions.ShouldHaveSingleItem().PublicId.ShouldBe(hiddenOnly.PublicId);
+        fromHidden.Messages.ShouldBeEmpty();
+        MessageToolKit.Ids(fromBoth).ShouldBe([neighbour.PublicId]);
+    }
+
+    /// <summary>Under a session allowlist, the premises the evidence lists are only those the allowlist leaves visible.</summary>
+    [Fact]
+    public async Task ConclusionContext_SourceIdsProjectedUnderAllowlist()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var source = await f.PostAsync("alice", "I drink tea every day");
+        var inS1 = await f.AddAsync("alice drinks tea");
+        var inS2 = await f.AddAsync("alice drinks tea at work", session: "S2");
+        var deduced = await f.AddAsync("alice drinks tea daily", level: ConclusionLevel.Deductive);
+        // An explicit conclusion in S1 stays readable under the allowlist, so only its premises are narrowed.
+        var conclusion = await MessageToolKit.ConcludeAsync(f, "alice is a tea person", [source.PublicId],
+            sourceIds: [inS1.PublicId, inS2.PublicId, deduced.PublicId]);
+        var tool = MessageToolKit.ConclusionContext(f);
+        var arguments = new JsonObject { ["conclusion_id"] = conclusion.PublicId };
+
+        var allowlisted = await MessageToolKit.InvokeAsync(tool, arguments, VisibilityPolicy.Create(["S1"], null));
+        var unrestricted = await MessageToolKit.InvokeAsync(tool, arguments);
+
+        allowlisted.Conclusions.ShouldHaveSingleItem().SourceIds.ShouldBe([inS1.PublicId]);
+        unrestricted.Conclusions.ShouldHaveSingleItem().SourceIds
+            .ShouldBe([inS1.PublicId, inS2.PublicId, deduced.PublicId], ignoreOrder: true);
+    }
+
+    /// <summary>
     /// The tool <paramref name="name"/> asked for every message of <paramref name="messages"/>: each contains "zebra",
     /// and <c>get_conclusion_context</c> reads a conclusion, stated in <paramref name="conclusionSession"/>, citing them all.
     /// </summary>

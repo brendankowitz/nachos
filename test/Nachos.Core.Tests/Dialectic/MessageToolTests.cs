@@ -210,10 +210,27 @@ public sealed class MessageToolTests
         MessageToolKit.Ids(await MessageToolKit.InvokeAsync(tool, new() { ["conclusion_id"] = conclusion.PublicId }))
             .ShouldBe([.. s1.Skip(1).Take(5).Select(m => m.PublicId), .. s2.Select(m => m.PublicId)], "radius defaults to 2");
 
-        // Overlapping windows list each message once, in session order.
+        // Overlapping windows list each message once; here both windows are in one session, so the list is in Seq order.
         var twoSources = await MessageToolKit.ConcludeAsync(f, "alice counts again", [s1[1].PublicId, s1[2].PublicId]);
         MessageToolKit.Ids(await MessageToolKit.InvokeAsync(tool, new() { ["conclusion_id"] = twoSources.PublicId, ["radius"] = 1 }))
             .ShouldBe([s1[0].PublicId, s1[1].PublicId, s1[2].PublicId, s1[3].PublicId]);
+    }
+
+    [Fact]
+    public async Task ConclusionContext_WindowsListedPerSource_NotMergedByTime()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var before = await f.PostAsync("alice", "an S2 message before the first source", session: "S2");
+        var first = await f.PostAsync("alice", "the first source, in S1");
+        var second = await f.PostAsync("alice", "the second source, in S2", session: "S2");
+        var conclusion = await MessageToolKit.ConcludeAsync(f, "alice talks in two sessions", [second.PublicId, first.PublicId]);
+
+        var result = await MessageToolKit.InvokeAsync(MessageToolKit.ConclusionContext(f),
+            new() { ["conclusion_id"] = conclusion.PublicId, ["radius"] = 1 });
+
+        // Sources oldest first, each followed by its window in Seq order: the second source's window starts before the first source.
+        MessageToolKit.Ids(result).ShouldBe([first.PublicId, before.PublicId, second.PublicId]);
+        before.CreatedAt.ShouldBeLessThan(first.CreatedAt);
     }
 
     [Fact]

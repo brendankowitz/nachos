@@ -1,13 +1,17 @@
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
 using Nachos.Core.Configuration;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Memory;
+using Nachos.Core.Search;
 using Nachos.Core.Tests.Context;
 using Nachos.Core.Tests.Memory;
 using Nachos.Core.Tokens;
@@ -264,6 +268,29 @@ public sealed class SessionHistoryTests
     }
 
     [Fact]
+    public async Task History_LimitReachedAtPageEnd_NextPageNotRead()
+    {
+        using var f = await new MemoryFixture(Counter).SeedAsync();
+        var stored = await ContextKit.AppendAsync(f, "S1", [.. Enumerable.Range(0, 150).Select(i => $"message {i}")]);
+        var newestPage = stored.TakeLast(SessionHistoryReader.PageSize).ToList();
+        var pageTokens = newestPage.Sum(Tokens);
+        var reads = 0;
+        var store = SearchListSpy.Wrap(f.Store, () => reads++);
+
+        var byHistoryLimit = await Reader(store, pageTokens).ReadAsync(Request("S1"), new InputBudget(1_000_000), default);
+        var historyLimitReads = reads;
+        reads = 0;
+        var budget = new InputBudget(pageTokens);
+        var byBudget = await Reader(store, 100_000).ReadAsync(Request("S1"), budget, default);
+
+        byHistoryLimit.Select(m => m.PublicId).ShouldBe(newestPage.Select(m => m.PublicId));
+        historyLimitReads.ShouldBe(1, "the history limit is spent at the end of the first page");
+        byBudget.Select(m => m.PublicId).ShouldBe(newestPage.Select(m => m.PublicId));
+        budget.Remaining.ShouldBe(0);
+        reads.ShouldBe(1, "the budget is spent at the end of the first page");
+    }
+
+    [Fact]
     public async Task History_NeverOutsideObserverPerspective()
     {
         using var f = await new MemoryFixture(Counter).SeedAsync();
@@ -361,6 +388,14 @@ public sealed class SessionHistoryTests
         return new SessionHistoryReader(f.Store, f.Search, Options.Create(options), Counter);
     }
 
+    /// <summary>A reader over <paramref name="store"/>, through a search service over the same store.</summary>
+    private static SessionHistoryReader Reader(IMemoryStore store, int sessionHistoryTokens)
+    {
+        var options = new NachosOptions();
+        options.Dialectic.SessionHistoryTokens = sessionHistoryTokens;
+        return new SessionHistoryReader(store, new HybridSearchService(store, Options.Create(options)), Options.Create(options), Counter);
+    }
+
     /// <summary>bob asking about alice, restricted to <paramref name="session"/> as a request naming it is.</summary>
     private static DialecticRequest Request(string? session) => new(MemoryFixture.W, "bob", "alice", "q", ReasoningLevel.Low, session,
         IncludeEvidence: true, ResponseFormat: null, session is null ? VisibilityPolicy.Unrestricted : VisibilityPolicy.Create([session], null));
@@ -399,5 +434,47 @@ public sealed class SessionHistoryTests
         f.Nachos.Deriver.MaxCustomInstructionsTokens = 6_000;
         f.Nachos.CustomInstructions = new string('g', 6_000);
         return f.Nachos.CustomInstructions;
+    }
+
+    /// <summary>Forwards every store call and reports each range read of messages (<see cref="IMessageSearch.ListAsync"/>).</summary>
+    public class SearchListSpy : DispatchProxy
+    {
+        private object _target = null!;
+        private IMessageSearch? _search;
+        private Action _listed = null!;
+
+        internal static IMemoryStore Wrap(IMemoryStore store, Action listed)
+        {
+            var search = Create<IMessageSearch, SearchListSpy>();
+            ((SearchListSpy)(object)search).Init(store.Search, null, listed);
+            var memory = Create<IMemoryStore, SearchListSpy>();
+            ((SearchListSpy)(object)memory).Init(store, search, listed);
+            return memory;
+        }
+
+        private void Init(object target, IMessageSearch? search, Action listed) => (_target, _search, _listed) = (target, search, listed);
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod!.DeclaringType == typeof(IMemoryStore) && targetMethod.Name == $"get_{nameof(IMemoryStore.Search)}")
+            {
+                return _search;
+            }
+
+            if (targetMethod.DeclaringType == typeof(IMessageSearch) && targetMethod.Name == nameof(IMessageSearch.ListAsync))
+            {
+                _listed();
+            }
+
+            try
+            {
+                return targetMethod.Invoke(_target, args);
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException is not null)
+            {
+                ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                throw;
+            }
+        }
     }
 }

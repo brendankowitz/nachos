@@ -20,8 +20,9 @@ namespace Nachos.Core.Dialectic.Tools;
 /// <para>
 /// Its source messages (<c>source_message_ids</c>, internal metadata that never reaches the model) are read in the
 /// observer's perspective under the request policy, at most <see cref="MaxSources"/>, oldest first; then the messages
-/// within <c>radius</c> of each, by <c>Seq</c> in its session, read the same way. A source outside the perspective is not
-/// returned, and neither is its window. Overlapping windows list each message once.
+/// within <c>radius</c> of each, a distance in <c>Seq</c> in its session, read the same way. A source outside the
+/// perspective is not returned, and neither is its window, even when a message near it is visible. The windows are listed
+/// source by source, each in <c>Seq</c> order, not merged into one sorted list; overlapping windows list each message once.
 /// </para>
 /// </remarks>
 public sealed class GetConclusionContextTool(ConclusionService conclusions, HybridSearchService search) : IDialecticTool
@@ -36,13 +37,14 @@ public sealed class GetConclusionContextTool(ConclusionService conclusions, Hybr
     public string Name => DialecticToolNames.GetConclusionContext;
 
     public string Description =>
-        "Returns a conclusion about the peer and the conversation it was drawn from: for each message it rests on, that "
-        + "message and the messages around it in its session, in order. Each message has its id, session, sender, creation "
-        + "time and content.";
+        "Returns a conclusion about the peer and the conversation it was drawn from: for each of up to five messages it "
+        + "rests on, oldest first, that message and the messages within radius positions of it in its session, in session "
+        + "order. The windows follow one another rather than being merged into one sorted list, and a message in two "
+        + "windows is listed once. Each message has its id, session, sender, creation time and content.";
 
     public JsonElement ParametersSchema { get; } = JsonElement.Parse(
         """
-        {"type":"object","properties":{"conclusion_id":{"type":"string","minLength":1,"maxLength":512,"description":"The id of the conclusion to put in context."},"radius":{"type":"integer","minimum":0,"maximum":5,"default":2,"description":"How many messages before and after each source message to include."}},"required":["conclusion_id"],"additionalProperties":false}
+        {"type":"object","properties":{"conclusion_id":{"type":"string","minLength":1,"maxLength":512,"description":"The id of the conclusion to put in context."},"radius":{"type":"integer","minimum":0,"maximum":5,"default":2,"description":"How many positions in its session before and after each source message to include."}},"required":["conclusion_id"],"additionalProperties":false}
         """);
 
     public async Task<ToolResult> InvokeAsync(DialecticToolContext context, JsonObject arguments, CancellationToken ct)

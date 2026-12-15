@@ -16,8 +16,8 @@ namespace Nachos.Core.Dialectic;
 /// <summary>
 /// The session history a chat that names a session sends the model (D9): the newest messages of that session the
 /// observer saw, whole, within <see cref="DialecticSettings.SessionHistoryTokens"/> and what remains of the request's
-/// <see cref="InputBudget"/>, oldest first. Never the session summary, which cannot be attributed to the observer's
-/// membership windows.
+/// <see cref="InputBudget"/>, in ascending <c>Seq</c> (oldest first). Never the session summary, which cannot be
+/// attributed to the observer's membership windows.
 /// </summary>
 /// <remarks>
 /// Messages are read through <see cref="HybridSearchService.ListAsync"/> in the observer's perspective
@@ -53,7 +53,7 @@ public sealed class SessionHistoryReader
     }
 
     /// <summary>
-    /// The newest messages of <paramref name="request"/>'s session that the observer saw, in chronological order, each
+    /// The newest messages of <paramref name="request"/>'s session that the observer saw, in ascending <c>Seq</c>, each
     /// charged to <paramref name="budget"/>. Reading stops at the first message, newest first, that would pass the
     /// history limit or what remains of the budget, so the history is a whole, unbroken tail of what the observer saw.
     /// Without a session it is empty and charges nothing.
@@ -91,7 +91,8 @@ public sealed class SessionHistoryReader
             }
 
             // A short page is the session's oldest; so is one the policy's second check thinned, which only shortens the history.
-            if (page.Count < PageSize)
+            // With nothing left of either limit, no row fits (a row is never free), so the next page is not read.
+            if (page.Count < PageSize || spent == _maxTokens || budget.Remaining == 0)
             {
                 return Chronological(kept);
             }
