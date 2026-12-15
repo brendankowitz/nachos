@@ -117,7 +117,8 @@ public sealed class ResponseFormatSchema
         }
     }
 
-    internal static long AdmissionAllowance(int admittedSourceBytes) => Math.Max(65_536L, 384L * admittedSourceBytes);
+    internal static long AdmissionAllowance(int admittedSourceBytes) =>
+        Math.Clamp(384L * admittedSourceBytes, 65_536L, 384L * MaxSchemaBytes);
 
     internal static long AdmissionDefaultAllowance(long defaultBytes) => Math.Max(16_384L, 64 * defaultBytes);
 

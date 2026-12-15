@@ -74,10 +74,10 @@ public sealed class ResponseFormatSchemaTests
     [Fact]
     public void ChatAdmission_AllowanceScalesWithSourceBytes()
     {
-        ResponseFormatSchema.AdmissionAllowance(32).ShouldBe(65_536);
-        ResponseFormatSchema.AdmissionAllowance(1024).ShouldBe(393_216);
-        ResponseFormatSchema.AdmissionAllowance(2 * 1024).ShouldBe(786_432);
+        ResponseFormatSchema.AdmissionAllowance(170).ShouldBe(65_536);
+        ResponseFormatSchema.AdmissionAllowance(171).ShouldBe(65_664);
         ResponseFormatSchema.AdmissionAllowance(ModelSchemaLimit).ShouldBe(402_653_184);
+        ResponseFormatSchema.AdmissionAllowance(ModelSchemaLimit + 1).ShouldBe(402_653_184);
     }
 
     [Theory]
