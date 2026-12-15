@@ -46,6 +46,11 @@ public sealed class CorpusTests
                 var content = question.ScriptedContent();
                 AnswerScorer.Score(question.Kind, question.Answer, content).ShouldBe(AnswerVerdict.Correct, where);
                 question.Offline.Expected.ContentNull.ShouldBe(question.Kind == QuestionKind.Abstention, where);
+                question.Offline.Expected.ToolCalls.ShouldBe([.. question.Offline.ToolCalls.Select(call => call.Tool)], where);
+                if (question.Kind != QuestionKind.Abstention)
+                {
+                    question.Offline.Expected.AnswerContains.ShouldNotBeNullOrWhiteSpace(where);
+                }
             }
         }
 
@@ -132,6 +137,12 @@ public sealed class CorpusTests
         { "content null on another kind", c => Expected(c, "hp-milk")["content"] = null, "only an abstention, expects content: null" },
         { "content other than null", c => Expected(c, "hp-never-met")["content"] = "nothing", "may only be null" },
         { "abstention with answer_contains", c => Expected(c, "hp-never-met")["answer_contains"] = "Juno", "expects no answer_contains" },
+        { "no expected tool calls", c => Expected(c, "hp-milk").Remove("tool_calls"), "tool_calls" },
+        { "expected tool calls null", c => Expected(c, "hp-milk")["tool_calls"] = null, "tool_calls" },
+        { "abstention without expected tool calls", c => Expected(c, "hp-never-met").Remove("tool_calls"), "tool_calls" },
+        { "no answer_contains", c => Expected(c, "hp-milk").Remove("answer_contains"), "expects a non-blank answer_contains" },
+        { "blank answer_contains", c => Expected(c, "hp-allergy")["answer_contains"] = " \t", "expects a non-blank answer_contains" },
+        { "structured question without answer_contains", c => Expected(c, "hp-food-constraints").Remove("answer_contains"), "expects a non-blank answer_contains" },
     };
 
     private static JsonArray Sessions(JsonObject corpus) => corpus["sessions"]!.AsArray();
@@ -160,8 +171,7 @@ public sealed class CorpusTests
         for (var i = 0; i < rounds; i++)
         {
             Steps(corpus, id).Insert(0, LoopCall(DialecticToolNames.SearchMessages));
+            Expected(corpus, id)["tool_calls"]!.AsArray().Insert(0, DialecticToolNames.SearchMessages);
         }
-
-        Expected(corpus, id).Remove("tool_calls");
     }
 }

@@ -104,7 +104,7 @@
           { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "diet" } }] },
           { "role": "loop", "answer": "Kai is vegetarian." }
         ],
-        "expected": { "tool_calls": ["search_conclusions"] }
+        "expected": { "answer_contains": "kai is vegetarian", "tool_calls": ["search_conclusions"] }
       }
     },
     {

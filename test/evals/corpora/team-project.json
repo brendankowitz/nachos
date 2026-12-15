@@ -125,7 +125,7 @@
           { "role": "loop", "calls": [{ "tool": "grep_messages", "arguments": { "text": "standup" } }] },
           { "role": "loop", "answer": "The weekly standup is on Tuesdays at 10:00." }
         ],
-        "expected": { "tool_calls": ["grep_messages"] }
+        "expected": { "answer_contains": "tuesdays at 10:00", "tool_calls": ["grep_messages"] }
       }
     },
     {

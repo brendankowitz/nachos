@@ -288,9 +288,9 @@ internal sealed record EvalQuestion(
             yield return "an abstention, and only an abstention, expects content: null.";
         }
 
-        if (expected.ToolCalls is { } toolCalls && !toolCalls.SequenceEqual(Offline.ToolCalls.Select(call => call.Tool), StringComparer.Ordinal))
+        if (!expected.ToolCalls.SequenceEqual(Offline.ToolCalls.Select(call => call.Tool), StringComparer.Ordinal))
         {
-            yield return $"expected.tool_calls [{string.Join(", ", toolCalls)}] are not the scripted calls.";
+            yield return $"expected.tool_calls [{string.Join(", ", expected.ToolCalls)}] are not the scripted calls.";
         }
 
         if (Kind == QuestionKind.Abstention)
@@ -309,9 +309,13 @@ internal sealed record EvalQuestion(
             yield return $"the scripted answer does not contain the gold answer '{Answer}'.";
         }
 
-        if (expected.AnswerContains is { } contains && AnswerScorer.Score(Kind, contains, content) != AnswerVerdict.Correct)
+        if (string.IsNullOrWhiteSpace(expected.AnswerContains))
         {
-            yield return $"the scripted answer does not contain answer_contains '{contains}'.";
+            yield return "a question other than an abstention expects a non-blank answer_contains.";
+        }
+        else if (AnswerScorer.Score(Kind, expected.AnswerContains, content) != AnswerVerdict.Correct)
+        {
+            yield return $"the scripted answer does not contain answer_contains '{expected.AnswerContains}'.";
         }
     }
 }
@@ -453,10 +457,10 @@ internal sealed record ScriptStep(StepRole Role, IReadOnlyList<ScriptedToolCall>
 
 internal sealed record ScriptedToolCall(string Tool, JsonObject Arguments);
 
-/// <param name="AnswerContains">Text the answer must contain; the question's gold answer when null.</param>
-/// <param name="ToolCalls">The tool names the evidence must list, in call order.</param>
+/// <param name="ToolCalls">The tool names the evidence must list, in call order; required, and empty when no tool runs.</param>
+/// <param name="AnswerContains">Text the answer must contain: required and non-blank, except for an abstention, which has none.</param>
 /// <param name="Content">Present and <c>null</c> for an abstention, whose answer is <c>content: null</c>; absent otherwise.</param>
-internal sealed record ExpectedOutcome(string? AnswerContains = null, IReadOnlyList<string>? ToolCalls = null, JsonElement Content = default)
+internal sealed record ExpectedOutcome(IReadOnlyList<string> ToolCalls, string? AnswerContains = null, JsonElement Content = default)
 {
     public bool ContentNull => Content.ValueKind == JsonValueKind.Null;
 }

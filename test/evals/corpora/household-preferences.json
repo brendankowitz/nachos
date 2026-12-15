@@ -73,7 +73,7 @@
           { "role": "loop", "calls": [{ "tool": "grep_messages", "arguments": { "text": "olive oil" } }] },
           { "role": "loop", "answer": "Mara prefers cooking with olive oil instead of butter." }
         ],
-        "expected": { "tool_calls": ["grep_messages"] }
+        "expected": { "answer_contains": "olive oil instead of butter", "tool_calls": ["grep_messages"] }
       }
     },
     {
