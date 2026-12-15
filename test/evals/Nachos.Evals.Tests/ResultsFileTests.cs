@@ -149,6 +149,60 @@ public sealed class ResultsFileTests : IDisposable
     }
 
     [Fact]
+    public async Task Report_NeverOverwritesAnExistingOutput()
+    {
+        var (jsonPath, _) = await Sample(EvalMode.Live).WriteAsync(_directory, CancellationToken.None);
+        var pricingPath = await WritePricing("""{ "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 } }""");
+        var existingMarkdown = Path.Combine(_directory, "run-0001.priced.md");
+        await File.WriteAllTextAsync(existingMarkdown, "kept");
+
+        var error = await Should.ThrowAsync<IOException>(() => EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None));
+
+        error.Message.ShouldContain("run-0001.priced.md");
+        error.Message.ShouldContain("already exists");
+        (await File.ReadAllTextAsync(existingMarkdown)).ShouldBe("kept");
+        // Nothing is half-written: the JSON the report created before finding the summary taken is removed.
+        File.Exists(Path.Combine(_directory, "run-0001.priced.json")).ShouldBeFalse();
+
+        File.Delete(existingMarkdown);
+        var existingJson = Path.Combine(_directory, "run-0001.priced.json");
+        await File.WriteAllTextAsync(existingJson, "kept");
+        (await Should.ThrowAsync<IOException>(() => EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None)))
+            .Message.ShouldContain("run-0001.priced.json");
+        (await File.ReadAllTextAsync(existingJson)).ShouldBe("kept");
+        File.Exists(existingMarkdown).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Report_RejectsAPricingFileNamedLikeAnOutput()
+    {
+        var (jsonPath, _) = await Sample(EvalMode.Live).WriteAsync(_directory, CancellationToken.None);
+        var pricingPath = Path.Combine(_directory, "run-0001.priced.json");
+        const string pricing = """{ "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 } }""";
+        await File.WriteAllTextAsync(pricingPath, pricing);
+
+        var error = await Should.ThrowAsync<ArgumentException>(() => EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None));
+
+        error.ParamName.ShouldBe("pricingPath");
+        (await File.ReadAllTextAsync(pricingPath)).ShouldBe(pricing);
+        File.Exists(Path.Combine(_directory, "run-0001.priced.md")).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Report_DoesNotTruncateAResultsFileAliasedToAnOutput()
+    {
+        var (jsonPath, _) = await Sample(EvalMode.Live).WriteAsync(_directory, CancellationToken.None);
+        var recorded = await File.ReadAllTextAsync(jsonPath);
+        var pricingPath = await WritePricing("""{ "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 } }""");
+        // A second name for the same file, which no path comparison can see.
+        HardLink.Create(Path.Combine(_directory, "run-0001.priced.json"), jsonPath);
+
+        await Should.ThrowAsync<IOException>(() => EvalResults.ReportAsync(jsonPath, pricingPath, CancellationToken.None));
+
+        (await File.ReadAllTextAsync(jsonPath)).ShouldBe(recorded);
+    }
+
+    [Fact]
     public async Task Report_RepricesAPricedRun()
     {
         var recorded = Sample(EvalMode.Live);
@@ -160,9 +214,10 @@ public sealed class ResultsFileTests : IDisposable
               "gpt-mini-model": { "input_per_million": 1, "output_per_million": 1 }
             }
             """);
-        var (firstPricedPath, _) = await EvalResults.ReportAsync(jsonPath, oldPricing, CancellationToken.None);
+        var (firstPricedPath, firstPricedMarkdownPath) = await EvalResults.ReportAsync(jsonPath, oldPricing, CancellationToken.None);
         var stalePath = Path.Combine(_directory, "run-0001.stale-prices.json");
         File.Move(firstPricedPath, stalePath);
+        File.Delete(firstPricedMarkdownPath);
         var stale = await File.ReadAllTextAsync(stalePath);
         EvalResults.FromJson(stale).Usage.Select(row => row.Cost).ShouldBe([0.00011m, 0.0029m, 0.018m]);
         var newPricing = await WritePricing("""{ "gpt-test-model": { "input_per_million": 5, "output_per_million": 20 } }""");

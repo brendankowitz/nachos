@@ -100,7 +100,11 @@ internal sealed record EvalResults(
     /// <summary>The same run with every usage row priced from <paramref name="pricing"/>; tokens are unchanged.</summary>
     public EvalResults Reprice(PricingFile? pricing) => this with { Usage = [.. Usage.Select(row => row.Price(pricing))] };
 
-    /// <summary>Writes <c>&lt;run-id&gt;.json</c> and <c>&lt;run-id&gt;.md</c> into <paramref name="directory"/>, creating it.</summary>
+    /// <summary>
+    /// Writes <c>&lt;run-id&gt;.json</c> and <c>&lt;run-id&gt;.md</c> into <paramref name="directory"/>, creating it. Results are
+    /// records, so neither file may exist yet.
+    /// </summary>
+    /// <exception cref="IOException">One of the files already exists; nothing is written.</exception>
     public Task<(string JsonPath, string MarkdownPath)> WriteAsync(string directory, CancellationToken ct) =>
         WriteAsync(directory, RunId, ct);
 
@@ -112,29 +116,40 @@ internal sealed record EvalResults(
     /// </summary>
     /// <exception cref="InvalidDataException">The results or the pricing file is invalid.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="resultsPath"/> is one of the files the report would write, such as a <c>&lt;run-id&gt;.priced.json</c>
-    /// re-priced in place; nothing is written.
+    /// <paramref name="resultsPath"/> or <paramref name="pricingPath"/> is one of the files the report would write, such as a
+    /// <c>&lt;run-id&gt;.priced.json</c> re-priced in place; nothing is written.
+    /// </exception>
+    /// <exception cref="IOException">
+    /// An output already exists, under that name or as another name for it (a link); nothing is written or truncated.
     /// </exception>
     public static async Task<(string JsonPath, string MarkdownPath)> ReportAsync(string resultsPath, string pricingPath, CancellationToken ct)
     {
         var recorded = FromJson(await File.ReadAllTextAsync(resultsPath, ct).ConfigureAwait(false));
         var priced = recorded.Reprice(PricingFile.Load(pricingPath));
         recorded.RequireFileSafeRunId();
-        var input = Path.GetFullPath(resultsPath);
+        var directory = Path.GetDirectoryName(Path.GetFullPath(resultsPath))!;
         var baseName = $"{recorded.RunId}.priced";
-        var (jsonPath, markdownPath) = OutputPaths(Path.GetDirectoryName(input)!, baseName);
+        var outputs = OutputPaths(directory, baseName);
+        RequireNotAnOutput(resultsPath, nameof(resultsPath), outputs);
+        RequireNotAnOutput(pricingPath, nameof(pricingPath), outputs);
+        return await priced.WriteAsync(directory, baseName, ct).ConfigureAwait(false);
+    }
 
-        // Compared ignoring case, as the default file systems of Windows and macOS do, so no spelling of the input is overwritten.
-        if (string.Equals(input, jsonPath, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(input, markdownPath, StringComparison.OrdinalIgnoreCase))
+    /// <summary>
+    /// Names the collision plainly before the write would refuse it. Compared ignoring case, as the default file systems of
+    /// Windows and macOS do; a link under another name is caught by the write, which never opens an existing file.
+    /// </summary>
+    private static void RequireNotAnOutput(string inputPath, string parameterName, (string JsonPath, string MarkdownPath) outputs)
+    {
+        var input = Path.GetFullPath(inputPath);
+        if (string.Equals(input, outputs.JsonPath, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(input, outputs.MarkdownPath, StringComparison.OrdinalIgnoreCase))
         {
             throw new ArgumentException(
-                $"Re-pricing '{resultsPath}' would overwrite it with {Path.GetFileName(jsonPath)} and {Path.GetFileName(markdownPath)}; "
-                + "copy it to another name and report that copy.",
-                nameof(resultsPath));
+                $"Re-pricing would write {Path.GetFileName(outputs.JsonPath)} and {Path.GetFileName(outputs.MarkdownPath)} over "
+                + $"'{inputPath}'; copy it to another name and pass that copy.",
+                parameterName);
         }
-
-        return await priced.WriteAsync(Path.GetDirectoryName(input)!, baseName, ct).ConfigureAwait(false);
     }
 
     private static (string JsonPath, string MarkdownPath) OutputPaths(string directory, string baseName) =>
@@ -156,9 +171,53 @@ internal sealed record EvalResults(
         RequireFileSafeRunId();
         Directory.CreateDirectory(directory);
         var (jsonPath, markdownPath) = OutputPaths(directory, baseName);
-        await File.WriteAllTextAsync(jsonPath, ToJson(), ct).ConfigureAwait(false);
-        await File.WriteAllTextAsync(markdownPath, ToMarkdown(), ct).ConfigureAwait(false);
+        await WriteNewFileAsync(jsonPath, ToJson(), ct).ConfigureAwait(false);
+        try
+        {
+            await WriteNewFileAsync(markdownPath, ToMarkdown(), ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            File.Delete(jsonPath);
+            throw;
+        }
+
         return (jsonPath, markdownPath);
+    }
+
+    /// <summary>
+    /// Creates <paramref name="path"/> exclusively, so an existing file, or a link to one such as an input, is never truncated;
+    /// a file this method created but could not finish is deleted.
+    /// </summary>
+    /// <exception cref="IOException">The file already exists.</exception>
+    private static async Task WriteNewFileAsync(string path, string text, CancellationToken ct)
+    {
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 4096, useAsync: true);
+        }
+        catch (IOException ex) when (File.Exists(path))
+        {
+            throw new IOException($"'{path}' already exists and results are never overwritten; delete or rename it and run again.", ex);
+        }
+
+        try
+        {
+            await using (stream.ConfigureAwait(false))
+            {
+                var writer = new StreamWriter(stream);
+                await using (writer.ConfigureAwait(false))
+                {
+                    await writer.WriteAsync(text.AsMemory(), ct).ConfigureAwait(false);
+                }
+            }
+        }
+        catch
+        {
+            File.Delete(path);
+            throw;
+        }
     }
 
     private string TotalCost()
