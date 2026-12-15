@@ -77,10 +77,12 @@ Nachos.Evals report --results <run-id>.json --pricing <path>
 
 How a run works: one in-process host (`AddNachos` with the in-memory provider, `AddNachosWorker`) gets a fresh workspace per
 corpus. It creates the peers and the sessions with their members, appends every message with its `created_at`, starts the
-worker, and waits until `W/queue/status` shows no pending or in-progress work and nothing is left to embed. A timeout, a
-dead-lettered work item, or an embedding the reconciler gave up on and marked failed (its text would be missing from vector
-reads) fails the run. Then it asks every question at every level through `NachosService.ChatAsync` with
-`include_evidence: true`.
+worker, and waits until `W/queue/status` shows no pending or in-progress work and nothing is left to embed. It then stops the
+worker and the reconciler and waits for them to finish, because the Deriver publishes a batch's dedup sample only after the
+commit that drains the queue; the usage recorder stays attached throughout, so the last batch's sample is counted. A timeout,
+a dead-lettered work item, or an embedding the reconciler gave up on and marked failed (its text would be missing from vector
+reads) fails the run, as soon as it is seen, as does work still outstanding once the worker has stopped. Then it asks every
+question at every level through `NachosService.ChatAsync` with `include_evidence: true`.
 
 ## Running live (owner only)
 

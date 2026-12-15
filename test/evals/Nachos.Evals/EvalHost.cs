@@ -28,7 +28,8 @@ namespace Nachos.Evals;
 /// <remarks>
 /// Every message of every corpus is appended before the worker starts, and the worker then takes one unit at a time with
 /// every unit due at once, so the Deriver's batches, and with them its token use and dedup ratio, do not depend on timing.
-/// Questions are asked only once the memory is complete (<see cref="IngestAsync"/>). Not thread-safe.
+/// Questions are asked only once the memory is complete and the worker has stopped (<see cref="IngestAsync"/>). Not
+/// thread-safe.
 /// </remarks>
 internal sealed class EvalHost : IAsyncDisposable
 {
@@ -51,6 +52,7 @@ internal sealed class EvalHost : IAsyncDisposable
     private readonly FailedEmbeddingsStore _store;
     private readonly string _runId;
     private readonly List<IHostedService> _started = [];
+    private bool _ingested;
 
     private EvalHost(ServiceProvider services, FailedEmbeddingsStore store, string runId)
     {
@@ -126,19 +128,28 @@ internal sealed class EvalHost : IAsyncDisposable
 
     /// <summary>
     /// Builds every corpus's memory: its peers, its sessions with every speaker a member observing the others, then every
-    /// message with its <c>created_at</c>; then starts the hosted services and waits until the work queue is idle and
-    /// nothing is left to embed.
+    /// message with its <c>created_at</c>; then starts the hosted services, waits until the work queue is idle and nothing
+    /// is left to embed, and stops them again.
     /// </summary>
+    /// <remarks>
+    /// A drained queue does not end ingestion: the Deriver's commit completes its unit, and only then does the Deriver
+    /// publish that batch's <c>nachos.dedup.ratio</c> sample, so the last sample can still be on its way. Stopping waits for
+    /// every running handler, so when this returns every sample has been published to a <see cref="UsageRecorder"/>
+    /// created before it, and nothing more will be; questions are then asked with the worker stopped.
+    /// </remarks>
     /// <exception cref="TimeoutException">The memory was not complete within <paramref name="timeout"/>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The host already ingested, a work item was dead-lettered, or the reconciler gave up on an embedding.
+    /// The host already ingested, a work item was dead-lettered, the reconciler gave up on an embedding, or work was still
+    /// outstanding once the worker stopped.
     /// </exception>
     public async Task IngestAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
     {
-        if (_started.Count > 0)
+        if (_ingested)
         {
             throw new InvalidOperationException("This host has already ingested its corpora.");
         }
+
+        _ingested = true;
 
         await using (var scope = _services.CreateAsyncScope())
         {
@@ -180,6 +191,17 @@ internal sealed class EvalHost : IAsyncDisposable
         }
 
         await WaitUntilCompleteAsync(corpora, timeout, ct).ConfigureAwait(false);
+        await StopStartedAsync(ct).ConfigureAwait(false);
+
+        // With the worker stopped nothing changes any more, so this is the final word: a fault since the last poll, or work
+        // that arrived after it (and that the stop interrupted), means the memory is not the one the run waited for.
+        await ThrowIfFaultedAsync(corpora, ct).ConfigureAwait(false);
+        var backlog = await BacklogAsync(corpora, ct).ConfigureAwait(false);
+        if (!backlog.IsEmpty)
+        {
+            throw new InvalidOperationException(
+                $"Work arrived after the corpora's memory was complete and was left unfinished when the worker stopped: {backlog}.");
+        }
     }
 
     /// <summary>Asks <paramref name="question"/> at <paramref name="level"/>, with evidence, as the API's <c>P/chat</c> would.</summary>
@@ -218,10 +240,7 @@ internal sealed class EvalHost : IAsyncDisposable
     {
         try
         {
-            foreach (var service in Enumerable.Reverse(_started))
-            {
-                await service.StopAsync(CancellationToken.None).ConfigureAwait(false);
-            }
+            await StopStartedAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {
@@ -230,43 +249,67 @@ internal sealed class EvalHost : IAsyncDisposable
     }
 
     /// <summary>
+    /// Stops the started hosted services in reverse order, as a host does. Each stop cancels the service's work and returns
+    /// once it has finished, including a handler that was running; <paramref name="ct"/> abandons that wait.
+    /// </summary>
+    private async Task StopStartedAsync(CancellationToken ct)
+    {
+        while (_started.Count > 0)
+        {
+            var service = _started[^1];
+            _started.RemoveAt(_started.Count - 1);
+            await service.StopAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
     /// Waits until <c>W/queue/status</c> shows no pending or in-progress work for any corpus and the store has nothing left
     /// to embed: the reconciler embeds the messages' chunks and any conclusion stored without a vector, and the dialectic
-    /// reads rank by them.
+    /// reads rank by them. A fault (<see cref="ThrowIfFaultedAsync"/>) fails the wait as soon as it is seen.
     /// </summary>
     private async Task WaitUntilCompleteAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
     {
         var clock = Stopwatch.StartNew();
         while (true)
         {
-            var (pending, inProgress) = (0L, 0L);
-            await using (var scope = _services.CreateAsyncScope())
+            await ThrowIfFaultedAsync(corpora, ct).ConfigureAwait(false);
+            var backlog = await BacklogAsync(corpora, ct).ConfigureAwait(false);
+            if (backlog.IsEmpty)
             {
-                var nachos = scope.ServiceProvider.GetRequiredService<NachosService>();
-                foreach (var corpus in corpora)
-                {
-                    var status = await nachos.GetQueueStatusAsync(Workspace(corpus), ct: ct).ConfigureAwait(false);
-                    pending += status.PendingWorkUnits;
-                    inProgress += status.InProgressWorkUnits;
-                }
-            }
-
-            var unembedded = await Store.Embeddings.CountPendingAsync(ct).ConfigureAwait(false);
-            if (pending == 0 && inProgress == 0 && unembedded == 0)
-            {
-                break;
+                return;
             }
 
             if (clock.Elapsed > timeout)
             {
                 throw new TimeoutException(
-                    $"The corpora's memory was not complete after {timeout}: {pending} work units pending, {inProgress} in progress "
-                    + $"and {unembedded} items not yet embedded. See the worker's warnings above.");
+                    $"The corpora's memory was not complete after {timeout}: {backlog}. See the worker's warnings above.");
             }
 
             await Task.Delay(PollInterval, ct).ConfigureAwait(false);
         }
+    }
 
+    private async Task<Backlog> BacklogAsync(IReadOnlyList<EvalCorpus> corpora, CancellationToken ct)
+    {
+        var (pending, inProgress) = (0L, 0L);
+        await using (var scope = _services.CreateAsyncScope())
+        {
+            var nachos = scope.ServiceProvider.GetRequiredService<NachosService>();
+            foreach (var corpus in corpora)
+            {
+                var status = await nachos.GetQueueStatusAsync(Workspace(corpus), ct: ct).ConfigureAwait(false);
+                pending += status.PendingWorkUnits;
+                inProgress += status.InProgressWorkUnits;
+            }
+        }
+
+        return new Backlog(pending, inProgress, await Store.Embeddings.CountPendingAsync(ct).ConfigureAwait(false));
+    }
+
+    /// <summary>Fails on work that ended without building its memory; a drained queue counts both as done.</summary>
+    /// <exception cref="InvalidOperationException">A work item was dead-lettered, or the reconciler gave up on an embedding.</exception>
+    private async Task ThrowIfFaultedAsync(IReadOnlyList<EvalCorpus> corpora, CancellationToken ct)
+    {
         // W/queue/status counts a dead-lettered item as completed; for an eval it is memory that was never built.
         foreach (var corpus in corpora)
         {
@@ -287,6 +330,14 @@ internal sealed class EvalHost : IAsyncDisposable
                     + "See the worker's warnings above.");
             }
         }
+    }
+
+    private readonly record struct Backlog(long PendingWorkUnits, long InProgressWorkUnits, long Unembedded)
+    {
+        public bool IsEmpty => PendingWorkUnits == 0 && InProgressWorkUnits == 0 && Unembedded == 0;
+
+        public override string ToString() =>
+            $"{PendingWorkUnits} work units pending, {InProgressWorkUnits} in progress and {Unembedded} items not yet embedded";
     }
 
     /// <summary>

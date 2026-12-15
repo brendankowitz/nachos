@@ -1,7 +1,10 @@
+using System.Diagnostics.Metrics;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Nachos.Core.Llm;
+using Nachos.Core.Worker;
+using Nachos.DataLayer.InMemory;
 using Shouldly;
 
 namespace Nachos.Evals.Tests;
@@ -31,6 +34,88 @@ public sealed class EvalHostTests
         generator.Failures.ShouldBeGreaterThan(0);
         error.Message.ShouldContain("household-preferences");
         error.Message.ShouldContain("embedding");
+    }
+
+    [Fact]
+    public async Task Ingest_ReturnsOnlyOnceTheLastBatchsDedupSampleIsPublished()
+    {
+        // The last batch's commit drains the queue but is held before the Deriver publishes its dedup sample, until the worker
+        // stops. A host that took a drained queue as the end of ingestion would return with that sample still to come, and
+        // the run's mean would be missing it.
+        var corpus = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory).Single(c => c.Id == "household-preferences");
+        var store = new CommitPausingStore(new InMemoryMemoryStore(TimeProvider.System));
+        var host = EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), EvalHost.FakeAI, store);
+        using var samples = new DedupSamples(host.WorkerMetrics);
+        using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, embeddings: null);
+        int samplesAtIngest;
+        double? meanAtIngest;
+        try
+        {
+            await host.IngestAsync([corpus], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None);
+            samplesAtIngest = samples.Count;
+            meanAtIngest = recorder.DedupRatioMean;
+        }
+        finally
+        {
+            // Stops the worker, releasing a batch still held after its commit.
+            await host.DisposeAsync();
+        }
+
+        store.PausedCommits.ShouldBe(1);
+        samples.Count.ShouldBeGreaterThan(0);
+        samplesAtIngest.ShouldBe(samples.Count, "a dedup sample was published after ingestion returned, too late for the run's mean");
+        meanAtIngest.ShouldNotBeNull().ShouldBe(samples.Mean, 1e-12);
+    }
+
+    /// <summary>Every <c>nachos.dedup.ratio</c> sample one <see cref="WorkerMetrics"/> publishes.</summary>
+    private sealed class DedupSamples : IDisposable
+    {
+        private readonly MeterListener _listener = new();
+        private readonly Lock _gate = new();
+        private readonly List<double> _samples = [];
+
+        public DedupSamples(WorkerMetrics metrics)
+        {
+            _listener.InstrumentPublished = (instrument, listener) =>
+            {
+                if (instrument.Meter.Scope == metrics && instrument.Name == "nachos.dedup.ratio")
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            };
+            _listener.SetMeasurementEventCallback<double>((_, ratio, _, _) =>
+            {
+                lock (_gate)
+                {
+                    _samples.Add(ratio);
+                }
+            });
+            _listener.Start();
+        }
+
+        public int Count
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _samples.Count;
+                }
+            }
+        }
+
+        public double Mean
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _samples.Average();
+                }
+            }
+        }
+
+        public void Dispose() => _listener.Dispose();
     }
 
     /// <summary>The deterministic embeddings, except that a request holding any input <paramref name="fails"/> picks fails.</summary>

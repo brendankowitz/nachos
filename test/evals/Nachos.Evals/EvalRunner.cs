@@ -55,7 +55,8 @@ internal static class EvalRunner
 
         await using var host = EvalHost.Create(
             configuration, runId, settings.Live is null ? EvalHost.FakeAI : liveAI(settings.Live));
-        // Before the memory is built, so the Deriver's calls, the embeddings and the dedup ratios are recorded too.
+        // Before the memory is built, and kept attached while ingestion stops the worker, so the Deriver's calls, the
+        // embeddings and every batch's dedup ratio, the last included, are recorded.
         using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, host.Embeddings);
         await host.IngestAsync(settings.Corpora, QueueTimeout(settings.Mode), ct).ConfigureAwait(false);
         var judge = deployments is null ? null : new LlmJudge(host.ChatClients.ForAgent(LlmJudge.AgentName));
@@ -110,7 +111,7 @@ internal static class EvalRunner
             response = null;
         }
 
-        // Questions are asked one at a time and the worker is idle, so every dialectic call since `before` is this question's.
+        // Questions are asked one at a time and the worker has stopped, so every dialectic call since `before` is this question's.
         var calls = recorder.Calls.Skip(before)
             .Where(call => call.Workspace == workspace && call.Agent == DialecticService.AgentName)
             .ToList();
