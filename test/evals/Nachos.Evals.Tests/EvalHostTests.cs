@@ -188,13 +188,17 @@ public sealed class EvalHostTests
         {
             var error = await Should.ThrowAsync<TimeoutException>(() => Task.Run(() => host.DisposeAsync().AsTask()).WaitAsync(test.Token));
             error.Message.ShouldContain("dispos");
+
+            // Once the provider has entered disposal, disposing it again can return without waiting for the first call.
+            await blocking.DisposeEntered.WaitAsync(test.Token);
+            var retryError = await Should.ThrowAsync<TimeoutException>(() => Task.Run(() => host.DisposeAsync().AsTask()).WaitAsync(test.Token));
+            retryError.Message.ShouldContain("dispos");
         }
         finally
         {
             blocking.Release();
         }
 
-        // A later disposal waits for the one still running rather than reporting the container disposed before it is.
         await host.DisposeAsync().AsTask().WaitAsync(test.Token);
         blocking.DisposeCalls.ShouldBe(1);
         blocking.Disposed.ShouldBeTrue();
@@ -263,9 +267,12 @@ public sealed class EvalHostTests
     /// <summary>A service whose disposal blocks its caller's thread until <see cref="Release"/>.</summary>
     private sealed class BlockingDisposeService : IHostedService, IDisposable
     {
+        private readonly TaskCompletionSource _disposeEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _disposeCalls;
         private volatile bool _disposed;
+
+        public Task DisposeEntered => _disposeEntered.Task;
 
         public int DisposeCalls => Volatile.Read(ref _disposeCalls);
 
@@ -281,6 +288,7 @@ public sealed class EvalHostTests
         public void Dispose()
         {
             Interlocked.Increment(ref _disposeCalls);
+            _disposeEntered.TrySetResult();
             _released.Task.Wait(CancellationToken.None);
             _disposed = true;
         }
