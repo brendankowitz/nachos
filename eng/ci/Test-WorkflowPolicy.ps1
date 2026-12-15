@@ -124,13 +124,16 @@ $evalsRunCommand = @(
 ) -join "`n"
 # The harness's last live guard (D17): live mode needs this variable set to azure-live.
 $liveApprovalVariable = 'NACHOS_EVALS_LIVE_APPROVED'
+# The one file the live profile, its mutations and its OIDC and approval exemptions bind to, matched
+# case-sensitively so a differently cased copy gets no exemption.
+$liveWorkflowFile = 'evals-live.yml'
 # Only the reviewed evals-live run step may declare the live approval or carry azure-live in env. Names are
 # compared case-insensitively because a Windows runner's environment is; run: text is checked so the approval
 # cannot be appended to $GITHUB_ENV, and env must be a literal mapping so an expression cannot hide it.
 function Assert-LiveApprovalReserved {
     param($Document, [string] $File)
     $reviewedEnv = $null
-    if ($File -ceq 'evals-live.yml') {
+    if ($File -ceq $liveWorkflowFile) {
         $reviewedStep = (Child (Child (Child $Document 'jobs') 'live') 'steps').Children[4]
         $reviewedEnv = Child $reviewedStep 'env'
     }
@@ -278,8 +281,8 @@ function Assert-JobCredentials {
     foreach ($entry in (Child $Document 'jobs').Children.GetEnumerator()) {
         $jobName = $entry.Key.Value
         $job = $entry.Value
-        $isReviewedDeploy = $File -eq 'docs-site.yml' -and $jobName -eq 'deploy'
-        $isReviewedLive = $File -eq 'evals-live.yml' -and $jobName -eq 'live'
+        $isReviewedDeploy = $File -ceq 'docs-site.yml' -and $jobName -ceq 'deploy'
+        $isReviewedLive = $File -ceq $liveWorkflowFile -and $jobName -ceq 'live'
         if ((HasKey $job 'permissions') -and (GrantsCredential (Child $job 'permissions')) -and -not ($isReviewedDeploy -or $isReviewedLive)) {
             throw "$File job $jobName cannot grant write, Pages or OIDC credentials."
         }
@@ -292,6 +295,13 @@ function Assert-JobCredentials {
         }
     }
 }
+function Assert-Rejects {
+    param([string] $Name, [string] $Expect, [scriptblock] $Policy)
+    $message = $null
+    try { & $Policy | Out-Null } catch { $message = $_.Exception.Message }
+    if ($null -eq $message) { throw "Policy guard missed $Name." }
+    if (-not $message.Contains($Expect)) { throw "Policy guard rejected $Name for another reason: $message" }
+}
 # Applies one mutation in place, requires the policy to reject it with the expected message, restores the
 # mutated node's children and requires the restored document to pass again.
 function Test-Mutation {
@@ -300,10 +310,9 @@ function Test-Mutation {
     $isMapping = $target -is [YamlDotNet.RepresentationModel.YamlMappingNode]
     $saved = [Collections.Generic.List[object]]::new()
     foreach ($item in $target.Children.GetEnumerator()) { $saved.Add($item) }
-    $message = $null
     try {
         & $Mutation.Apply $target $Mutation
-        try { & $Policy | Out-Null } catch { $message = $_.Exception.Message }
+        Assert-Rejects $Mutation.Name $Mutation.Expect $Policy
     }
     finally {
         $target.Children.Clear()
@@ -311,8 +320,6 @@ function Test-Mutation {
             if ($isMapping) { $target.Children.Add($item.Key, $item.Value) } else { $target.Children.Add($item) }
         }
     }
-    if ($null -eq $message) { throw "Policy guard missed $($Mutation.Name)." }
-    if (-not $message.Contains($Mutation.Expect)) { throw "Policy guard rejected $($Mutation.Name) for another reason: $message" }
     & $Policy | Out-Null
 }
 $setKey = { param($Node, $Mutation) $Node.Children[(New-Scalar $Mutation.Key)] = $Mutation.Value }
@@ -358,6 +365,9 @@ $total = 0
 $mutants = 0
 $workflowDirectory = Join-Path $SourceRoot '.github/workflows'
 $workflowFiles = @(Get-ChildItem -Path (Join-Path $workflowDirectory '*') -File -Include *.yml,*.yaml | Sort-Object Name)
+if ($workflowFiles.Name -cnotcontains $liveWorkflowFile) {
+    throw ".github/workflows/$liveWorkflowFile is missing or renamed; the reviewed live-eval profile and its mutations must run."
+}
 foreach ($workflowFile in $workflowFiles) {
     $file = $workflowFile.Name
     $reader = [IO.StringReader]::new((Get-Content -LiteralPath $workflowFile.FullName -Raw))
@@ -365,12 +375,12 @@ foreach ($workflowFile in $workflowFiles) {
     try { $yaml.Load($reader) } finally { $reader.Dispose() }
     if ($yaml.Documents.Count -ne 1) { throw 'Expected one YAML document.' }
     $root = $yaml.Documents[0].RootNode
-    if ($file -eq 'evals-live.yml') { Assert-EvalsLivePolicy $root }
+    if ($file -ceq $liveWorkflowFile) { Assert-EvalsLivePolicy $root }
     else { $total += Assert-Policy $root }
     Assert-TopPermissions $root $file
     Assert-JobCredentials $root $file
     Assert-LiveApprovalReserved $root $file
-    if ($file -eq 'docs-site.yml') {
+    if ($file -ceq 'docs-site.yml') {
         $jobs = Child $root 'jobs'
         foreach ($entry in $jobs.Children.GetEnumerator()) {
             $jobName = $entry.Key.Value
@@ -484,7 +494,7 @@ foreach ($workflowFile in $workflowFiles) {
             }
         }
     }
-    if ($file -eq 'evals-live.yml') {
+    if ($file -ceq $liveWorkflowFile) {
         Write-Host "PASS ${file}: reviewed owner-gated live-eval profile"
         $events = Child $root 'on'
         $job = Child (Child $root 'jobs') 'live'
@@ -531,6 +541,13 @@ foreach ($workflowFile in $workflowFiles) {
             Test-Mutation $mutation { Assert-LiveApprovalReserved $root $file }
             $mutants++
         }
+        # The same reviewed document under a differently cased name keeps neither exemption.
+        $recased = 'Evals-Live.yml'
+        Assert-Rejects "the live profile as $recased (OIDC)" "$recased job live cannot grant write, Pages or OIDC credentials" {
+            Assert-JobCredentials $root $recased }
+        Assert-Rejects "the live profile as $recased (approval)" "$recased job live step 5 env declares $liveApprovalVariable" {
+            Assert-LiveApprovalReserved $root $recased }
+        $mutants += 2
         continue
     }
     Write-Host "PASS ${file}: parsed main/PR/manual event and concurrency scenarios"
