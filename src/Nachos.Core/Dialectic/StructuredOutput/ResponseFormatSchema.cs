@@ -30,8 +30,8 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 /// </para>
 /// <para>
 /// <b>Work.</b> Chat admission charges the canonical source walk to max(65,536, 384 × admitted source bytes)
-/// weighted units and inlining and rendering to a separate 402,653,184 units. Within the latter ledger, default
-/// normalization shares 33,554,432 units, with at most max(16,384, 64 × serialized default bytes) per check.
+/// weighted units and inlining and rendering to a separate 16,777,216 units. Default normalization draws from
+/// the same inlining ledger, with at most max(16,384, 64 × serialized default bytes) per check.
 /// Other parses, output validation and candidate search retain their independent 402,653,184-unit allowance.
 /// Separately, normalization copies and default insertions are limited to 8,388,608 serialized UTF-8 bytes per
 /// operation. Neither charge is refunded for discarded alternatives.
@@ -61,7 +61,7 @@ public sealed class ResponseFormatSchema
     private const int MaxJsonDepth = 64;
     private const int MaxSchemaBytes = SchemaNode.MaxSerializedBytes;
     private const int MaxResolutionSteps = 50_000;
-    private const long AdmissionDefaultWorkLimit = 32 * 1024 * 1024;
+    private const long AdmissionInliningWorkLimit = 16 * 1024 * 1024;
 
     private static readonly object[] Location = ["body", "response_format"];
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
@@ -138,7 +138,7 @@ public sealed class ResponseFormatSchema
 
         // Repeated payloads can be cheap in the source yet legitimate in the expanded form. The parser
         // checks the expanded node and byte limits during inlining, independently of the source walk.
-        return Parse(responseFormat, new NormalizationWork(),
+        return Parse(responseFormat, new NormalizationWork(allowance: AdmissionInliningWorkLimit),
             new NormalizationWork(allowance: AdmissionAllowance(sourceBytes)), defaultAllowance ?? AdmissionDefaultAllowance);
     }
 
@@ -337,7 +337,7 @@ public sealed class ResponseFormatSchema
         private readonly Dictionary<string, Resolution> _resolutions = new(StringComparer.Ordinal);
         private readonly List<Resolution> _active = [];
         private readonly NormalizationWork _work = work;
-        private long _defaultWorkRemaining = AdmissionDefaultWorkLimit;
+        private readonly HashSet<JsonObject> _checkedKeywords = new(ReferenceEqualityComparer.Instance);
         private int _nodes;
         private int _steps;
 
@@ -523,6 +523,11 @@ public sealed class ResponseFormatSchema
 
         private void RejectUnsupported(JsonObject schema, IReadOnlyList<object> path)
         {
+            if (!_checkedKeywords.Add(schema))
+            {
+                return;
+            }
+
             foreach (var (key, _) in schema)
             {
                 _work.Visit(key);
@@ -857,10 +862,7 @@ public sealed class ResponseFormatSchema
                 return Conform();
             }
 
-            var before = _work.Remaining;
-            var result = _work.WithAllowance(Math.Min(_defaultWorkRemaining, defaultAllowance(source)), Conform);
-            _defaultWorkRemaining -= before - _work.Remaining;
-            return result;
+            return _work.WithAllowance(defaultAllowance(source), Conform);
 
             JsonNode? Conform() => node.Conform(value, new NormalizationBudget(room, _work, tooLarge), out var normalized) switch
             {
