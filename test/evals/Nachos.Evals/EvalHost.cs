@@ -58,6 +58,12 @@ internal sealed class EvalHost : IAsyncDisposable
     private readonly List<IHostedService> _started = [];
     private bool _ingested;
 
+    /// <summary>
+    /// The stop of the last service in <see cref="_started"/>, joined with its work, once begun. Kept until it completes, so a
+    /// later teardown waits for that stop rather than stopping the service again, which might return before the first ends.
+    /// </summary>
+    private Task? _stopping;
+
     /// <summary>The container's disposal once begun, kept so a later disposal waits for it instead of reporting it done.</summary>
     private Task? _disposal;
 
@@ -286,7 +292,7 @@ internal sealed class EvalHost : IAsyncDisposable
     /// </summary>
     /// <exception cref="TimeoutException">
     /// A service was still running at <paramref name="deadline"/>; it and the services started before it stay tracked, so
-    /// disposal leaves the container undisposed.
+    /// disposal leaves the container undisposed, and its stop is left running for the next teardown to wait for.
     /// </exception>
     private async Task StopStartedAsync(CancellationToken ct, CancellationToken deadline)
     {
@@ -294,9 +300,10 @@ internal sealed class EvalHost : IAsyncDisposable
         while (_started.Count > 0)
         {
             var service = _started[^1];
-            var stopped = StopAndJoinAsync(service, ct, deadline);
-            await stopped.WaitAsync(deadline).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            if (!stopped.IsCompleted)
+            // A stop begun by an earlier teardown carries that teardown's token; this one only waits for it.
+            _stopping ??= StopAndJoinAsync(service, ct, deadline);
+            await _stopping.WaitAsync(deadline).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (!_stopping.IsCompleted)
             {
                 throw new TimeoutException(
                     $"{service.GetType().Name} was still running when the {_shutdownTimeout} shutdown limit expired; "
@@ -304,7 +311,8 @@ internal sealed class EvalHost : IAsyncDisposable
             }
 
             _started.RemoveAt(_started.Count - 1);
-            failedStop ??= stopped.IsCompletedSuccessfully ? null : stopped;
+            failedStop ??= _stopping.IsCompletedSuccessfully ? null : _stopping;
+            _stopping = null;
         }
 
         if (failedStop is not null)

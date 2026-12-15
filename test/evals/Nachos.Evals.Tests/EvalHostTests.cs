@@ -198,6 +198,36 @@ public sealed class EvalHostTests
         blocking.Disposed.ShouldBeTrue();
     }
 
+    [Fact]
+    public async Task Teardown_RetriedWhileAStopOutlivesTheShutdownLimit_WaitsForThatStopWithoutStoppingAgain()
+    {
+        // A repeated stop of this service returns at once, as a stop already under way may, so a retry that stopped the service
+        // again would take it for stopped and dispose its services while the first stop is still running.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var gated = new GatedStopService();
+        var host = CreateHost(gated, shutdownTimeout: TimeSpan.FromSeconds(1));
+        try
+        {
+            await Should.ThrowAsync<TimeoutException>(() =>
+                host.IngestAsync([], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None).WaitAsync(test.Token));
+            var disposeError = await Should.ThrowAsync<TimeoutException>(() => host.DisposeAsync().AsTask().WaitAsync(test.Token));
+            disposeError.Message.ShouldContain(nameof(GatedStopService));
+
+            gated.StopCalls.ShouldBe(1, "the retry stopped the service again instead of waiting for its first stop");
+            gated.Disposed.ShouldBeFalse("the host disposed its services while the service's first stop was still running");
+        }
+        finally
+        {
+            gated.Open();
+        }
+
+        // Once the first stop has finished, disposal completes the teardown.
+        await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+        gated.StopCalls.ShouldBe(1);
+        gated.Disposed.ShouldBeTrue();
+        gated.DisposedWhileStopping.ShouldBeFalse();
+    }
+
     /// <summary>A host running <paramref name="service"/> beside the worker, its stop following the worker's.</summary>
     private static EvalHost CreateHost(IHostedService service, TimeSpan shutdownTimeout) =>
         EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
@@ -251,6 +281,44 @@ public sealed class EvalHostTests
             Interlocked.Increment(ref _disposeCalls);
             _released.Task.Wait(CancellationToken.None);
             _disposed = true;
+        }
+    }
+
+    /// <summary>
+    /// A service whose first stop, ignoring its token, runs until <see cref="Open"/>; any later stop returns at once. It records
+    /// how often it was asked to stop and whether it was disposed before its first stop finished.
+    /// </summary>
+    private sealed class GatedStopService : IHostedService, IDisposable
+    {
+        private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _stopCalls;
+        private volatile bool _stopFinished;
+        private volatile bool _disposed;
+        private volatile bool _disposedWhileStopping;
+
+        public int StopCalls => Volatile.Read(ref _stopCalls);
+
+        public bool Disposed => _disposed;
+
+        public bool DisposedWhileStopping => _disposedWhileStopping;
+
+        public void Open() => _gate.TrySetResult();
+
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken) =>
+            Interlocked.Increment(ref _stopCalls) == 1 ? StopFirstAsync() : Task.CompletedTask;
+
+        public void Dispose()
+        {
+            _disposedWhileStopping |= !_stopFinished;
+            _disposed = true;
+        }
+
+        private async Task StopFirstAsync()
+        {
+            await _gate.Task.ConfigureAwait(false);
+            _stopFinished = true;
         }
     }
 
