@@ -234,8 +234,15 @@ internal sealed record EvalFact(string Observer, string Observed, string Text);
 
 /// <param name="Target">The peer asked about; the observer itself when null.</param>
 /// <param name="SessionId">The session the question is restricted to, if any.</param>
-/// <param name="Answer">The gold answer, matched by normalized containment; for an abstention, a note on why it is not in memory.</param>
+/// <param name="Answer">
+/// The gold answer, naming every value asked for: matched by normalized containment, except for a structured question
+/// (scored on <paramref name="AnswerValues"/>); for an abstention, a note on why it is not in memory.
+/// </param>
 /// <param name="ResponseFormat">The JSON schema of a structured question; null for every other kind.</param>
+/// <param name="AnswerValues">
+/// A structured question's gold value for every property of <paramref name="ResponseFormat"/>, each checked on its own
+/// (<see cref="AnswerScorer.MatchesValues"/>); null for every other kind.
+/// </param>
 internal sealed record EvalQuestion(
     string Id,
     string Observer,
@@ -245,7 +252,8 @@ internal sealed record EvalQuestion(
     OfflineScript Offline,
     string? Target = null,
     string? SessionId = null,
-    JsonObject? ResponseFormat = null)
+    JsonObject? ResponseFormat = null,
+    JsonObject? AnswerValues = null)
 {
     public string Observed => Target ?? Observer;
 
@@ -297,11 +305,14 @@ internal sealed record EvalQuestion(
             problems.Add("question and answer must not be empty.");
         }
 
-        var formatMatchesKind = (Kind == QuestionKind.Structured) == (ResponseFormat is not null);
-        var schema = SchemaProblems(problems);
+        var schemaProblems = new List<string>();
+        var schema = SchemaProblems(schemaProblems);
+        problems.AddRange(schemaProblems);
         var scriptProblems = Offline.Problems(Kind, schema, SessionId is not null).ToList();
         problems.AddRange(scriptProblems);
-        if (scriptProblems.Count == 0 && formatMatchesKind && (ResponseFormat is null || schema is not null))
+
+        // The outcome is defined only for a script the loop would play and a gold answer it can be scored against.
+        if (scriptProblems.Count == 0 && schemaProblems.Count == 0)
         {
             problems.AddRange(OutcomeProblems());
         }
@@ -311,9 +322,15 @@ internal sealed record EvalQuestion(
 
     private ResponseFormatSchema? SchemaProblems(List<string> problems)
     {
-        if ((Kind == QuestionKind.Structured) != (ResponseFormat is not null))
+        var structured = Kind == QuestionKind.Structured;
+        if (structured != (ResponseFormat is not null))
         {
             problems.Add("a structured question, and only a structured one, has a response_format.");
+        }
+
+        if (structured != (AnswerValues is not null))
+        {
+            problems.Add("a structured question, and only a structured one, has answer_values.");
         }
 
         if (ResponseFormat is null)
@@ -321,15 +338,35 @@ internal sealed record EvalQuestion(
             return null;
         }
 
+        ResponseFormatSchema schema;
         try
         {
-            return ResponseFormatSchema.Parse(ResponseFormat);
+            schema = ResponseFormatSchema.Parse(ResponseFormat);
         }
         catch (RequestValidationException ex)
         {
             problems.Add($"response_format is outside the supported schema subset: {string.Join("; ", ex.Errors.Select(error => error.Msg))}");
             return null;
         }
+
+        if (AnswerValues is not null)
+        {
+            // Every value the question asks for is gold, so an answer wrong in any one of them is scored wrong.
+            foreach (var (name, _) in ResponseFormat["properties"] as JsonObject ?? new JsonObject())
+            {
+                if (!AnswerValues.ContainsKey(name))
+                {
+                    problems.Add($"answer_values has no value for '{name}'.");
+                }
+            }
+
+            if (schema.Validate(AnswerValues.ToJsonString()) is not StructuredOutputResult.Valid)
+            {
+                problems.Add("answer_values does not match response_format.");
+            }
+        }
+
+        return schema;
     }
 
     private IEnumerable<string> OutcomeProblems()
@@ -360,17 +397,19 @@ internal sealed record EvalQuestion(
             yield break;
         }
 
-        var content = ScriptedContent();
-        if (AnswerScorer.Score(Kind, Answer, content) != AnswerVerdict.Correct)
+        var content = ScriptedContent()!;
+        if (AnswerScorer.Score(this, content) != AnswerVerdict.Correct)
         {
-            yield return $"the scripted answer does not contain the gold answer '{Answer}'.";
+            yield return Kind == QuestionKind.Structured
+                ? "the scripted answer does not match answer_values."
+                : $"the scripted answer does not contain the gold answer '{Answer}'.";
         }
 
         if (string.IsNullOrWhiteSpace(expected.AnswerContains))
         {
             yield return "a question other than an abstention expects a non-blank answer_contains.";
         }
-        else if (AnswerScorer.Score(Kind, expected.AnswerContains, content) != AnswerVerdict.Correct)
+        else if (!AnswerScorer.Contains(content, expected.AnswerContains))
         {
             yield return $"the scripted answer does not contain answer_contains '{expected.AnswerContains}'.";
         }

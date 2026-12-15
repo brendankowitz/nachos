@@ -126,7 +126,7 @@
       "observer": "sol",
       "target": "kai",
       "question": "Give Kai's travel preferences as JSON: how Kai prefers to travel, and whether Kai is vegetarian.",
-      "answer": "train",
+      "answer": "Kai prefers to travel by train and is vegetarian.",
       "kind": "structured",
       "response_format": {
         "type": "object",
@@ -136,6 +136,7 @@
         },
         "required": ["transport", "vegetarian"]
       },
+      "answer_values": { "transport": "train", "vegetarian": true },
       "offline": {
         "steps": [
           { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "travel preferences" } }] },

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nachos.Core.Dialectic.Tools;
 using Shouldly;
@@ -41,10 +42,16 @@ public sealed class CorpusTests
                 question.Offline.Steps.ShouldNotBeEmpty(where);
                 question.Offline.ToolCalls.ShouldAllBe(call => DialecticToolContracts.Problems(call.Tool, call.Arguments, question.SessionId != null).Count == 0, where);
                 (question.ResponseFormat is not null).ShouldBe(question.Kind == QuestionKind.Structured, where);
+                (question.AnswerValues is not null).ShouldBe(question.Kind == QuestionKind.Structured, where);
+                if (question.ResponseFormat?["properties"] is JsonObject requested)
+                {
+                    question.AnswerValues!.Select(p => p.Key).Order(StringComparer.Ordinal)
+                        .ShouldBe(requested.Select(p => p.Key).Order(StringComparer.Ordinal), where);
+                }
 
                 // The scripted answer is the one the scripted run returns, so it must score as the question expects.
                 var content = question.ScriptedContent();
-                AnswerScorer.Score(question.Kind, question.Answer, content).ShouldBe(AnswerVerdict.Correct, where);
+                AnswerScorer.Score(question, content).ShouldBe(AnswerVerdict.Correct, where);
                 question.Offline.Expected.ContentNull.ShouldBe(question.Kind == QuestionKind.Abstention, where);
                 question.Offline.Expected.ToolCalls.ShouldBe([.. question.Offline.ToolCalls.Select(call => call.Tool)], where);
                 if (question.Kind != QuestionKind.Abstention)
@@ -84,6 +91,42 @@ public sealed class CorpusTests
 
         error.Message.ShouldContain(expected, Case.Insensitive, because);
     }
+
+    [Fact]
+    public void Parse_RejectsAStructuredAnswerWrongInAnyOneValue()
+    {
+        var checkedValues = 0;
+        foreach (var path in Directory.GetFiles(CorporaDirectory, "*.json"))
+        {
+            var original = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+            foreach (var question in original["questions"]!.AsArray().Where(q => q!["kind"]!.GetValue<string>() == "structured"))
+            {
+                var id = question!["id"]!.GetValue<string>();
+                foreach (var (name, value) in question["answer_values"]!.AsObject())
+                {
+                    // Schema-valid but factually wrong: one value changed, every other value still right.
+                    var corpus = original.DeepClone().AsObject();
+                    var steps = Steps(corpus, id);
+                    var answer = JsonNode.Parse(steps[^1]!["answer"]!.GetValue<string>())!.AsObject();
+                    answer[name] = value!.GetValueKind() == JsonValueKind.String
+                        ? WrongEnumValue(Question(corpus, id), name, value.GetValue<string>())
+                        : JsonValue.Create(!value.GetValue<bool>());
+                    steps[^1]!["answer"] = answer.ToJsonString();
+
+                    Should.Throw<InvalidDataException>(() => EvalCorpus.Parse(corpus.ToJsonString()), $"{id}.{name}")
+                        .Message.ShouldContain("does not match answer_values", Case.Sensitive, $"{id}.{name}");
+                    checkedValues++;
+                }
+            }
+        }
+
+        checkedValues.ShouldBe(6);
+    }
+
+    private static JsonNode WrongEnumValue(JsonObject question, string property, string right) =>
+        question["response_format"]!["properties"]![property]!["enum"] is JsonArray allowed
+            ? allowed.First(v => v!.GetValue<string>() != right)!.DeepClone()
+            : JsonValue.Create("Someone else")!;
 
     [Fact]
     public void LoadDirectory_RejectsAFileNotNamedForItsCorpus()
@@ -168,6 +211,11 @@ public sealed class CorpusTests
         { "reversed time window", c => Arguments(c, "hp-saturday-chat")["before"] = "2026-03-06", "after must be earlier than before" },
         { "temporal search without a window", c => FirstCall(c, "hp-milk")["tool"] = "search_messages_temporal", "search_messages_temporal: give after, before or both" },
         { "reasoning chain under a session_id", c => { FirstCall(c, "hp-cooking-oil")["tool"] = "get_reasoning_chain"; FirstCall(c, "hp-cooking-oil")["arguments"] = new JsonObject { ["conclusion_id"] = "c1" }; }, "get_reasoning_chain is not offered to a question with a session_id" },
+        { "schema-valid but factually wrong structured answer", c => Steps(c, "hp-food-constraints")[3]!["answer"] = """{"allergy":"peanuts","likes_spicy":false}""", "does not match answer_values" },
+        { "structured question without answer_values", c => Question(c, "hp-food-constraints").Remove("answer_values"), "only a structured one, has answer_values" },
+        { "answer_values on another kind", c => Question(c, "hp-milk")["answer_values"] = new JsonObject(), "only a structured one, has answer_values" },
+        { "answer_values without a requested value", c => Question(c, "hp-food-constraints")["answer_values"]!.AsObject().Remove("likes_spicy"), "answer_values has no value for 'likes_spicy'" },
+        { "answer_values outside response_format", c => Question(c, "hp-food-constraints")["answer_values"]!["likes_spicy"] = "yes", "answer_values does not match response_format" },
     };
 
     [Fact]

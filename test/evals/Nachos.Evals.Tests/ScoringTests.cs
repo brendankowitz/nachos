@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Shouldly;
 
 namespace Nachos.Evals.Tests;
@@ -9,16 +10,37 @@ public sealed class ScoringTests
     {
         AnswerScorer.Normalize("  Oat\r\n\tMILK\u00A0 please ").ShouldBe("oat milk please");
 
-        AnswerScorer.Score(QuestionKind.Fact, "Oat  Milk", "Mara only drinks\n OAT\tmilk.").ShouldBe(AnswerVerdict.Correct);
-        AnswerScorer.Score(QuestionKind.Temporal, " 13 JULY ", "They come back on 13 july.").ShouldBe(AnswerVerdict.Correct);
-        AnswerScorer.Score(QuestionKind.Structured, "train", """{"transport":"Train"}""").ShouldBe(AnswerVerdict.Correct);
-        AnswerScorer.Score(QuestionKind.Fact, "oat milk", "Mara drinks oatmilk.").ShouldBe(AnswerVerdict.Incorrect);
-        AnswerScorer.Score(QuestionKind.Fact, "oat milk", "").ShouldBe(AnswerVerdict.Incorrect);
-        AnswerScorer.Score(QuestionKind.CrossPeer, "peanuts", null).ShouldBe(AnswerVerdict.Abstained);
+        AnswerScorer.Score(Question(QuestionKind.Fact, "Oat  Milk"), "Mara only drinks\n OAT\tmilk.").ShouldBe(AnswerVerdict.Correct);
+        AnswerScorer.Score(Question(QuestionKind.Temporal, " 13 JULY "), "They come back on 13 july.").ShouldBe(AnswerVerdict.Correct);
+        AnswerScorer.Score(Question(QuestionKind.Fact, "oat milk"), "Mara drinks oatmilk.").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(Question(QuestionKind.Fact, "oat milk"), "").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(Question(QuestionKind.CrossPeer, "peanuts"), null).ShouldBe(AnswerVerdict.Abstained);
+        AnswerScorer.Contains("Ravi owns the\tAPI.", "ravi OWNS the api").ShouldBeTrue();
 
         // An abstention is scored on content: null alone; a confident-sounding answer is wrong even if it says "not known".
-        AnswerScorer.Score(QuestionKind.Abstention, "Not in memory.", null).ShouldBe(AnswerVerdict.Correct);
-        AnswerScorer.Score(QuestionKind.Abstention, "Not in memory.", "Not in memory.").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(Question(QuestionKind.Abstention, "Not in memory."), null).ShouldBe(AnswerVerdict.Correct);
+        AnswerScorer.Score(Question(QuestionKind.Abstention, "Not in memory."), "Not in memory.").ShouldBe(AnswerVerdict.Incorrect);
+    }
+
+    [Fact]
+    public void Structured_ScoresEveryGoldValue()
+    {
+        var question = Question(QuestionKind.Structured, "Tomas is allergic to peanuts and likes spicy food.",
+            new JsonObject { ["allergy"] = "peanuts", ["likes_spicy"] = true, ["servings"] = 2, ["notes"] = null });
+
+        AnswerScorer.Score(question, """{"allergy":" PEANUTS ","likes_spicy":true,"servings":2.0,"notes":null,"extra":"ignored"}""")
+            .ShouldBe(AnswerVerdict.Correct);
+        AnswerScorer.Score(question, null).ShouldBe(AnswerVerdict.Abstained);
+
+        // Each value is checked on its own: schema-valid JSON with one wrong value is wrong, whatever the others say.
+        AnswerScorer.Score(question, """{"allergy":"peanuts","likes_spicy":false,"servings":2,"notes":null}""").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(question, """{"allergy":"peanuts","likes_spicy":true,"servings":3,"notes":null}""").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(question, """{"allergy":"peanuts","likes_spicy":true,"servings":2,"notes":"none"}""").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(question, """{"allergy":"peanuts","likes_spicy":true,"servings":2}""").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(question, """{"allergy":"no peanuts","likes_spicy":true,"servings":2,"notes":null}""").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(question, """{"allergy":"peanuts","likes_spicy":"true","servings":2,"notes":null}""").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(question, """["peanuts",true]""").ShouldBe(AnswerVerdict.Incorrect);
+        AnswerScorer.Score(question, "Tomas is allergic to peanuts and likes spicy food.").ShouldBe(AnswerVerdict.Incorrect);
     }
 
     [Fact]
@@ -71,4 +93,7 @@ public sealed class ScoringTests
 
     private static QuestionResult Result(string level, QuestionKind kind, AnswerVerdict verdict) =>
         new("corpus", $"{level}-{kind}", kind, level, verdict, "content", new EvidenceCounts(0, 0, 0), 0, 0);
+
+    private static EvalQuestion Question(QuestionKind kind, string answer, JsonObject? answerValues = null) =>
+        new("q", "mara", "A question?", answer, kind, new OfflineScript([], new ExpectedOutcome([])), AnswerValues: answerValues);
 }

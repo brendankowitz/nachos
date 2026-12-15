@@ -1,9 +1,13 @@
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Nachos.Core.Dialectic;
 
 namespace Nachos.Evals;
 
-/// <summary>The verdict on one answer: offline by normalized containment, live by the judge.</summary>
+/// <summary>
+/// The verdict on one answer: offline by normalized containment (per gold value for a structured answer), live by the judge.
+/// </summary>
 internal enum AnswerVerdict
 {
     Correct,
@@ -40,16 +44,57 @@ internal static class AnswerScorer
     }
 
     /// <summary>
-    /// An abstention is correct exactly when the content is null. Any other kind is abstained on a null content, correct
-    /// when the normalized content contains the normalized gold answer, and incorrect otherwise.
+    /// The verdict on <paramref name="content"/> as the answer to <paramref name="question"/>. An abstention is correct
+    /// exactly when the content is null. Any other kind is abstained on a null content. A structured answer is correct
+    /// when it holds every gold value (<see cref="MatchesValues"/>), and any other when it contains the gold answer
+    /// (<see cref="Contains"/>).
     /// </summary>
-    public static AnswerVerdict Score(QuestionKind kind, string goldAnswer, string? content) => (kind, content) switch
+    public static AnswerVerdict Score(EvalQuestion question, string? content) => (question.Kind, content) switch
     {
         (QuestionKind.Abstention, null) => AnswerVerdict.Correct,
         (QuestionKind.Abstention, _) => AnswerVerdict.Incorrect,
         (_, null) => AnswerVerdict.Abstained,
-        _ => Normalize(content).Contains(Normalize(goldAnswer), StringComparison.Ordinal) ? AnswerVerdict.Correct : AnswerVerdict.Incorrect,
+        (QuestionKind.Structured, _) => Verdict(MatchesValues(question.AnswerValues!, content)),
+        _ => Verdict(Contains(content, question.Answer)),
     };
+
+    /// <summary>Whether the normalized <paramref name="content"/> contains the normalized <paramref name="expected"/>.</summary>
+    public static bool Contains(string content, string expected) =>
+        Normalize(content).Contains(Normalize(expected), StringComparison.Ordinal);
+
+    /// <summary>
+    /// Whether <paramref name="content"/> is a JSON object whose property for each of <paramref name="expected"/>'s equals
+    /// it: a string after <see cref="Normalize"/>, a number by value, an array in order, an object property by property,
+    /// and every other value exactly. Properties <paramref name="expected"/> does not name are not checked.
+    /// </summary>
+    public static bool MatchesValues(JsonObject expected, string content)
+    {
+        JsonNode? answer;
+        try
+        {
+            answer = JsonNode.Parse(content);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        return answer is JsonObject actual
+            && expected.All(pair => actual.TryGetPropertyValue(pair.Key, out var value) && ValueEquals(pair.Value, value));
+    }
+
+    private static bool ValueEquals(JsonNode? expected, JsonNode? actual) => (expected, actual) switch
+    {
+        (JsonObject e, JsonObject a) => e.Count == a.Count
+            && e.All(pair => a.TryGetPropertyValue(pair.Key, out var value) && ValueEquals(pair.Value, value)),
+        (JsonArray e, JsonArray a) => e.Count == a.Count && e.Zip(a).All(pair => ValueEquals(pair.First, pair.Second)),
+        (JsonValue e, JsonValue a) when e.GetValueKind() == JsonValueKind.String && a.GetValueKind() == JsonValueKind.String =>
+            Normalize(e.GetValue<string>()) == Normalize(a.GetValue<string>()),
+        // Numbers compare by value (2 equals 2.0); null, true and false compare exactly.
+        _ => JsonNode.DeepEquals(expected, actual),
+    };
+
+    private static AnswerVerdict Verdict(bool correct) => correct ? AnswerVerdict.Correct : AnswerVerdict.Incorrect;
 
     /// <summary>Accuracy per reasoning level (minimal to max) and per question kind (in declaration order).</summary>
     public static AccuracyMetrics Accuracy(IReadOnlyList<QuestionResult> results) => new(

@@ -125,7 +125,7 @@
       "observer": "mara",
       "target": "tomas",
       "question": "Give Tomas's food constraints as JSON: what he is allergic to, and whether he likes spicy food.",
-      "answer": "peanuts",
+      "answer": "Tomas is allergic to peanuts and likes spicy food.",
       "kind": "structured",
       "response_format": {
         "type": "object",
@@ -135,6 +135,7 @@
         },
         "required": ["allergy", "likes_spicy"]
       },
+      "answer_values": { "allergy": "peanuts", "likes_spicy": true },
       "offline": {
         "steps": [
           { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "food allergy and taste" } }] },

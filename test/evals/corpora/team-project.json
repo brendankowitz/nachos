@@ -94,7 +94,7 @@
       "id": "tp-roster",
       "observer": "lena",
       "question": "Give the Lantern owners as JSON: who owns the API and who owns the docs.",
-      "answer": "Lena",
+      "answer": "Ravi owns the API and Lena owns the docs.",
       "kind": "structured",
       "response_format": {
         "type": "object",
@@ -104,6 +104,7 @@
         },
         "required": ["api_owner", "docs_owner"]
       },
+      "answer_values": { "api_owner": "Ravi", "docs_owner": "Lena" },
       "offline": {
         "steps": [
           { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "who owns what on Lantern" } }] },
