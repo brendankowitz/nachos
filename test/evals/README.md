@@ -85,7 +85,7 @@ reads) fails the run. Then it asks every question at every level through `Nachos
 ## Running live (owner only)
 
 Live mode uses Azure OpenAI through `UseAzureOpenAI` and `DefaultAzureCredential`, and `LlmJudge` (prompt
-`Prompts/eval-judge.v1.md`) grades every answer and every derived explicit conclusion. It refuses to start, before building
+`Prompts/eval-judge.v1.md`) grades each answer that is not scored without it (a `content: null` answer is scored as offline, and a structured answer that ends as the API's `422` is `incorrect`) and every derived explicit conclusion. It refuses to start, before building
 anything, unless `NACHOS_EVALS_LIVE_APPROVED` is exactly `azure-live`, `AzureOpenAI:Endpoint` is an absolute https URI, and
 `AzureOpenAI:ChatDeployment` and `AzureOpenAI:EmbeddingDeployment` are set. Only settings that passed both checks
 (`LiveSettings`) can select Azure OpenAI, and the run uses exactly those values.
@@ -117,11 +117,22 @@ The owner also creates these **environment variables** on `azure-live` (no secre
 | `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` | `AzureOpenAI__EmbeddingDeployment` in the run step's environment |
 
 The run step also sets `NACHOS_EVALS_LIVE_APPROVED: azure-live`; nothing else does. It passes no `--pricing`: the results
-directory is uploaded as an artifact, and the owner prices it afterwards.
+directory is uploaded as an artifact, and the owner may price it afterwards (optional; see below).
+
+**Each live run** takes three separate owner acts (spec §18.3), none a substitute for another:
+
+1. **Consent comment.** Before dispatching, post an untagged comment on the issue or PR that names the action (a live eval
+   run of `evals-live.yml`) and the target (`azure-live`). It covers that one run; a changed action or target needs a new
+   comment. A tagged agent comment never counts.
+2. **Dispatch** `.github/workflows/evals-live.yml` from `main` (see above).
+3. **Approve the waiting job.** The `live` job waits in GitHub for the `azure-live` required reviewer: open the run, choose
+   Review deployments, and approve it. The comment is not this approval, and this approval is not the comment.
+
+Then download the `evals-live-results` artifact, and, if you want a cost, price it (below).
 
 ## Pricing a run
 
-Prices are the owner's and are never committed. A pricing file maps a model or deployment name (matched ignoring case) to its
+Pricing is optional. Prices are the owner's and are never committed; without a pricing file the report says "not priced". A pricing file maps a model or deployment name (matched ignoring case) to its
 prices per million tokens:
 
 ```json
