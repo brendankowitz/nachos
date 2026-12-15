@@ -1,21 +1,23 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
+using Microsoft.Extensions.AI;
 using Nachos.Core.Llm;
 using Nachos.Core.Worker;
 
 namespace Nachos.Evals;
 
 /// <summary>
-/// Records every model call from the <see cref="NachosChatClients.TelemetrySourceName"/> chat spans, and the mean
-/// <c>nachos.dedup.ratio</c> of one <see cref="WorkerMetrics"/> instance, while it is alive.
+/// Records every model call from the <see cref="NachosChatClients.TelemetrySourceName"/> spans, chat and embeddings, and the
+/// mean <c>nachos.dedup.ratio</c> of one <see cref="WorkerMetrics"/> instance, while it is alive.
 /// </summary>
 /// <remarks>
 /// Every model call is its own span, so a synthesis and each structured retry are counted, and the span's profile and
 /// model are those of the fallback link that answered (D21). The span listener is process-wide, so <see cref="Calls"/>
-/// holds every chat span in the process: a caller sharing the process filters by <see cref="LlmCall.Workspace"/>. The
-/// meter listener reads only the instruments of the <see cref="WorkerMetrics"/> it is given (its meter's scope).
-/// Thread-safe.
+/// holds every chat span in the process: a caller sharing the process filters by <see cref="LlmCall.Workspace"/>. Embedding
+/// spans carry no workspace, so only those of the one generator given are recorded, picked by its span source's identity
+/// rather than its shared name. The meter listener reads only the instruments of the <see cref="WorkerMetrics"/> it is given
+/// (its meter's scope). Thread-safe.
 /// </remarks>
 internal sealed class UsageRecorder : IDisposable
 {
@@ -25,14 +27,19 @@ internal sealed class UsageRecorder : IDisposable
     /// <summary>The prompt of a call that carried no <see cref="AgentCallTags.PromptTag"/>.</summary>
     public const string UnknownPrompt = "unknown prompt";
 
-    // Tag names of Microsoft.Extensions.AI's OpenTelemetryChatClient (checked in 10.10.0) and the worker's instrument.
+    // Tag names and values of Microsoft.Extensions.AI's OpenTelemetryChatClient and OpenTelemetryEmbeddingGenerator
+    // (checked in 10.10.0), and the worker's instrument.
     private const string OperationTag = "gen_ai.operation.name";
+    private const string ChatOperation = "chat";
+    private const string EmbeddingsOperation = "embeddings";
+    private const string RequestModelTag = "gen_ai.request.model";
     private const string ResponseModelTag = "gen_ai.response.model";
     private const string InputTokensTag = "gen_ai.usage.input_tokens";
     private const string OutputTokensTag = "gen_ai.usage.output_tokens";
     private const string DedupRatioInstrument = "nachos.dedup.ratio";
 
     private readonly Dictionary<string, string> _profileModels;
+    private readonly ActivitySource? _embeddingSpans;
     private readonly ActivityListener _spans;
     private readonly MeterListener _meters;
     private readonly Lock _gate = new();
@@ -41,13 +48,22 @@ internal sealed class UsageRecorder : IDisposable
     private int _ratioCount;
 
     /// <param name="llm">The host's model profiles: a call's model falls back to its answering profile's <see cref="ModelProfile.Model"/>.</param>
-    public UsageRecorder(LlmOptions llm, WorkerMetrics workerMetrics)
+    /// <param name="embeddings">
+    /// The host's embedding generator, whose calls are recorded; null records none. It must include the OpenTelemetry stage
+    /// the hosting pipeline adds (<c>UseEmbeddingGenerator</c>).
+    /// </param>
+    /// <exception cref="ArgumentException"><paramref name="embeddings"/> has no OpenTelemetry stage, so its calls cannot be seen.</exception>
+    public UsageRecorder(LlmOptions llm, WorkerMetrics workerMetrics, IEmbeddingGenerator<string, Embedding<float>>? embeddings)
     {
         ArgumentNullException.ThrowIfNull(llm);
         ArgumentNullException.ThrowIfNull(workerMetrics);
         _profileModels = llm.Profiles
             .Where(profile => !string.IsNullOrEmpty(profile.Value.Model))
             .ToDictionary(profile => profile.Key, profile => profile.Value.Model!, StringComparer.OrdinalIgnoreCase);
+        _embeddingSpans = embeddings is null
+            ? null
+            : embeddings.GetService<ActivitySource>() ?? throw new ArgumentException(
+                "The embedding generator has no OpenTelemetry stage, so its calls cannot be recorded.", nameof(embeddings));
 
         _spans = new ActivityListener
         {
@@ -111,17 +127,29 @@ internal sealed class UsageRecorder : IDisposable
 
     private void Record(Activity span)
     {
-        // The same source also carries the embedding generator's spans; only chat calls carry a prompt.
-        if (span.GetTagItem(OperationTag) as string != "chat")
+        var call = (span.GetTagItem(OperationTag) as string) switch
         {
-            return;
+            ChatOperation => Chat(span),
+            EmbeddingsOperation when span.Source == _embeddingSpans => Embeddings(span),
+            _ => null,
+        };
+        if (call is not null)
+        {
+            lock (_gate)
+            {
+                _calls.Add(call);
+            }
         }
+    }
 
+    private LlmCall Chat(Activity span)
+    {
         var profile = span.GetTagItem(AgentCallTags.ProfileTag) as string;
         var model = span.GetTagItem(ResponseModelTag) is string { Length: > 0 } responseModel
             ? responseModel
             : profile is not null && _profileModels.TryGetValue(profile, out var configured) ? configured : UnknownModel;
-        var call = new LlmCall(
+        return new LlmCall(
+            UsageOperation.Chat,
             span.GetTagItem(AgentCallTags.WorkspaceTag) as string,
             span.GetTagItem(AgentCallTags.AgentTag) as string,
             span.GetTagItem(AgentCallTags.PromptTag) as string ?? UnknownPrompt,
@@ -129,23 +157,42 @@ internal sealed class UsageRecorder : IDisposable
             model,
             Tokens(span, InputTokensTag),
             Tokens(span, OutputTokensTag));
-        lock (_gate)
-        {
-            _calls.Add(call);
-        }
+    }
+
+    /// <summary>An embedding call: no agent, workspace or prompt, and only input tokens; the model it named, else the one asked for.</summary>
+    private static LlmCall Embeddings(Activity span)
+    {
+        var model = span.GetTagItem(ResponseModelTag) is string { Length: > 0 } responseModel ? responseModel
+            : span.GetTagItem(RequestModelTag) is string { Length: > 0 } requestModel ? requestModel
+            : UnknownModel;
+        return new LlmCall(UsageOperation.Embeddings, null, null, null, null, model, Tokens(span, InputTokensTag), 0);
     }
 
     private static long Tokens(Activity span, string tag) =>
         span.GetTagItem(tag) is { } value ? Convert.ToInt64(value, CultureInfo.InvariantCulture) : 0;
 }
 
+/// <summary>What a model call did, which decides how its tokens are reported.</summary>
+internal enum UsageOperation
+{
+    /// <summary>A chat completion, attributed to its prompt.</summary>
+    Chat,
+
+    /// <summary>An embedding request: input tokens only, attributed to no prompt.</summary>
+    Embeddings,
+}
+
 /// <summary>One model call, attributed as D21 requires.</summary>
-/// <param name="Workspace">The <c>nachos.workspace</c> tag, if any.</param>
-/// <param name="Prompt">The <c>nachos.prompt</c> tag (<c>{id}@{version}</c>), else <see cref="UsageRecorder.UnknownPrompt"/>.</param>
+/// <param name="Workspace">The <c>nachos.workspace</c> tag, if any; never for embeddings.</param>
+/// <param name="Prompt">
+/// The <c>nachos.prompt</c> tag (<c>{id}@{version}</c>), else <see cref="UsageRecorder.UnknownPrompt"/>; null exactly for
+/// <see cref="UsageOperation.Embeddings"/>.
+/// </param>
 /// <param name="Profile">The profile that answered (<c>nachos.llm.profile</c>), if tagged.</param>
 /// <param name="Model">
-/// The response's model (<c>gen_ai.response.model</c>), else the <see cref="ModelProfile.Model"/> of <paramref name="Profile"/>,
-/// else <see cref="UsageRecorder.UnknownModel"/>; never a profile name.
+/// The response's model (<c>gen_ai.response.model</c>), else the <see cref="ModelProfile.Model"/> of <paramref name="Profile"/>
+/// (for embeddings, the requested model), else <see cref="UsageRecorder.UnknownModel"/>; never a profile name.
 /// </param>
 internal sealed record LlmCall(
-    string? Workspace, string? Agent, string Prompt, string? Profile, string Model, long InputTokens, long OutputTokens);
+    UsageOperation Operation, string? Workspace, string? Agent, string? Prompt, string? Profile, string Model, long InputTokens,
+    long OutputTokens);

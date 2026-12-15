@@ -38,9 +38,12 @@ public sealed class ResultsFileTests : IDisposable
         metrics["dedup_ratio_mean"]!.GetValue<double>().ShouldBe(0.25);
 
         var usage = json["usage"]!.AsArray();
-        usage.Count.ShouldBe(3);
+        usage.Count.ShouldBe(4);
         usage[0]!.ToJsonString().ShouldBe(
-            """{"prompt":"deriver@1","model":"unknown model","calls":2,"input_tokens":100,"output_tokens":10,"cost":null}""");
+            """{"operation":"chat","prompt":"deriver@1","model":"unknown model","calls":2,"input_tokens":100,"output_tokens":10,"cost":null}""");
+        // Embeddings carry no prompt: their own row, never counted under a prompt.
+        usage[3]!.ToJsonString().ShouldBe(
+            """{"operation":"embeddings","prompt":null,"model":"embed-test-model","calls":4,"input_tokens":2000,"output_tokens":0,"cost":null}""");
 
         var question = json["questions"]!.AsArray()[0]!.AsObject();
         question.Select(p => p.Key).ShouldBe(
@@ -78,8 +81,9 @@ public sealed class ResultsFileTests : IDisposable
         markdown.ShouldContain("| cross-session | 0 | 1 | 0.0% |");
         markdown.ShouldContain("3 / 4 (75.0%)");
         markdown.ShouldContain("0.250");
-        markdown.ShouldContain("| dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | not priced |");
-        markdown.ShouldContain("| deriver@1 | unknown model | 2 | 100 | 10 | not priced |");
+        markdown.ShouldContain("| chat | dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | not priced |");
+        markdown.ShouldContain("| chat | deriver@1 | unknown model | 2 | 100 | 10 | not priced |");
+        markdown.ShouldContain("| embeddings | none | embed-test-model | 4 | 2,000 | 0 | not priced |");
         foreach (var row in recorded.Questions)
         {
             markdown.ShouldContain(string.Create(CultureInfo.InvariantCulture,
@@ -97,6 +101,7 @@ public sealed class ResultsFileTests : IDisposable
         await File.WriteAllTextAsync(pricingPath, """
             {
               "gpt-test-model": { "input_per_million": 2.5, "output_per_million": 10 },
+              "embed-test-model": { "input_per_million": 0.02, "output_per_million": 0 },
               "unknown model": { "input_per_million": 1, "output_per_million": 1 }
             }
             """);
@@ -110,16 +115,17 @@ public sealed class ResultsFileTests : IDisposable
 
         var recorded = EvalResults.FromJson(recordedJson);
         var priced = EvalResults.FromJson(await File.ReadAllTextAsync(pricedJsonPath));
-        priced.Usage.Select(row => row.Cost).ShouldBe([null, 0.0029m, 0.018m]);
-        priced.Usage.Select(row => (row.Prompt, row.Model, row.Calls, row.InputTokens, row.OutputTokens))
-            .ShouldBe(recorded.Usage.Select(row => (row.Prompt, row.Model, row.Calls, row.InputTokens, row.OutputTokens)));
+        priced.Usage.Select(row => row.Cost).ShouldBe([null, 0.0029m, 0.018m, 0.00004m]);
+        priced.Usage.Select(row => (row.Operation, row.Prompt, row.Model, row.Calls, row.InputTokens, row.OutputTokens))
+            .ShouldBe(recorded.Usage.Select(row => (row.Operation, row.Prompt, row.Model, row.Calls, row.InputTokens, row.OutputTokens)));
         priced.Questions.Count.ShouldBe(recorded.Questions.Count);
         priced.RunId.ShouldBe(recorded.RunId);
 
         var pricedMarkdown = await File.ReadAllTextAsync(pricedMarkdownPath);
         pricedMarkdown.ShouldBe(priced.ToMarkdown());
-        pricedMarkdown.ShouldContain("| dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | 0.018 |");
-        pricedMarkdown.ShouldContain("| deriver@1 | unknown model | 2 | 100 | 10 | not priced |");
+        pricedMarkdown.ShouldContain("| chat | dialectic@1 | gpt-test-model | 6 | 6,000 | 300 | 0.018 |");
+        pricedMarkdown.ShouldContain("| chat | deriver@1 | unknown model | 2 | 100 | 10 | not priced |");
+        pricedMarkdown.ShouldContain("| embeddings | none | embed-test-model | 4 | 2,000 | 0 | 0.00004 |");
     }
 
     [Fact]
@@ -219,7 +225,7 @@ public sealed class ResultsFileTests : IDisposable
         File.Move(firstPricedPath, stalePath);
         File.Delete(firstPricedMarkdownPath);
         var stale = await File.ReadAllTextAsync(stalePath);
-        EvalResults.FromJson(stale).Usage.Select(row => row.Cost).ShouldBe([0.00011m, 0.0029m, 0.018m]);
+        EvalResults.FromJson(stale).Usage.Select(row => row.Cost).ShouldBe([0.00011m, 0.0029m, 0.018m, null]);
         var newPricing = await WritePricing("""{ "gpt-test-model": { "input_per_million": 5, "output_per_million": 20 } }""");
 
         var (pricedPath, pricedMarkdownPath) = await EvalResults.ReportAsync(stalePath, newPricing, CancellationToken.None);
@@ -228,9 +234,9 @@ public sealed class ResultsFileTests : IDisposable
         (await File.ReadAllTextAsync(stalePath)).ShouldBe(stale);
         var priced = EvalResults.FromJson(await File.ReadAllTextAsync(pricedPath));
         // Stale prices are replaced, and a model the new file does not list is no longer priced.
-        priced.Usage.Select(row => row.Cost).ShouldBe([null, 0.0058m, 0.036m]);
+        priced.Usage.Select(row => row.Cost).ShouldBe([null, 0.0058m, 0.036m, null]);
         var markdown = await File.ReadAllTextAsync(pricedMarkdownPath);
-        markdown.ShouldContain("| deriver@1 | gpt-mini-model | 2 | 100 | 10 | not priced |");
+        markdown.ShouldContain("| chat | deriver@1 | gpt-mini-model | 2 | 100 | 10 | not priced |");
         markdown.ShouldContain("| 0.0418 (excludes not-priced rows) |");
     }
 
@@ -260,9 +266,10 @@ public sealed class ResultsFileTests : IDisposable
         ];
         UsageRow[] usage =
         [
-            new("deriver@1", "unknown model", 2, 100, 10, null),
-            new("dialectic-synthesis@1", "gpt-test-model", 1, 1_000, 40, null),
-            new("dialectic@1", "gpt-test-model", 6, 6_000, 300, null),
+            new(UsageOperation.Chat, "deriver@1", "unknown model", 2, 100, 10, null),
+            new(UsageOperation.Chat, "dialectic-synthesis@1", "gpt-test-model", 1, 1_000, 40, null),
+            new(UsageOperation.Chat, "dialectic@1", "gpt-test-model", 6, 6_000, 300, null),
+            new(UsageOperation.Embeddings, null, "embed-test-model", 4, 2_000, 0, null),
         ];
         var precision = AnswerScorer.Precision(
         [

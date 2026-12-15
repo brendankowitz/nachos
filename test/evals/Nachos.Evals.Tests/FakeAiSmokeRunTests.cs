@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
+using Nachos.Core.Llm;
 using Nachos.Hosting;
 using Shouldly;
 
@@ -31,9 +32,16 @@ public sealed class FakeAiSmokeRunTests : IDisposable
 
         // Token totals included: the usage rows are part of the compared document.
         var usage = first["usage"]!.AsArray();
-        usage.ShouldNotBeEmpty();
-        usage.Select(row => row!["model"]!.GetValue<string>()).ShouldAllBe(model => model == "nachos-fake-chat");
-        usage.Select(row => row!["prompt"]!.GetValue<string>()).ShouldContain("dialectic@1");
+        var chat = usage.Where(row => row!["operation"]!.GetValue<string>() == "chat").ToList();
+        chat.ShouldNotBeEmpty();
+        chat.Select(row => row!["model"]!.GetValue<string>()).ShouldAllBe(model => model == "nachos-fake-chat");
+        chat.Select(row => row!["prompt"]!.GetValue<string>()).ShouldContain("dialectic@1");
+        // The run's embedding calls, which carry no workspace, are its spend too.
+        var embeddings = usage.Except(chat).ShouldHaveSingleItem()!;
+        embeddings["operation"]!.GetValue<string>().ShouldBe("embeddings");
+        embeddings["prompt"].ShouldBeNull();
+        embeddings["model"]!.GetValue<string>().ShouldBe(DeterministicEmbeddingGenerator.ModelId);
+        embeddings["calls"]!.GetValue<int>().ShouldBeGreaterThan(0);
         first.ToJsonString().ShouldBe(second.ToJsonString());
     }
 

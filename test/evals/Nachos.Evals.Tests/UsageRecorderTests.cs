@@ -1,5 +1,7 @@
 using System.Net;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Nachos.Core.Llm;
 using Nachos.Core.Worker;
@@ -27,7 +29,7 @@ public sealed class UsageRecorderTests
             .EnqueueText("round 2", Usage(100, 10))
             .EnqueueText("""{"drink":7}""", Usage(300, 30))
             .EnqueueText("""{"drink":"tea"}""", Usage(320, 30));
-        using var recorder = new UsageRecorder(llm, new WorkerMetrics());
+        using var recorder = new UsageRecorder(llm, new WorkerMetrics(), embeddings: null);
         using var clients = new NachosChatClients(llm, _ => provider, NullLogger.Instance);
 
         var pipeline = clients.ForAgent("dialectic");
@@ -53,7 +55,7 @@ public sealed class UsageRecorderTests
             ("backup", new ModelProfile { Model = "deploy-b" }));
         var primary = new ScriptedChatClient("model-a").EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
         var fallback = new ScriptedChatClient("model-b").EnqueueText("answer", Usage(50, 5));
-        using var recorder = new UsageRecorder(llm, new WorkerMetrics());
+        using var recorder = new UsageRecorder(llm, new WorkerMetrics(), embeddings: null);
         using var clients = new NachosChatClients(llm, profile => profile.Model == "deploy-a"
             ? primary
             : responseOmitsModel ? new NoModelIdClient(fallback) : fallback, NullLogger.Instance);
@@ -78,7 +80,7 @@ public sealed class UsageRecorderTests
             .EnqueueText("b", Usage(30, 3))
             .EnqueueText("c", Usage(40, 4));
         var fast = new ScriptedChatClient("model-f").EnqueueText("d", Usage(10, 1));
-        using var recorder = new UsageRecorder(llm, new WorkerMetrics());
+        using var recorder = new UsageRecorder(llm, new WorkerMetrics(), embeddings: null);
         using var clients = new NachosChatClients(llm, profile => profile.Model == "deploy-f" ? fast : main, NullLogger.Instance);
 
         await CallAsync(clients.ForAgent("dialectic"), workspace, Loop);
@@ -126,7 +128,7 @@ public sealed class UsageRecorderTests
         var llm = Llm(("primary", new ModelProfile { Model = profileModel }));
         llm.Agents["dialectic"] = "primary";
         var provider = new ScriptedChatClient("model-a").EnqueueText("ok", Usage(7, 1));
-        using var recorder = new UsageRecorder(llm, new WorkerMetrics());
+        using var recorder = new UsageRecorder(llm, new WorkerMetrics(), embeddings: null);
         using var clients = new NachosChatClients(
             llm, _ => responseOmitsModel ? new NoModelIdClient(provider) : provider, NullLogger.Instance);
 
@@ -154,8 +156,8 @@ public sealed class UsageRecorderTests
 
         rows.ShouldBe(
         [
-            new UsageRow(Loop, "model-a", 2, 500_000, 50_000, 1.75m),
-            new UsageRow(Loop, "model-b", 1, 1_000_000, 0, 0.5m),
+            new UsageRow(UsageOperation.Chat, Loop, "model-a", 2, 500_000, 50_000, 1.75m),
+            new UsageRow(UsageOperation.Chat, Loop, "model-b", 1, 1_000_000, 0, 0.5m),
         ]);
         pricing.CostOf("model-a", 1_000_000, 1_000_000).ShouldBe(12.5m);
     }
@@ -180,11 +182,65 @@ public sealed class UsageRecorderTests
     }
 
     [Fact]
+    public async Task EmbeddingCalls_FromTheHostsGeneratorOnly()
+    {
+        // Wrapped by the hosting pipeline (UseEmbeddingGenerator), as Azure OpenAI's generator is in a live run.
+        var generator = new CountingEmbeddingGenerator();
+        using var outsider = new EmbeddingGeneratorBuilder<string, Embedding<float>>(new CountingEmbeddingGenerator())
+            .UseOpenTelemetry(sourceName: NachosChatClients.TelemetrySourceName)
+            .Build();
+        var corpus = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory)[0];
+        await using var host = EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow),
+            nachos => nachos.UseFakeAI().UseEmbeddingGenerator(_ => generator, _ => EmbeddingChunking.Cl100kBase()));
+        using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, host.Embeddings);
+
+        // Another generator writing spans under the same source name while the run records: not this run's spend.
+        await outsider.GenerateAsync(["another host's text"]);
+        await host.IngestAsync([corpus], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None);
+
+        var embeddings = recorder.Calls.Where(call => call.Operation == UsageOperation.Embeddings).ToList();
+        generator.Calls.ShouldBeGreaterThan(0);
+        embeddings.Count.ShouldBe(generator.Calls);
+        embeddings.Sum(call => call.InputTokens).ShouldBe(generator.InputTokens);
+        embeddings.ShouldAllBe(call => call.Model == CountingEmbeddingGenerator.ModelId && call.Prompt == null
+            && call.OutputTokens == 0 && call.Workspace == null && call.Agent == null);
+        // The Deriver's chat calls are still recorded beside them, under their prompt.
+        recorder.Calls.ShouldContain(call => call.Operation == UsageOperation.Chat && call.Workspace == host.Workspace(corpus));
+    }
+
+    [Fact]
+    public void Cost_EmbeddingsInTheirOwnPricedRow()
+    {
+        LlmCall[] calls =
+        [
+            new(UsageOperation.Chat, "ws", "dialectic", Loop, "default", "model-a", 400_000, 20_000),
+            new(UsageOperation.Embeddings, null, null, null, null, "embed-model", 300_000, 0),
+            new(UsageOperation.Embeddings, null, null, null, null, "embed-model", 700_000, 0),
+        ];
+        var pricing = PricingFile.Parse("""
+            {
+              "model-a": { "input_per_million": 2.5, "output_per_million": 10 },
+              "embed-model": { "input_per_million": 0.02, "output_per_million": 0 }
+            }
+            """);
+
+        var totals = UsageTotals.Of(calls);
+
+        totals.Rows(pricing).ShouldBe(
+        [
+            new UsageRow(UsageOperation.Chat, Loop, "model-a", 1, 400_000, 20_000, 1.2m),
+            new UsageRow(UsageOperation.Embeddings, null, "embed-model", 2, 1_000_000, 0, 0.02m),
+        ]);
+        totals.ByPrompt.Keys.ShouldBe([Loop]);
+        totals.ByModel["embed-model"].ShouldBe(new TokenCount(2, 1_000_000, 0));
+    }
+
+    [Fact]
     public void DedupRatioMean_FromItsOwnWorkerOnly()
     {
         using var worker = new WorkerMetrics();
         using var other = new WorkerMetrics();
-        using var recorder = new UsageRecorder(Llm(("default", new ModelProfile())), worker);
+        using var recorder = new UsageRecorder(Llm(("default", new ModelProfile())), worker, embeddings: null);
         recorder.DedupRatioMean.ShouldBeNull();
 
         worker.RecordDerivation(facts: 4, observerFacts: 4, inserts: 3);
@@ -199,7 +255,7 @@ public sealed class UsageRecorderTests
     private static async Task<IReadOnlyList<LlmCall>> RecordAsync(string workspace, params (string? Model, long Input, long Output)[] calls)
     {
         var llm = Llm(("default", new ModelProfile()));
-        using var recorder = new UsageRecorder(llm, new WorkerMetrics());
+        using var recorder = new UsageRecorder(llm, new WorkerMetrics(), embeddings: null);
         foreach (var (model, input, output) in calls)
         {
             var provider = new ScriptedChatClient(model ?? "unused").EnqueueText("ok", Usage(input, output));
@@ -246,6 +302,39 @@ public sealed class UsageRecorderTests
             var response = await base.GetResponseAsync(messages, options, cancellationToken);
             response.ModelId = null;
             return response;
+        }
+    }
+
+    /// <summary>
+    /// The deterministic embeddings, answered as a provider answers: each vector names its model and the response reports its
+    /// input tokens (here one per character). Counts what it reported, so the recorder can be checked against it.
+    /// </summary>
+    private sealed class CountingEmbeddingGenerator() : DelegatingEmbeddingGenerator<string, Embedding<float>>(new DeterministicEmbeddingGenerator())
+    {
+        public const string ModelId = "eval-embedding-model";
+
+        private int _calls;
+        private long _inputTokens;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public long InputTokens => Interlocked.Read(ref _inputTokens);
+
+        public override async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
+            IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var inputs = values.ToList();
+            var embeddings = await base.GenerateAsync(inputs, options, cancellationToken);
+            long tokens = inputs.Sum(input => input.Length);
+            embeddings.Usage = new UsageDetails { InputTokenCount = tokens, TotalTokenCount = tokens };
+            foreach (var embedding in embeddings)
+            {
+                embedding.ModelId = ModelId;
+            }
+
+            Interlocked.Increment(ref _calls);
+            Interlocked.Add(ref _inputTokens, tokens);
+            return embeddings;
         }
     }
 }

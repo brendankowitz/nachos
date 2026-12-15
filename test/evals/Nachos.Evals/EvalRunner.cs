@@ -55,8 +55,8 @@ internal static class EvalRunner
 
         await using var host = EvalHost.Create(
             configuration, runId, settings.Live is null ? EvalHost.FakeAI : liveAI(settings.Live));
-        // Before the memory is built, so the Deriver's calls and dedup ratios are recorded too.
-        using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics);
+        // Before the memory is built, so the Deriver's calls, the embeddings and the dedup ratios are recorded too.
+        using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, host.Embeddings);
         await host.IngestAsync(settings.Corpora, QueueTimeout(settings.Mode), ct).ConfigureAwait(false);
         var judge = deployments is null ? null : new LlmJudge(host.ChatClients.ForAgent(LlmJudge.AgentName));
 
@@ -76,7 +76,9 @@ internal static class EvalRunner
             ? null
             : AnswerScorer.Precision(await JudgeConclusionsAsync(host, judge, settings.Corpora, ct).ConfigureAwait(false));
         var workspaces = settings.Corpora.Select(host.Workspace).ToHashSet(StringComparer.Ordinal);
-        var usage = UsageTotals.Of(recorder.Calls.Where(call => call.Workspace is { } workspace && workspaces.Contains(workspace)))
+        // Embedding calls carry no workspace; the recorder kept only this host's, so all of them are this run's spend.
+        var usage = UsageTotals.Of(recorder.Calls.Where(call => call.Operation == UsageOperation.Embeddings
+                || (call.Workspace is { } workspace && workspaces.Contains(workspace))))
             .Rows(settings.Pricing);
         return new EvalResults(
             runId,

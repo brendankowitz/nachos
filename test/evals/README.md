@@ -107,7 +107,10 @@ Prices are the owner's and are never committed. A pricing file maps a model or d
 prices per million tokens:
 
 ```json
-{ "my-chat-deployment": { "input_per_million": 2.5, "output_per_million": 10 } }
+{
+  "my-chat-deployment": { "input_per_million": 2.5, "output_per_million": 10 },
+  "my-embedding-deployment": { "input_per_million": 0.02, "output_per_million": 0 }
+}
 ```
 
 Pass it to a run with `--pricing`, or re-price a recorded run:
@@ -125,7 +128,7 @@ A run writes `<out>/<run-id>.json` and a Markdown summary `<out>/<run-id>.md`, r
 overwritten. The JSON (snake_case) holds:
 
 - `run_id`, `mode` (`offline` or `live`), `git_sha` (`GITHUB_SHA`, else the working tree's `HEAD`), `started_at`,
-  `completed_at`, `corpora` (`id` and `version` of each), `levels`, `prompts` (every prompt id and version the run's model
+  `completed_at`, `corpora` (`id` and `version` of each), `levels`, `prompts` (every prompt id and version the run's chat
   calls carried, such as `dialectic@1`), and `model_deployments` (`chat` and `embedding`; null offline).
 - `metrics`:
   - `accuracy`: `by_level` and `by_kind`, each row `{ key, correct, total, accuracy }`. Offline, an answer is correct by
@@ -134,10 +137,14 @@ overwritten. The JSON (snake_case) holds:
   - `conclusion_precision`: `{ supported, total, precision }`, the share of derived explicit conclusions the judge found
     supported by the corpus `facts`; null offline.
   - `dedup_ratio_mean`: the mean of the worker's `nachos.dedup.ratio` over the run; null when nothing was committed.
-- `usage`: one row per prompt and model, `{ prompt, model, calls, input_tokens, output_tokens, cost }`, read from every chat
-  span of the run (`gen_ai.usage.*`, attributed to the response's model, else the answering profile's configured model, else
-  "unknown model"). The loop's calls count under `dialectic@1`, the synthesis and its retry under `dialectic-synthesis@1`, the
-  Deriver's under `deriver@1` and the judge's under `eval-judge@1`. `cost` is null when not priced.
+- `usage`: one row per operation, prompt and model, `{ operation, prompt, model, calls, input_tokens, output_tokens, cost }`.
+  `operation: chat` rows are read from every chat span of the run (`gen_ai.usage.*`, attributed to the response's model,
+  else the answering profile's configured model, else "unknown model"). The loop's calls count under `dialectic@1`, the
+  synthesis and its retry under `dialectic-synthesis@1`, the Deriver's under `deriver@1` and the judge's under
+  `eval-judge@1`. `operation: embeddings` rows, one per model with `prompt: null`, count every call of the run's embedding
+  generator (the reconciler's, the Deriver's, the dialectic's query embeddings and the startup check's), from its
+  `embeddings` spans: input tokens only, attributed to the response's model, else the requested one. `cost` is null when
+  not priced.
 - `questions`: one row per question and level, `{ corpus, question, kind, level, verdict, content, evidence, input_tokens,
   output_tokens }`, where `verdict` is `correct`, `incorrect` or `abstained`, `evidence` counts the conclusions, messages and
   tool calls the answer was built from, and the tokens are that question's dialectic calls. A structured answer that still

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Azure.Identity;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -65,6 +66,10 @@ internal sealed class EvalHost : IAsyncDisposable
     public WorkerMetrics WorkerMetrics => _services.GetRequiredService<WorkerMetrics>();
 
     public NachosChatClients ChatClients => _services.GetRequiredService<NachosChatClients>();
+
+    /// <summary>The run's embedding generator, as the hosting pipeline wrapped it (with its OpenTelemetry stage).</summary>
+    public IEmbeddingGenerator<string, Embedding<float>> Embeddings =>
+        _services.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>();
 
     /// <summary>
     /// Azure OpenAI through <c>DefaultAzureCredential</c> and the approved <paramref name="live"/> settings, which replace any

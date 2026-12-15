@@ -163,7 +163,7 @@ public sealed class OfflineScriptedRunTests(IngestedCorpora ingested) : IClassFi
             IngestedCorpora.Configuration, ingested.RunId,
             nachos => nachos.UseFakeAI().UseChatClient((_, _) => script),
             ingested.Host.Store);
-        using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics);
+        using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, embeddings: null);
 
         var response = await host.AskAsync(corpus, question, OfflineScript.Level, CancellationToken.None);
 

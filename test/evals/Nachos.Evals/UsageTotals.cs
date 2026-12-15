@@ -1,12 +1,17 @@
 namespace Nachos.Evals;
 
-/// <summary>Token totals of a set of calls, per prompt and model, per prompt, and per model.</summary>
+/// <summary>
+/// Token totals of a set of calls: chat calls per prompt and model and per prompt, embedding calls per model, and all calls
+/// per model.
+/// </summary>
 internal sealed class UsageTotals
 {
     private UsageTotals(IReadOnlyList<LlmCall> calls)
     {
-        ByPromptAndModel = Sum(calls, call => (call.Prompt, call.Model));
-        ByPrompt = Sum(calls, call => call.Prompt);
+        var chat = calls.Where(call => call.Operation == UsageOperation.Chat).ToList();
+        ByPromptAndModel = Sum(chat, call => (call.Prompt!, call.Model));
+        ByPrompt = Sum(chat, call => call.Prompt!);
+        EmbeddingsByModel = Sum([.. calls.Where(call => call.Operation == UsageOperation.Embeddings)], call => call.Model);
         ByModel = Sum(calls, call => call.Model);
     }
 
@@ -14,20 +19,29 @@ internal sealed class UsageTotals
 
     public IReadOnlyDictionary<string, TokenCount> ByPrompt { get; }
 
+    public IReadOnlyDictionary<string, TokenCount> EmbeddingsByModel { get; }
+
     public IReadOnlyDictionary<string, TokenCount> ByModel { get; }
 
     public static UsageTotals Of(IEnumerable<LlmCall> calls) => new([.. calls]);
 
-    /// <summary>One row per prompt and model, ordered by prompt then model (ordinal), each priced from <paramref name="pricing"/>.</summary>
+    /// <summary>
+    /// One chat row per prompt and model, ordered by prompt then model (ordinal), then one embeddings row per model, each
+    /// priced from <paramref name="pricing"/>.
+    /// </summary>
     public IReadOnlyList<UsageRow> Rows(PricingFile? pricing) =>
     [
         .. ByPromptAndModel
             .OrderBy(entry => entry.Key.Prompt, StringComparer.Ordinal)
             .ThenBy(entry => entry.Key.Model, StringComparer.Ordinal)
-            .Select(entry => new UsageRow(
-                entry.Key.Prompt, entry.Key.Model, entry.Value.Calls, entry.Value.InputTokens, entry.Value.OutputTokens, null)
-                .Price(pricing)),
+            .Select(entry => Row(UsageOperation.Chat, entry.Key.Prompt, entry.Key.Model, entry.Value, pricing)),
+        .. EmbeddingsByModel
+            .OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .Select(entry => Row(UsageOperation.Embeddings, null, entry.Key, entry.Value, pricing)),
     ];
+
+    private static UsageRow Row(UsageOperation operation, string? prompt, string model, TokenCount count, PricingFile? pricing) =>
+        new UsageRow(operation, prompt, model, count.Calls, count.InputTokens, count.OutputTokens, null).Price(pricing);
 
     private static Dictionary<TKey, TokenCount> Sum<TKey>(IReadOnlyList<LlmCall> calls, Func<LlmCall, TKey> key)
         where TKey : notnull =>

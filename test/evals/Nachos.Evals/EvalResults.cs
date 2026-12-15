@@ -29,8 +29,8 @@ internal sealed record EvalResults(
     IReadOnlyList<UsageRow> Usage,
     IReadOnlyList<QuestionResult> Questions)
 {
-    /// <summary>The prompt ids and versions the run's model calls carried, from <see cref="Usage"/>.</summary>
-    public IReadOnlyList<string> Prompts => [.. Usage.Select(row => row.Prompt).Distinct().Order(StringComparer.Ordinal)];
+    /// <summary>The prompt ids and versions the run's chat calls carried, from <see cref="Usage"/>.</summary>
+    public IReadOnlyList<string> Prompts => [.. Usage.Select(row => row.Prompt).OfType<string>().Distinct().Order(StringComparer.Ordinal)];
 
     public string ToJson() => JsonSerializer.Serialize(this, EvalJson.Options);
 
@@ -76,13 +76,14 @@ internal sealed record EvalResults(
         AccuracyTable(md, "Accuracy by kind", "Kind", Metrics.Accuracy.ByKind);
 
         md.Line().Line("## Tokens and cost").Line();
-        md.Header("Prompt", "Model", "Calls", "Input tokens", "Output tokens", "Cost");
+        md.Header("Operation", "Prompt", "Model", "Calls", "Input tokens", "Output tokens", "Cost");
         foreach (var row in Usage)
         {
-            md.Row(Cell(row.Prompt), Cell(row.Model), Number(row.Calls), Number(row.InputTokens), Number(row.OutputTokens), Cost(row.Cost));
+            md.Row(EvalJson.Name(row.Operation), row.Prompt is { } prompt ? Cell(prompt) : "none", Cell(row.Model), Number(row.Calls),
+                Number(row.InputTokens), Number(row.OutputTokens), Cost(row.Cost));
         }
 
-        md.Row("**Total**", "", Number(Usage.Sum(row => row.Calls)), Number(Usage.Sum(row => row.InputTokens)),
+        md.Row("**Total**", "", "", Number(Usage.Sum(row => row.Calls)), Number(Usage.Sum(row => row.InputTokens)),
             Number(Usage.Sum(row => row.OutputTokens)), TotalCost());
 
         md.Line().Line("## Questions").Line();
@@ -296,8 +297,10 @@ internal sealed record PrecisionMetric(int Supported, int Total)
     public double? Precision => Total == 0 ? null : (double)Supported / Total;
 }
 
+/// <param name="Prompt">The prompt the calls carried; null exactly for <see cref="UsageOperation.Embeddings"/>, which have none.</param>
 /// <param name="Cost">Tokens × the pricing file's prices; null when not priced.</param>
-internal sealed record UsageRow(string Prompt, string Model, int Calls, long InputTokens, long OutputTokens, decimal? Cost)
+internal sealed record UsageRow(
+    UsageOperation Operation, string? Prompt, string Model, int Calls, long InputTokens, long OutputTokens, decimal? Cost)
 {
     /// <summary>This row priced from <paramref name="pricing"/>: not priced without a file or for a model it does not list.</summary>
     public UsageRow Price(PricingFile? pricing) => this with { Cost = pricing?.CostOf(Model, InputTokens, OutputTokens) };
