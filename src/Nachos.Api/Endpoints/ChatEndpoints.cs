@@ -1,5 +1,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.OpenApi;
+using Microsoft.OpenApi;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Json;
@@ -31,13 +33,28 @@ internal static partial class ChatEndpoints
             })
             .Accepts<DialecticOptions>("application/json")
             .Produces<DialecticResponse>(StatusCodes.Status200OK, "application/json")
-            .Produces<DialecticStreamFrame>(StatusCodes.Status200OK, "text/event-stream")
+            // A second Produces for the same status replaces the first media type, so the frames are added alongside it.
+            .AddOpenApiOperationTransformer(DescribeFramesAsync)
             .WithDescription("With stream: true the answer is Server-Sent Events: one data: frame per content delta, then a " +
                 "terminal frame {\"done\":true} carrying the evidence when include_evidence is set. Every error before the " +
                 "first frame is a normal JSON error; a failure after it aborts the connection without a terminal frame. " +
                 "Any scope value is a 422 until scopes land (M6). Under a peer-scoped key, the key's peer must be peer_id " +
                 "and an active member of session_id and of every session in the filters allowlist; otherwise the answer is " +
                 "401. A session-scoped key is 401. Not retried by the Nachos client.");
+    }
+
+    // Each SSE data: frame is one DialecticStreamFrame. A schema created by an operation transformer is inlined unless it
+    // is registered, so the frame is added as a component and referenced like every other response body.
+    private static async Task DescribeFramesAsync(OpenApiOperation operation, OpenApiOperationTransformerContext context,
+        CancellationToken cancellationToken)
+    {
+        var document = context.Document!;
+        document.AddComponent(nameof(DialecticStreamFrame),
+            await context.GetOrCreateSchemaAsync(typeof(DialecticStreamFrame), null, cancellationToken));
+        operation.Responses!["200"].Content!["text/event-stream"] = new OpenApiMediaType
+        {
+            Schema = new OpenApiSchemaReference(nameof(DialecticStreamFrame), document),
+        };
     }
 
     /// <summary>

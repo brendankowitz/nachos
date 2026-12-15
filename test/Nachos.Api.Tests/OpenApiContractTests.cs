@@ -206,6 +206,24 @@ public sealed class OpenApiContractTests : ApiTest
     }
 
     [Fact]
+    public async Task PeerChat_200_AdvertisesJsonAnswerAndEventStreamFrames()
+    {
+        var document = await Send(HttpMethod.Get, "/openapi/v1.json");
+        var content = document.GetProperty("paths").GetProperty("/v3/workspaces/{workspace_id}/peers/{peer_id}/chat")
+            .GetProperty("post").GetProperty("responses").GetProperty("200").GetProperty("content");
+
+        content.EnumerateObject().Select(media => media.Name).Order().ShouldBe(["application/json", "text/event-stream"]);
+        References(content.GetProperty("application/json").GetProperty("schema"))
+            .ShouldBe(["#/components/schemas/DialecticResponse"]);
+        References(content.GetProperty("text/event-stream").GetProperty("schema"))
+            .ShouldBe(["#/components/schemas/DialecticStreamFrame"]);
+        foreach (var name in new[] { "DialecticResponse", "DialecticStreamFrame" })
+        {
+            document.GetProperty("components").GetProperty("schemas").TryGetProperty(name, out _).ShouldBeTrue(name);
+        }
+    }
+
+    [Fact]
     public async Task DialecticEnums_Pinned()
     {
         var schemas = (await Send(HttpMethod.Get, "/openapi/v1.json")).GetProperty("components").GetProperty("schemas");
