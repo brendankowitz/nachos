@@ -31,7 +31,7 @@ still answers `501` until M6.
 | `query` | Required, 1 to 10,000 characters. |
 | `reasoning_level` | `minimal`, `low` (the default), `medium`, `high` or `max`. An explicit `null` is a `422`. |
 | `stream` | `true` answers as server-sent events (default `false`). `null` is a `422`. |
-| `response_format` | A JSON Schema object. The answer is JSON that matches it. See [Structured output](#structured-output). |
+| `response_format` | A JSON Schema object. When anything is read, the answer is a JSON string validated against Nachos's supported subset. See [Structured output](#structured-output). |
 | `include_evidence` | `true` adds the evidence the answer drew on (default `false`). `null` is a `422`. |
 | `target` | The peer being asked about. The observer is always the peer in the path. Omit it to ask about the observer itself. |
 | `session_id` | Reads only this session. |
@@ -176,15 +176,33 @@ data: {"done":true}
 
 ## Structured output
 
-`response_format` takes a JSON Schema and the answer is a JSON string of an instance of it, in
-`content`.
+When anything is read, `response_format` makes `content` a JSON string checked
+against the subset below. If nothing is read, `content` is still `null`.
 
 - Nachos asks the model for a JSON object and validates the result itself; it does not rely on a
   provider-native schema mode.
-- Only a conservative **subset** of JSON Schema is accepted, and it is checked **before any model
-  call**. A schema outside it is a `422` located at `["body","response_format",...]`. The root must
-  be an object schema; `$ref` may only point into `$defs` or `definitions`, and a recursive `$ref`
-  is rejected. The schema is limited to a depth of 20, 500 nodes and 1 MiB.
+- **Enforced:** `type` (including type lists), object `properties` and `required`,
+  array `items`, `enum`, `const`, `anyOf` and `oneOf`. `enum` and `const` support
+  strings, integral numbers, booleans and `null`. `default` fills omitted properties;
+  `description` guides the model. The root must resolve to `type: "object"`.
+  A non-recursive `$ref` can target a named entry directly under the root's
+  `$defs` or `definitions`.
+- **Model hints only:** `minItems`, `maxLength`, `pattern`, `minimum` and `format`
+  are sent to the model but never enforced by Nachos.
+- **Ignored:** `title`, `examples`, `$comment`, `$schema`, `$id`, `deprecated`,
+  `readOnly`, `writeOnly`, `discriminator`, `example`, `contentMediaType`,
+  `contentEncoding`, `x-*` and boolean `additionalProperties` (including `false`).
+  They are not sent to the model or enforced. A schema-valued `additionalProperties`
+  is rejected. A discriminated union is checked by its branches and `const` values,
+  not its mapping.
+- Nachos checks the schema **before any model call**. Unsupported assertions and
+  unknown keywords outside the supported and ignored sets cause a `422` located at
+  `["body","response_format",...]`. The expanded schema is limited to a depth of 20,
+  500 nodes and 1 MiB.
+- Parse `content` and validate it independently against your full application schema
+  before using it, especially if you rely on hints, disallow extra fields, or need
+  constraints Nachos does not support. A successful response does not guarantee
+  full JSON Schema conformance.
 - If the answer does not validate, Nachos retries the synthesis **once**, when the whole retry
   request still fits the input budget. If the retry cannot fit or its answer is still invalid,
   Nachos returns a `422` with a `detail` only. Honcho answers `500` here; Nachos deliberately does
