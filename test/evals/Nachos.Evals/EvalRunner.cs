@@ -38,7 +38,7 @@ internal static class EvalRunner
 
     /// <param name="liveAI">Selects a live run's AI from its approved settings, such as <see cref="EvalHost.AzureOpenAI"/>.</param>
     /// <exception cref="TimeoutException">The memory was not built in time (<see cref="QueueTimeout"/>).</exception>
-    /// <exception cref="InvalidOperationException">A work item was dead-lettered, or the host failed.</exception>
+    /// <exception cref="InvalidOperationException">A work item was dead-lettered, an embedding given up on, or the host failed.</exception>
     /// <exception cref="InvalidDataException">The judge's reply could not be read.</exception>
     public static async Task<EvalResults> RunAsync(
         EvalRunSettings settings, IConfiguration configuration, Func<LiveSettings, Action<NachosBuilder>> liveAI, CancellationToken ct)

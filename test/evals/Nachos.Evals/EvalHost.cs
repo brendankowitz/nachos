@@ -15,6 +15,7 @@ using Nachos.Core;
 using Nachos.Core.Configuration;
 using Nachos.Core.Llm;
 using Nachos.Core.Worker;
+using Nachos.DataLayer.InMemory;
 using Nachos.Hosting;
 
 namespace Nachos.Evals;
@@ -47,19 +48,21 @@ internal sealed class EvalHost : IAsyncDisposable
     };
 
     private readonly ServiceProvider _services;
+    private readonly FailedEmbeddingsStore _store;
     private readonly string _runId;
     private readonly List<IHostedService> _started = [];
 
-    private EvalHost(ServiceProvider services, string runId)
+    private EvalHost(ServiceProvider services, FailedEmbeddingsStore store, string runId)
     {
         _services = services;
+        _store = store;
         _runId = runId;
     }
 
     /// <summary>The offline AI: the fake chat client and the <see cref="DeterministicEmbeddingGenerator"/>.</summary>
     public static Action<NachosBuilder> FakeAI { get; } = nachos => nachos.UseFakeAI();
 
-    public IMemoryStore Store => _services.GetRequiredService<IMemoryStore>();
+    public IMemoryStore Store => _store;
 
     public LlmOptions Llm => _services.GetRequiredService<IOptions<LlmOptions>>().Value;
 
@@ -99,9 +102,12 @@ internal sealed class EvalHost : IAsyncDisposable
     public static EvalHost Create(IConfiguration configuration, string runId, Action<NachosBuilder> useAI, IMemoryStore? store = null)
     {
         var settings = new ConfigurationBuilder().AddInMemoryCollection(Defaults).AddConfiguration(configuration).Build();
+        var clock = new WholeSecondClock();
+        // The in-memory store UseInMemory registers, built here so the run can read which embeddings were given up on.
+        var memory = new FailedEmbeddingsStore(store ?? new InMemoryMemoryStore(clock));
         var services = new ServiceCollection();
         services.AddSingleton<IConfiguration>(settings);
-        services.AddSingleton<TimeProvider>(new WholeSecondClock());
+        services.AddSingleton<TimeProvider>(clock);
         services.AddSingleton(typeof(ILogger<>), typeof(StderrLogger<>));
         services.AddNachos(nachos =>
         {
@@ -110,13 +116,10 @@ internal sealed class EvalHost : IAsyncDisposable
             nachos.AddNachosWorker();
         });
         services.Configure<NachosOptions>(settings.GetSection("Nachos"));
-        if (store is not null)
-        {
-            services.Replace(ServiceDescriptor.Singleton(store));
-        }
+        services.Replace(ServiceDescriptor.Singleton<IMemoryStore>(memory));
 
         return new EvalHost(
-            services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true }), runId);
+            services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true }), memory, runId);
     }
 
     public string Workspace(EvalCorpus corpus) => $"{corpus.Id}-{_runId}";
@@ -127,7 +130,9 @@ internal sealed class EvalHost : IAsyncDisposable
     /// nothing is left to embed.
     /// </summary>
     /// <exception cref="TimeoutException">The memory was not complete within <paramref name="timeout"/>.</exception>
-    /// <exception cref="InvalidOperationException">The host already ingested, or a work item was dead-lettered.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The host already ingested, a work item was dead-lettered, or the reconciler gave up on an embedding.
+    /// </exception>
     public async Task IngestAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
     {
         if (_started.Count > 0)
@@ -270,6 +275,15 @@ internal sealed class EvalHost : IAsyncDisposable
             {
                 throw new InvalidOperationException(
                     $"{status.Totals.DeadLettered} work items of corpus '{corpus.Id}' were dead-lettered, so its memory is incomplete. "
+                    + "See the worker's warnings above.");
+            }
+
+            // Nor does the embedding backlog count an item the reconciler gave up on: its text is missing from vector reads.
+            var failed = _store.Failed.Count(item => item.WorkspaceName == Workspace(corpus));
+            if (failed > 0)
+            {
+                throw new InvalidOperationException(
+                    $"{failed} embeddings of corpus '{corpus.Id}' were marked failed, so its memory is missing their vectors. "
                     + "See the worker's warnings above.");
             }
         }
