@@ -72,6 +72,7 @@ internal sealed class NormalizationWork(JsonSerializerOptions? options = null, l
     // Cache only schema defaults: retaining trial inputs here would keep discarded trees alive.
     private Dictionary<(string Name, JsonNode? Value), long>? _memberSizes;
     private long _remaining = MaxBytes;
+    private long _minimumRemaining;
 
     public JsonSerializerOptions? Options { get; } = options;
 
@@ -79,13 +80,28 @@ internal sealed class NormalizationWork(JsonSerializerOptions? options = null, l
 
     public void Spend(long units)
     {
-        if (units > Remaining)
+        if (units > Remaining - _minimumRemaining)
         {
-            Remaining = 0;
+            Remaining = _minimumRemaining;
             throw new WorkLimitException();
         }
 
         Remaining -= units;
+    }
+
+    // Narrow the weighted allowance without resetting the shared copy-byte ledger or refunding work.
+    public T WithAllowance<T>(long units, Func<T> operation)
+    {
+        var previousMinimum = _minimumRemaining;
+        _minimumRemaining = Math.Max(previousMinimum, Remaining - units);
+        try
+        {
+            return operation();
+        }
+        finally
+        {
+            _minimumRemaining = previousMinimum;
+        }
     }
 
     public void Visit(string? text = null) => Spend(16L + (text?.Length ?? 0));

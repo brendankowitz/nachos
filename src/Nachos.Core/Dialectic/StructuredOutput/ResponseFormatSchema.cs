@@ -29,10 +29,12 @@ namespace Nachos.Core.Dialectic.StructuredOutput;
 /// or at the offending path.
 /// </para>
 /// <para>
-/// <b>Work.</b> Chat admission shares max(65,536, 384 × admitted source bytes) weighted units across visits,
-/// comparisons, serialization and cloning in its one parse. Other parses, output validation and candidate search
-/// keep their independent 402,653,184-unit allowance. Separately, normalization copies and default insertions are limited
-/// to 8,388,608 serialized UTF-8 bytes per operation. Neither charge is refunded for discarded alternatives.
+/// <b>Work.</b> Chat admission charges the canonical source walk to max(65,536, 384 × admitted source bytes)
+/// weighted units and inlining and rendering to a separate 402,653,184 units. Within the latter ledger, default
+/// normalization shares 33,554,432 units, with at most max(16,384, 64 × serialized default bytes) per check.
+/// Other parses, output validation and candidate search retain their independent 402,653,184-unit allowance.
+/// Separately, normalization copies and default insertions are limited to 8,388,608 serialized UTF-8 bytes per
+/// operation. Neither charge is refunded for discarded alternatives.
 /// These are accounting limits, not guarantees about memory, elapsed time or acceptance of every in-size input.
 /// </para>
 /// <para>
@@ -59,6 +61,7 @@ public sealed class ResponseFormatSchema
     private const int MaxJsonDepth = 64;
     private const int MaxSchemaBytes = SchemaNode.MaxSerializedBytes;
     private const int MaxResolutionSteps = 50_000;
+    private const long AdmissionDefaultWorkLimit = 32 * 1024 * 1024;
 
     private static readonly object[] Location = ["body", "response_format"];
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
@@ -116,7 +119,10 @@ public sealed class ResponseFormatSchema
 
     internal static long AdmissionAllowance(int admittedSourceBytes) => Math.Max(65_536L, 384L * admittedSourceBytes);
 
-    internal static ResponseFormatSchema ParseForChat(JsonObject responseFormat, int? rawSourceBytes = null)
+    internal static long AdmissionDefaultAllowance(long defaultBytes) => Math.Max(16_384L, 64 * defaultBytes);
+
+    internal static ResponseFormatSchema ParseForChat(
+        JsonObject responseFormat, int? rawSourceBytes = null, Func<long, long>? defaultAllowance = null)
     {
         int sourceBytes;
         try
@@ -129,16 +135,23 @@ public sealed class ResponseFormatSchema
             throw Reject(Location, ex.Detail);
         }
 
-        return Parse(responseFormat, new NormalizationWork(allowance: AdmissionAllowance(sourceBytes)));
+        // Repeated payloads can be cheap in the source yet legitimate in the expanded form. The parser
+        // checks the expanded node and byte limits during inlining, independently of the source walk.
+        return Parse(responseFormat, new NormalizationWork(),
+            new NormalizationWork(allowance: AdmissionAllowance(sourceBytes)), defaultAllowance ?? AdmissionDefaultAllowance);
     }
 
-    internal static ResponseFormatSchema Parse(JsonObject responseFormat, NormalizationWork work)
+    internal static ResponseFormatSchema Parse(JsonObject responseFormat, NormalizationWork work) =>
+        Parse(responseFormat, work, work, null);
+
+    private static ResponseFormatSchema Parse(
+        JsonObject responseFormat, NormalizationWork work, NormalizationWork sourceWork, Func<long, long>? defaultAllowance)
     {
         try
         {
             var canonical = StrictJsonData.ToCanonical(responseFormat)!.AsObject();
-            work.ChargeTree(canonical);
-            return new ResponseFormatSchema(new Parser(canonical, work).ParseRoot(), work);
+            sourceWork.ChargeTree(canonical);
+            return new ResponseFormatSchema(new Parser(canonical, work, defaultAllowance).ParseRoot(), work);
         }
         catch (WorkLimitException ex)
         {
@@ -309,7 +322,7 @@ public sealed class ResponseFormatSchema
         node is JsonValue value && value.GetValueKind() == JsonValueKind.String ? value.GetValue<string>() : null;
 
     /// <summary>Turns the (canonical) document into a <see cref="SchemaNode"/> tree, inlining references.</summary>
-    private sealed class Parser(JsonObject document, NormalizationWork work)
+    private sealed class Parser(JsonObject document, NormalizationWork work, Func<long, long>? defaultAllowance)
     {
         private static readonly string[] ReferenceSiblings = ["type", "properties", "required", "items", "enum", "const", "anyOf", "oneOf", .. SchemaNode.HintKeywords];
 
@@ -323,6 +336,7 @@ public sealed class ResponseFormatSchema
         private readonly Dictionary<string, Resolution> _resolutions = new(StringComparer.Ordinal);
         private readonly List<Resolution> _active = [];
         private readonly NormalizationWork _work = work;
+        private long _defaultWorkRemaining = AdmissionDefaultWorkLimit;
         private int _nodes;
         private int _steps;
 
@@ -812,7 +826,7 @@ public sealed class ResponseFormatSchema
             // the schema has left.
             var source = _work.SizeOf(value);
             Charge(source);
-            var normalized = NormalizeDefault(node, value, path, MaxSchemaBytes - _bytes, $"the schema is larger than {MaxSchemaBytes} bytes once references are inlined");
+            var normalized = NormalizeDefault(node, value, path, source, MaxSchemaBytes - _bytes, $"the schema is larger than {MaxSchemaBytes} bytes once references are inlined");
             Charge(_work.SizeOf(normalized) - source);
             // An unchanged default still belongs to the canonical document. Do not retain that entire tree.
             if (normalized?.Parent is not null)
@@ -824,20 +838,36 @@ public sealed class ResponseFormatSchema
         }
 
         /// <summary>Checks a default that is not written (one that is replaced or shadowed): its normalized form alone must fit the limit.</summary>
-        private void NormalizeAloneDefault(SchemaNode node, JsonNode? value, IReadOnlyList<object> path) =>
-            NormalizeDefault(node, value, path, MaxSchemaBytes - _work.SizeOf(value), $"a default is larger than {MaxSchemaBytes} bytes once its defaults are filled in");
+        private void NormalizeAloneDefault(SchemaNode node, JsonNode? value, IReadOnlyList<object> path)
+        {
+            var source = _work.SizeOf(value);
+            NormalizeDefault(node, value, path, source, MaxSchemaBytes - source, $"a default is larger than {MaxSchemaBytes} bytes once its defaults are filled in");
+        }
 
         /// <summary>
         /// Normalizes a default, refusing at the root with <paramref name="tooLarge"/> before what its defaults add passes
         /// <paramref name="room"/> bytes.
         /// </summary>
-        private JsonNode? NormalizeDefault(SchemaNode node, JsonNode? value, IReadOnlyList<object> path, long room, string tooLarge) =>
-            node.Conform(value, new NormalizationBudget(room, _work, tooLarge), out var normalized) switch
+        private JsonNode? NormalizeDefault(
+            SchemaNode node, JsonNode? value, IReadOnlyList<object> path, long source, long room, string tooLarge)
+        {
+            if (defaultAllowance is null)
+            {
+                return Conform();
+            }
+
+            var before = _work.Remaining;
+            var result = _work.WithAllowance(Math.Min(_defaultWorkRemaining, defaultAllowance(source)), Conform);
+            _defaultWorkRemaining -= before - _work.Remaining;
+            return result;
+
+            JsonNode? Conform() => node.Conform(value, new NormalizationBudget(room, _work, tooLarge), out var normalized) switch
             {
                 null => normalized,
                 { TooLarge: true } overflow => throw Reject(Location, overflow.Message, "unsupported"),
                 var violation => throw Reject(At(path, "default"), "the default does not satisfy its schema: " + violation.Reason),
             };
+        }
 
         private static List<string> ParseTypes(JsonObject schema, IReadOnlyList<object> path)
         {

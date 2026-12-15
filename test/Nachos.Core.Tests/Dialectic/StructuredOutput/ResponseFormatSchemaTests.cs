@@ -80,6 +80,59 @@ public sealed class ResponseFormatSchemaTests
         ResponseFormatSchema.AdmissionAllowance(ModelSchemaLimit).ShouldBe(402_653_184);
     }
 
+    [Theory]
+    [InlineData(2, 16_384)]
+    [InlineData(255, 16_384)]
+    [InlineData(256, 16_384)]
+    [InlineData(257, 16_448)]
+    public void ChatAdmission_DefaultAllowanceScalesAfterTheFloor(int bytes, long expected)
+    {
+        ResponseFormatSchema.AdmissionDefaultAllowance(bytes).ShouldBe(expected);
+    }
+
+    [Fact]
+    public void ChatAdmission_DefaultAllowanceGuardsCopyingAnInsertedDefault()
+    {
+        var document = Obj("""{"type":"object","properties":{"status":{"type":"string","default":"ready"}},"default":{}}""");
+
+        // The scalar default is valid. The object can also be validated with a fresh allowance,
+        // but the smaller allowance cannot pay to clone the inserted string and finish checking.
+        var error = Should.Throw<RequestValidationException>(() =>
+            ResponseFormatSchema.ParseForChat(document, defaultAllowance: _ => 210)).Errors.ShouldHaveSingleItem();
+        error.Loc.ShouldBe(Root);
+        error.Type.ShouldBe("unsupported");
+        error.Msg.ShouldBe("structured output work limit exceeded");
+
+        var schema = ResponseFormatSchema.ParseForChat(document, defaultAllowance: _ => 512);
+        schema.ModelSchema.GetProperty("default").GetProperty("status").GetString().ShouldBe("ready");
+    }
+
+    [Fact]
+    public void ChatAdmission_AcceptsReusableDeliveryDefinitions()
+    {
+        var document = Obj("""
+            {"type":"object","properties":{},"$defs":{"Delivery":{
+              "type":"object","properties":{
+                "mode":{"enum":["standard","express","pickup"],"default":"standard"},
+                "notifications":{"type":"boolean","default":true}},
+              "default":{},"description":"Delivery preferences for this location."}}}
+            """);
+        var properties = document["properties"]!.AsObject();
+        for (var i = 0; i < 32; i++)
+        {
+            properties[$"location{i}"] = Obj("""{"$ref":"#/$defs/Delivery"}""");
+        }
+
+        var model = ResponseFormatSchema.ParseForChat(document).ModelSchema;
+        model.GetProperty("properties").EnumerateObject().Count().ShouldBe(properties.Count);
+        model.GetProperty("properties").GetProperty("location31").GetProperty("default").GetRawText()
+            .ShouldBe("""{"mode":"standard","notifications":true}""");
+
+        // A fresh allowance applies to each check, not once for all of the inlined defaults.
+        ResponseFormatSchema.ParseForChat(document, defaultAllowance: _ => 1_024).ModelSchema.GetRawText()
+            .ShouldBe(model.GetRawText());
+    }
+
     [Fact]
     public void ChatAdmission_LargeDescriptionFitsTheSourceWorkAllowance()
     {
