@@ -2,6 +2,7 @@ using System.Diagnostics.Metrics;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Nachos.Core.Llm;
 using Nachos.Core.Worker;
 using Nachos.DataLayer.InMemory;
@@ -65,6 +66,62 @@ public sealed class EvalHostTests
         samples.Count.ShouldBeGreaterThan(0);
         samplesAtIngest.ShouldBe(samples.Count, "a dedup sample was published after ingestion returned, too late for the run's mean");
         meanAtIngest.ShouldNotBeNull().ShouldBe(samples.Mean, 1e-12);
+    }
+
+    [Fact]
+    public async Task Teardown_WaitsForAServiceStillStoppingWhenTheCallerCancels()
+    {
+        // The caller cancels while the services are stopping, which cuts BackgroundService.StopAsync's wait short while the
+        // service is still unwinding. Disposing the services under it would tear down what it still uses.
+        var corpus = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory).Single(c => c.Id == "household-preferences");
+        using var caller = new CancellationTokenSource();
+        var slow = new SlowToStopService(onStopping: caller.Cancel);
+        var host = EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
+        {
+            nachos.UseFakeAI();
+            // A factory registration, so the container disposes it with the host.
+            nachos.Services.AddSingleton<IHostedService>(_ => slow);
+        });
+        try
+        {
+            await Should.ThrowAsync<OperationCanceledException>(
+                () => host.IngestAsync([corpus], EvalRunner.QueueTimeout(EvalMode.Offline), caller.Token));
+        }
+        finally
+        {
+            await host.DisposeAsync();
+        }
+
+        slow.Stopped.ShouldBeTrue();
+        slow.DisposedWhileRunning.ShouldBeFalse("the host was disposed while a service it had stopped was still unwinding");
+    }
+
+    /// <summary>
+    /// A service that calls <paramref name="onStopping"/> once asked to stop, then takes a while to finish, as a worker
+    /// handler finishing its unit does; it records being disposed before it finished.
+    /// </summary>
+    private sealed class SlowToStopService(Action onStopping) : BackgroundService
+    {
+        private volatile bool _stopped;
+        private volatile bool _disposedWhileRunning;
+
+        public bool Stopped => _stopped;
+
+        public bool DisposedWhileRunning => _disposedWhileRunning;
+
+        public override void Dispose()
+        {
+            _disposedWhileRunning |= ExecuteTask is { IsCompleted: false };
+            base.Dispose();
+        }
+
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            _stopped = true;
+            onStopping();
+            await Task.Delay(TimeSpan.FromMilliseconds(200), CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Every <c>nachos.dedup.ratio</c> sample one <see cref="WorkerMetrics"/> publishes.</summary>

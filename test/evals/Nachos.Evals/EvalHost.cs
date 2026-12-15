@@ -35,6 +35,9 @@ internal sealed class EvalHost : IAsyncDisposable
 {
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(50);
 
+    /// <summary>How long a stopped service's work may take to finish: the generic host's default shutdown timeout.</summary>
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(30);
+
     /// <summary>Settings under the caller's configuration, which may override any of them.</summary>
     private static readonly Dictionary<string, string?> Defaults = new()
     {
@@ -249,16 +252,46 @@ internal sealed class EvalHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// Stops the started hosted services in reverse order, as a host does. Each stop cancels the service's work and returns
-    /// once it has finished, including a handler that was running; <paramref name="ct"/> abandons that wait.
+    /// Stops the started hosted services in reverse order, as a host does, and forgets each one only once its work has
+    /// finished. <paramref name="ct"/> can cut short a service's own stop, which then returns while its work is still
+    /// unwinding; the wait for that work does not observe <paramref name="ct"/>, because the services it still uses must not
+    /// be disposed under it.
     /// </summary>
+    /// <exception cref="TimeoutException">
+    /// A service's work was still running <see cref="ShutdownTimeout"/> after it was asked to stop; it stays tracked, so
+    /// disposal waits for it again.
+    /// </exception>
     private async Task StopStartedAsync(CancellationToken ct)
     {
         while (_started.Count > 0)
         {
             var service = _started[^1];
+            try
+            {
+                await service.StopAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                await JoinAsync(service).ConfigureAwait(false);
+            }
+
             _started.RemoveAt(_started.Count - 1);
-            await service.StopAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Waits for a stopped service's work to end, however it ends; its outcome is the service's to report.</summary>
+    private static async Task JoinAsync(IHostedService service)
+    {
+        if (service is not BackgroundService { ExecuteTask: { } work })
+        {
+            return;
+        }
+
+        using var cleanup = new CancellationTokenSource(ShutdownTimeout);
+        await work.WaitAsync(cleanup.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (!work.IsCompleted)
+        {
+            throw new TimeoutException($"{service.GetType().Name} was still running {ShutdownTimeout} after it was asked to stop.");
         }
     }
 
