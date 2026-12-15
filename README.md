@@ -44,7 +44,7 @@ A background worker turns messages into conclusions, peer representations and ro
 - **Where the worker runs.** With SQL Server, `Nachos.Worker` is its own host; replicas share the queue through leases. With the in-memory provider the API runs the loops itself, because another process cannot see in-memory state.
 - **Azure OpenAI or fake AI.** Set `AzureOpenAI:Endpoint` to use your own Azure OpenAI resource with managed identity or `az login` (`DefaultAzureCredential`; never a key). Without an endpoint every local (Development) host runs the **fake AI**, which copies each message into a conclusion with a deterministic embedding. It exercises the pipeline offline and is **not a memory-quality mode**. Outside Development a host without an endpoint refuses to start unless `Nachos:Ai:Mode=Fake` asks for the fake AI explicitly.
 - **Local embeddings.** `Nachos:Ai:Embeddings=Local` embeds in-process on the CPU with a small ONNX model (`bge-small-en-v1.5` by default, or `all-minilm-l6-v2`), fetched once with `nachos models fetch`, so embeddings need no paid service; chat still needs Azure OpenAI or the fake AI. A database is stamped with one embedding model and hosts refuse another until `nachos embeddings reset` re-embeds it. See the [local embeddings guide](https://brendankowitz.github.io/nachos/guides/local-embeddings/).
-- **SQL Server needs the M3 schema.** The schema version stays `1`, so a database made by an earlier build lacks the new tables. Recreate a pre-release database, or run `nachos schema report` then `schema upgrade --approve-reviewed`.
+- **SQL Server needs the M4 schema.** For an existing pre-release database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` before starting M4. Follow the [M4 rollout guide](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#roll-out-m4-to-an-existing-sql-database).
 
 See [Memory formation](https://brendankowitz.github.io/nachos/concepts/memory-formation/) and [Run the worker](https://brendankowitz.github.io/nachos/guides/run-the-worker/).
 
@@ -181,7 +181,7 @@ curl -s "http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1/context?tokens=500
 Dialectic chat answers about a peer from its conclusions. With the fake AI the answer quotes up to five of them, so it is a way to see the route work, not a memory-quality check. Ask once the conclusions above exist (`-N` keeps curl from buffering the stream):
 
 ```bash
-curl -s -X POST http://127.0.0.1:5080/v3/workspaces/demo/peers/alice/chat -H "Content-Type: application/json" -d '{"query":"What do we know about alice?"}'
+curl -s -X POST http://127.0.0.1:5080/v3/workspaces/demo/peers/alice/chat -H "Content-Type: application/json" -d '{"query":"What do we know about alice?","include_evidence":true}'
 curl -sN -X POST http://127.0.0.1:5080/v3/workspaces/demo/peers/alice/chat -H "Content-Type: application/json" -d '{"query":"What do we know about alice?","stream":true}'
 ```
 
@@ -319,7 +319,7 @@ A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScr
 | --- | --- |
 | Tokenizer | `token_count` uses an interim `Microsoft.ML.Tokenizers` o200k counter in ordinary-text mode. Special-token spellings such as `<\|endoftext\|>` count as ordinary text. The embedded vocabulary is checked against a pinned SHA-256 and fails closed if it is missing or altered. Quadratic work per pre-token segment, ignored cancellation, and supplementary-Unicode parity remain a release gate: [#10](https://github.com/brendankowitz/nachos/issues/10). |
 | SQL filters | A metadata key longer than 4000 UTF-16 code units, or a single filter with more than 2000 SQL parameters, is rejected with `422`. A pathological unmergeable filter, or a long `contains` / `icontains` operand over repetitive text, can hit the 30 second command timeout and surface as `500` rather than `422`: [#18](https://github.com/brendankowitz/nachos/issues/18). |
-| Pre-release schema | The schema version stays `1` until the first release, so a database created by an earlier M1 build reads as current. Take the reviewed path once: `schema report`, then `schema upgrade --approve-reviewed`. New databases need nothing. See section 7.3 of the design spec. |
+| Pre-release schema | The version stays `1` until the first release. For an existing database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` before starting M4. See the [M4 rollout guide](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#roll-out-m4-to-an-existing-sql-database) for older changes that also require `--approve-reviewed`. |
 
 ## Third-party licenses
 

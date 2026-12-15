@@ -129,6 +129,12 @@ public sealed class AppHostSmokeTests
         text.ShouldContain(contents[0]);
         text.ShouldContain(contents[1]);
 
+        using var withEvidence = await client.PostAsJsonAsync(chat,
+            new { query, reasoning_level = "minimal", include_evidence = true }, cts.Token);
+        withEvidence.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using var evidenceAnswer = JsonDocument.Parse(await withEvidence.Content.ReadAsStringAsync(cts.Token));
+        evidenceAnswer.RootElement.TryGetProperty("evidence", out _).ShouldBeTrue();
+
         using var sse = await client.PostAsJsonAsync(chat, new { query, reasoning_level = "minimal", stream = true }, cts.Token);
         sse.StatusCode.ShouldBe(HttpStatusCode.OK);
         sse.Content.Headers.ContentType.ShouldNotBeNull().MediaType.ShouldBe("text/event-stream");
