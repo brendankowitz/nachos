@@ -35,8 +35,8 @@ internal sealed class EvalHost : IAsyncDisposable
 {
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(50);
 
-    /// <summary>How long a stopped service's work may take to finish: the generic host's default shutdown timeout.</summary>
-    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(30);
+    /// <summary>The generic host's default shutdown timeout.</summary>
+    private static readonly TimeSpan DefaultShutdownTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>Settings under the caller's configuration, which may override any of them.</summary>
     private static readonly Dictionary<string, string?> Defaults = new()
@@ -54,14 +54,19 @@ internal sealed class EvalHost : IAsyncDisposable
     private readonly ServiceProvider _services;
     private readonly FailedEmbeddingsStore _store;
     private readonly string _runId;
+    private readonly TimeSpan _shutdownTimeout;
     private readonly List<IHostedService> _started = [];
     private bool _ingested;
 
-    private EvalHost(ServiceProvider services, FailedEmbeddingsStore store, string runId)
+    /// <summary>Cancelled <see cref="_shutdownTimeout"/> after the first stop began; every later stop shares it.</summary>
+    private CancellationTokenSource? _shutdown;
+
+    private EvalHost(ServiceProvider services, FailedEmbeddingsStore store, string runId, TimeSpan shutdownTimeout)
     {
         _services = services;
         _store = store;
         _runId = runId;
+        _shutdownTimeout = shutdownTimeout;
     }
 
     /// <summary>The offline AI: the fake chat client and the <see cref="DeterministicEmbeddingGenerator"/>.</summary>
@@ -104,7 +109,11 @@ internal sealed class EvalHost : IAsyncDisposable
     /// <param name="runId">Names the run's workspaces; hosts given the same id address the same workspaces.</param>
     /// <param name="useAI">Selects the chat client and embedding generator, such as <see cref="FakeAI"/>.</param>
     /// <param name="store">An existing store to read instead of a new in-memory one; the host does not own it.</param>
-    public static EvalHost Create(IConfiguration configuration, string runId, Action<NachosBuilder> useAI, IMemoryStore? store = null)
+    /// <param name="shutdownTimeout">
+    /// How long stopping the hosted services may take in all, disposal included; by default the generic host's 30 seconds.
+    /// </param>
+    public static EvalHost Create(
+        IConfiguration configuration, string runId, Action<NachosBuilder> useAI, IMemoryStore? store = null, TimeSpan? shutdownTimeout = null)
     {
         var settings = new ConfigurationBuilder().AddInMemoryCollection(Defaults).AddConfiguration(configuration).Build();
         var clock = new WholeSecondClock();
@@ -124,7 +133,8 @@ internal sealed class EvalHost : IAsyncDisposable
         services.Replace(ServiceDescriptor.Singleton<IMemoryStore>(memory));
 
         return new EvalHost(
-            services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true }), memory, runId);
+            services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true }), memory, runId,
+            shutdownTimeout ?? DefaultShutdownTimeout);
     }
 
     public string Workspace(EvalCorpus corpus) => $"{corpus.Id}-{_runId}";
@@ -140,7 +150,10 @@ internal sealed class EvalHost : IAsyncDisposable
     /// every running handler, so when this returns every sample has been published to a <see cref="UsageRecorder"/>
     /// created before it, and nothing more will be; questions are then asked with the worker stopped.
     /// </remarks>
-    /// <exception cref="TimeoutException">The memory was not complete within <paramref name="timeout"/>.</exception>
+    /// <exception cref="TimeoutException">
+    /// The memory was not complete within <paramref name="timeout"/>, or a hosted service was still running when the shutdown
+    /// limit expired.
+    /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The host already ingested, a work item was dead-lettered, the reconciler gave up on an embedding, or work was still
     /// outstanding once the worker stopped.
@@ -239,6 +252,10 @@ internal sealed class EvalHost : IAsyncDisposable
         }
     }
 
+    /// <summary>Stops the hosted services still running, then disposes the services.</summary>
+    /// <exception cref="TimeoutException">
+    /// A hosted service was still running when the shutdown limit expired; nothing was disposed.
+    /// </exception>
     public async ValueTask DisposeAsync()
     {
         try
@@ -247,51 +264,59 @@ internal sealed class EvalHost : IAsyncDisposable
         }
         finally
         {
-            await _services.DisposeAsync().ConfigureAwait(false);
+            // A service still running at the shutdown limit may yet use anything the container owns, so then nothing is
+            // disposed: a deliberate leak, reported by the TimeoutException, in place of failures its disposal would cause.
+            if (_started.Count == 0)
+            {
+                _shutdown?.Dispose();
+                await _services.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 
     /// <summary>
-    /// Stops the started hosted services in reverse order, as a host does, and forgets each one only once its work has
-    /// finished. <paramref name="ct"/> can cut short a service's own stop, which then returns while its work is still
-    /// unwinding; the wait for that work does not observe <paramref name="ct"/>, because the services it still uses must not
-    /// be disposed under it.
+    /// Stops the started hosted services in reverse order, as a host does, and forgets each one only once its stop and its
+    /// work have both finished. <paramref name="ct"/> can cut short a service's own stop, but not the wait for its work,
+    /// because the services that work still uses must not be disposed under it. Every stop, including disposal's, shares
+    /// one deadline, <see cref="_shutdownTimeout"/> after the first began, so teardown as a whole is bounded by it.
     /// </summary>
     /// <exception cref="TimeoutException">
-    /// A service's work was still running <see cref="ShutdownTimeout"/> after it was asked to stop; it stays tracked, so
-    /// disposal waits for it again.
+    /// A service was still running at the deadline; it and the services started before it stay tracked, so disposal leaves
+    /// the container undisposed.
     /// </exception>
     private async Task StopStartedAsync(CancellationToken ct)
     {
-        while (_started.Count > 0)
-        {
-            var service = _started[^1];
-            try
-            {
-                await service.StopAsync(ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                await JoinAsync(service).ConfigureAwait(false);
-            }
-
-            _started.RemoveAt(_started.Count - 1);
-        }
-    }
-
-    /// <summary>Waits for a stopped service's work to end, however it ends; its outcome is the service's to report.</summary>
-    private static async Task JoinAsync(IHostedService service)
-    {
-        if (service is not BackgroundService { ExecuteTask: { } work })
+        if (_started.Count == 0)
         {
             return;
         }
 
-        using var cleanup = new CancellationTokenSource(ShutdownTimeout);
-        await work.WaitAsync(cleanup.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        if (!work.IsCompleted)
+        _shutdown ??= new CancellationTokenSource(_shutdownTimeout);
+        var deadline = _shutdown.Token;
+        Task? failedStop = null;
+        while (_started.Count > 0)
         {
-            throw new TimeoutException($"{service.GetType().Name} was still running {ShutdownTimeout} after it was asked to stop.");
+            var service = _started[^1];
+            using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline);
+            var stop = service.StopAsync(stopping.Token);
+            // A BackgroundService's stop returns once its token is cancelled, whether or not its work has ended.
+            var finished = service is BackgroundService { ExecuteTask: { } work } ? Task.WhenAll(stop, work) : stop;
+            await finished.WaitAsync(deadline).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (!finished.IsCompleted)
+            {
+                throw new TimeoutException(
+                    $"{service.GetType().Name} was still running {_shutdownTimeout} after the hosted services were asked to stop; "
+                    + "nothing it may use is disposed while it runs.");
+            }
+
+            _started.RemoveAt(_started.Count - 1);
+            // The work's own outcome is the service's to report; a failed stop is reported once the rest have stopped.
+            failedStop ??= stop.IsCompletedSuccessfully ? null : stop;
+        }
+
+        if (failedStop is not null)
+        {
+            await failedStop.ConfigureAwait(false);
         }
     }
 

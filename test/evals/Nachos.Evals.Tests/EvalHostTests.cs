@@ -97,6 +97,59 @@ public sealed class EvalHostTests
         slow.DisposedWhileRunning.ShouldBeFalse("the host was disposed while a service it had stopped was still unwinding");
     }
 
+    [Fact]
+    public async Task Teardown_GivesUpOnAServiceThatIgnoresItsStopAtTheShutdownLimitAndDisposesNothing()
+    {
+        // The limit covers the whole teardown, disposal included: ingestion's stop reports the stuck service once the limit
+        // expires, and disposal, sharing that limit, reports it again at once without disposing anything it may still use.
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var stuck = new StuckService();
+        var host = EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
+        {
+            nachos.UseFakeAI();
+            // A factory registration, so the container disposes it with the host.
+            nachos.Services.AddSingleton<IHostedService>(_ => stuck);
+        }, shutdownTimeout: TimeSpan.FromSeconds(1));
+        try
+        {
+            var stopError = await Should.ThrowAsync<TimeoutException>(
+                () => host.IngestAsync([], EvalRunner.QueueTimeout(EvalMode.Offline), CancellationToken.None).WaitAsync(test.Token));
+            stopError.Message.ShouldContain(nameof(StuckService));
+
+            var disposeError = await Should.ThrowAsync<TimeoutException>(() => host.DisposeAsync().AsTask().WaitAsync(test.Token));
+            disposeError.Message.ShouldContain(nameof(StuckService));
+            stuck.Disposed.ShouldBeFalse("the host disposed its services while a service was still running");
+        }
+        finally
+        {
+            stuck.Finish();
+        }
+
+        // Once its work has ended, disposal completes the teardown.
+        await stuck.ExecuteTask.ShouldNotBeNull().WaitAsync(test.Token);
+        await host.DisposeAsync().AsTask().WaitAsync(test.Token);
+        stuck.Disposed.ShouldBeTrue();
+    }
+
+    /// <summary>A service whose work ignores its stopping token and runs until <see cref="Finish"/>.</summary>
+    private sealed class StuckService : BackgroundService
+    {
+        private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _disposed;
+
+        public bool Disposed => _disposed;
+
+        public void Finish() => _finished.TrySetResult();
+
+        public override void Dispose()
+        {
+            _disposed = true;
+            base.Dispose();
+        }
+
+        protected override Task ExecuteAsync(CancellationToken stoppingToken) => _finished.Task;
+    }
+
     /// <summary>
     /// A service that calls <paramref name="onStopping"/> once asked to stop, then takes a while to finish, as a worker
     /// handler finishing its unit does; it records being disposed before it finished.
