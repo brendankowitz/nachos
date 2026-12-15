@@ -36,4 +36,8 @@
     <Project Path="test/Nachos.Testing/Nachos.Testing.csproj" />
     <Project Path="test/Nachos.Worker.Tests/Nachos.Worker.Tests.csproj" />
   </Folder>
+  <Folder Name="/test/evals/">
+    <Project Path="test/evals/Nachos.Evals.Tests/Nachos.Evals.Tests.csproj" />
+    <Project Path="test/evals/Nachos.Evals/Nachos.Evals.csproj" />
+  </Folder>
 </Solution>

@@ -1,0 +1,77 @@
+name: Live memory evals (owner only)
+
+# Owner-dispatched only (spec §18.3, D17). The binding controls are the azure-live
+# environment's required reviewers and its main-only deployment-branch rule; the
+# ref check below lives in the revision being dispatched, so it only backs them.
+# eng/ci/Test-WorkflowPolicy.ps1 enforces this file's reviewed profile.
+on:
+  workflow_dispatch:
+    inputs:
+      corpora:
+        description: 'Comma-separated corpus ids, or all'
+        type: string
+        required: false
+        default: all
+      levels:
+        description: 'Comma-separated reasoning levels (minimal, low, medium, high, max)'
+        type: string
+        required: false
+        default: low
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals-live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    name: Live evals against Azure OpenAI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: azure-live
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # First, before any OIDC token is requested; no step may run after it fails.
+      - name: Refuse any ref but main
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != 'refs/heads/main' ]; then
+            echo 'evals-live runs only from refs/heads/main.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.401'
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # No --pricing: the owner prices the downloaded results with `report`.
+      - name: Run the live evals
+        env:
+          CORPORA: ${{ inputs.corpora }}
+          LEVELS: ${{ inputs.levels }}
+          AzureOpenAI__Endpoint: ${{ vars.AZURE_OPENAI_ENDPOINT }}
+          AzureOpenAI__ChatDeployment: ${{ vars.AZURE_OPENAI_CHAT_DEPLOYMENT }}
+          AzureOpenAI__EmbeddingDeployment: ${{ vars.AZURE_OPENAI_EMBEDDING_DEPLOYMENT }}
+          NACHOS_EVALS_LIVE_APPROVED: azure-live
+        run: |
+          corpus=()
+          if [ "$CORPORA" != 'all' ]; then corpus=(--corpus "$CORPORA"); fi
+          dotnet run --project test/evals/Nachos.Evals -c Release -- --mode live --corpora-dir test/evals/corpora --levels "$LEVELS" --out artifacts/evals "${corpus[@]}"
+      - name: Upload the results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evals-live-results
+          path: artifacts/evals
+          if-no-files-found: error
