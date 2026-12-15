@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { AuthenticationError, Honcho } from '@honcho-ai/sdk';
-import { sdkOrRaw, writeRecord } from './sdk-exceptions.mjs';
+import { loadExpectedCalls, sdkOrRaw, writeRecord } from './sdk-exceptions.mjs';
 
 const env = process.env;
 for (const name of ['NACHOS_BASE_URL', 'NACHOS_ADMIN_KEY']) {
@@ -400,19 +400,12 @@ test('peer chat: JSON and stream', async () => {
     async () => assert.equal(await alice.chat(CHAT_QUERY), answer),
     async () => assert.equal((await rawJson(workspaceId)).content, answer),
   );
-  await sdkOrRaw(
-    'typescript',
-    'chat_stream',
-    async () => {
-      let text = '';
-      for await (const chunk of (await alice.chat(CHAT_QUERY, { stream: true })).iter_text()) {
-        text += chunk;
-      }
-      assert.equal(text, answer);
-    },
-    rawStreamPlain,
+  // No SDK implementation exists for chat_stream, so listing it would make `sdkOrRaw` record the raw twin as an SDK pass.
+  assert.ok(
+    !loadExpectedCalls().has('typescript/chat_stream'),
+    'typescript chat_stream is listed in sdk-expected-calls.json but has no SDK call: add one citing the public docs first',
   );
-  // The terminal frame of a plain stream is exactly {"done":true}, with no evidence: checked on raw HTTP every time.
+  // The terminal frame of a plain stream is exactly {"done":true}, with no evidence: checked on raw HTTP.
   await rawStreamPlain();
 });
 

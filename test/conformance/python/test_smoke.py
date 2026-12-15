@@ -10,7 +10,7 @@ from honcho import AuthenticationError, Honcho
 from honcho.api_types import SessionPeerConfig
 
 from conftest import MATCH_ALL
-from sdk_exceptions import sdk_or_raw, write_record
+from sdk_exceptions import load_expected_calls, sdk_or_raw, write_record
 
 
 def test_workspace_get_or_create_and_metadata(honcho: Honcho):
@@ -351,12 +351,12 @@ def test_peer_chat_json_and_stream(nachos, honcho: Honcho, workspace_id: str):
     def raw_chat() -> None:
         assert _raw_json(nachos, workspace_id)["content"] == answer
 
-    def sdk_chat_stream() -> None:
-        assert "".join(alice.chat(CHAT_QUERY, stream=True).iter_text()) == answer
-
     sdk_or_raw("python", "chat", sdk_chat, raw_chat)
-    sdk_or_raw("python", "chat_stream", sdk_chat_stream, raw_stream_plain)
-    # The terminal frame of a plain stream is exactly {"done":true}, with no evidence: checked on raw HTTP every time.
+    # No SDK implementation exists for chat_stream, so listing it would make `sdk_or_raw` record the raw twin as an SDK pass.
+    assert ("python", "chat_stream") not in load_expected_calls(), (
+        "python chat_stream is listed in sdk-expected-calls.json but has no SDK call: add one citing the public docs first"
+    )
+    # The terminal frame of a plain stream is exactly {"done":true}, with no evidence: checked on raw HTTP.
     raw_stream_plain()
 
 
