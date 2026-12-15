@@ -276,6 +276,17 @@ test('session delete is accepted and blocks writes', async () => {
 // the evidence must name every seeded message. Each SDK call goes through `sdkOrRaw`: a fixture-confirmed call
 // (sdk-expected-calls.json) runs through the SDK with a raw-HTTP twin for the exception path; any other call is raw-HTTP
 // wire-only coverage. Terminal SSE frames are asserted on raw HTTP only, never through an SDK text iterator.
+//
+// No SDK source was read. Each SDK call below comes from an example on a public Honcho docs page; the quoted snippet is
+// the shape the page shows (as recorded in the M4 plan's Global Constraints):
+// - chat: Chat page, Basic Usage, https://honcho.dev/docs/v3/documentation/features/chat#basic-usage:
+//   "`const answer = await peer.chat(query);`".
+// - chat_structured: Chat page, same URL: "`peer.chat(query, { responseFormat: ... })`".
+// - chat_evidence: Chat page, same URL: "`peer.chat("...", { includeEvidence: true })` returning `{ content, evidence }`".
+// - chat_stream_evidence: Evidence page, https://honcho.dev/docs/v3/documentation/features/advanced/evidence:
+//   "`peer.chatStream("...", { includeEvidence: true })`".
+// - chat_stream (Chat page: "`peer.chat(query, { stream: true })` then `responseStream.iter_text()`") is documented but
+//   not fixture-confirmed, so it has no SDK call here: one raw-HTTP request covers it, and a guard refuses a manifest entry.
 const CHAT_QUERY = 'What do you know about me?';
 const SEEDED = ['I like green tea', 'I walk to work'];
 const LIKES_SCHEMA = {

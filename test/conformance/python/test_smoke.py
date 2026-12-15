@@ -243,6 +243,18 @@ def _admin_headers(nachos) -> dict[str, str]:
 # the evidence must name every seeded message. Each SDK call goes through `sdk_or_raw`: a fixture-confirmed call
 # (sdk-expected-calls.json) runs through the SDK with a raw-HTTP twin for the exception path; any other call is raw-HTTP
 # wire-only coverage. Terminal SSE frames are asserted on raw HTTP only, never through an SDK text iterator.
+#
+# No SDK source was read. Each SDK call below comes from an example on a public Honcho docs page; the quoted snippet is
+# the shape the page shows (as recorded in the M4 plan's Global Constraints):
+#   chat: Chat page, Basic Usage, https://honcho.dev/docs/v3/documentation/features/chat#basic-usage:
+#     "`answer = peer.chat(query)`".
+#   chat_structured: Chat page, same URL: "`peer.chat(query, response_format=...)`".
+#   chat_evidence: Chat page, same URL: "`peer.chat("...", include_evidence=True)` with `result.content` and
+#     `result.evidence`".
+#   chat_stream_evidence: Evidence page, https://honcho.dev/docs/v3/documentation/features/advanced/evidence:
+#     "`peer.chat_stream("...", include_evidence=True)` with `stream.evidence` after draining".
+#   chat_stream (Chat page: "`peer.chat(query, stream=True)` then `response_stream.iter_text()`") is documented but not
+#     fixture-confirmed, so it has no SDK call here: one raw-HTTP request covers it, and a guard refuses a manifest entry.
 CHAT_QUERY = "What do you know about me?"
 SEEDED = ("I like green tea", "I walk to work")
 LIKES_SCHEMA = {

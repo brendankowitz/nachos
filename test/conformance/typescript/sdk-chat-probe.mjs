@@ -9,6 +9,20 @@
 // what the public Chat and Evidence pages show. It never contacts a Nachos host, Azure or a model. A call is
 // fixture-confirmed when the SDK exposes it, sends `POST /v3/workspaces/{w}/peers/{p}/chat` with the documented body and
 // returns what the canned answer gives; each report entry states the reason.
+//
+// No SDK source was read. Each call below comes from an example on a public Honcho docs page; the quoted snippet is the
+// shape the page shows (as recorded in the M4 plan's Global Constraints):
+//
+// - chat: Chat page, Basic Usage, https://honcho.dev/docs/v3/documentation/features/chat#basic-usage:
+//   "`const answer = await peer.chat(query);`".
+// - chat_stream: Chat page, same URL: "`peer.chat(query, { stream: true })` then `responseStream.iter_text()`".
+// - chat_structured: Chat page, same URL: "`peer.chat(query, { responseFormat: ... })`".
+// - chat_evidence: Chat page, same URL: "`peer.chat("...", { includeEvidence: true })` returning `{ content, evidence }`".
+// - chat_stream_evidence: Evidence page, https://honcho.dev/docs/v3/documentation/features/advanced/evidence:
+//   "`peer.chatStream("...", { includeEvidence: true })`" (the plan quotes no TypeScript drain/`.evidence` read; the
+//   probe reads `.evidence` after draining and reports whether that holds).
+//
+// observe() is informational and confirms nothing; its neighbouring variants are not documented calls.
 import { createServer } from 'node:http';
 import { Honcho } from '@honcho-ai/sdk';
 
