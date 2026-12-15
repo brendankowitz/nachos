@@ -83,6 +83,41 @@ public sealed class ChatEndpointTests : ChatApiTest
         Location(await Post(Chat, body, 422), location);
     }
 
+    // A lone surrogate escape is valid JSON syntax but no string, so a nested name holding one cannot be decoded.
+    [Theory]
+    [InlineData("""{"query":"q","response_format":{"\uD800":1}}""", "response_format")]
+    [InlineData("""{"query":"q","response_format":{"type":"object","properties":{"\uDC00a":{}}}}""", "response_format")]
+    [InlineData("""{"query":"q","filters":{"\uD800":"s1"}}""", "filters")]
+    [InlineData("""{"query":"q","filters":{"session_id":{"\uD800":["s1"]}}}""", "filters")]
+    [InlineData("""{"query":"q","filters":[{"\uD800":1}]}""", "filters")]
+    public async Task Validation422_MalformedNestedPropertyName_JsonInvalidAtMember(string body, string field)
+    {
+        await SeedPeers();
+
+        var error = await Post(Chat, body, 422);
+
+        Location(error, "body", field);
+        var detail = error.GetProperty("detail")[0];
+        detail.GetProperty("type").GetString().ShouldBe("json_invalid");
+        detail.GetProperty("msg").GetString().ShouldBe("Invalid JSON property name.");
+    }
+
+    [Theory]
+    [InlineData("""{"query":"q","response_format":{"type":"object","type":"object"}}""", "response_format")]
+    [InlineData("""{"query":"q","response_format":{"type":"object","\u0074ype":"object"}}""", "response_format")]
+    [InlineData("""{"query":"q","filters":[{"a":1,"a":2}]}""", "filters")]
+    public async Task Validation422_NestedDuplicateName_ValueErrorAtMember(string body, string field)
+    {
+        await SeedPeers();
+
+        var error = await Post(Chat, body, 422);
+
+        Location(error, "body", field);
+        var detail = error.GetProperty("detail")[0];
+        detail.GetProperty("type").GetString().ShouldBe("value_error");
+        detail.GetProperty("msg").GetString().ShouldBe("Duplicate property name.");
+    }
+
     [Fact]
     public async Task Validation422_QueryOverTenThousandCharacters()
     {

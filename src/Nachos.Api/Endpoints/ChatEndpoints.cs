@@ -13,9 +13,6 @@ internal static partial class ChatEndpoints
 {
     private static readonly object OptionsKey = new();
 
-    // The repository's strict JSON setting (FilterParser, WireJson) at the HTTP body's own depth.
-    private static readonly JsonDocumentOptions Strict = new() { AllowDuplicateProperties = false, MaxDepth = 1000 };
-
     public static void MapChatEndpoints(this IEndpointRouteBuilder endpoints)
     {
         endpoints.MapPost("/v3/workspaces/{workspace_id}/peers/{peer_id}/chat",
@@ -62,8 +59,8 @@ internal static partial class ChatEndpoints
     /// same method, so the values it checks are exactly the ones the route acts on.
     /// </summary>
     /// <exception cref="RequestValidationException">
-    /// The body is not a JSON object, repeats a property name (at the root or inside a member, located at that member), or
-    /// a member does not bind.
+    /// The body is not a JSON object, repeats a property name or holds one that cannot be decoded (at the root, or inside
+    /// a member, located at that member), or a member does not bind.
     /// </exception>
     public static async Task<DialecticOptions> ReadOptionsAsync(HttpContext http)
     {
@@ -94,30 +91,63 @@ internal static partial class ChatEndpoints
 
     private static DialecticOptions Bind(RequestBody body)
     {
-        // The default parse accepts a repeated name, and a JsonObject bound from one throws when first read, so repeats are
-        // rejected here. The framework's duplicate-property error carries no path, so the location is the member.
+        // The default parse accepts a repeated name, and a JsonObject bound from one throws when first read; names also
+        // decode lazily, so a lone surrogate escape (\uD800) in a nested name would throw wherever it was first read. Every
+        // nested name is decoded and compared here instead, located at the root member that holds it. RequestBody has
+        // already decoded the root names.
         HashSet<string> seen = new(StringComparer.Ordinal);
         foreach (var property in body.Root.EnumerateObject())
         {
             var name = property.Name;
             if (!seen.Add(name))
             {
-                throw RequestBody.Invalid(["body", name], "Duplicate property name.", "value_error");
+                throw Duplicate(name);
             }
 
-            try
-            {
-                using var _ = JsonDocument.Parse(property.Value.GetRawText(), Strict);
-            }
-            catch (JsonException error)
-            {
-                throw new RequestValidationException(
-                    [new ValidationError(["body", name], "Duplicate property name.", "value_error")], error);
-            }
+            CheckNames(property.Value, name);
         }
 
         return body.As(NachosJsonContext.Default.DialecticOptions);
     }
+
+    // Recursion is bounded by the body's parse depth (RequestBody, 1000).
+    private static void CheckNames(JsonElement value, string member)
+    {
+        if (value.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in value.EnumerateArray())
+            {
+                CheckNames(item, member);
+            }
+        }
+        else if (value.ValueKind == JsonValueKind.Object)
+        {
+            HashSet<string> seen = new(StringComparer.Ordinal);
+            foreach (var property in value.EnumerateObject())
+            {
+                string name;
+                try
+                {
+                    name = property.Name;
+                }
+                catch (InvalidOperationException error)
+                {
+                    throw new RequestValidationException(
+                        [new ValidationError(["body", member], "Invalid JSON property name.", "json_invalid")], error);
+                }
+
+                if (!seen.Add(name))
+                {
+                    throw Duplicate(member);
+                }
+
+                CheckNames(property.Value, member);
+            }
+        }
+    }
+
+    private static RequestValidationException Duplicate(string member) =>
+        RequestBody.Invalid(["body", member], "Duplicate property name.", "value_error");
 
     /// <summary>
     /// Writes <paramref name="frames"/> as Server-Sent Events. Nothing is written until the first frame exists, so every
