@@ -75,6 +75,178 @@ function Assert-PagesUploadStep {
         throw 'Upload Pages artifact path must be docs/site/dist.'
     }
 }
+function New-Scalar {
+    param([string] $Value)
+    return [YamlDotNet.RepresentationModel.YamlScalarNode]::new($Value)
+}
+function BlockText {
+    param($Node, [string] $Key)
+    return (Scalar $Node $Key).Replace("`r`n", "`n").Trim()
+}
+function Assert-ScalarMap {
+    param($Node, [hashtable] $Expected, [string] $Context)
+    if ($Node -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) { throw "$Context must be a mapping." }
+    Assert-KeySet $Node @($Expected.Keys) $Context
+    foreach ($key in $Expected.Keys) {
+        $value = Child $Node $key
+        if ($value -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or $value.Value -cne $Expected[$key]) {
+            throw "$Context $key must be $($Expected[$key])."
+        }
+    }
+}
+function Assert-PinnedStep {
+    param($Step, [string] $Action, [string[]] $Keys, [hashtable] $With, [string] $Context)
+    Assert-KeySet $Step $Keys $Context
+    $uses = Scalar $Step 'uses'
+    if ($uses -cnotmatch "^$([regex]::Escape($Action))@[a-f0-9]{40}$") { throw "$Context must be SHA-pinned $Action, not $uses." }
+    Assert-ScalarMap (Child $Step 'with') $With "$Context inputs"
+}
+function Test-StatusFunction {
+    param([string] $Condition)
+    # Deliberately a substring match on the normalized scalar: it also rejects a bare success(), which is the
+    # default anyway, so no spelling or combination of a status function can run a step after a failure.
+    $normalized = $Condition.ToLowerInvariant() -replace '\s', ''
+    foreach ($function in @('always(', 'failure(', 'cancelled(', 'success(')) {
+        if ($normalized.Contains($function)) { return $true }
+    }
+    return $false
+}
+$evalsRefCheckRun = @(
+    'if [ "$REF" != ''refs/heads/main'' ]; then',
+    '  echo ''evals-live runs only from refs/heads/main.'' >&2',
+    '  exit 1',
+    'fi'
+) -join "`n"
+$evalsRunCommand = @(
+    'corpus=()',
+    'if [ "$CORPORA" != ''all'' ]; then corpus=(--corpus "$CORPORA"); fi',
+    'dotnet run --project test/evals/Nachos.Evals -c Release -- --mode live --corpora-dir test/evals/corpora --levels "$LEVELS" --out artifacts/evals "${corpus[@]}"'
+) -join "`n"
+# The reviewed profile of the owner-gated live evals (plan Task 9, D17). A failed ref check must stop every
+# later step, before and after azure/login, so no OIDC token is requested for another ref and a failed run
+# uploads nothing. Hazards are checked before structure so each is rejected for its own reason.
+function Assert-EvalsLivePolicy {
+    param($Document)
+    Assert-KeySet $Document @('name', 'on', 'permissions', 'concurrency', 'jobs') 'evals-live workflow'
+    $events = Child $Document 'on'
+    if ($events -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) { throw 'evals-live must run on workflow_dispatch only.' }
+    Assert-KeySet $events @('workflow_dispatch') 'evals-live events (workflow_dispatch only)'
+    $dispatch = Child $events 'workflow_dispatch'
+    Assert-KeySet $dispatch @('inputs') 'evals-live workflow_dispatch'
+    $inputs = Child $dispatch 'inputs'
+    Assert-KeySet $inputs @('corpora', 'levels') 'evals-live inputs'
+    foreach ($input in @(@{ Name = 'corpora'; Default = 'all' }, @{ Name = 'levels'; Default = 'low' })) {
+        $node = Child $inputs $input.Name
+        Assert-KeySet $node @('description', 'type', 'required', 'default') "evals-live input $($input.Name)"
+        if ((Scalar $node 'type') -cne 'string' -or (Scalar $node 'required') -cne 'false' -or (Scalar $node 'default') -cne $input.Default) {
+            throw "evals-live input $($input.Name) must be an optional string defaulting to $($input.Default)."
+        }
+    }
+    Assert-ScalarMap (Child $Document 'concurrency') @{ 'group' = 'evals-live'; 'cancel-in-progress' = 'false' } 'evals-live concurrency'
+    $jobs = Child $Document 'jobs'
+    Assert-KeySet $jobs @('live') 'evals-live jobs'
+    $job = Child $jobs 'live'
+    foreach ($key in @('container', 'services', 'uses')) {
+        if (HasKey $job $key) { throw "evals-live job cannot set $key." }
+    }
+    if (-not (HasKey $job 'environment') -or (Child $job 'environment') -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or
+        (Scalar $job 'environment') -cne 'azure-live') { throw 'evals-live job environment must be exactly azure-live.' }
+    Assert-KeySet $job @('name', 'runs-on', 'timeout-minutes', 'environment', 'permissions', 'steps') 'evals-live job'
+    Assert-ScalarMap (Child $job 'permissions') @{ 'contents' = 'read'; 'id-token' = 'write' } 'evals-live job permissions'
+    $steps = (Child $job 'steps').Children
+    for ($index = 0; $index -lt $steps.Count; $index++) {
+        $step = $steps[$index]
+        if ($step -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) { throw "evals-live step $($index + 1) must be a mapping." }
+        if (HasKey $step 'continue-on-error') { throw "evals-live step $($index + 1) cannot set continue-on-error." }
+        if (HasKey $step 'if') {
+            if ($index -eq 0) { throw 'The first evals-live step (the ref check) cannot have an if: condition.' }
+            $condition = Child $step 'if'
+            if ($condition -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or (Test-StatusFunction $condition.Value)) {
+                throw "evals-live step $($index + 1) cannot run after a failure: no status function in its if: condition."
+            }
+        }
+        if ((HasKey $step 'run') -and (Scalar $step 'run').Contains('${{')) {
+            throw "evals-live step $($index + 1) run: cannot expand expressions; values reach it only through env:."
+        }
+    }
+    if ($steps.Count -eq 0 -or (@($steps[0].Children.Keys.Value | Sort-Object) -join ',') -cne 'env,name,run' -or
+        (BlockText $steps[0] 'run') -cne $evalsRefCheckRun) {
+        throw 'The first evals-live step must be the main-only ref check.'
+    }
+    Assert-ScalarMap (Child $steps[0] 'env') @{ 'REF' = '${{ github.ref }}' } 'evals-live ref check env'
+    if ($steps.Count -ne 6) {
+        throw 'evals-live must have exactly the ref check, checkout, setup-dotnet, azure/login, run and upload-artifact steps, in that order.'
+    }
+    Assert-PinnedStep $steps[1] 'actions/checkout' @('uses', 'with') @{ 'persist-credentials' = 'false' } 'evals-live step 2'
+    Assert-PinnedStep $steps[2] 'actions/setup-dotnet' @('uses', 'with') @{ 'dotnet-version' = '10.0.401' } 'evals-live step 3'
+    Assert-PinnedStep $steps[3] 'azure/login' @('name', 'uses', 'with') @{
+        'client-id' = '${{ vars.AZURE_CLIENT_ID }}'
+        'tenant-id' = '${{ vars.AZURE_TENANT_ID }}'
+        'subscription-id' = '${{ vars.AZURE_SUBSCRIPTION_ID }}'
+    } 'evals-live step 4'
+    $run = $steps[4]
+    Assert-KeySet $run @('name', 'env', 'run') 'evals-live run step'
+    Assert-ScalarMap (Child $run 'env') @{
+        'CORPORA' = '${{ inputs.corpora }}'
+        'LEVELS' = '${{ inputs.levels }}'
+        'AzureOpenAI__Endpoint' = '${{ vars.AZURE_OPENAI_ENDPOINT }}'
+        'AzureOpenAI__ChatDeployment' = '${{ vars.AZURE_OPENAI_CHAT_DEPLOYMENT }}'
+        'AzureOpenAI__EmbeddingDeployment' = '${{ vars.AZURE_OPENAI_EMBEDDING_DEPLOYMENT }}'
+        'NACHOS_EVALS_LIVE_APPROVED' = 'azure-live'
+    } 'evals-live run step env'
+    $command = BlockText $run 'run'
+    if (-not $command.Contains('--levels "$LEVELS"')) { throw 'The evals-live run step must pass --levels "$LEVELS".' }
+    if ($command -cne $evalsRunCommand) { throw 'The evals-live run step must run exactly the reviewed command.' }
+    Assert-PinnedStep $steps[5] 'actions/upload-artifact' @('name', 'uses', 'with') @{
+        'name' = 'evals-live-results'
+        'path' = 'artifacts/evals'
+        'if-no-files-found' = 'error'
+    } 'evals-live step 6'
+}
+function Assert-JobCredentials {
+    param($Document, [string] $File)
+    foreach ($entry in (Child $Document 'jobs').Children.GetEnumerator()) {
+        $jobName = $entry.Key.Value
+        $job = $entry.Value
+        $isReviewedDeploy = $File -eq 'docs-site.yml' -and $jobName -eq 'deploy'
+        $isReviewedLive = $File -eq 'evals-live.yml' -and $jobName -eq 'live'
+        if ((HasKey $job 'permissions') -and (GrantsCredential (Child $job 'permissions')) -and -not ($isReviewedDeploy -or $isReviewedLive)) {
+            throw "$File job $jobName cannot grant write, Pages or OIDC credentials."
+        }
+        if ($isReviewedDeploy -and ((HasKey $job 'uses') -or (HasKey $job 'container') -or (HasKey $job 'services'))) {
+            throw 'Deploy job cannot use reusable workflows, containers or services.'
+        }
+        $credentialJob = (HasKey $job 'permissions') -and (GrantsCredential (Child $job 'permissions'))
+        if ($credentialJob -and ((HasKey $job 'uses') -or (HasKey $job 'container') -or (HasKey $job 'services'))) {
+            throw "$File job $jobName credential-bearing job cannot use reusable workflows, containers or services."
+        }
+    }
+}
+# Applies one mutation in place, requires the policy to reject it with the expected message, restores the
+# mutated node's children and requires the restored document to pass again.
+function Test-Mutation {
+    param([hashtable] $Mutation, [scriptblock] $Policy)
+    $target = $Mutation.Target
+    $isMapping = $target -is [YamlDotNet.RepresentationModel.YamlMappingNode]
+    $saved = [Collections.Generic.List[object]]::new()
+    foreach ($item in $target.Children.GetEnumerator()) { $saved.Add($item) }
+    $message = $null
+    try {
+        & $Mutation.Apply $target $Mutation
+        try { & $Policy | Out-Null } catch { $message = $_.Exception.Message }
+    }
+    finally {
+        $target.Children.Clear()
+        foreach ($item in $saved) {
+            if ($isMapping) { $target.Children.Add($item.Key, $item.Value) } else { $target.Children.Add($item) }
+        }
+    }
+    if ($null -eq $message) { throw "Policy guard missed $($Mutation.Name)." }
+    if (-not $message.Contains($Mutation.Expect)) { throw "Policy guard rejected $($Mutation.Name) for another reason: $message" }
+    & $Policy | Out-Null
+}
+$setKey = { param($Node, $Mutation) $Node.Children[(New-Scalar $Mutation.Key)] = $Mutation.Value }
+$removeKey = { param($Node, $Mutation) [void] $Node.Children.Remove((New-Scalar $Mutation.Key)) }
 function Assert-Policy {
     param($Document)
     $events = Child $Document 'on'
@@ -123,24 +295,10 @@ foreach ($workflowFile in $workflowFiles) {
     try { $yaml.Load($reader) } finally { $reader.Dispose() }
     if ($yaml.Documents.Count -ne 1) { throw 'Expected one YAML document.' }
     $root = $yaml.Documents[0].RootNode
-    $total += Assert-Policy $root
+    if ($file -eq 'evals-live.yml') { Assert-EvalsLivePolicy $root }
+    else { $total += Assert-Policy $root }
     Assert-TopPermissions $root $file
-    $allJobs = Child $root 'jobs'
-    foreach ($entry in $allJobs.Children.GetEnumerator()) {
-        $jobName = $entry.Key.Value
-        $job = $entry.Value
-        $isReviewedDeploy = $file -eq 'docs-site.yml' -and $jobName -eq 'deploy'
-        if ((HasKey $job 'permissions') -and (GrantsCredential (Child $job 'permissions')) -and -not $isReviewedDeploy) {
-            throw "$file job $jobName cannot grant write, Pages or OIDC credentials."
-        }
-        if ($isReviewedDeploy -and ((HasKey $job 'uses') -or (HasKey $job 'container') -or (HasKey $job 'services'))) {
-            throw 'Deploy job cannot use reusable workflows, containers or services.'
-        }
-        $credentialJob = (HasKey $job 'permissions') -and (GrantsCredential (Child $job 'permissions'))
-        if ($credentialJob -and ((HasKey $job 'uses') -or (HasKey $job 'container') -or (HasKey $job 'services'))) {
-            throw "$file job $jobName credential-bearing job cannot use reusable workflows, containers or services."
-        }
-    }
+    Assert-JobCredentials $root $file
     if ($file -eq 'docs-site.yml') {
         $jobs = Child $root 'jobs'
         foreach ($entry in $jobs.Children.GetEnumerator()) {
@@ -255,25 +413,65 @@ foreach ($workflowFile in $workflowFiles) {
             }
         }
     }
-    Write-Host "PASS ${file}: parsed main/PR/manual event and concurrency scenarios"
-    $branchNode = (Child (Child (Child $root 'on') 'push') 'branches').Children[0]
-    $cancelNode = Child (Child $root 'concurrency') 'cancel-in-progress'
-    $groupNode = Child (Child $root 'concurrency') 'group'
-    foreach ($mutation in @(
-        @{ Node=$branchNode; Value='topic'; Name='non-main push' },
-        @{ Node=$cancelNode; Value='true'; Name='main cancellation' },
-        @{ Node=$groupNode; Value='${{ github.workflow }}-${{ github.ref }}'; Name='PR identity loss' }
-    )) {
-        $saved = $mutation.Node.Value
-        $rejected = $false
-        try {
-            $mutation.Node.Value = $mutation.Value
-            try { Assert-Policy $root | Out-Null } catch { $rejected = $true }
+    if ($file -eq 'evals-live.yml') {
+        Write-Host "PASS ${file}: reviewed owner-gated live-eval profile"
+        $events = Child $root 'on'
+        $job = Child (Child $root 'jobs') 'live'
+        $steps = Child $job 'steps'
+        $runStep = $steps.Children[4]
+        $mutations = @(
+            foreach ($trigger in @('push', 'pull_request', 'schedule', 'workflow_call')) {
+                @{ Name = "a $trigger trigger"; Target = $events; Apply = $setKey; Key = $trigger; Value = (New-Scalar ''); Expect = 'workflow_dispatch only' }
+            }
+            @{ Name = 'a dropped environment'; Target = $job; Apply = $removeKey; Key = 'environment'; Expect = 'environment must be exactly azure-live' }
+            @{ Name = 'a changed environment'; Target = $job; Apply = $setKey; Key = 'environment'; Value = (New-Scalar 'production'); Expect = 'environment must be exactly azure-live' }
+            @{ Name = 'a removed ref check'; Target = $steps; Apply = { param($Node) $Node.Children.RemoveAt(0) }; Expect = 'must be the main-only ref check' }
+            @{ Name = 'azure/login before the ref check'; Target = $steps; Expect = 'must be the main-only ref check'; Apply = {
+                param($Node) $login = $Node.Children[3]; $Node.Children.RemoveAt(3); $Node.Children.Insert(0, $login) } }
+            @{ Name = 'an if: on the ref check'; Target = $steps.Children[0]; Apply = $setKey; Key = 'if'
+                Value = (New-Scalar "github.ref == 'refs/heads/main'"); Expect = 'ref check) cannot have an if:' }
+            foreach ($index in 0..5) {
+                @{ Name = "continue-on-error on step $($index + 1)"; Target = $steps.Children[$index]; Apply = $setKey; Key = 'continue-on-error'
+                    Value = (New-Scalar 'true'); Expect = "step $($index + 1) cannot set continue-on-error" }
+            }
+            foreach ($status in @(@{ Index = 3; If = 'always()' }, @{ Index = 4; If = 'failure()' },
+                    @{ Index = 5; If = '${{ !cancelled() }}' }, @{ Index = 5; If = 'success() || failure()' })) {
+                @{ Name = "if: $($status.If) on step $($status.Index + 1)"; Target = $steps.Children[$status.Index]; Apply = $setKey; Key = 'if'
+                    Value = (New-Scalar $status.If); Expect = "step $($status.Index + 1) cannot run after a failure" }
+            }
+            @{ Name = 'a run step without --levels "$LEVELS"'; Target = $runStep; Apply = $setKey; Key = 'run'
+                Value = (New-Scalar ((Scalar $runStep 'run').Replace('--levels "$LEVELS"', '--levels low'))); Expect = 'must pass --levels "$LEVELS"' }
+            @{ Name = 'an input expanded inside run:'; Target = $runStep; Apply = $setKey; Key = 'run'
+                Value = (New-Scalar ((Scalar $runStep 'run').Replace('"$LEVELS"', '"${{ inputs.levels }}"'))); Expect = 'cannot expand expressions' }
+            @{ Name = 'an unpinned action'; Target = $steps.Children[3]; Apply = $setKey; Key = 'uses'
+                Value = (New-Scalar 'azure/login@v3.1.0'); Expect = 'must be SHA-pinned azure/login' }
+        )
+        foreach ($mutation in $mutations) {
+            Test-Mutation $mutation { Assert-EvalsLivePolicy $root }
+            $mutants++
         }
-        finally { $mutation.Node.Value = $saved }
-        if (-not $rejected) { throw "Policy guard missed $($mutation.Name)." }
+        continue
+    }
+    Write-Host "PASS ${file}: parsed main/PR/manual event and concurrency scenarios"
+    $oidcPermissions = [YamlDotNet.RepresentationModel.YamlMappingNode]::new()
+    $oidcPermissions.Add('contents', 'read')
+    $oidcPermissions.Add('id-token', 'write')
+    $firstJob = @((Child $root 'jobs').Children.Values)[0]
+    $concurrency = Child $root 'concurrency'
+    foreach ($mutation in @(
+        @{ Name = 'non-main push'; Target = (Child (Child (Child $root 'on') 'push') 'branches'); Expect = 'Push must target main only.'
+            Apply = { param($Node) $Node.Children[0] = New-Scalar 'topic' } },
+        @{ Name = 'main cancellation'; Target = $concurrency; Apply = $setKey; Key = 'cancel-in-progress'; Value = (New-Scalar 'true')
+            Expect = 'Unsupported concurrency policy expression.' },
+        @{ Name = 'PR identity loss'; Target = $concurrency; Apply = $setKey; Key = 'group'; Value = (New-Scalar '${{ github.workflow }}-${{ github.ref }}')
+            Expect = 'Unsupported concurrency policy expression.' }
+    )) {
+        Test-Mutation $mutation { Assert-Policy $root }
         $mutants++
     }
+    Test-Mutation @{ Name = 'id-token: write outside the reviewed jobs'; Target = $firstJob; Apply = $setKey; Key = 'permissions'
+        Value = $oidcPermissions; Expect = 'cannot grant write, Pages or OIDC credentials' } { Assert-JobCredentials $root $file }
+    $mutants++
 }
 Write-Host "Parsed workflow policy scenarios: $total passed (local model, not hosted event execution)."
 Write-Host "Parsed-policy mutations rejected and restored: $mutants."
