@@ -2,8 +2,6 @@ using System.Runtime.CompilerServices;
 using Nachos.Abstractions.Contracts;
 using Nachos.Core.Dialectic;
 
-[assembly: InternalsVisibleTo("Nachos.Api")]
-
 namespace Nachos.Core;
 
 public sealed partial class NachosService

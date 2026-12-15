@@ -49,7 +49,7 @@ A property name repeated at any depth of the body is a `422`.
 A workspace or admin key can chat as any peer. A **peer key** can chat only as its own peer, and
 only if that peer is an active member of `session_id` and of every session in the allowlist;
 otherwise the call is a `401`. A session-scoped key is a `401`. Errors resolve in a fixed order:
-the route's authentication (`401`), then the shape of the body (`422`), then peer membership
+the route's authentication (`401`), then the body's size and shape (`413`, `422`), then peer membership
 (`401`), then the business outcomes below.
 
 ## How a question is answered
@@ -208,6 +208,8 @@ against the subset below. If nothing is read, `content` is still `null`.
   unknown keywords outside the supported and ignored sets cause a `422` located at
   `["body","response_format",...]`. The expanded schema is limited to a depth of 20,
   500 nodes and 1 MiB.
+  Chat also limits the work needed to admit a schema: a small schema can get a
+  `422` before reaching 1 MiB if expansion or default normalization exceeds its work budget.
 - Parse `content` and validate it independently against your full application schema
   before using it, especially if you rely on hints, disallow extra fields, or need
   constraints Nachos does not support. A successful response does not guarantee

@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
@@ -12,8 +11,6 @@ using Nachos.Api.Json;
 using Nachos.Core;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.StructuredOutput;
-
-[assembly: InternalsVisibleTo("Nachos.Api.Tests")]
 
 namespace Nachos.Api.Endpoints;
 
@@ -80,9 +77,11 @@ internal static partial class ChatEndpoints
     /// The request body as the route binds it, parsed once per request and memoized: authorization reads it through this
     /// same method, so the values it checks are exactly the ones the route acts on.
     /// </summary>
+    /// <exception cref="BadHttpRequestException">The HTTP body exceeds 2 MiB (413).</exception>
     /// <exception cref="RequestValidationException">
     /// The body is not a JSON object, repeats a property name or holds one that cannot be decoded (at the root, or inside
-    /// a member, located at that member), or a member does not bind.
+    /// a member, located at that member), <c>filters</c> or <c>response_format</c> exceeds 1 MiB,
+    /// the allowlist exceeds 100 entries, or a member does not bind.
     /// </exception>
     public static async Task<BoundChat> ReadChatAsync(HttpContext http)
     {

@@ -343,7 +343,7 @@ public interface INachosClient
     /// <exception cref="NachosValidationException">A scope was named, or the model's answer did not match <c>response_format</c>.</exception>
     /// <exception cref="NotFoundException">The workspace or the named session does not exist.</exception>
     /// <exception cref="ServiceUnavailableException">In process: the host has no chat model, or a semantic read could not embed the query.</exception>
-    /// <exception cref="HttpRequestException">Over HTTP, those failures have status 503. If the response includes a
+    /// <exception cref="HttpRequestException">Over HTTP, bodies over 2 MiB return 413 and those failures return 503. If the response includes a
     /// valid <c>Retry-After</c>, the delay is stored in the exception's data under <c>NachosExceptionData.RetryAfter</c>.</exception>
     Task<DialecticResponse> ChatAsync(string workspaceId, string peerId, DialecticOptions options, CancellationToken ct = default);
 
@@ -354,7 +354,7 @@ public interface INachosClient
     /// enumeration with an exception and no terminal frame. Never retried.
     /// </summary>
     /// <exception cref="ServiceUnavailableException">In process: the host has no chat model, or a semantic read could not embed the query before streaming starts.</exception>
-    /// <exception cref="HttpRequestException">Over HTTP, those pre-stream failures have status 503. If the response
+    /// <exception cref="HttpRequestException">Over HTTP, bodies over 2 MiB return 413 and those pre-stream failures return 503. If the response
     /// includes a valid <c>Retry-After</c>, the delay is stored in the exception's data under <c>NachosExceptionData.RetryAfter</c>.</exception>
     IAsyncEnumerable<DialecticStreamFrame> StreamChatAsync(string workspaceId, string peerId, DialecticOptions options,
         CancellationToken ct = default);

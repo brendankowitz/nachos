@@ -13,7 +13,7 @@ public static class DialecticRequestReader
 
     /// <exception cref="NachosValidationException">An id is malformed, or <c>scope</c> is set (scopes are not supported yet).</exception>
     /// <exception cref="RequestValidationException">A field is invalid; the location names it.</exception>
-    public static DialecticRequest Read(string workspaceId, string peerId, DialecticOptions options) =>
+    internal static DialecticRequest Read(string workspaceId, string peerId, DialecticOptions options) =>
         Read(workspaceId, peerId, options, out _);
 
     internal static PreparedChat Prepare(string workspaceId, string peerId, DialecticOptions options,
