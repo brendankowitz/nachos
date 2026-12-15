@@ -37,6 +37,11 @@ changes. A report is not proof that arbitrary migrations are safe.
 
 ## Roll out M4 to an existing SQL database
 
+Before draining hosts, check the deployment login. On SQL Server, `upgrade`
+takes a lock in `master`, so the login must be able to connect there even if
+`report` already works. On Azure SQL Database, the lock is taken in the target
+database instead.
+
 1. Drain and stop **all** old API and worker revisions. Do not run old and M4
    revisions together: older revisions read by timestamp and write membership
    changes without maintaining M4's sequence windows.
