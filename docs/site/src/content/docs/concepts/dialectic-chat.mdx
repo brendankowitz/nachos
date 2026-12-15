@@ -140,13 +140,18 @@ of the window. An allowlist narrows every message read, including the observer's
 | `grep_messages` | Messages containing a literal text, ignoring case, newest first. |
 | `get_messages_by_date_range` | Messages created in a time window. |
 | `search_messages_temporal` | The best-matching messages created in a time window. |
-| `get_reasoning_chain` | A conclusion followed by the conclusions it was drawn from, level by level. |
+| `get_reasoning_chain` | The requested conclusion only in M4. |
 
 Registering a tool is not the only filter. `search_conclusions` is dropped when no embedding model
-is configured, and `get_reasoning_chain` is dropped under a session allowlist. Until M5 (dreaming),
-`get_reasoning_chain` walks premises only. Set a level's `Tools` to a list of names to offer fewer,
-or to an empty list to offer none. At `minimal`, the list may name only `search_conclusions` and
-`search_messages`. A tool that throws fails the request with a `500`.
+is configured, and `get_reasoning_chain` is dropped under a session allowlist. The tool can walk
+premises, but every M4 conclusion is explicit and has no premise conclusions.
+Set a level's `Tools` to a list of names to offer fewer, or to an empty list to
+offer none. At `minimal`, the list may name only `search_conclusions` and `search_messages`.
+
+Tool argument errors are returned to the model so it can correct the call.
+Unexpected tool exceptions fail the request with `500`, except transient embedding failures
+in semantic reads, which return `503` with `Retry-After: 30`. That same `503` applies to a
+transient embedding failure during prefetch.
 
 ## Streaming
 
@@ -232,8 +237,8 @@ policy hid.
 | `401` | The key is not allowed to chat as this peer or to read these sessions. Under a peer key, this includes a named session that does not exist. |
 | `404` | The workspace does not exist or, under a workspace or admin key, `session_id` names a missing session. |
 | `422` | The body is invalid, a field is unsupported, the schema is rejected, the fixed input cannot fit the budget, or a structured answer is invalid and the retry fails validation or cannot fit. |
-| `500` | An unexpected failure, a tool that threw, or stored custom instructions over their limit. |
-| `503` | No chat model is configured, or an embedding call failed transiently. A transient failure sends `Retry-After: 30`. |
+| `500` | An unexpected failure (including an unexpected tool exception other than a transient embedding failure), or stored custom instructions over their limit. |
+| `503` | The service is running without a chat model, or an embedding call failed transiently. Only the transient embedding failure sends `Retry-After: 30`. |
 
 The Nachos client **never retries** a chat and never sends an `Idempotency-Key`: a chat runs a
 model, so a replay costs money and may answer differently.
