@@ -63,6 +63,7 @@ internal static class NachosOpenApi
                     break;
                 case "scope":
                     DescribeMemoryBounds(schema, "scope");
+                    schema.Description = "Until M6, omit this field or send null. A non-null value returns HTTP 422.";
                     break;
             }
         }
