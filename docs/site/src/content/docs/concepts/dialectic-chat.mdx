@@ -76,8 +76,9 @@ flowchart TD
 2. **Prefetch.** Before the model is called, Nachos reads the peer's explicit conclusions and its
    higher-level (derived) conclusions, 10 of each at `minimal` and 25 of each at every other level,
    and the peer card when the policy allows it. When the chat names a session (`session_id`), it also
-   reads that session's recent messages as history, whole messages only, within
-   `SessionHistoryTokens`. The history carries no summary.
+   reads whole messages newest first within `SessionHistoryTokens` and the remaining input
+   budget. It presents them in ascending sequence (`Seq`) order and removes the oldest first
+   if the rendered input is too large. The history carries no summary.
 3. **Tool loop.** The model may call tools to read more, up to the level's round limit. Each tool
    result is added to the conversation.
 4. **Answer.** If anything was read and `response_format` is set, a separate tool-free
@@ -116,13 +117,13 @@ Every input to the model passes through the same [visibility policy](/nachos/con
 as search, in the observer's perspective: a message is readable only if the observer was a member of
 its session when it was sent.
 
-- `session_id` narrows the chat to one session.
+- `session_id` alone acts as an allowlist containing just that session.
 - `filters` is a **fail-closed session allowlist**. Only `session_id` is accepted, as a string, a
   list, or `{"in": [...]}`, with at most 100 entries; any other key is a `422`. `session_id` must
   be inside the allowlist. An empty allowlist, `{"session_id": []}`, reads nothing: the answer is
   `{"content": null}` and no model is called.
-- Under an allowlist the higher-level conclusion read is skipped and no peer card is read, because
-  neither is tied to a session.
+- Under either form of allowlist, Nachos skips the higher-level conclusion read, skips the peer
+  card, and does not offer `get_reasoning_chain`.
 
 ## Tools
 
@@ -139,7 +140,8 @@ its session when it was sent.
 Registering a tool is not the only filter. `search_conclusions` is dropped when no embedding model
 is configured, and `get_reasoning_chain` is dropped under a session allowlist. Until M5 (dreaming),
 `get_reasoning_chain` walks premises only. Set a level's `Tools` to a list of names to offer fewer,
-or to an empty list to offer none. A tool that throws fails the request with a `500`.
+or to an empty list to offer none. At `minimal`, the list may name only `search_conclusions` and
+`search_messages`. A tool that throws fails the request with a `500`.
 
 ## Streaming
 
@@ -160,8 +162,11 @@ data: {"done":true}
 - Every error **before the first frame** is an ordinary JSON error with its status. A failure
   **after** the first frame aborts the connection with no terminal frame, so a client treats a
   stream that ends before `done: true` as a failure.
-- Evidence rides on the terminal frame (`{"done":true,"evidence":{...}}`), so a reader that only
-  collects the text deltas cannot see it. `StreamChatAsync` in the .NET client yields
+- If nothing was read, the stream has no deltas and sends only the terminal frame
+  (`{"done":true}` when evidence was not requested).
+- Only when `include_evidence` is `true` does the terminal frame include `evidence`
+  (`{"done":true,"evidence":{...}}`). A reader that only collects text deltas cannot see it.
+  `StreamChatAsync` in the .NET client yields
   `DialecticStreamFrame`, not strings, for that reason.
 
 ## Structured output
@@ -176,9 +181,9 @@ data: {"done":true}
   be an object schema; `$ref` may only point into `$defs` or `definitions`, and a recursive `$ref`
   is rejected. The schema is limited to a depth of 20, 500 nodes and 1 MiB.
 - If the answer does not validate, Nachos retries the synthesis **once**, when the whole retry
-  request still fits the input budget. An answer that is still invalid is a `422` with a `detail`
-  only. Honcho answers `500` here; Nachos deliberately does not, because the fault is the
-  caller's schema or the model's output, not the server.
+  request still fits the input budget. If the retry cannot fit or its answer is still invalid,
+  Nachos returns a `422` with a `detail` only. Honcho answers `500` here; Nachos deliberately does
+  not, because the fault is the caller's schema or the model's output, not the server.
 - A structured answer is buffered, validated, and then sent as a single delta when streaming.
 
 ## Evidence
@@ -201,9 +206,9 @@ policy hid.
 | Status | When |
 | --- | --- |
 | `200` | The answer, including `{"content": null}`. |
-| `401` | The key is not allowed to chat as this peer or to read these sessions. |
-| `404` | The workspace or a named session does not exist. |
-| `422` | The body is invalid, a field the build does not support, a rejected schema, input that cannot fit the budget, or a structured answer that stays invalid. |
+| `401` | The key is not allowed to chat as this peer or to read these sessions. Under a peer key, this includes a named session that does not exist. |
+| `404` | The workspace does not exist, or a workspace or admin key names a missing session. |
+| `422` | The body is invalid, a field is unsupported, the schema is rejected, the fixed input cannot fit the budget, or a structured answer is invalid and the retry fails validation or cannot fit. |
 | `500` | An unexpected failure, a tool that threw, or stored custom instructions over their limit. |
 | `503` | No chat model is configured, or an embedding call failed transiently. A transient failure sends `Retry-After: 30`. |
 
@@ -223,9 +228,11 @@ The settings live under `Nachos:Dialectic`; see the generated
 | `Levels:<Level>` | see [Reasoning levels](#reasoning-levels) | `Profile`, `MaxToolIterations`, `MaxOutputTokens`, `Tools`. |
 
 `MaxInputTokens` is a **per-call** bound, not a cap on the sum of a request's repeated sends. The
-prefetch, the history and each tool result are charged against it before they are sent, and rows that
-do not fit are left out. A request whose fixed part (instructions and the tool list) cannot fit is a
-`422`. At startup, a host whose `MaxInputTokens` is below the smallest value that can work with the
+peer card and prefetch share at most half the budget left after the fixed input. Nachos recounts
+their rendered text and trims it to fit that share. History draws on the remaining budget. A tool
+round is admitted whole or dropped; within a single tool result, Nachos trims rows to fit.
+A request whose fixed input (including instructions and the tool list) cannot fit is a `422`.
+At startup, a host whose `MaxInputTokens` is below the smallest value that can work with the
 configured levels and tools refuses to start.
 
 Chat runs **synchronously on the API host**, not in the worker, so the API host needs a chat model
