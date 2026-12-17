@@ -1,0 +1,793 @@
+using System.Data;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Time.Testing;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
+using Nachos.Abstractions.Work;
+using Nachos.DataLayer.SqlServer.Schema;
+using Nachos.DataLayer.SqlServer.Storage;
+using Nachos.DataLayer.SqlServer.Stores;
+using Nachos.Testing;
+using Shouldly;
+
+namespace Nachos.DataLayer.SqlServer.Tests;
+
+/// <summary>
+/// The dream store's SQL races (plan D26, D28, D38). Each race either runs over many iterations against an invariant, or is
+/// made deterministic by a test transaction that holds the unit's application lock (<see cref="DreamEnqueue.LockResource"/>)
+/// or a row lock, releasing it only once the database shows the other side waiting. Each race has a sequential twin that
+/// pins the same outcome without concurrency.
+/// </summary>
+[Collection(M2StoreContracts.Name)]
+public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture) : IAsyncLifetime
+{
+    private const string Alice = "alice";
+    private const string Bob = "bob";
+    private const int Iterations = 12;
+
+    /// <summary>
+    /// How much of an application lock's name to match in <c>sys.dm_tran_locks.resource_description</c>, which shows a
+    /// truncated name: the 13-character prefix and 11 hexadecimal digits of the key's hash.
+    /// </summary>
+    private const int ResourcePrefixLength = 24;
+
+    private static readonly DateTimeOffset Start = new(2026, 3, 1, 12, 0, 0, TimeSpan.Zero);
+
+    private static readonly TimeSpan Lease = TimeSpan.FromMinutes(5);
+
+    /// <summary>One new explicit conclusion, an hour idle, eight hours between dreams.</summary>
+    private static readonly DreamGateThresholds Gates = new(1, TimeSpan.FromHours(1), TimeSpan.FromHours(8));
+
+    /// <summary>Thresholds no idle dream can meet, so an idle item that begins first is cancelled.</summary>
+    private static readonly DreamGateThresholds Unreachable = new(int.MaxValue, TimeSpan.FromDays(3650), TimeSpan.FromDays(3650));
+
+    private SqlTestDatabase? _database;
+
+    private static CancellationToken Ct => CancellationToken.None;
+
+    private SqlTestDatabase Database => _database ?? throw new InvalidOperationException("The database is not initialized.");
+
+    public async Task InitializeAsync()
+    {
+        _database = await SqlTestDatabase.GetAsync(fixture, "dream-concurrency");
+        await Database.ResetQueueAsync();
+    }
+
+    public Task DisposeAsync() => Task.CompletedTask;
+
+    // ---------------------------------------------------------------- manual request racing Begin (D5, D29)
+
+    /// <summary>
+    /// A manual request racing the begin of a leased idle item is never lost: either it promoted the item first, which then
+    /// begins as manual, or the idle item began first and was cancelled by its gates, leaving a new pending manual item.
+    /// </summary>
+    [Fact]
+    public async Task RacingScheduleAndBeginNeverLosesAManualRequest()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        for (var iteration = 0; iteration < Iterations; iteration++)
+        {
+            await Database.ResetQueueAsync();
+            var workspace = await ArrangeAsync(store);
+            await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Idle), Start, Ct);
+            var lease = await LeaseDreamAsync(store);
+
+            var schedule = Task.Run(() => store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct));
+            var begin = Task.Run(() => store.Dreams.BeginAsync(lease, Unreachable, Ct));
+            await Task.WhenAll(schedule, begin);
+
+            await ShouldKeepTheManualRequestAsync(workspace, await schedule, await begin);
+        }
+    }
+
+    [Fact]
+    public async Task ManualRequestBeforeBeginIsBegunAsManual()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Idle), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+
+        var scheduled = await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+        var begun = await store.Dreams.BeginAsync(lease, Unreachable, Ct);
+
+        scheduled.ShouldBe(DreamScheduleResult.Promoted);
+        begun.Ended.ShouldBeNull();
+        await ShouldKeepTheManualRequestAsync(workspace, scheduled, begun);
+    }
+
+    [Fact]
+    public async Task BeginBeforeManualRequestLeavesAPendingManualItem()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Idle), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+
+        var begun = await store.Dreams.BeginAsync(lease, Unreachable, Ct);
+        var scheduled = await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+
+        begun.Ended.ShouldBe(DreamOutcome.Cancelled);
+        scheduled.ShouldBe(DreamScheduleResult.Scheduled);
+        await ShouldKeepTheManualRequestAsync(workspace, scheduled, begun);
+    }
+
+    // ---------------------------------------------------------------- schedule and workspace deletion (D26)
+
+    /// <summary>
+    /// Schedule and workspace deletion acceptance serialize on the workspace row: a schedule behind an accepted deletion is
+    /// refused and inserts nothing; a deletion behind a schedule holding its S lock waits for its commit.
+    /// </summary>
+    [Theory]
+    [InlineData("acceptance first")]
+    [InlineData("schedule first")]
+    public async Task ScheduleAndWorkspaceDeletionAcceptanceSerialize(string order)
+    {
+        var pause = new Pause();
+        var (store, paused) = Stores(pause);
+        var workspace = await ArrangeWithoutSessionsAsync(store);
+
+        if (order == "acceptance first")
+        {
+            var acceptance = paused.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+            await pause.Reached;
+            var refused = store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+            await WaitForLockWaitersAsync(1);
+            pause.Release();
+
+            (await acceptance).AlreadyDeleting.ShouldBeFalse();
+            (await Should.ThrowAsync<ConflictException>(refused)).Message.ShouldBe("workspace is being deleted");
+            (await ItemsAsync(workspace)).ShouldBeEmpty();
+            return;
+        }
+
+        // The schedule takes its workspace S lock, then waits on the unit's application lock this transaction holds.
+        await using var blocker = await OpenAsync();
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        (await GetAppLockAsync(blocker, blocking, OmniKey(workspace))).ShouldBe(0);
+        var scheduled = store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+        await WaitForLockWaitersAsync(1);
+        var accepted = store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+        await WaitForLockWaitersAsync(2);
+        await blocking.RollbackAsync();
+
+        (await scheduled).ShouldBe(DreamScheduleResult.Scheduled);
+        (await accepted).AlreadyDeleting.ShouldBeFalse();
+        (await store.Workspaces.GetAsync(workspace, Ct)).ShouldNotBeNull().State.ShouldBe(LifecycleState.Deleting);
+        (await ItemsAsync(workspace)).ShouldHaveSingleItem().Trigger.ShouldBe(DreamTrigger.Manual);
+    }
+
+    [Fact]
+    public async Task ScheduleAfterAcceptanceIsRefused()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeWithoutSessionsAsync(store);
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+
+        (await Should.ThrowAsync<ConflictException>(() => store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct)))
+            .Message.ShouldBe("workspace is being deleted");
+        (await ItemsAsync(workspace)).ShouldBeEmpty();
+    }
+
+    // ---------------------------------------------------------------- bounded retry (D26)
+
+    /// <summary>
+    /// A test transaction (deadlock priority high) holds the unit's application lock, then asks for the workspace X lock
+    /// while the producer holds the workspace S lock and waits for the application lock: the producer is the victim. Two
+    /// blocker connections alternate so the next one queues for the application lock before the previous one releases it,
+    /// and every producer attempt meets a fresh deadlock. After the third the producer surfaces the error; a fourth
+    /// attempt would wait on the last blocker's X lock and never finish.
+    /// </summary>
+    [Fact]
+    public async Task ProducerDeadlockIsRetriedBoundedTimes()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        var resource = DreamEnqueue.LockResource(OmniKey(workspace));
+        await using var first = await OpenAsync();
+        await using var second = await OpenAsync();
+        int[] blockers = [await SessionIdAsync(first), await SessionIdAsync(second)];
+        foreach (var connection in new[] { first, second })
+        {
+            await using var priority = new SqlCommand("SET DEADLOCK_PRIORITY HIGH;", connection);
+            await priority.ExecuteNonQueryAsync();
+        }
+
+        var holder = (Connection: first, Transaction: (SqlTransaction)await first.BeginTransactionAsync());
+        (await GetAppLockAsync(holder.Connection, holder.Transaction, OmniKey(workspace))).ShouldBe(0);
+        var producer = Task.Run(() => store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct));
+
+        for (var cycle = 1; cycle <= DeadlockRetry.MaxAttempts; cycle++)
+        {
+            await WaitForAppLockWaiterAsync(resource, session => !blockers.Contains(session));
+            await ExecuteAsync(
+                holder.Connection,
+                holder.Transaction,
+                "SELECT Id FROM dbo.Workspaces WITH (XLOCK, ROWLOCK) WHERE Name = @workspace",
+                ("@workspace", workspace));
+            if (cycle == DeadlockRetry.MaxAttempts)
+            {
+                break;
+            }
+
+            var next = holder.Connection == first ? second : first;
+            var nextSession = blockers[next == first ? 0 : 1];
+            var nextTransaction = (SqlTransaction)await next.BeginTransactionAsync();
+            var queued = GetAppLockAsync(next, nextTransaction, OmniKey(workspace));
+            await WaitForAppLockWaiterAsync(resource, session => session == nextSession);
+            await holder.Transaction.RollbackAsync();
+            await holder.Transaction.DisposeAsync();
+            (await queued).ShouldBe(0);
+            holder = (next, nextTransaction);
+        }
+
+        var failure = await Should.ThrowAsync<Exception>(producer.WaitAsync(TimeSpan.FromSeconds(30)));
+        (SqlErrors.IsDeadlockVictim(failure) || failure is DreamEnqueueContentionException).ShouldBeTrue(failure.ToString());
+        await holder.Transaction.RollbackAsync();
+        await holder.Transaction.DisposeAsync();
+        (await ItemsAsync(workspace)).ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// A test transaction holds the unit's application lock past the producer's bounded wait: every attempt meets a real
+    /// timeout. Each attempt waits in its own transaction, so the distinct waiting transactions count the attempts. The
+    /// sequential twin is <see cref="DeadlockRetryTests"/>.
+    /// </summary>
+    [Fact]
+    public async Task ApplicationLockTimeoutIsRetriedExactlyThreeTotalAttempts()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        var resource = DreamEnqueue.LockResource(OmniKey(workspace));
+        await using var blocker = await OpenAsync();
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        (await GetAppLockAsync(blocker, blocking, OmniKey(workspace))).ShouldBe(0);
+
+        var producer = Task.Run(() => store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct));
+        var attempts = new HashSet<long>();
+        await using (var monitor = await OpenAsync())
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            while (!producer.IsCompleted)
+            {
+                await using var command = new SqlCommand(
+                    """
+                    SELECT request_owner_id FROM sys.dm_tran_locks
+                    WHERE resource_type = N'APPLICATION' AND request_status = N'WAIT' AND resource_description LIKE N'%' + @resource + N'%'
+                    """,
+                    monitor);
+                command.Parameters.AddWithValue("@resource", resource[..ResourcePrefixLength]);
+                await using (var reader = await command.ExecuteReaderAsync(timeout.Token))
+                {
+                    while (await reader.ReadAsync(timeout.Token))
+                    {
+                        attempts.Add(reader.GetInt64(0));
+                    }
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(100), timeout.Token);
+            }
+        }
+
+        await Should.ThrowAsync<DreamEnqueueContentionException>(producer);
+        attempts.Count.ShouldBe(DeadlockRetry.MaxAttempts);
+        await blocking.RollbackAsync();
+        (await ItemsAsync(workspace)).ShouldBeEmpty();
+    }
+
+    // ---------------------------------------------------------------- worker transitions and the producer lock (D26)
+
+    /// <summary>Only producers take the application lock: a held one delays neither Begin nor Commit.</summary>
+    [Fact]
+    public async Task BeginAndCommitDoNotWaitForTheProducerLock()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+        await using var blocker = await OpenAsync();
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        (await GetAppLockAsync(blocker, blocking, OmniKey(workspace))).ShouldBe(0);
+
+        (await store.Dreams.BeginAsync(lease, Gates, Ct).WaitAsync(TimeSpan.FromSeconds(30))).Ended.ShouldBeNull();
+        (await store.Dreams.CommitAsync(lease, Omni(workspace, DreamTrigger.Manual), Finish(), Ct).WaitAsync(TimeSpan.FromSeconds(30)))
+            .Terminal.ShouldBe(DreamOutcome.Succeeded);
+
+        await blocking.RollbackAsync();
+        (await ItemsAsync(workspace)).ShouldHaveSingleItem().State.ShouldBe(DreamItemState.Succeeded);
+    }
+
+    [Fact]
+    public async Task BeginAndCommitWithoutAHeldProducerLock()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+
+        (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
+        (await store.Dreams.CommitAsync(lease, Omni(workspace, DreamTrigger.Manual), Finish(), Ct)).Terminal.ShouldBe(DreamOutcome.Succeeded);
+
+        (await ItemsAsync(workspace)).ShouldHaveSingleItem().State.ShouldBe(DreamItemState.Succeeded);
+    }
+
+    // ---------------------------------------------------------------- multi-pair enqueue (D26, D28)
+
+    /// <summary>
+    /// An already-admitted multi-pair enqueue takes the units' application locks in sorted ordinal key order, whatever the
+    /// order of its requests: while it waits on the later key, it already holds the earlier one.
+    /// </summary>
+    [Fact]
+    public async Task MultiPairWritesLockInSortedKeyOrder()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        var (earlier, later) = (RefreshKey(workspace, Alice, Bob), RefreshKey(workspace, Bob, Alice));
+        string.CompareOrdinal(earlier, later).ShouldBeLessThan(0);
+        await using var blocker = await OpenAsync();
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        (await GetAppLockAsync(blocker, blocking, later)).ShouldBe(0);
+
+        await using var db = Context();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, Ct);
+        var workspaceId = await WriteAdmission.AdmitWorkspaceAsync(db, workspace, Ct);
+        var enqueue = DreamEnqueue.EnqueueAdmittedAsync(db, workspaceId, DeletionRefreshes(workspace), Start, Start, Ct);
+        await WaitForAppLockWaiterAsync(DreamEnqueue.LockResource(later), _ => true);
+
+        (await TestAppLockAsync(blocker, blocking, earlier)).ShouldBe(0);
+        await blocking.RollbackAsync();
+        await enqueue;
+        await transaction.CommitAsync(Ct);
+        (await ItemsAsync(workspace)).Select(item => item.WorkUnitKey).ShouldBe([earlier, later]);
+    }
+
+    [Fact]
+    public async Task MultiPairWritesInsertInSortedKeyOrder()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+
+        await using (var db = Context())
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, Ct);
+            var workspaceId = await WriteAdmission.AdmitWorkspaceAsync(db, workspace, Ct);
+            await DreamEnqueue.EnqueueAdmittedAsync(db, workspaceId, DeletionRefreshes(workspace), Start, Start, Ct);
+            await transaction.CommitAsync(Ct);
+        }
+
+        var items = await ItemsAsync(workspace);
+        items.Select(item => item.WorkUnitKey).ShouldBe([RefreshKey(workspace, Alice, Bob), RefreshKey(workspace, Bob, Alice)]);
+        items.ShouldAllBe(item => item.Trigger == DreamTrigger.Deletion && item.SessionName == null && item.State == DreamItemState.Open);
+    }
+
+    /// <summary>The already-admitted entry never fails its caller over the workspace's own deletion: it enqueues nothing (D28).</summary>
+    [Fact]
+    public async Task AlreadyAdmittedEnqueueSkipsADeletingWorkspace()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeWithoutSessionsAsync(store);
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+
+        await using (var db = Context())
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, Ct);
+            var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspace, Ct);
+            await DreamEnqueue.EnqueueAdmittedAsync(db, workspaceId, DeletionRefreshes(workspace), Start, Start, Ct);
+            await transaction.CommitAsync(Ct);
+        }
+
+        (await ItemsAsync(workspace)).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task AlreadyAdmittedEnqueueRequiresATransaction()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        await using var db = Context();
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspace, Ct);
+
+        await Should.ThrowAsync<InvalidOperationException>(
+            () => DreamEnqueue.EnqueueAdmittedAsync(db, workspaceId, DeletionRefreshes(workspace), Start, Start, Ct));
+        (await ItemsAsync(workspace)).ShouldBeEmpty();
+    }
+
+    // ---------------------------------------------------------------- dream commit racing other conclusion writers
+
+    /// <summary>
+    /// A deriver commit and a dream commit of the same pair both lock the collection before conclusions (spec §13.1), so
+    /// racing them never deadlocks.
+    /// </summary>
+    [Fact]
+    public async Task CommitAndDeriverCommitNeverDeadlock()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        for (var iteration = 0; iteration < Iterations; iteration++)
+        {
+            await Database.ResetQueueAsync();
+            var (workspace, session, seeds) = await ArrangeRaceAsync(store);
+            var news = $"news {iteration}";
+
+            var derive = Task.Run(() => store.Conclusions.CommitDerivationAsync(
+                seeds.Derivation, new DerivationChanges(workspace, [Told(news, session)], [], []), Ct));
+            var dream = Task.Run(() => store.Dreams.CommitAsync(seeds.Dream, Omni(workspace, DreamTrigger.Manual), seeds.Commit, Ct));
+            await Task.WhenAll(derive, dream);
+
+            (await dream).Terminal.ShouldBe(DreamOutcome.Succeeded);
+            (await LiveContentsAsync(store, workspace)).ShouldBe(["kept", "deduced", news], ignoreOrder: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("deriver first")]
+    [InlineData("dream first")]
+    public async Task CommitAndDeriverCommitInEitherOrder(string order)
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, session, seeds) = await ArrangeRaceAsync(store);
+        Task Derive() => store.Conclusions.CommitDerivationAsync(seeds.Derivation, new DerivationChanges(workspace, [Told("news", session)], [], []), Ct);
+        Task Dream() => store.Dreams.CommitAsync(seeds.Dream, Omni(workspace, DreamTrigger.Manual), seeds.Commit, Ct);
+
+        if (order == "deriver first")
+        {
+            await Derive();
+            await Dream();
+        }
+        else
+        {
+            await Dream();
+            await Derive();
+        }
+
+        (await LiveContentsAsync(store, workspace)).ShouldBe(["kept", "deduced", "news"], ignoreOrder: true);
+    }
+
+    /// <summary>
+    /// A dream commit creating a conclusion over a source races a purge step that tombstones the source and runs the support
+    /// cascade: whichever commits first, no live conclusion is left whose every source is tombstoned (D38).
+    /// </summary>
+    [Fact]
+    public async Task CommitRacingSourcePurgeNeverLeavesALiveRowOverTombstonedSources()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        for (var iteration = 0; iteration < Iterations; iteration++)
+        {
+            await Database.ResetQueueAsync();
+            var (workspace, source, lease) = await ArrangePurgeRaceAsync(store);
+
+            var commit = Task.Run(() => store.Dreams.CommitAsync(lease, Omni(workspace, DreamTrigger.Manual), OverSource(source), Ct));
+            var purge = Task.Run(() => PurgeSourceAsync(workspace, source));
+            await Task.WhenAll(commit, purge);
+
+            (await UnsupportedLiveCountAsync(workspace)).ShouldBe(0);
+        }
+    }
+
+    [Theory]
+    [InlineData("commit first")]
+    [InlineData("purge first")]
+    public async Task CommitAndSourcePurgeInEitherOrder(string order)
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, source, lease) = await ArrangePurgeRaceAsync(store);
+
+        if (order == "commit first")
+        {
+            (await store.Dreams.CommitAsync(lease, Omni(workspace, DreamTrigger.Manual), OverSource(source), Ct)).Created.ShouldBe(1);
+            await PurgeSourceAsync(workspace, source);
+        }
+        else
+        {
+            await PurgeSourceAsync(workspace, source);
+            (await store.Dreams.CommitAsync(lease, Omni(workspace, DreamTrigger.Manual), OverSource(source), Ct)).Dropped.ShouldBe(1);
+        }
+
+        (await UnsupportedLiveCountAsync(workspace)).ShouldBe(0);
+        (await LiveContentsAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private async Task ShouldKeepTheManualRequestAsync(string workspace, DreamScheduleResult scheduled, DreamBegin begun)
+    {
+        var items = await ItemsAsync(workspace);
+        if (begun.Ended is null)
+        {
+            scheduled.ShouldBe(DreamScheduleResult.Promoted);
+            var item = items.ShouldHaveSingleItem();
+            item.Started.ShouldBeTrue();
+            item.Trigger.ShouldBe(DreamTrigger.Manual);
+            begun.Request.Trigger.ShouldBe(DreamTrigger.Manual);
+            return;
+        }
+
+        begun.Ended.ShouldBe(DreamOutcome.Cancelled);
+        scheduled.ShouldBe(DreamScheduleResult.Scheduled);
+        items.Count(item => item is { State: DreamItemState.Open, Started: false, Trigger: DreamTrigger.Manual }).ShouldBe(1);
+    }
+
+    /// <summary>A workspace with one session whose members are alice (observing others) and bob.</summary>
+    private static async Task<string> ArrangeAsync(SqlMemoryStore store) => (await ArrangeSessionAsync(store)).Workspace;
+
+    private static async Task<(string Workspace, string Session)> ArrangeSessionAsync(SqlMemoryStore store)
+    {
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(
+            workspace,
+            session,
+            null,
+            null,
+            new Dictionary<string, SessionPeerConfig> { [Alice] = new(ObserveOthers: true), [Bob] = new() },
+            Ct);
+        return (workspace, session);
+    }
+
+    /// <summary>A workspace with peers alice and bob and no session, so its deletion can be accepted.</summary>
+    private static async Task<string> ArrangeWithoutSessionsAsync(SqlMemoryStore store)
+    {
+        var workspace = Unique("ws");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Peers.GetOrCreateAsync(workspace, Alice, null, null, Ct);
+        await store.Peers.GetOrCreateAsync(workspace, Bob, null, null, Ct);
+        return workspace;
+    }
+
+    /// <summary>
+    /// Two seeded explicit conclusions; a begun manual dream whose commit tombstones one and deduces from the other; and a
+    /// leased derivation of a new message from bob.
+    /// </summary>
+    private static async Task<(string Workspace, string Session, RaceSeeds Seeds)> ArrangeRaceAsync(SqlMemoryStore store)
+    {
+        var (workspace, session) = await ArrangeSessionAsync(store);
+        var seeded = await SeedAsync(store, workspace, session, "kept", "dropped");
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+        var dream = await LeaseDreamAsync(store);
+        (await store.Dreams.BeginAsync(dream, Gates, Ct)).Ended.ShouldBeNull();
+        await AppendFromBobAsync(store, workspace, session);
+        var derivation = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        var commit = new DreamCommit(
+            [Inferred("deduced", ConclusionLevel.Deductive, seeded["kept"])], [seeded["dropped"]], null, null, DreamPhase.Induction, [], Complete: true);
+        return (workspace, session, new RaceSeeds(dream, derivation, commit));
+    }
+
+    /// <summary>One seeded explicit source and a begun manual dream.</summary>
+    private static async Task<(string Workspace, string Source, WorkLease Lease)> ArrangePurgeRaceAsync(SqlMemoryStore store)
+    {
+        var (workspace, session) = await ArrangeSessionAsync(store);
+        var source = (await SeedAsync(store, workspace, session, "source"))["source"];
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+        (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
+        return (workspace, source, lease);
+    }
+
+    private static DreamCommit OverSource(string source) =>
+        new([Inferred("over source", ConclusionLevel.Deductive, source)], [], null, null, DreamPhase.Induction, [], Complete: true);
+
+    /// <summary>What a purge step does to a source (Task 2's caller): tombstone it, then run the cascade, in one transaction.</summary>
+    private async Task PurgeSourceAsync(string workspace, string source)
+    {
+        await using var db = Context();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, Ct);
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspace, Ct);
+        var ids = await db.Database
+            .SqlQueryRaw<long>(
+                """
+                UPDATE dbo.Conclusions SET DeletedAt = @now
+                OUTPUT inserted.Id AS [Value]
+                WHERE WorkspaceId = @workspace AND PublicId = @publicId AND DATALENGTH(PublicId) = DATALENGTH(@publicId) AND DeletedAt IS NULL
+                """,
+                SqlParameters.Time("@now", Start),
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Text("@publicId", source))
+            .ToListAsync(Ct);
+        await ConclusionSupportCascade.RunAsync(db, workspaceId, ids, Start, Ct);
+        await transaction.CommitAsync(Ct);
+    }
+
+    /// <summary>Live conclusions of the workspace that cite sources, none of them live.</summary>
+    private async Task<int> UnsupportedLiveCountAsync(string workspace)
+    {
+        await using var connection = await OpenAsync();
+        await using var command = new SqlCommand(
+            """
+            SELECT COUNT(*) FROM dbo.Conclusions AS d JOIN dbo.Workspaces AS w ON w.Id = d.WorkspaceId
+            WHERE w.Name = @workspace AND d.DeletedAt IS NULL
+              AND EXISTS (SELECT 1 FROM dbo.ConclusionSources AS s WHERE s.DerivedId = d.Id)
+              AND NOT EXISTS (SELECT 1 FROM dbo.ConclusionSources AS s JOIN dbo.Conclusions AS c ON c.Id = s.SourceId
+                              WHERE s.DerivedId = d.Id AND c.DeletedAt IS NULL)
+            """,
+            connection);
+        command.Parameters.AddWithValue("@workspace", workspace);
+        return (int)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<IReadOnlyList<string>> LiveContentsAsync(SqlMemoryStore store, string workspace) =>
+        [.. (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: PageRequest.MaxSize), Ct))
+            .Items.Select(c => c.Content)];
+
+    /// <summary>Derives one explicit conclusion of (alice, bob) per content, returning their ids by content.</summary>
+    private static async Task<Dictionary<string, string>> SeedAsync(SqlMemoryStore store, string workspace, string session, params string[] contents)
+    {
+        await AppendFromBobAsync(store, workspace, session);
+        var lease = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        await store.Conclusions.CommitDerivationAsync(
+            lease, new DerivationChanges(workspace, [.. contents.Select(content => Told(content, session))], [], []), Ct);
+        var live = await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: PageRequest.MaxSize), Ct);
+        return live.Items.Where(c => contents.Contains(c.Content)).ToDictionary(c => c.Content, c => c.PublicId);
+    }
+
+    private static Task<IReadOnlyList<MessageRecord>> AppendFromBobAsync(SqlMemoryStore store, string workspace, string session) =>
+        store.Messages.AppendAsync(workspace, session, [new NewMessage(Bob, "news", 5, null, null)], null, [DeriveIntent.Derive], Ct);
+
+    private static NewConclusion Told(string content, string session) =>
+        new(Alice, Bob, session, ConclusionLevel.Explicit, content, null, [], null);
+
+    private static NewConclusion Inferred(string content, ConclusionLevel level, params string[] sources) =>
+        new(Alice, Bob, null, level, content, null, sources, null);
+
+    private static DreamCommit Finish() => new([], [], null, null, DreamPhase.Induction, [], Complete: true);
+
+    private static DreamRequest Omni(string workspace, DreamTrigger trigger) => new(workspace, DreamType.Omni, Alice, Bob, false, null, trigger);
+
+    private static string OmniKey(string workspace) => WorkUnitKeys.Dream(DreamType.Omni, workspace, Alice, Bob);
+
+    private static string RefreshKey(string workspace, string observer, string observed) =>
+        WorkUnitKeys.Dream(DreamType.CardRefresh, workspace, observer, observed);
+
+    /// <summary>Deletion refreshes of both pairs, the later key first.</summary>
+    private static DreamRequest[] DeletionRefreshes(string workspace) =>
+    [
+        new(workspace, DreamType.CardRefresh, Bob, Alice, false, null, DreamTrigger.Deletion),
+        new(workspace, DreamType.CardRefresh, Alice, Bob, false, null, DreamTrigger.Deletion),
+    ];
+
+    private async Task<IReadOnlyList<DreamItemSnapshot>> ItemsAsync(string workspace) =>
+        [.. (await Database.ReadDreamItemsAsync()).Where(item => item.WorkUnitKey.Contains($":{workspace}:", StringComparison.Ordinal))];
+
+    private static async Task<WorkLease> LeaseDreamAsync(SqlMemoryStore store) =>
+        (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull();
+
+    private static Task<WorkLease?> AcquireAsync(SqlMemoryStore store, WorkTaskType type) =>
+        store.WorkQueue.TryAcquireAsync(
+            "worker-1", new Dictionary<WorkTaskType, WorkBatchPolicy> { [type] = WorkBatchPolicy.Immediate }, Lease, Ct);
+
+    private static string Unique(string prefix) => $"{prefix}-{Guid.NewGuid():N}";
+
+    /// <summary>A plain store, and one over the same database whose deletion acceptance pauses at <paramref name="pause"/>.</summary>
+    private (SqlMemoryStore Store, SqlMemoryStore Paused) Stores(Pause pause)
+    {
+        var clock = new FakeTimeProvider(Start);
+        var options = new SqlServerOptions { ConnectionString = Database.ConnectionString, BeforeLifecycleTransition = pause.WaitAsync };
+        return (Database.CreateStore(clock), SqlTestDatabase.CreateStore(options, Database.Gate, clock));
+    }
+
+    private NachosDbContext Context() =>
+        new(new DbContextOptionsBuilder<NachosDbContext>().UseSqlServer(Database.ConnectionString).Options);
+
+    /// <summary>Takes the unit's exclusive, transaction-owned application lock as a producer would; returns the result code.</summary>
+    private static async Task<int> GetAppLockAsync(SqlConnection connection, SqlTransaction transaction, string workUnitKey)
+    {
+        await using var command = new SqlCommand(
+            """
+            DECLARE @result int;
+            EXEC @result = sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 60000;
+            SELECT @result;
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("@resource", DreamEnqueue.LockResource(workUnitKey));
+        return (int)(await command.ExecuteScalarAsync())!;
+    }
+
+    /// <summary>1 when this transaction could take the unit's exclusive application lock now, 0 when another holds it.</summary>
+    private static async Task<int> TestAppLockAsync(SqlConnection connection, SqlTransaction transaction, string workUnitKey)
+    {
+        await using var command = new SqlCommand("SELECT APPLOCK_TEST('public', @resource, 'Exclusive', 'Transaction');", connection, transaction);
+        command.Parameters.AddWithValue("@resource", DreamEnqueue.LockResource(workUnitKey));
+        return (int)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<int> SessionIdAsync(SqlConnection connection)
+    {
+        await using var command = new SqlCommand("SELECT CAST(@@SPID AS int);", connection);
+        return (int)(await command.ExecuteScalarAsync())!;
+    }
+
+    /// <summary>Waits until a session that <paramref name="matches"/> waits for the application lock <paramref name="resource"/>.</summary>
+    private async Task WaitForAppLockWaiterAsync(string resource, Func<int, bool> matches)
+    {
+        await using var connection = await OpenAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            await using var command = new SqlCommand(
+                """
+                SELECT request_session_id FROM sys.dm_tran_locks
+                WHERE resource_type = N'APPLICATION' AND request_status = N'WAIT' AND resource_description LIKE N'%' + @resource + N'%'
+                """,
+                connection);
+            command.Parameters.AddWithValue("@resource", resource[..ResourcePrefixLength]);
+            var sessions = new List<int>();
+            await using (var reader = await command.ExecuteReaderAsync(timeout.Token))
+            {
+                while (await reader.ReadAsync(timeout.Token))
+                {
+                    sessions.Add(reader.GetInt32(0));
+                }
+            }
+
+            if (sessions.Any(matches))
+            {
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
+        }
+    }
+
+    /// <summary>
+    /// Waits until at least <paramref name="count"/> requests in this database wait on a lock. The database is this class's
+    /// own, and its tests do not run in parallel.
+    /// </summary>
+    private async Task WaitForLockWaitersAsync(int count)
+    {
+        await using var connection = await OpenAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            await using var command = new SqlCommand(
+                "SELECT COUNT(*) FROM sys.dm_exec_requests WHERE database_id = DB_ID() AND wait_type LIKE N'LCK[_]M[_]%'", connection);
+            if ((int)(await command.ExecuteScalarAsync(timeout.Token))! >= count)
+            {
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
+        }
+    }
+
+    private static async Task ExecuteAsync(SqlConnection connection, SqlTransaction transaction, string sql, params (string Name, string Value)[] parameters)
+    {
+        await using var command = new SqlCommand(sql, connection, transaction);
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private async Task<SqlConnection> OpenAsync()
+    {
+        var connection = new SqlConnection(Database.ConnectionString);
+        await connection.OpenAsync();
+        return connection;
+    }
+
+    private sealed record RaceSeeds(WorkLease Dream, WorkLease Derivation, DreamCommit Commit);
+
+    /// <summary>A one-shot pause: the first caller of <see cref="WaitAsync"/> signals <see cref="Reached"/> and waits for <see cref="Release"/>.</summary>
+    private sealed class Pause
+    {
+        private readonly TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Reached => _reached.Task;
+
+        public async Task WaitAsync(CancellationToken ct)
+        {
+            if (_reached.TrySetResult())
+            {
+                await _released.Task.WaitAsync(TimeSpan.FromMinutes(1), ct);
+            }
+        }
+
+        public void Release() => _released.TrySetResult();
+    }
+}

@@ -324,6 +324,27 @@ internal sealed partial class SqlWorkQueue(SqlStoreRuntime runtime) : IWorkQueue
         return new QueueBacklog(row.EligibleUnits, row.OldestOpenItemCreatedAt);
     }
 
+    /// <remarks>One snapshot count: every open item of the workspace except a dream item neither leased nor due yet (D40).</remarks>
+    public async Task<int> CountOutstandingAsync(string workspaceName, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        await using var db = await runtime.OpenAsync(ct);
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
+        return (await db.Database
+                .SqlQueryRaw<int>(
+                    """
+                    SELECT COUNT(*) AS [Value] FROM dbo.WorkItems AS i
+                    WHERE i.WorkspaceId = @workspace AND i.Status IN (0, 1)
+                      AND (i.TaskType <> @dream OR i.AvailableAt <= @now
+                           OR EXISTS (SELECT 1 FROM dbo.WorkUnitLeases AS l WHERE l.WorkUnitKey = i.WorkUnitKey AND l.ExpiresAt >= @now))
+                    """,
+                    SqlParameters.Long("@workspace", workspaceId),
+                    SqlParameters.Byte("@dream", (byte)WorkTaskType.Dream),
+                    SqlParameters.Time("@now", runtime.Clock.GetUtcNow()))
+                .ToListAsync(ct))
+            .Single();
+    }
+
     /// <summary>
     /// The fence of every write under a lease: the lease row still carries the lease's owner and token. Its update lock is
     /// held until the caller's transaction ends, so the lease cannot be reclaimed before the caller commits.

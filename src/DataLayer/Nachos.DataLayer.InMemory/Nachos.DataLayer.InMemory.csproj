@@ -12,5 +12,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Nachos.DataLayer.InMemory.Tests" />
+    <InternalsVisibleTo Include="Nachos.Core.Tests" />
   </ItemGroup>
 </Project>

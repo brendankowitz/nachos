@@ -1,0 +1,845 @@
+using System.Data;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
+using Nachos.Abstractions.Work;
+using Nachos.DataLayer.SqlServer.Storage;
+using DreamPayload = Nachos.DataLayer.SqlServer.Storage.DreamEnqueue.DreamPayload;
+
+namespace Nachos.DataLayer.SqlServer.Stores;
+
+/// <remarks>
+/// Every fenced transition (<see cref="BeginAsync"/>, <see cref="CommitAsync"/>, <see cref="CancelAsync"/>) is one
+/// transaction in the lock order of spec §13.1: the fence (the lease row, update-locked to commit), the deletion barrier's
+/// S locks (<see cref="WriteAdmission.AdmitWorkerAsync"/>), the lease's dream item (update-locked, so the started state and
+/// the persisted progress it reads are authoritative), the pair's collection (update-locked), then the conclusions
+/// (tombstones, their cascade, the created rows' sources, the inserts), the peer card, the item's progress and completion,
+/// and last the lease release. None of them takes a dream unit's application lock: only producers do
+/// (<see cref="DreamEnqueue"/>). Caller input is validated and copied before the transaction opens.
+/// </remarks>
+internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
+{
+    /// <summary>The bound of the <c>Error nvarchar(4000)</c> column.</summary>
+    private const int MaxErrorLength = 4000;
+
+    /// <remarks>
+    /// Each attempt is a fresh transaction: the workspace's (and scoped session's) S locks, the peers, then the unit's
+    /// application lock and its items (<see cref="DreamEnqueue"/>). A deadlock victim or a contended application lock is
+    /// retried (<see cref="DeadlockRetry"/>).
+    /// </remarks>
+    public async Task<DreamScheduleResult> ScheduleAsync(DreamRequest request, DateTimeOffset availableAt, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(request);
+        return await DeadlockRetry.RunAsync(attempt => ScheduleOnceAsync(request, availableAt, attempt), ct);
+    }
+
+    /// <remarks>One snapshot read of a page of collections, then one of their failure and pending-derivation facts.</remarks>
+    public async Task<DreamCandidatePage> ListCandidatesAsync(int minNewExplicit, long after, int limit, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentOutOfRangeException.ThrowIfNegative(minNewExplicit);
+        ArgumentOutOfRangeException.ThrowIfNegative(after);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        await using var db = await runtime.OpenAsync(ct);
+        var rows = await db.Database
+            .SqlQueryRaw<CandidateRow>(
+                """
+                SELECT TOP (@take) c.Id, c.WorkspaceId, w.Name AS WorkspaceName, o.Name AS ObserverName, d.Name AS ObservedName,
+                       c.NewExplicitCount, c.LastActivityAt, c.LastDreamAt
+                FROM dbo.Collections AS c
+                JOIN dbo.Workspaces AS w ON w.Id = c.WorkspaceId
+                JOIN dbo.Peers AS o ON o.Id = c.ObserverPeerId
+                JOIN dbo.Peers AS d ON d.Id = c.ObservedPeerId
+                WHERE c.Id > @after AND c.NewExplicitCount >= @min AND w.LifecycleState <> @deleting
+                ORDER BY c.Id
+                """,
+                SqlParameters.Int("@take", limit + 1),
+                SqlParameters.Long("@after", after),
+                SqlParameters.Int("@min", minNewExplicit),
+                SqlParameters.Byte("@deleting", WriteAdmission.Deleting))
+            .ToListAsync(ct);
+        var page = rows.Take(limit).ToList();
+        if (page.Count == 0)
+        {
+            return new DreamCandidatePage([], NextAfter: null);
+        }
+
+        var facts = (await db.Database
+                .SqlQueryRaw<CandidateFactRow>(
+                    """
+                    SELECT j.Position,
+                           (SELECT MAX(f.CompletedAt) FROM dbo.WorkItems AS f
+                            WHERE f.Status = 3 AND f.WorkUnitKey = j.UnitKey AND DATALENGTH(f.WorkUnitKey) = DATALENGTH(j.UnitKey)) AS LastFailedOmniAt,
+                           CAST(CASE WHEN EXISTS (
+                               SELECT 1 FROM dbo.WorkItems AS r
+                               JOIN dbo.Messages AS m ON m.Id = r.MessageId
+                               JOIN dbo.Peers AS p ON p.Id = m.PeerId
+                               WHERE r.WorkspaceId = j.WorkspaceId AND r.TaskType = @representation AND r.Status IN (0, 1)
+                                 AND p.Name = j.Observed AND DATALENGTH(p.Name) = DATALENGTH(j.Observed)
+                                 AND EXISTS (SELECT 1 FROM OPENJSON(r.Payload, '$.observers') AS v
+                                             WHERE v.[value] COLLATE Latin1_General_100_BIN2 = j.Observer
+                                               AND DATALENGTH(v.[value]) = DATALENGTH(j.Observer)))
+                           THEN 1 ELSE 0 END AS bit) AS HasPendingDerivation
+                    FROM OPENJSON(@candidates) WITH (
+                        Position int '$.position', WorkspaceId bigint '$.workspace', UnitKey nvarchar(450) '$.key',
+                        Observer nvarchar(512) '$.observer', Observed nvarchar(512) '$.observed') AS j
+                    """,
+                    SqlParameters.Byte("@representation", (byte)WorkTaskType.Representation),
+                    SqlParameters.LongText(
+                        "@candidates",
+                        JsonSerializer.Serialize(page.Select((row, position) => new
+                        {
+                            position,
+                            workspace = row.WorkspaceId,
+                            key = WorkUnitKeys.Dream(DreamType.Omni, row.WorkspaceName, row.ObserverName, row.ObservedName),
+                            observer = row.ObserverName,
+                            observed = row.ObservedName,
+                        }))))
+                .ToListAsync(ct))
+            .ToDictionary(fact => fact.Position);
+        DreamCandidate[] candidates =
+        [
+            .. page.Select((row, position) => new DreamCandidate(
+                row.WorkspaceName,
+                row.ObserverName,
+                row.ObservedName,
+                row.NewExplicitCount,
+                row.LastActivityAt,
+                row.LastDreamAt,
+                facts[position].LastFailedOmniAt,
+                facts[position].HasPendingDerivation)),
+        ];
+        return new DreamCandidatePage(candidates, rows.Count > limit ? page[^1].Id : null);
+    }
+
+    public async Task<DreamBegin> BeginAsync(WorkLease lease, DreamGateThresholds thresholds, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(thresholds);
+        var workspaceName = RequireDreamLease(lease);
+        await using var db = await runtime.OpenAsync(ct);
+        var now = runtime.Clock.GetUtcNow();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        var workspaceId = await RequireWorkspaceOfAsync(db, lease, workspaceName, ct);
+        await SqlWorkQueue.RequireHeldAsync(db, lease, ct);
+        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceName, ct);
+        var payload = SqlJson.FromStorage(item.Payload);
+        var request = DreamPayload.RequestOf(workspaceName, payload);
+        if (!admitted)
+        {
+            await CompleteAsync(db, transaction, lease, item.Id, payload: null, DreamOutcomes.ResourceDeleted, now, ct);
+            return new DreamBegin(request, Snapshot: null, DreamOutcome.Deleted);
+        }
+
+        var peers = await FindPeersAsync(db, workspaceId, request, ct);
+        var started = DreamPayload.IsStarted(payload);
+        if (!started && request.Trigger == DreamTrigger.Idle
+            && await FailedGateAsync(db, workspaceId, peers, request, payload, thresholds, now, ct) is { } error)
+        {
+            await CompleteAsync(db, transaction, lease, item.Id, payload: null, error, now, ct);
+            return new DreamBegin(request, Snapshot: null, DreamOutcome.Cancelled);
+        }
+
+        var (observer, observed) = RequirePeers(peers, request);
+        var collection = await LockCollectionAsync(
+            db, await EnsureCollectionAsync(db, workspaceId, observer, observed, now, ct), ct);
+        if (!started)
+        {
+            DreamPayload.MarkStarted(payload, collection.NewExplicitCount, now);
+            await WritePayloadAsync(db, item.Id, payload, ct);
+        }
+
+        var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: false, ct);
+        await transaction.CommitAsync(ct);
+        return new DreamBegin(
+            request,
+            new DreamSnapshot(
+                DreamPayload.SnapshotNewExplicit(payload),
+                collection.LastDreamAt,
+                card,
+                DreamPayload.PhasesDone(payload),
+                DreamPayload.PartialReasons(payload)),
+            Ended: null);
+    }
+
+    public async Task<DreamCommitResult> CommitAsync(WorkLease lease, DreamRequest request, DreamCommit commit, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(commit);
+        var owned = Own(commit);
+        var workspaceName = RequireDreamLease(lease);
+        await using var db = await runtime.OpenAsync(ct);
+        var now = runtime.Clock.GetUtcNow();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        var workspaceId = await RequireWorkspaceOfAsync(db, lease, workspaceName, ct);
+        await SqlWorkQueue.RequireHeldAsync(db, lease, ct);
+        var key = WorkUnitKeys.Dream(request.Type, request.WorkspaceName, request.ObserverName, request.ObservedName);
+        if (!string.Equals(key, lease.WorkUnitKey, StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"The request names '{key}', but the lease holds '{lease.WorkUnitKey}'.", nameof(request));
+        }
+
+        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceName, ct);
+        if (!admitted)
+        {
+            await CompleteAsync(db, transaction, lease, item.Id, payload: null, DreamOutcomes.ResourceDeleted, now, ct);
+            return new DreamCommitResult(false, 0, 0, 0, Discarded: true, Card: null, DreamOutcome.Deleted);
+        }
+
+        var payload = SqlJson.FromStorage(item.Payload);
+        var (observer, observed) = RequirePeers(await FindPeersAsync(db, workspaceId, request, ct), request);
+        var collectionId = await EnsureCollectionAsync(db, workspaceId, observer, observed, now, ct);
+        var collection = await LockCollectionAsync(db, collectionId, ct);
+        if (owned.Complete && request.Type == DreamType.Omni)
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                "UPDATE dbo.Collections SET NewExplicitCount = @count, LastDreamAt = @now WHERE Id = @id",
+                [
+                    SqlParameters.Int("@count", Math.Max(0, collection.NewExplicitCount - DreamPayload.SnapshotNewExplicit(payload))),
+                    SqlParameters.Time("@now", now),
+                    SqlParameters.Long("@id", collectionId),
+                ],
+                ct);
+        }
+
+        var (tombstoned, droppedTombstones) = await TombstoneAsync(db, workspaceId, collectionId, owned.TombstonedIds, now, ct);
+        var (created, droppedRows) = await CreateAsync(db, workspaceId, collectionId, request, owned.Created, now, ct);
+        var dropped = droppedTombstones + droppedRows;
+
+        var reasons = DreamPayload.PartialReasons(payload).Concat(owned.PartialReasons).ToList();
+        var cardConflict = false;
+        if (owned.CardEntries is { } entries
+            && !await TrySetCardAsync(db, workspaceId, observer, observed, request, entries, owned.ExpectedCardUpdatedAt, now, ct))
+        {
+            cardConflict = true;
+            reasons.Add(DreamPartialReason.CardConflict);
+        }
+
+        if (dropped > 0)
+        {
+            reasons.Add(DreamPartialReason.InvalidReference);
+        }
+
+        DreamPayload.RecordProgress(payload, owned.Phase, reasons);
+        var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: false, ct);
+        DreamOutcome? terminal = null;
+        if (owned.Complete)
+        {
+            var persisted = DreamPayload.PartialReasons(payload);
+            await CompleteAsync(db, transaction, lease, item.Id, payload, DreamOutcomes.PartialError(persisted), now, ct);
+            terminal = persisted.Count == 0 ? DreamOutcome.Succeeded : DreamOutcome.PartiallySucceeded;
+        }
+        else
+        {
+            await WritePayloadAsync(db, item.Id, payload, ct);
+            await transaction.CommitAsync(ct);
+        }
+
+        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, card, terminal);
+    }
+
+    public async Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        var error = reason switch
+        {
+            DreamCancelReason.Disabled => DreamOutcomes.CancelledDisabled,
+            _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, "Unknown cancel reason."),
+        };
+        var workspaceName = RequireDreamLease(lease);
+        await using var db = await runtime.OpenAsync(ct);
+        var now = runtime.Clock.GetUtcNow();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await RequireWorkspaceOfAsync(db, lease, workspaceName, ct);
+        await SqlWorkQueue.RequireHeldAsync(db, lease, ct);
+        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceName, ct);
+        await CompleteAsync(db, transaction, lease, item.Id, payload: null, admitted ? error : DreamOutcomes.ResourceDeleted, now, ct);
+        return admitted ? DreamOutcome.Cancelled : DreamOutcome.Deleted;
+    }
+
+    private async Task<DreamScheduleResult> ScheduleOnceAsync(DreamRequest request, DateTimeOffset availableAt, CancellationToken ct)
+    {
+        await using var db = await runtime.OpenAsync(ct);
+        var now = runtime.Clock.GetUtcNow();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        var workspaceId = await WriteAdmission.AdmitWorkspaceAsync(db, request.WorkspaceName, ct);
+        long? sessionId = null;
+        if (request.SessionName is { } sessionName)
+        {
+            sessionId = (await WriteAdmission.AdmitSessionsAsync(db, request.WorkspaceName, workspaceId, [sessionName], ct))[sessionName];
+        }
+
+        _ = await FindPeerIdAsync(db, workspaceId, request.ObserverName, ct) ?? throw Lookups.PeerNotFound(request.WorkspaceName, request.ObserverName);
+        _ = await FindPeerIdAsync(db, workspaceId, request.ObservedName, ct) ?? throw Lookups.PeerNotFound(request.WorkspaceName, request.ObservedName);
+        var result = await DreamEnqueue.ScheduleAdmittedAsync(db, workspaceId, request, sessionId, availableAt, now, ct);
+        await transaction.CommitAsync(ct);
+        return result;
+    }
+
+    /// <summary>The workspace of a dream lease.</summary>
+    /// <exception cref="ArgumentException">The lease does not hold exactly one dream item.</exception>
+    private static string RequireDreamLease(WorkLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        return lease.Items is [{ TaskType: WorkTaskType.Dream, WorkspaceName: { } workspaceName }]
+            ? workspaceName
+            : throw new ArgumentException($"The lease on '{lease.WorkUnitKey}' does not hold exactly one dream item.", nameof(lease));
+    }
+
+    /// <exception cref="LeaseLostException">The workspace is gone, and with it the lease's item.</exception>
+    private static async Task<long> RequireWorkspaceOfAsync(NachosDbContext db, WorkLease lease, string workspaceName, CancellationToken ct) =>
+        await Lookups.FindWorkspaceIdAsync(db, workspaceName, ct) ?? throw new LeaseLostException(lease.WorkUnitKey);
+
+    /// <summary>
+    /// The deletion barrier, then the lease's item under its update lock. The barrier names the item's scoped session, read
+    /// first from the snapshot; a promotion can still clear that scope before the item's lock is granted (never set it), in
+    /// which case the barrier is re-taken for the workspace alone. False when the dream runs under a resource being deleted
+    /// or gone: its workspace or its scoped session (D30).
+    /// </summary>
+    /// <exception cref="LeaseLostException">The lease's item no longer exists (its session was purged).</exception>
+    private static async Task<(ItemRow Item, bool Admitted)> AdmitAndLockItemAsync(
+        NachosDbContext db, WorkLease lease, string workspaceName, CancellationToken ct)
+    {
+        var seen = await ReadItemAsync(db, lease, locked: false, ct);
+        var admitted = await WriteAdmission.AdmitWorkerAsync(db, workspaceName, SessionsOf(seen), [], ct);
+        var item = await ReadItemAsync(db, lease, locked: true, ct);
+        if (item.SessionId != seen.SessionId)
+        {
+            admitted = await WriteAdmission.AdmitWorkerAsync(db, workspaceName, SessionsOf(item), [], ct);
+        }
+
+        return (item, admitted);
+
+        static string[] SessionsOf(ItemRow row) => row.SessionId is null ? [] : [row.SessionName ?? string.Empty];
+    }
+
+    /// <exception cref="LeaseLostException">The lease's item no longer exists.</exception>
+    private static async Task<ItemRow> ReadItemAsync(NachosDbContext db, WorkLease lease, bool locked, CancellationToken ct)
+    {
+        var sql = string.Concat(
+            "SELECT i.Id, i.Payload, i.SessionId, s.Name AS SessionName FROM dbo.WorkItems AS i",
+            locked ? " WITH (UPDLOCK, ROWLOCK, FORCESEEK)" : string.Empty,
+            """
+             LEFT JOIN dbo.Sessions AS s ON s.Id = i.SessionId
+            WHERE i.Id = @id AND i.TaskType = @dream AND i.WorkUnitKey = @key AND DATALENGTH(i.WorkUnitKey) = DATALENGTH(@key)
+            """);
+        var rows = await db.Database
+            .SqlQueryRaw<ItemRow>(
+                sql,
+                SqlParameters.Long("@id", lease.Items[0].Id),
+                SqlParameters.Byte("@dream", (byte)WorkTaskType.Dream),
+                SqlParameters.Text("@key", lease.WorkUnitKey))
+            .ToListAsync(ct);
+        return rows.SingleOrDefault() ?? throw new LeaseLostException(lease.WorkUnitKey);
+    }
+
+    /// <summary>
+    /// The gate an unstarted idle item fails now (D21, D34), or null: the activity gate (activity since the item was enqueued,
+    /// within the idle window, or a pending derivation) outranks the count and interval gates. The collection, if any, is
+    /// read under its update lock.
+    /// </summary>
+    private static async Task<string?> FailedGateAsync(
+        NachosDbContext db,
+        long workspaceId,
+        (long? Observer, long? Observed) peers,
+        DreamRequest request,
+        JsonObject payload,
+        DreamGateThresholds thresholds,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var collection = peers is ({ } observer, { } observed)
+            ? await FindCollectionIdAsync(db, workspaceId, observer, observed, ct) is { } id ? await LockCollectionAsync(db, id, ct) : null
+            : null;
+        if (collection?.LastActivityAt is { } activity
+            && (now - activity < thresholds.Idle || activity > DreamPayload.EnqueuedAt(payload)))
+        {
+            return DreamOutcomes.CancelledNewActivity;
+        }
+
+        if (await HasPendingDerivationAsync(db, workspaceId, request, ct))
+        {
+            return DreamOutcomes.CancelledNewActivity;
+        }
+
+        var lastFailed = await LastFailedOmniAtAsync(db, request, ct);
+        var lastAttempt = collection?.LastDreamAt is { } dreamt && (lastFailed is null || dreamt > lastFailed) ? dreamt : lastFailed;
+        return (collection?.NewExplicitCount ?? 0) < thresholds.MinNewExplicit || (lastAttempt is { } last && now - last < thresholds.MinInterval)
+            ? DreamOutcomes.CancelledNotDue
+            : null;
+    }
+
+    private static async Task<bool> HasPendingDerivationAsync(NachosDbContext db, long workspaceId, DreamRequest request, CancellationToken ct) =>
+        (await db.Database
+            .SqlQueryRaw<int>(
+                """
+                SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.WorkItems AS r
+                    JOIN dbo.Messages AS m ON m.Id = r.MessageId
+                    JOIN dbo.Peers AS p ON p.Id = m.PeerId
+                    WHERE r.WorkspaceId = @workspace AND r.TaskType = @representation AND r.Status IN (0, 1)
+                      AND p.Name = @observed AND DATALENGTH(p.Name) = DATALENGTH(@observed)
+                      AND EXISTS (SELECT 1 FROM OPENJSON(r.Payload, '$.observers') AS v
+                                  WHERE v.[value] COLLATE Latin1_General_100_BIN2 = @observer AND DATALENGTH(v.[value]) = DATALENGTH(@observer)))
+                THEN 1 ELSE 0 END AS [Value]
+                """,
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Byte("@representation", (byte)WorkTaskType.Representation),
+                SqlParameters.Text("@observer", request.ObserverName),
+                SqlParameters.Text("@observed", request.ObservedName))
+            .ToListAsync(ct))
+        .Single() == 1;
+
+    /// <summary>When the pair's latest omni item was dead-lettered (D34), or null.</summary>
+    private static async Task<DateTimeOffset?> LastFailedOmniAtAsync(NachosDbContext db, DreamRequest request, CancellationToken ct) =>
+        (await db.Database
+            .SqlQueryRaw<DateTimeOffset?>(
+                "SELECT MAX(CompletedAt) AS [Value] FROM dbo.WorkItems WHERE Status = 3 AND WorkUnitKey = @key AND DATALENGTH(WorkUnitKey) = DATALENGTH(@key)",
+                SqlParameters.Text("@key", WorkUnitKeys.Dream(DreamType.Omni, request.WorkspaceName, request.ObserverName, request.ObservedName)))
+            .ToListAsync(ct))
+        .SingleOrDefault();
+
+    /// <summary>
+    /// Tombstones the requested conclusions that are live in the pair's collection (in <c>Id</c> order), then runs the
+    /// support cascade; returns the rows tombstoned in all and how many ids were dropped because they name no conclusion of
+    /// the collection. An id already tombstoned is neither.
+    /// </summary>
+    private static async Task<(int Tombstoned, int Dropped)> TombstoneAsync(
+        NachosDbContext db, long workspaceId, long collectionId, string[] publicIds, DateTimeOffset now, CancellationToken ct)
+    {
+        if (publicIds.Length == 0)
+        {
+            return (0, 0);
+        }
+
+        var found = await ResolveConclusionsAsync(db, workspaceId, publicIds, ct);
+        var targets = found.Values.Where(row => row.CollectionId == collectionId).Select(row => row.Id).Order().ToList();
+        var dropped = publicIds.Length - targets.Count;
+        if (targets.Count == 0)
+        {
+            return (0, dropped);
+        }
+
+        var tombstoned = await db.Database
+            .SqlQueryRaw<long>(
+                """
+                UPDATE c SET DeletedAt = @now
+                OUTPUT inserted.Id AS [Value]
+                FROM dbo.Conclusions AS c WITH (FORCESEEK) JOIN OPENJSON(@ids) WITH (Id bigint '$') AS j ON c.Id = j.Id
+                WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL
+                """,
+                SqlParameters.Time("@now", now),
+                SqlParameters.LongText("@ids", JsonSerializer.Serialize(targets)),
+                SqlParameters.Long("@collection", collectionId))
+            .ToListAsync(ct);
+        return (tombstoned.Count + await ConclusionSupportCascade.RunAsync(db, workspaceId, tombstoned, now, ct), dropped);
+    }
+
+    /// <summary>
+    /// Inserts the created conclusions that still have the support they claim (D27), re-resolved now against sources
+    /// update-locked live in the pair's collection, so a concurrent purge cannot tombstone a source under a row this commit
+    /// inserts; rows already live with the same content, level and sources (or earlier in the batch) are skipped. Returns
+    /// how many were inserted and how many dropped as unsupported.
+    /// </summary>
+    private static async Task<(int Created, int Dropped)> CreateAsync(
+        NachosDbContext db, long workspaceId, long collectionId, DreamRequest request, List<OwnedConclusion> rows, DateTimeOffset now, CancellationToken ct)
+    {
+        if (rows.Count == 0)
+        {
+            return (0, 0);
+        }
+
+        var sources = await ResolveConclusionsAsync(db, workspaceId, rows.SelectMany(row => row.SourceIds), ct);
+        var live = await LockLiveSourcesAsync(db, collectionId, sources.Values.Select(source => source.Id), ct);
+        var seen = new HashSet<(string Content, ConclusionLevel Level, string Sources)>();
+        var (created, dropped) = (0, 0);
+        foreach (var row in rows)
+        {
+            if (!string.Equals(row.Source.ObserverName, request.ObserverName, StringComparison.Ordinal)
+                || !string.Equals(row.Source.ObservedName, request.ObservedName, StringComparison.Ordinal)
+                || row.SourceIds.Length < (row.Source.Level == ConclusionLevel.Inductive ? 2 : 1)
+                || !row.SourceIds.All(id => sources.TryGetValue(id, out var source) && live.Contains(source.Id)))
+            {
+                dropped++;
+                continue;
+            }
+
+            var key = DedupeKey(row.Source.Content, row.Source.Level, row.SourceIds);
+            if (!seen.Add(key) || await HasLiveTwinAsync(db, collectionId, row, key.Sources, ct))
+            {
+                continue;
+            }
+
+            await InsertAsync(db, workspaceId, collectionId, row, [.. row.SourceIds.Select(id => sources[id].Id)], now, ct);
+            created++;
+        }
+
+        return (created, dropped);
+    }
+
+    /// <summary>The ids of <paramref name="ids"/> live in the collection, read under their update locks in <c>Id</c> order.</summary>
+    private static async Task<HashSet<long>> LockLiveSourcesAsync(NachosDbContext db, long collectionId, IEnumerable<long> ids, CancellationToken ct)
+    {
+        var sorted = ids.Distinct().Order().ToList();
+        if (sorted.Count == 0)
+        {
+            return [];
+        }
+
+        var rows = await db.Database
+            .SqlQueryRaw<LockedSourceRow>(
+                """
+                SELECT c.Id, c.CollectionId, CAST(CASE WHEN c.DeletedAt IS NULL THEN 1 ELSE 0 END AS bit) AS IsLive
+                FROM OPENJSON(@ids) WITH (Id bigint '$') AS j
+                JOIN dbo.Conclusions AS c WITH (UPDLOCK, ROWLOCK, FORCESEEK) ON c.Id = j.Id
+                """,
+                SqlParameters.LongText("@ids", JsonSerializer.Serialize(sorted)))
+            .ToListAsync(ct);
+        return [.. rows.Where(row => row.IsLive && row.CollectionId == collectionId).Select(row => row.Id)];
+    }
+
+    /// <summary>True when a live conclusion of the collection has the row's content, level and source set (exact, by hash first).</summary>
+    private static async Task<bool> HasLiveTwinAsync(
+        NachosDbContext db, long collectionId, OwnedConclusion row, string sourcesKey, CancellationToken ct)
+    {
+        var links = await db.Database
+            .SqlQueryRaw<TwinRow>(
+                """
+                SELECT c.Id AS DerivedId, s.PublicId AS SourceId
+                FROM dbo.Conclusions AS c
+                LEFT JOIN dbo.ConclusionSources AS cs ON cs.DerivedId = c.Id
+                LEFT JOIN dbo.Conclusions AS s ON s.Id = cs.SourceId
+                WHERE c.CollectionId = @collection AND c.Level = @level AND c.ContentHash = @hash AND c.DeletedAt IS NULL
+                  AND c.Content = @content COLLATE Latin1_General_100_BIN2_UTF8
+                """,
+                SqlParameters.Long("@collection", collectionId),
+                SqlParameters.Byte("@level", (byte)row.Source.Level),
+                SqlParameters.Binary("@hash", ContentHash.Of(row.Source.Content)),
+                SqlParameters.LongText("@content", row.Source.Content))
+            .ToListAsync(ct);
+        return links
+            .GroupBy(link => link.DerivedId)
+            .Any(twin => string.Equals(
+                DedupeKey(row.Source.Content, row.Source.Level, twin.Select(link => link.SourceId).OfType<string>()).Sources,
+                sourcesKey,
+                StringComparison.Ordinal));
+    }
+
+    /// <summary>Inserts one dream conclusion (no session, derived once; pending unless an embedding is given) and its sources.</summary>
+    private static async Task InsertAsync(
+        NachosDbContext db, long workspaceId, long collectionId, OwnedConclusion row, long[] sourceIds, DateTimeOffset now, CancellationToken ct)
+    {
+        var parameters = new List<SqlParameter>
+        {
+            SqlParameters.Long("@workspace", workspaceId),
+            SqlParameters.Text("@publicId", PublicId.New()),
+            SqlParameters.Long("@collection", collectionId),
+            SqlParameters.Byte("@level", (byte)row.Source.Level),
+            SqlParameters.LongText("@content", row.Source.Content),
+            SqlParameters.Binary("@hash", ContentHash.Of(row.Source.Content)),
+            SqlParameters.Byte("@state", row.Embedding is null ? (byte)0 : (byte)1),
+            SqlParameters.LongText("@metadata", row.InternalMetadata),
+            SqlParameters.Time("@now", now),
+        };
+        if (row.Embedding is { } vector)
+        {
+            parameters.Add(SqlParameters.Vector("@embedding", vector));
+        }
+
+        var sql = row.Embedding is null
+            ? """
+              INSERT dbo.Conclusions (WorkspaceId, PublicId, CollectionId, SessionId, Level, Content, ContentHash, EmbeddingState, InternalMetadata, CreatedAt)
+              OUTPUT inserted.Id AS [Value]
+              VALUES (@workspace, @publicId, @collection, NULL, @level, @content, @hash, @state, @metadata, @now)
+              """
+            : """
+              INSERT dbo.Conclusions (WorkspaceId, PublicId, CollectionId, SessionId, Level, Content, ContentHash, Embedding, EmbeddingState, InternalMetadata, CreatedAt)
+              OUTPUT inserted.Id AS [Value]
+              VALUES (@workspace, @publicId, @collection, NULL, @level, @content, @hash, @embedding, @state, @metadata, @now)
+              """;
+        var id = (await db.Database.SqlQueryRaw<long>(sql, [.. parameters]).ToListAsync(ct)).Single();
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            INSERT dbo.ConclusionSources (DerivedId, Position, SourceId)
+            SELECT @derived, CAST([key] AS int), CAST([value] AS bigint) FROM OPENJSON(@sources)
+            """,
+            [SqlParameters.Long("@derived", id), SqlParameters.LongText("@sources", JsonSerializer.Serialize(sourceIds))],
+            ct);
+    }
+
+    /// <summary>
+    /// Writes the dream's card when the stored card is still the one the dream read (compare-and-set on <c>UpdatedAt</c>,
+    /// under the card row's update lock); false on a conflict, including a first card another writer inserted meanwhile.
+    /// </summary>
+    private static async Task<bool> TrySetCardAsync(
+        NachosDbContext db,
+        long workspaceId,
+        long observer,
+        long observed,
+        DreamRequest request,
+        string[] entries,
+        DateTimeOffset? expected,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var current = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: true, ct);
+        if (current?.UpdatedAt != expected)
+        {
+            return false;
+        }
+
+        object[] parameters =
+        [
+            SqlParameters.Long("@workspace", workspaceId),
+            SqlParameters.Long("@observer", observer),
+            SqlParameters.Long("@observed", observed),
+            SqlParameters.LongText("@entries", JsonSerializer.Serialize(entries)),
+            SqlParameters.Time("@now", now),
+            SqlParameters.Byte("@by", (byte)PeerCardAuthor.Dream),
+        ];
+        if (current is not null)
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """
+                UPDATE dbo.PeerCards SET Entries = @entries, UpdatedAt = @now, UpdatedBy = @by
+                WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer AND ObservedPeerId = @observed
+                """,
+                parameters,
+                ct);
+            return true;
+        }
+
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """
+                INSERT dbo.PeerCards (WorkspaceId, ObserverPeerId, ObservedPeerId, Entries, UpdatedAt, UpdatedBy)
+                VALUES (@workspace, @observer, @observed, @entries, @now, @by)
+                """,
+                parameters,
+                ct);
+            return true;
+        }
+        catch (Exception ex) when (SqlErrors.IsUniqueViolation(ex))
+        {
+            return false;
+        }
+    }
+
+    private static async Task<PeerCardRecord?> ReadCardAsync(
+        NachosDbContext db, long workspaceId, long observer, long observed, DreamRequest request, bool locked, CancellationToken ct)
+    {
+        var row = (await db.Database
+                .SqlQueryRaw<CardRow>(
+                    string.Concat(
+                        "SELECT Entries, UpdatedAt, UpdatedBy FROM dbo.PeerCards",
+                        locked ? " WITH (UPDLOCK, ROWLOCK)" : string.Empty,
+                        " WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer AND ObservedPeerId = @observed"),
+                    SqlParameters.Long("@workspace", workspaceId),
+                    SqlParameters.Long("@observer", observer),
+                    SqlParameters.Long("@observed", observed))
+                .ToListAsync(ct))
+            .SingleOrDefault();
+        return row is null
+            ? null
+            : new PeerCardRecord(
+                request.WorkspaceName,
+                request.ObserverName,
+                request.ObservedName,
+                JsonSerializer.Deserialize<string[]>(row.Entries) ?? throw new InvalidOperationException("A stored peer card is JSON null."),
+                row.UpdatedAt,
+                (PeerCardAuthor)row.UpdatedBy);
+    }
+
+    /// <summary>
+    /// Completes the lease's dream item with exactly <paramref name="error"/> (null clears an earlier attempt's) and, when
+    /// given, its final <paramref name="payload"/>; frees the lease and commits.
+    /// </summary>
+    private static async Task CompleteAsync(
+        NachosDbContext db,
+        IDbContextTransaction transaction,
+        WorkLease lease,
+        long itemId,
+        JsonObject? payload,
+        string? error,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            UPDATE i SET Status = 2, CompletedAt = @now, Error = @error, Payload = COALESCE(@payload, i.Payload)
+            FROM dbo.WorkItems AS i WITH (FORCESEEK)
+            WHERE i.Id = @id AND i.Status IN (0, 1)
+            """,
+            [
+                SqlParameters.Time("@now", now),
+                new SqlParameter("@error", SqlDbType.NVarChar, MaxErrorLength) { Value = (object?)error ?? DBNull.Value },
+                new SqlParameter("@payload", SqlDbType.NVarChar, -1) { Value = (object?)payload?.ToJsonString() ?? DBNull.Value },
+                SqlParameters.Long("@id", itemId),
+            ],
+            ct);
+        await SqlWorkQueue.FreeLeaseAsync(db, lease, ct);
+        await transaction.CommitAsync(ct);
+    }
+
+    private static async Task WritePayloadAsync(NachosDbContext db, long itemId, JsonObject payload, CancellationToken ct) =>
+        await db.Database.ExecuteSqlRawAsync(
+            "UPDATE i SET Payload = @payload FROM dbo.WorkItems AS i WITH (FORCESEEK) WHERE i.Id = @id",
+            [SqlParameters.LongText("@payload", payload.ToJsonString()), SqlParameters.Long("@id", itemId)],
+            ct);
+
+    private static async Task<CollectionRow> LockCollectionAsync(NachosDbContext db, long collectionId, CancellationToken ct) =>
+        (await db.Database
+            .SqlQueryRaw<CollectionRow>(
+                "SELECT NewExplicitCount, LastActivityAt, LastDreamAt FROM dbo.Collections WITH (UPDLOCK, ROWLOCK) WHERE Id = @id",
+                SqlParameters.Long("@id", collectionId))
+            .ToListAsync(ct))
+        .Single();
+
+    private static async Task<(long? Observer, long? Observed)> FindPeersAsync(
+        NachosDbContext db, long workspaceId, DreamRequest request, CancellationToken ct) =>
+        (await FindPeerIdAsync(db, workspaceId, request.ObserverName, ct), await FindPeerIdAsync(db, workspaceId, request.ObservedName, ct));
+
+    /// <exception cref="NotFoundException">A peer of the pair does not exist.</exception>
+    private static (long Observer, long Observed) RequirePeers((long? Observer, long? Observed) peers, DreamRequest request) =>
+        (peers.Observer ?? throw Lookups.PeerNotFound(request.WorkspaceName, request.ObserverName),
+         peers.Observed ?? throw Lookups.PeerNotFound(request.WorkspaceName, request.ObservedName));
+
+    private static Task<long?> FindPeerIdAsync(NachosDbContext db, long workspaceId, string name, CancellationToken ct) =>
+        db.Peers.Named(workspaceId, name).Select(p => (long?)p.Id).FirstOrDefaultAsync(ct);
+
+    private static async Task<long?> FindCollectionIdAsync(NachosDbContext db, long workspaceId, long observer, long observed, CancellationToken ct) =>
+        (await db.Database
+            .SqlQueryRaw<long>(
+                "SELECT Id AS [Value] FROM dbo.Collections WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer AND ObservedPeerId = @observed",
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Long("@observer", observer),
+                SqlParameters.Long("@observed", observed))
+            .ToListAsync(ct))
+        .Cast<long?>()
+        .SingleOrDefault();
+
+    /// <summary>The pair's collection, created if missing (a unique violation means a concurrent writer created it).</summary>
+    private static async Task<long> EnsureCollectionAsync(
+        NachosDbContext db, long workspaceId, long observer, long observed, DateTimeOffset now, CancellationToken ct)
+    {
+        if (await FindCollectionIdAsync(db, workspaceId, observer, observed, ct) is { } existing)
+        {
+            return existing;
+        }
+
+        try
+        {
+            return (await db.Database
+                    .SqlQueryRaw<long>(
+                        """
+                        INSERT dbo.Collections (WorkspaceId, ObserverPeerId, ObservedPeerId, CreatedAt)
+                        OUTPUT inserted.Id AS [Value]
+                        VALUES (@workspace, @observer, @observed, @now)
+                        """,
+                        SqlParameters.Long("@workspace", workspaceId),
+                        SqlParameters.Long("@observer", observer),
+                        SqlParameters.Long("@observed", observed),
+                        SqlParameters.Time("@now", now))
+                    .ToListAsync(ct))
+                .Single();
+        }
+        catch (Exception ex) when (SqlErrors.IsUniqueViolation(ex))
+        {
+            return await FindCollectionIdAsync(db, workspaceId, observer, observed, ct)
+                ?? throw new InvalidOperationException("A collection's insert lost a race to a row it cannot read.", ex);
+        }
+    }
+
+    /// <summary>The workspace's conclusions (live or tombstoned) with these public ids, by public id.</summary>
+    private static async Task<Dictionary<string, ConclusionRow>> ResolveConclusionsAsync(
+        NachosDbContext db, long workspaceId, IEnumerable<string> publicIds, CancellationToken ct)
+    {
+        var distinct = publicIds.Distinct(StringComparer.Ordinal).ToList();
+        if (distinct.Count == 0)
+        {
+            return new Dictionary<string, ConclusionRow>(StringComparer.Ordinal);
+        }
+
+        var rows = await db.Database
+            .SqlQueryRaw<ConclusionRow>(
+                """
+                SELECT c.Id, c.PublicId, c.CollectionId FROM dbo.Conclusions AS c
+                JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
+                WHERE c.WorkspaceId = @workspace
+                """,
+                SqlParameters.LongText("@ids", JsonSerializer.Serialize(distinct)),
+                SqlParameters.Long("@workspace", workspaceId))
+            .ToListAsync(ct);
+        return rows.ToDictionary(row => row.PublicId, StringComparer.Ordinal);
+    }
+
+    private static (string Content, ConclusionLevel Level, string Sources) DedupeKey(
+        string content, ConclusionLevel level, IEnumerable<string> sourceIds) =>
+        (content, level, string.Join('\n', sourceIds.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
+
+    /// <summary>Validated, storable copies of the commit's input; no round trip.</summary>
+    private static OwnedCommit Own(DreamCommit commit)
+    {
+        ArgumentNullException.ThrowIfNull(commit.Created);
+        ArgumentNullException.ThrowIfNull(commit.TombstonedConclusionIds);
+        ArgumentNullException.ThrowIfNull(commit.PartialReasons);
+        return new OwnedCommit(
+            [
+                .. commit.Created.Select(c => new OwnedConclusion(
+                    c,
+                    SqlJson.ToStorage(c.InternalMetadata, JsonField.InternalMetadata),
+                    Vectors.RequireOptional(c.Embedding, nameof(commit)),
+                    [.. c.SourceIds.Distinct(StringComparer.Ordinal)])),
+            ],
+            [.. commit.TombstonedConclusionIds.Distinct(StringComparer.Ordinal)],
+            commit.CardEntries is null ? null : [.. commit.CardEntries],
+            commit.ExpectedCardUpdatedAt,
+            commit.Phase,
+            [.. commit.PartialReasons],
+            commit.Complete);
+    }
+
+    /// <summary>A validated created conclusion: its stored metadata JSON, its embedding and its distinct source ids.</summary>
+    private sealed record OwnedConclusion(NewConclusion Source, string InternalMetadata, ReadOnlyMemory<float>? Embedding, string[] SourceIds);
+
+    private sealed record OwnedCommit(
+        List<OwnedConclusion> Created,
+        string[] TombstonedIds,
+        string[]? CardEntries,
+        DateTimeOffset? ExpectedCardUpdatedAt,
+        DreamPhase? Phase,
+        DreamPartialReason[] PartialReasons,
+        bool Complete);
+
+    private sealed record ItemRow(long Id, string Payload, long? SessionId, string? SessionName);
+
+    private sealed record CollectionRow(int NewExplicitCount, DateTimeOffset? LastActivityAt, DateTimeOffset? LastDreamAt);
+
+    private sealed record CandidateRow(
+        long Id,
+        long WorkspaceId,
+        string WorkspaceName,
+        string ObserverName,
+        string ObservedName,
+        int NewExplicitCount,
+        DateTimeOffset? LastActivityAt,
+        DateTimeOffset? LastDreamAt);
+
+    private sealed record CandidateFactRow(int Position, DateTimeOffset? LastFailedOmniAt, bool HasPendingDerivation);
+
+    private sealed record ConclusionRow(long Id, string PublicId, long CollectionId);
+
+    private sealed record LockedSourceRow(long Id, long CollectionId, bool IsLive);
+
+    private sealed record TwinRow(long DerivedId, string? SourceId);
+
+    private sealed record CardRow(string Entries, DateTimeOffset UpdatedAt, byte UpdatedBy);
+}

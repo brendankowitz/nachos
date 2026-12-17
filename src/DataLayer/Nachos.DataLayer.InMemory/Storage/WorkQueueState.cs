@@ -1,5 +1,8 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Work;
 
 namespace Nachos.DataLayer.InMemory.Storage;
 
@@ -76,6 +79,90 @@ internal sealed class WorkQueueState
             }
         }
     }
+
+    /// <summary>
+    /// The one place that applies the dream dedupe table (D5, D29) to the request's unit: inserts an item available at
+    /// <paramref name="availableAt"/>, promotes the unit's unstarted item (leased or not) to a manual request, or does
+    /// nothing. At most one unstarted item exists per unit, because only this method inserts.
+    /// </summary>
+    public DreamScheduleResult EnqueueDream(DreamRequest request, DateTimeOffset availableAt, DateTimeOffset now)
+    {
+        var key = WorkUnitKeys.Dream(request.Type, request.WorkspaceName, request.ObserverName, request.ObservedName);
+        var open = _items.Where(item => item.IsOpen && string.Equals(item.WorkUnitKey, key, StringComparison.Ordinal)).ToList();
+        var unstarted = open.Find(item => !DreamPayload.IsStarted(item.Payload));
+        switch (request.Trigger)
+        {
+            case DreamTrigger.Idle when open.Count > 0:
+            case DreamTrigger.Deletion when unstarted is not null:
+            case DreamTrigger.Manual when unstarted is null && open.Count > 0:
+                return DreamScheduleResult.NoOp;
+            case DreamTrigger.Manual when unstarted is not null:
+                return PromoteDream(unstarted, request, availableAt);
+        }
+
+        Enqueue(id => new QueuedItem(
+            id, request.WorkspaceName, WorkTaskType.Dream, key, DreamPayload.Create(request, now), 1, request.SessionName, null, null, [], now)
+        {
+            AvailableAt = availableAt,
+        });
+        return DreamScheduleResult.Scheduled;
+    }
+
+    /// <summary>Every dream item of every workspace, in <c>Id</c> order.</summary>
+    public IEnumerable<QueuedItem> DreamItems() => _items.Where(item => item.TaskType == WorkTaskType.Dream);
+
+    /// <summary>
+    /// The single dream item the lease holds, by the store's record.
+    /// </summary>
+    /// <exception cref="LeaseLostException">The lease is no longer held.</exception>
+    /// <exception cref="ArgumentException">The lease does not hold exactly one dream item.</exception>
+    public QueuedItem RequireDreamItem(WorkLease lease)
+    {
+        RequireHeld(lease);
+        var ids = _leases[lease.WorkUnitKey].ItemIds;
+        var item = ids.Count == 1 ? _items.Find(candidate => ids.Contains(candidate.Id)) : null;
+        return item is { TaskType: WorkTaskType.Dream }
+            ? item
+            : throw new ArgumentException($"The lease on '{lease.WorkUnitKey}' does not hold exactly one dream item.", nameof(lease));
+    }
+
+    /// <summary>Completes the lease's items with exactly <paramref name="error"/>: null clears an earlier attempt's error.</summary>
+    /// <exception cref="LeaseLostException">The lease is no longer held.</exception>
+    public void CompleteWithError(WorkLease lease, string? error, DateTimeOffset now)
+    {
+        foreach (var item in Release(lease))
+        {
+            item.Status = WorkItemStatus.Succeeded;
+            item.Error = error;
+            item.CompletedAt = now;
+        }
+    }
+
+    /// <summary>
+    /// True while a derivation the pair's collection waits for is open (D21): a representation item of a message from
+    /// <paramref name="observedName"/> whose observer snapshot includes <paramref name="observerName"/>, leased or not.
+    /// </summary>
+    public bool HasPendingDerivation(string workspaceName, string observerName, string observedName) =>
+        _items.Any(item =>
+            item.IsOpen
+            && item.TaskType == WorkTaskType.Representation
+            && string.Equals(item.WorkspaceName, workspaceName, StringComparison.Ordinal)
+            && string.Equals(item.SenderName, observedName, StringComparison.Ordinal)
+            && item.Observers.Contains(observerName, StringComparer.Ordinal));
+
+    /// <summary>When the unit's latest item was dead-lettered (D34), or null.</summary>
+    public DateTimeOffset? LastDeadLetteredAt(string workUnitKey) =>
+        _items
+            .Where(item => item.Status == WorkItemStatus.DeadLettered && string.Equals(item.WorkUnitKey, workUnitKey, StringComparison.Ordinal))
+            .Max(item => item.CompletedAt);
+
+    /// <summary>
+    /// The workspace's open items a drain still waits for (D40): every open item except a dream item that is neither leased
+    /// nor due yet.
+    /// </summary>
+    public int CountOutstanding(string workspaceName, DateTimeOffset now) =>
+        ItemsOf(workspaceName).Count(item =>
+            item.IsOpen && (item.TaskType != WorkTaskType.Dream || item.AvailableAt <= now || IsTakenAt(item.WorkUnitKey, now)));
 
     /// <summary>A job's status, by the same buckets as <see cref="Status"/>.</summary>
     public JobStatus JobStatusOf(QueuedItem item, DateTimeOffset now) => item.Status switch
@@ -233,7 +320,7 @@ internal sealed class WorkQueueState
     }
 
     /// <summary>True while a lease on the unit has not expired (expired means strictly past <c>ExpiresAt</c>).</summary>
-    private bool IsTakenAt(string workUnitKey, DateTimeOffset now) =>
+    public bool IsTakenAt(string workUnitKey, DateTimeOffset now) =>
         _leases.TryGetValue(workUnitKey, out var lease) && now <= lease.ExpiresAt;
 
     /// <summary>
@@ -280,6 +367,24 @@ internal sealed class WorkQueueState
         return [.. _items.Where(item => ids.Contains(item.Id))];
     }
 
+    /// <summary>
+    /// Promotes the unstarted item to the manual request (D29): a scoped request onto an unscoped item changes nothing; an
+    /// unscoped request or another session clears the scope; the same session keeps it.
+    /// </summary>
+    private static DreamScheduleResult PromoteDream(QueuedItem item, DreamRequest request, DateTimeOffset availableAt)
+    {
+        if (request.SessionName is not null && item.SessionName is null)
+        {
+            return DreamScheduleResult.NoOp;
+        }
+
+        var scope = string.Equals(request.SessionName, item.SessionName, StringComparison.Ordinal) ? item.SessionName : null;
+        item.SessionName = scope;
+        item.AvailableAt = availableAt < item.AvailableAt ? availableAt : item.AvailableAt;
+        DreamPayload.Promote(item.Payload, request.Rebuild, scope);
+        return DreamScheduleResult.Promoted;
+    }
+
     private sealed record HeldLease(string Owner, long FencingToken, DateTimeOffset ExpiresAt, IReadOnlySet<long> ItemIds);
 
     private enum Bucket
@@ -301,5 +406,113 @@ internal sealed class WorkQueueState
             _counts[(int)Bucket.InProgress],
             _counts[(int)Bucket.Completed],
             _counts[(int)Bucket.DeadLettered]);
+    }
+
+    /// <summary>
+    /// The payload of a dream item (plan Task 1): the request (<c>dream_type</c>, <c>observer</c>, <c>observed</c>,
+    /// <c>rebuild</c>, <c>session_id</c>, <c>trigger</c>, <c>enqueued_at</c>) and, once begun, <c>started_at</c>,
+    /// <c>snapshot_new_explicit</c>, <c>phase_done</c> and <c>partial_reasons</c>. The SQL provider writes the same
+    /// fields; the payload is the persisted progress a resumed dream relies on.
+    /// </summary>
+    internal static class DreamPayload
+    {
+        public static JsonObject Create(DreamRequest request, DateTimeOffset now) => new()
+        {
+            ["dream_type"] = request.Type switch
+            {
+                DreamType.Omni => "omni",
+                DreamType.CardRefresh => "card_refresh",
+                _ => throw new ArgumentOutOfRangeException(nameof(request), request.Type, "Unknown dream type."),
+            },
+            ["observer"] = request.ObserverName,
+            ["observed"] = request.ObservedName,
+            ["rebuild"] = request.Rebuild,
+            ["session_id"] = request.SessionName,
+            ["trigger"] = TriggerName(request.Trigger),
+            ["enqueued_at"] = Timestamp(now),
+        };
+
+        /// <summary>The request the payload holds now (after any promotion).</summary>
+        public static DreamRequest RequestOf(string workspaceName, JsonObject payload) => new(
+            workspaceName,
+            (string?)payload["dream_type"] switch
+            {
+                "omni" => DreamType.Omni,
+                "card_refresh" => DreamType.CardRefresh,
+                var other => throw new FormatException($"'{other}' is not a dream type."),
+            },
+            (string)payload["observer"]!,
+            (string)payload["observed"]!,
+            (bool)payload["rebuild"]!,
+            (string?)payload["session_id"],
+            (string?)payload["trigger"] switch
+            {
+                "manual" => DreamTrigger.Manual,
+                "idle" => DreamTrigger.Idle,
+                "deletion" => DreamTrigger.Deletion,
+                var other => throw new FormatException($"'{other}' is not a dream trigger."),
+            });
+
+        public static bool IsStarted(JsonObject payload) => payload["started_at"] is not null;
+
+        public static DateTimeOffset EnqueuedAt(JsonObject payload) =>
+            DateTimeOffset.Parse((string)payload["enqueued_at"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+
+        /// <summary>The <c>NewExplicitCount</c> persisted when the dream first started.</summary>
+        public static int SnapshotNewExplicit(JsonObject payload) => (int)payload["snapshot_new_explicit"]!;
+
+        public static IReadOnlyList<DreamPhase> PhasesDone(JsonObject payload) =>
+            [.. Names(payload["phase_done"]).Select(name => name switch
+            {
+                "deduction" => DreamPhase.Deduction,
+                "induction" => DreamPhase.Induction,
+                _ => throw new FormatException($"'{name}' is not a dream phase."),
+            })];
+
+        public static IReadOnlyList<DreamPartialReason> PartialReasons(JsonObject payload) =>
+            [.. Names(payload["partial_reasons"]).Select(DreamOutcomes.ParseReason)];
+
+        /// <summary>Makes the payload a manual request, widening <c>rebuild</c> and setting the scope (D29).</summary>
+        public static void Promote(JsonObject payload, bool rebuild, string? sessionName)
+        {
+            payload["trigger"] = TriggerName(DreamTrigger.Manual);
+            payload["rebuild"] = (bool)payload["rebuild"]! || rebuild;
+            payload["session_id"] = sessionName;
+        }
+
+        public static void MarkStarted(JsonObject payload, int snapshotNewExplicit, DateTimeOffset now)
+        {
+            payload["started_at"] = Timestamp(now);
+            payload["snapshot_new_explicit"] = snapshotNewExplicit;
+            payload["phase_done"] = new JsonArray();
+            payload["partial_reasons"] = new JsonArray();
+        }
+
+        /// <summary>Appends <paramref name="phase"/> once and stores <paramref name="reasons"/> sorted and distinct by name.</summary>
+        public static void RecordProgress(JsonObject payload, DreamPhase? phase, IEnumerable<DreamPartialReason> reasons)
+        {
+            var phases = PhasesDone(payload);
+            if (phase is { } done && !phases.Contains(done))
+            {
+                phases = [.. phases, done];
+            }
+
+            payload["phase_done"] = new JsonArray([.. phases.Select(p => (JsonNode)(p == DreamPhase.Deduction ? "deduction" : "induction"))]);
+            payload["partial_reasons"] = new JsonArray(
+                [.. reasons.Select(DreamOutcomes.ReasonName).Distinct().Order(StringComparer.Ordinal).Select(name => (JsonNode)name)]);
+        }
+
+        private static string TriggerName(DreamTrigger trigger) => trigger switch
+        {
+            DreamTrigger.Manual => "manual",
+            DreamTrigger.Idle => "idle",
+            DreamTrigger.Deletion => "deletion",
+            _ => throw new ArgumentOutOfRangeException(nameof(trigger), trigger, "Unknown dream trigger."),
+        };
+
+        private static string Timestamp(DateTimeOffset value) => value.ToString("O", CultureInfo.InvariantCulture);
+
+        private static IEnumerable<string> Names(JsonNode? node) =>
+            node is JsonArray array ? array.Select(element => (string)element!) : [];
     }
 }

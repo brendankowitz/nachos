@@ -119,6 +119,27 @@ public sealed partial class InMemoryMemoryStore
         }
     }
 
+    /// <summary>
+    /// Every dream item of every workspace, in id order, as stored: for tests that inspect the persisted payload (D23, E4).
+    /// <see cref="DreamItemRow.Status"/> is the stored code (0 pending, 1 waiting for a retry, 2 succeeded, 3 dead-lettered).
+    /// </summary>
+    internal IReadOnlyList<DreamItemRow> ReadDreamItems()
+    {
+        RejectSerializeResponseReentry();
+        lock (_state.Queue.Gate)
+        {
+            return
+            [
+                .. _state.Queue.DreamItems().Select(item => new DreamItemRow(
+                    item.WorkUnitKey, item.Payload.ToJsonString(), (int)item.Status, item.Error, item.AvailableAt, item.SessionName)),
+            ];
+        }
+    }
+
+    /// <summary>A stored dream item: its unit, payload JSON text, status code, error, availability and session.</summary>
+    internal sealed record DreamItemRow(
+        string WorkUnitKey, string Payload, int Status, string? Error, DateTimeOffset AvailableAt, string? SessionName);
+
     private void RejectSerializeResponseReentry()
     {
         if (_state.SerializeResponseGuard.Reject() is { } rejection)

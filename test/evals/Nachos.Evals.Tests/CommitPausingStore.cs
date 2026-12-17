@@ -98,6 +98,8 @@ internal sealed class CommitPausingStore : IMemoryStore
 
     public IDeletionStore Deletion => _inner.Deletion;
 
+    public IDreamStore Dreams => _inner.Dreams;
+
     public bool IsTransientFailure(Exception exception) => _inner.IsTransientFailure(exception);
 
     public bool IsUnavailableFailure(Exception exception) => _inner.IsUnavailableFailure(exception);
@@ -175,6 +177,8 @@ internal sealed class CommitPausingStore : IMemoryStore
 
         public Task<QueueBacklog> GetBacklogAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> taskTypes, CancellationToken ct) =>
             inner.GetBacklogAsync(taskTypes, ct);
+
+        public Task<int> CountOutstandingAsync(string workspaceName, CancellationToken ct) => inner.CountOutstandingAsync(workspaceName, ct);
 
         public Task<int> PruneSucceededAsync(TimeSpan retention, CancellationToken ct) => inner.PruneSucceededAsync(retention, ct);
 
