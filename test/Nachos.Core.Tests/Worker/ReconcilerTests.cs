@@ -469,6 +469,55 @@ public sealed class ReconcilerTests
         await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks > ticks, Interval);
     }
 
+    [Theory]
+    [InlineData("00:00:00")]
+    [InlineData("-00:00:01")]
+    public async Task DirectConstructionRejectsNonPositiveInterval(string interval)
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+
+        var failure = Should.Throw<ArgumentOutOfRangeException>(() => Build(fixture, new() { Interval = TimeSpan.Parse(interval, System.Globalization.CultureInfo.InvariantCulture) }));
+
+        failure.ParamName.ShouldBe(nameof(ReconcilerOptions.Interval));
+    }
+
+    [Fact]
+    public async Task DirectConstructionRejectsMaxIntervalBelowInterval()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+
+        var failure = Should.Throw<ArgumentOutOfRangeException>(() => Build(
+            fixture, new() { Interval = TimeSpan.FromSeconds(30), MaxInterval = TimeSpan.FromSeconds(29) }));
+
+        failure.ParamName.ShouldBe(nameof(ReconcilerOptions.MaxInterval));
+    }
+
+    [Theory]
+    [InlineData(30, 600)]
+    [InlineData(30, 30)]
+    [InlineData(30, 45)]
+    [InlineData(1, 1)]
+    public void BackoffDelayIsNeverNonPositive(int intervalSeconds, int maxIntervalSeconds)
+    {
+        var interval = TimeSpan.FromSeconds(intervalSeconds);
+        var max = TimeSpan.FromSeconds(maxIntervalSeconds);
+
+        for (var step = 1; step <= 100; step++)
+        {
+            // Jitter moves a delay up to 20% past the cap, so the cap bounds the delay before jitter only.
+            Backoff.Delay(interval * 2, max, step).ShouldBeInRange(TimeSpan.FromTicks(1), max * (1 + Backoff.Jitter));
+        }
+    }
+
+    private static ReconcilerService Build(WorkerFixture fixture, ReconcilerOptions options) =>
+        new(
+            fixture.Store,
+            fixture.Clock,
+            Options.Create(options),
+            fixture.Services.GetRequiredService<IServiceScopeFactory>(),
+            fixture.Metrics,
+            new RecordingLogger<ReconcilerService>(fixture.Logs));
+
     private static List<string> Escalations(WorkerFixture fixture) =>
         [.. fixture.Logs.At(LogLevel.Error).Where(message => message.Contains("reconciler ticks in a row"))];
 

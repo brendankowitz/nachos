@@ -82,9 +82,15 @@ public sealed partial class ReconcilerService : BackgroundService
         ArgumentNullException.ThrowIfNull(scopes);
         ArgumentNullException.ThrowIfNull(metrics);
         ArgumentNullException.ThrowIfNull(logger);
+
+        // Both values feed Task.Delay between ticks; a non-positive one would spin the loop. AddNachosWorker validates the
+        // same rule at start-up, but a service built directly bypasses it.
+        var tick = options.Value;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(tick.Interval, TimeSpan.Zero, nameof(ReconcilerOptions.Interval));
+        ArgumentOutOfRangeException.ThrowIfLessThan(tick.MaxInterval, tick.Interval, nameof(ReconcilerOptions.MaxInterval));
         _store = store;
         _clock = clock;
-        _options = options.Value;
+        _options = tick;
         _scopes = scopes;
         _metrics = metrics;
         _logger = logger;
