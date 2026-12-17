@@ -701,10 +701,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             [SqlParameters.LongText("@payload", payload.ToJsonString()), SqlParameters.Long("@id", itemId)],
             ct);
 
+    // The covering candidate index could satisfy this lookup without locking the clustered key used by collection writers.
     private static async Task<CollectionRow> LockCollectionAsync(NachosDbContext db, long collectionId, CancellationToken ct) =>
         (await db.Database
             .SqlQueryRaw<CollectionRow>(
-                "SELECT NewExplicitCount, LastActivityAt, LastDreamAt FROM dbo.Collections WITH (UPDLOCK, ROWLOCK) WHERE Id = @id",
+                "SELECT NewExplicitCount, LastActivityAt, LastDreamAt FROM dbo.Collections WITH (UPDLOCK, ROWLOCK, INDEX(PK_Collections), FORCESEEK) WHERE Id = @id",
                 SqlParameters.Long("@id", collectionId))
             .ToListAsync(ct))
         .Single();

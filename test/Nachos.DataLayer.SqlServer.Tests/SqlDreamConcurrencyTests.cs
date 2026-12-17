@@ -13,6 +13,7 @@ using Nachos.DataLayer.SqlServer.Storage;
 using Nachos.DataLayer.SqlServer.Stores;
 using Nachos.Testing;
 using Shouldly;
+using Xunit.Abstractions;
 
 namespace Nachos.DataLayer.SqlServer.Tests;
 
@@ -23,7 +24,7 @@ namespace Nachos.DataLayer.SqlServer.Tests;
 /// pins the same outcome without concurrency.
 /// </summary>
 [Collection(M2StoreContracts.Name)]
-public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture) : IAsyncLifetime
+public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutputHelper output) : IAsyncLifetime
 {
     private const string Alice = "alice";
     private const string Bob = "bob";
@@ -583,13 +584,17 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture) : IAsyncL
             ("@observed", Bob));
 
         var commit = Task.Run(() => store.Dreams.CommitAsync(seeds.Dream, Omni(workspace, DreamTrigger.Manual), seeds.Commit, Ct));
-        var held = await HeldRowLocksAsync(await WaitForRowLockWaiterAsync("Collections", blockerSession));
+        var waiter = await WaitForRowLockWaiterAsync("Collections", blockerSession);
+        var locks = await ReadCollectionLockTraceAsync(blockerSession, waiter);
         await blocking.RollbackAsync();
 
         (await commit.WaitAsync(TimeSpan.FromSeconds(30))).Terminal.ShouldBe(DreamOutcome.Succeeded);
-        held.ShouldNotContain(
-            lockOn => lockOn.StartsWith("Conclusions.", StringComparison.Ordinal) || lockOn.StartsWith("ConclusionSources.", StringComparison.Ordinal),
-            string.Join(", ", held));
+        var key = locks.Where(l => l is { Table: "Collections", IndexId: 1, Type: "KEY", Status: "GRANT", Mode: "X" } && l.Session == blockerSession)
+            .ShouldHaveSingleItem();
+        locks.ShouldContain(l => l.Session == waiter && l.Table == "Collections" && l.IndexId == 1
+            && l.Type == "KEY" && l.Status == "WAIT" && l.Mode == "U" && l.Resource == key.Resource);
+        locks.ShouldNotContain(l => l.Session == waiter && (l.Table == "Conclusions" || l.Table == "ConclusionSources")
+            && l.Status == "GRANT" && (l.Mode == "U" || l.Mode == "X"));
         (await LiveContentsAsync(store, workspace)).ShouldBe(["kept", "deduced"], ignoreOrder: true);
     }
 
@@ -909,6 +914,37 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture) : IAsyncL
 
         return locks;
     }
+
+    private async Task<IReadOnlyList<RowLock>> ReadCollectionLockTraceAsync(int blocker, int waiter)
+    {
+        await using var connection = await OpenAsync();
+        await using var command = new SqlCommand(
+            """
+            SELECT l.request_session_id, l.request_status, l.request_mode, l.resource_type,
+                   OBJECT_NAME(p.object_id), p.index_id, l.resource_description
+            FROM sys.dm_tran_locks AS l
+            JOIN sys.partitions AS p ON p.hobt_id = l.resource_associated_entity_id
+            WHERE l.resource_database_id = DB_ID() AND l.request_session_id IN (@blocker, @waiter)
+              AND l.resource_type IN (N'KEY', N'PAGE', N'RID')
+            ORDER BY l.request_session_id, p.object_id, p.index_id, l.resource_description;
+            """,
+            connection);
+        command.Parameters.AddWithValue("@blocker", blocker);
+        command.Parameters.AddWithValue("@waiter", waiter);
+        var locks = new List<RowLock>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            var rowLock = new RowLock(reader.GetInt32(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                reader.GetString(4), reader.GetInt32(5), reader.GetString(6).TrimEnd());
+            locks.Add(rowLock);
+            output.WriteLine(rowLock.ToString());
+        }
+
+        return locks;
+    }
+
+    private sealed record RowLock(int Session, string Status, string Mode, string Type, string Table, int IndexId, string Resource);
 
     private static async Task ExecuteAsync(SqlConnection connection, SqlTransaction transaction, string sql, params (string Name, string Value)[] parameters)
     {
