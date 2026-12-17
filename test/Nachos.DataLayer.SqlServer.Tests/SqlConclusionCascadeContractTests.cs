@@ -26,4 +26,7 @@ public sealed class SqlConclusionCascadeContractTests(SqlServerFixture fixture) 
     protected override IMemoryStore CreateStore(TimeProvider clock) => Database.CreateStore(clock);
 
     protected override Task ResetQueueAsync(IMemoryStore store) => Database.ResetQueueAsync();
+
+    protected override Task AddSourceAsync(IMemoryStore store, string workspace, string derivedId, string sourceId) =>
+        Database.AddConclusionSourceAsync(workspace, derivedId, sourceId);
 }

@@ -14,7 +14,7 @@ public sealed class DreamSchemaDeployTests(SqlServerFixture fixture)
     [Fact]
     public async Task AdditiveIndexIsAutoSafe()
     {
-        var connectionString = await SqlTestDatabase.CreateDatabaseAsync(fixture);
+        var connectionString = await fixture.CreateDatabaseAsync();
         await DeployAsync(connectionString);
         (await ScalarAsync<int>(connectionString, IndexCount)).ShouldBe(1);
         // What a database deployed by an M4 build looks like: stamped current, without the dream index.

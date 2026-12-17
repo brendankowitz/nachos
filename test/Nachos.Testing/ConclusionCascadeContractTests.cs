@@ -18,6 +18,12 @@ public abstract class ConclusionCascadeContractTests : M3ContractTestBase
 
     private static readonly DreamGateThresholds Gates = new(1, TimeSpan.FromHours(1), TimeSpan.FromHours(8));
 
+    /// <summary>
+    /// Appends <paramref name="sourceId"/> to the sources of <paramref name="derivedId"/> in the provider's storage. No
+    /// public operation can (sources resolve only to conclusions that already exist), so this is how a test stores a cycle.
+    /// </summary>
+    protected abstract Task AddSourceAsync(IMemoryStore store, string workspace, string derivedId, string sourceId);
+
     [Fact]
     public async Task CascadeTombstonesDependentWithoutLiveSource()
     {
@@ -67,8 +73,29 @@ public abstract class ConclusionCascadeContractTests : M3ContractTestBase
     [Fact]
     public async Task CascadeTerminatesOnSourceCycles()
     {
-        // Sources resolve only to conclusions that already exist, so no provider can store a true cycle; the closest
-        // reachable shape is a diamond whose descendants are reached along several paths in the same round.
+        // x and y cite each other; x also cites a.
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewPairAsync(store);
+        var a = await AddAsync(store, workspace, "a", session);
+        var x = await AddAsync(store, workspace, "x", null, a);
+        var y = await AddAsync(store, workspace, "y", null, x);
+        await AddSourceAsync(store, workspace, x, y);
+        // On the pool, so a cascade that loops fails at the bound instead of hanging the run (InMemory runs synchronously).
+        var bound = TimeSpan.FromSeconds(30);
+
+        // The cycle supports itself: x keeps a live source (y) after a goes.
+        (await Task.Run(() => TombstoneByDreamAsync(store, workspace, a), Ct).WaitAsync(bound, Ct)).ShouldBe(1);
+        (await LiveAsync(store, workspace)).ShouldBe(["x", "y"], ignoreOrder: true);
+
+        // Tombstoning x leaves y unsupported; y's tombstone reaches x again, already tombstoned, and the cascade stops.
+        (await Task.Run(() => TombstoneByDreamAsync(store, workspace, x), Ct).WaitAsync(bound, Ct)).ShouldBe(2);
+        (await LiveAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CascadeCountsDiamondDescendantsOnce()
+    {
+        // Descendants reached along several paths in the same round are tombstoned and counted once.
         var (store, _) = await NewStoreAsync();
         var (workspace, session) = await NewPairAsync(store);
         var a = await AddAsync(store, workspace, "a", session);

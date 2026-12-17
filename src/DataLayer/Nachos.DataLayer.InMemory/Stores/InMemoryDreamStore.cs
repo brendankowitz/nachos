@@ -392,6 +392,10 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         ArgumentNullException.ThrowIfNull(commit.Created);
         ArgumentNullException.ThrowIfNull(commit.TombstonedConclusionIds);
         ArgumentNullException.ThrowIfNull(commit.PartialReasons);
+        if (commit.Created.FirstOrDefault(c => c.Level is not (ConclusionLevel.Deductive or ConclusionLevel.Inductive or ConclusionLevel.Contradiction)) is { } misplaced)
+        {
+            throw new ArgumentOutOfRangeException(nameof(commit), misplaced.Level, "A dream creates only deductive, inductive or contradiction conclusions.");
+        }
         return new OwnedCommit(
             [
                 .. commit.Created.Select(c => new OwnedConclusion(

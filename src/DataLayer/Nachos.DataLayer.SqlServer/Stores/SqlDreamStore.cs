@@ -320,15 +320,21 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         static string[] SessionsOf(ItemRow row) => row.SessionId is null ? [] : [row.SessionName ?? string.Empty];
     }
 
+    /// <summary>
+    /// The lease's open item. Locked, it is read as a producer's dedupe read does (spec §13.1): through the unit index, so its
+    /// update lock is taken on the index key before the row. A producer seeking the unit then waits on that key holding nothing
+    /// of the item, rather than holding the key while waiting on the row this transaction is about to update.
+    /// </summary>
     /// <exception cref="LeaseLostException">The lease's item no longer exists.</exception>
     private static async Task<ItemRow> ReadItemAsync(NachosDbContext db, WorkLease lease, bool locked, CancellationToken ct)
     {
         var sql = string.Concat(
             "SELECT i.Id, i.Payload, i.SessionId, s.Name AS SessionName FROM dbo.WorkItems AS i",
-            locked ? " WITH (UPDLOCK, ROWLOCK, FORCESEEK)" : string.Empty,
+            locked ? " WITH (UPDLOCK, ROWLOCK, FORCESEEK (IX_WorkItems_Status_WorkUnitKey_Id (Status, WorkUnitKey, Id)))" : string.Empty,
             """
              LEFT JOIN dbo.Sessions AS s ON s.Id = i.SessionId
-            WHERE i.Id = @id AND i.TaskType = @dream AND i.WorkUnitKey = @key AND DATALENGTH(i.WorkUnitKey) = DATALENGTH(@key)
+            WHERE i.Id = @id AND i.Status IN (0, 1) AND i.TaskType = @dream
+              AND i.WorkUnitKey = @key AND DATALENGTH(i.WorkUnitKey) = DATALENGTH(@key)
             """);
         var rows = await db.Database
             .SqlQueryRaw<ItemRow>(
@@ -791,6 +797,10 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         ArgumentNullException.ThrowIfNull(commit.Created);
         ArgumentNullException.ThrowIfNull(commit.TombstonedConclusionIds);
         ArgumentNullException.ThrowIfNull(commit.PartialReasons);
+        if (commit.Created.FirstOrDefault(c => c.Level is not (ConclusionLevel.Deductive or ConclusionLevel.Inductive or ConclusionLevel.Contradiction)) is { } misplaced)
+        {
+            throw new ArgumentOutOfRangeException(nameof(commit), misplaced.Level, "A dream creates only deductive, inductive or contradiction conclusions.");
+        }
         return new OwnedCommit(
             [
                 .. commit.Created.Select(c => new OwnedConclusion(

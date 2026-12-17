@@ -120,6 +120,26 @@ public sealed partial class InMemoryMemoryStore
     }
 
     /// <summary>
+    /// Appends <paramref name="sourceId"/> to the sources of conclusion <paramref name="derivedId"/>, as stored: no public
+    /// operation can cite a conclusion created later, so this is how a test stores a source cycle. Both must exist.
+    /// </summary>
+    internal void SeedConclusionSource(string workspaceName, string derivedId, string sourceId)
+    {
+        RejectSerializeResponseReentry();
+        var workspace = _state.RequireWorkspace(workspaceName);
+        lock (workspace.Gate)
+        {
+            if (!workspace.Conclusions.ContainsKey(sourceId))
+            {
+                throw new KeyNotFoundException($"No conclusion '{sourceId}' in workspace '{workspaceName}'.");
+            }
+
+            var derived = workspace.Conclusions[derivedId];
+            workspace.Conclusions[derivedId] = derived with { Record = derived.Record with { SourceIds = [.. derived.Record.SourceIds, sourceId] } };
+        }
+    }
+
+    /// <summary>
     /// Every dream item of every workspace, in id order, as stored: for tests that inspect the persisted payload (D23, E4).
     /// <see cref="DreamItemRow.Status"/> is the stored code (0 pending, 1 waiting for a retry, 2 succeeded, 3 dead-lettered).
     /// </summary>

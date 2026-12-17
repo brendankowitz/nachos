@@ -426,7 +426,8 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         await store.WorkQueue.CompleteAsync(lease, Ct);
         (await PendingByPairAsync(store, workspace)).ShouldBe(Blocking(false), "succeeded");
 
-        static Dictionary<string, bool> Blocking(bool pending) => new()
+        // Keyed in ordinal order: candidate order within one pass is the collections' creation order, which the batch leaves open.
+        static SortedDictionary<string, bool> Blocking(bool pending) => new(StringComparer.Ordinal)
         {
             ["alice/bob"] = pending,
             ["bob/bob"] = pending,
@@ -718,6 +719,31 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         await Should.ThrowAsync<ArgumentException>(() => store.Dreams.BeginAsync(derivation, Gates, Ct));
         await Should.ThrowAsync<ArgumentException>(() => store.Dreams.CommitAsync(derivation, Omni(workspace), Finish(), Ct));
         await Should.ThrowAsync<ArgumentException>(() => store.Dreams.CancelAsync(derivation, DreamCancelReason.Disabled, Ct));
+    }
+
+    [Fact]
+    public async Task BeginOfItemPurgedUnderHeldLeaseThrowsLeaseLost()
+    {
+        var (store, _, _, lease) = await PurgedUnderHeldLeaseAsync();
+
+        await Should.ThrowAsync<LeaseLostException>(() => store.Dreams.BeginAsync(lease, Gates, Ct));
+    }
+
+    [Fact]
+    public async Task CommitOfItemPurgedUnderHeldLeaseThrowsLeaseLost()
+    {
+        var (store, workspace, session, lease) = await PurgedUnderHeldLeaseAsync();
+
+        await Should.ThrowAsync<LeaseLostException>(
+            () => store.Dreams.CommitAsync(lease, Omni(workspace, session: session), Finish(DreamPhase.Induction), Ct));
+    }
+
+    [Fact]
+    public async Task CancelOfItemPurgedUnderHeldLeaseThrowsLeaseLost()
+    {
+        var (store, _, _, lease) = await PurgedUnderHeldLeaseAsync();
+
+        await Should.ThrowAsync<LeaseLostException>(() => store.Dreams.CancelAsync(lease, DreamCancelReason.Disabled, Ct));
     }
 
     [Fact]
@@ -1318,6 +1344,26 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["a", "good"], ignoreOrder: true);
     }
 
+    [Theory]
+    [InlineData(ConclusionLevel.Explicit)]
+    [InlineData((ConclusionLevel)4)]
+    public async Task CommitRejectsCreatedRowOutsideTheDreamLevels(ConclusionLevel level)
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a");
+        var lease = await BegunOmniAsync(store, workspace);
+
+        await Should.ThrowAsync<ArgumentOutOfRangeException>(() => store.Dreams.CommitAsync(lease, Omni(workspace), Step(DreamPhase.Deduction,
+        [
+            Inferred("good", ConclusionLevel.Deductive, ids["a"]),
+            Inferred("bad", level, ids["a"]),
+        ]), Ct));
+
+        (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["a"]);
+        (await ItemsAsync(store, workspace)).ShouldHaveSingleItem().PhasesDone.ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task DreamCommitEnqueuesNoCardRefresh()
     {
@@ -1383,6 +1429,27 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /// <summary>
+    /// A session-scoped dream leased by worker-1, whose item the session's deletion job has since purged while the lease
+    /// is still held: the lease row outlives the item it claimed.
+    /// </summary>
+    private async Task<(IMemoryStore Store, string Workspace, string Session, WorkLease Lease)> PurgedUnderHeldLeaseAsync()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Omni(workspace, session: session), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, session);
+        while (await store.Deletion.PurgeBatchAsync(job, target, 500, Ct))
+        {
+        }
+
+        (await ItemsAsync(store, workspace)).ShouldBeEmpty();
+        return (store, workspace, session, lease);
+    }
 
     private async Task<IReadOnlyList<DreamItemSnapshot>> ItemsAsync(IMemoryStore store, string workspace) =>
         [.. (await ReadDreamItemsAsync(store)).Where(item => item.WorkUnitKey.Contains($":{workspace}:", StringComparison.Ordinal))];
@@ -1483,8 +1550,8 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     private static async Task<IReadOnlyList<DreamCandidate>> CandidatesAsync(IMemoryStore store, string workspace, int minNewExplicit) =>
         [.. (await CandidatePagesAsync(store, minNewExplicit, 50)).SelectMany(page => page.Items).Where(c => c.WorkspaceName == workspace)];
 
-    private static async Task<Dictionary<string, bool>> PendingByPairAsync(IMemoryStore store, string workspace) =>
-        (await CandidatesAsync(store, workspace, 1)).ToDictionary(c => $"{c.ObserverName}/{c.ObservedName}", c => c.HasPendingDerivation);
+    private static async Task<SortedDictionary<string, bool>> PendingByPairAsync(IMemoryStore store, string workspace) =>
+        new((await CandidatesAsync(store, workspace, 1)).ToDictionary(c => $"{c.ObserverName}/{c.ObservedName}", c => c.HasPendingDerivation), StringComparer.Ordinal);
 
     /// <summary>A completed, unstarted item of the pair (alice, bob) available at <see cref="M3ContractTestBase.Start"/>.</summary>
     private static DreamItemSnapshot Ended(DreamType type, string workspace, DreamTrigger trigger, string? error) =>

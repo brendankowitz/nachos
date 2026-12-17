@@ -1,4 +1,5 @@
 using System.Data;
+using System.Globalization;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Time.Testing;
@@ -26,7 +27,7 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture) : IAsyncL
 {
     private const string Alice = "alice";
     private const string Bob = "bob";
-    private const int Iterations = 12;
+    private const int Iterations = 20;
 
     /// <summary>
     /// How much of an application lock's name to match in <c>sys.dm_tran_locks.resource_description</c>, which shows a
@@ -115,6 +116,35 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture) : IAsyncL
         await ShouldKeepTheManualRequestAsync(workspace, scheduled, begun);
     }
 
+    /// <summary>
+    /// Begin locks the lease's item as a producer's dedupe read does (spec §13.1): the unit-index key, then the item's row.
+    /// A producer seeking the unit then waits on that key holding nothing of the item, so the two never deadlock. Here a
+    /// blocker holds the row: Begin, waiting on it, already holds the index key.
+    /// </summary>
+    [Fact]
+    public async Task BeginLocksTheUnitIndexKeyBeforeTheItemRow()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Idle), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+        await using var blocker = await OpenAsync();
+        var blockerSession = await SessionIdAsync(blocker);
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        await ExecuteAsync(
+            blocker,
+            blocking,
+            "SELECT Id FROM dbo.WorkItems WITH (UPDLOCK, ROWLOCK, INDEX(PK_WorkItems), FORCESEEK) WHERE Id = @id",
+            ("@id", lease.Items[0].Id.ToString(CultureInfo.InvariantCulture)));
+
+        var begin = Task.Run(() => store.Dreams.BeginAsync(lease, Unreachable, Ct));
+        var held = await HeldRowLocksAsync(await WaitForRowLockWaiterAsync("WorkItems", blockerSession));
+        await blocking.RollbackAsync();
+
+        (await begin.WaitAsync(TimeSpan.FromSeconds(30))).Ended.ShouldBe(DreamOutcome.Cancelled);
+        held.ShouldContain("WorkItems.IX_WorkItems_Status_WorkUnitKey_Id");
+    }
+
     // ---------------------------------------------------------------- schedule and workspace deletion (D26)
 
     /// <summary>
@@ -196,39 +226,74 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture) : IAsyncL
             await priority.ExecuteNonQueryAsync();
         }
 
-        var holder = (Connection: first, Transaction: (SqlTransaction)await first.BeginTransactionAsync());
-        (await GetAppLockAsync(holder.Connection, holder.Transaction, OmniKey(workspace))).ShouldBe(0);
-        var producer = Task.Run(() => store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct));
-
-        for (var cycle = 1; cycle <= DeadlockRetry.MaxAttempts; cycle++)
+        // Every blocker transaction is disposed (rolled back if still open) and the producer is drained even when an assertion
+        // fails, so no lock of this test outlives it in the database the class shares.
+        var transactions = new List<SqlTransaction>();
+        var holder = (Connection: first, Transaction: await BeginAsync(first, transactions));
+        var producer = Task.FromResult(DreamScheduleResult.Scheduled);
+        try
         {
-            await WaitForAppLockWaiterAsync(resource, session => !blockers.Contains(session));
-            await ExecuteAsync(
-                holder.Connection,
-                holder.Transaction,
-                "SELECT Id FROM dbo.Workspaces WITH (XLOCK, ROWLOCK) WHERE Name = @workspace",
-                ("@workspace", workspace));
-            if (cycle == DeadlockRetry.MaxAttempts)
+            (await GetAppLockAsync(holder.Connection, holder.Transaction, OmniKey(workspace))).ShouldBe(0);
+            producer = Task.Run(() => store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct));
+
+            for (var cycle = 1; cycle <= DeadlockRetry.MaxAttempts; cycle++)
             {
-                break;
+                // A producer that ended instead of waiting surfaces its outcome rather than the waiter's timeout.
+                var waiting = WaitForAppLockWaiterAsync(resource, session => !blockers.Contains(session));
+                if (await Task.WhenAny(waiting, producer) == producer)
+                {
+                    throw new ShouldAssertException($"cycle {cycle}: the producer ended before waiting: {producer.Status} {producer.Exception}");
+                }
+
+                await waiting;
+
+                // By clustered key: admission holds S on the row there, and a Name seek would lock only the covering index key.
+                await ExecuteAsync(
+                    holder.Connection,
+                    holder.Transaction,
+                    """
+                    DECLARE @id bigint = (SELECT Id FROM dbo.Workspaces WHERE Name = @workspace);
+                    SELECT Id FROM dbo.Workspaces WITH (XLOCK, ROWLOCK, INDEX(PK_Workspaces), FORCESEEK) WHERE Id = @id;
+                    """,
+                    ("@workspace", workspace));
+                if (cycle == DeadlockRetry.MaxAttempts)
+                {
+                    break;
+                }
+
+                var next = holder.Connection == first ? second : first;
+                var nextSession = blockers[next == first ? 0 : 1];
+                var nextTransaction = await BeginAsync(next, transactions);
+                var queued = GetAppLockAsync(next, nextTransaction, OmniKey(workspace));
+                await WaitForAppLockWaiterAsync(resource, session => session == nextSession);
+                await holder.Transaction.RollbackAsync();
+
+                // 1, not 0: sp_getapplock grants it after waiting, and the next blocker was seen waiting before the release.
+                (await queued).ShouldBe(1);
+                holder = (next, nextTransaction);
             }
 
-            var next = holder.Connection == first ? second : first;
-            var nextSession = blockers[next == first ? 0 : 1];
-            var nextTransaction = (SqlTransaction)await next.BeginTransactionAsync();
-            var queued = GetAppLockAsync(next, nextTransaction, OmniKey(workspace));
-            await WaitForAppLockWaiterAsync(resource, session => session == nextSession);
+            var failure = await Should.ThrowAsync<Exception>(producer.WaitAsync(TimeSpan.FromSeconds(30)));
+            (SqlErrors.IsDeadlockVictim(failure) || failure is DreamEnqueueContentionException).ShouldBeTrue(failure.ToString());
             await holder.Transaction.RollbackAsync();
-            await holder.Transaction.DisposeAsync();
-            (await queued).ShouldBe(0);
-            holder = (next, nextTransaction);
+            (await ItemsAsync(workspace)).ShouldBeEmpty();
+        }
+        finally
+        {
+            foreach (var transaction in transactions)
+            {
+                await transaction.DisposeAsync();
+            }
+
+            await Task.WhenAny(producer, Task.Delay(TimeSpan.FromSeconds(30)));
         }
 
-        var failure = await Should.ThrowAsync<Exception>(producer.WaitAsync(TimeSpan.FromSeconds(30)));
-        (SqlErrors.IsDeadlockVictim(failure) || failure is DreamEnqueueContentionException).ShouldBeTrue(failure.ToString());
-        await holder.Transaction.RollbackAsync();
-        await holder.Transaction.DisposeAsync();
-        (await ItemsAsync(workspace)).ShouldBeEmpty();
+        static async Task<SqlTransaction> BeginAsync(SqlConnection connection, List<SqlTransaction> transactions)
+        {
+            var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+            transactions.Add(transaction);
+            return transaction;
+        }
     }
 
     /// <summary>
@@ -487,6 +552,45 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture) : IAsyncL
 
         (await UnsupportedLiveCountAsync(workspace)).ShouldBe(0);
         (await LiveContentsAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// A dream commit locks its collection before any conclusion or source row (spec §13.1): held up at the collection, it
+    /// holds no key, page or row lock of either table yet, though it tombstones one conclusion and creates one over another.
+    /// </summary>
+    [Fact]
+    public async Task CommitLocksTheCollectionBeforeConclusionsAndSources()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, _, seeds) = await ArrangeRaceAsync(store);
+        await using var blocker = await OpenAsync();
+        var blockerSession = await SessionIdAsync(blocker);
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        await ExecuteAsync(
+            blocker,
+            blocking,
+            """
+            DECLARE @collection bigint =
+                (SELECT c.Id FROM dbo.Collections AS c
+                 JOIN dbo.Workspaces AS w ON w.Id = c.WorkspaceId
+                 JOIN dbo.Peers AS observer ON observer.Id = c.ObserverPeerId
+                 JOIN dbo.Peers AS observed ON observed.Id = c.ObservedPeerId
+                 WHERE w.Name = @workspace AND observer.Name = @observer AND observed.Name = @observed);
+            SELECT Id FROM dbo.Collections WITH (XLOCK, ROWLOCK, INDEX(PK_Collections), FORCESEEK) WHERE Id = @collection;
+            """,
+            ("@workspace", workspace),
+            ("@observer", Alice),
+            ("@observed", Bob));
+
+        var commit = Task.Run(() => store.Dreams.CommitAsync(seeds.Dream, Omni(workspace, DreamTrigger.Manual), seeds.Commit, Ct));
+        var held = await HeldRowLocksAsync(await WaitForRowLockWaiterAsync("Collections", blockerSession));
+        await blocking.RollbackAsync();
+
+        (await commit.WaitAsync(TimeSpan.FromSeconds(30))).Terminal.ShouldBe(DreamOutcome.Succeeded);
+        held.ShouldNotContain(
+            lockOn => lockOn.StartsWith("Conclusions.", StringComparison.Ordinal) || lockOn.StartsWith("ConclusionSources.", StringComparison.Ordinal),
+            string.Join(", ", held));
+        (await LiveContentsAsync(store, workspace)).ShouldBe(["kept", "deduced"], ignoreOrder: true);
     }
 
     // ---------------------------------------------------------------- helpers
@@ -750,6 +854,60 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture) : IAsyncL
 
             await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
         }
+    }
+
+    /// <summary>
+    /// The session waiting, behind <paramref name="blocker"/>, for a row lock (a key, page or heap row) of
+    /// <paramref name="table"/> in this database.
+    /// </summary>
+    private async Task<int> WaitForRowLockWaiterAsync(string table, int blocker)
+    {
+        await using var connection = await OpenAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            await using var command = new SqlCommand(
+                """
+                SELECT TOP (1) l.request_session_id FROM sys.dm_tran_locks AS l
+                JOIN sys.partitions AS p ON p.hobt_id = l.resource_associated_entity_id
+                WHERE l.resource_database_id = DB_ID() AND l.request_status = N'WAIT' AND l.resource_type IN (N'KEY', N'PAGE', N'RID')
+                  AND p.object_id = OBJECT_ID(N'dbo.' + @table)
+                  AND EXISTS (SELECT 1 FROM sys.dm_os_waiting_tasks AS w WHERE w.session_id = l.request_session_id AND w.blocking_session_id = @blocker)
+                """,
+                connection);
+            command.Parameters.AddWithValue("@table", table);
+            command.Parameters.AddWithValue("@blocker", blocker);
+            if (await command.ExecuteScalarAsync(timeout.Token) is int session)
+            {
+                return session;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
+        }
+    }
+
+    /// <summary>The row locks (keys, pages, heap rows) <paramref name="session"/> holds in this database, as <c>Table.Index</c>.</summary>
+    private async Task<IReadOnlyList<string>> HeldRowLocksAsync(int session)
+    {
+        await using var connection = await OpenAsync();
+        await using var command = new SqlCommand(
+            """
+            SELECT DISTINCT OBJECT_NAME(p.object_id) + N'.' + COALESCE(i.name, N'HEAP') FROM sys.dm_tran_locks AS l
+            JOIN sys.partitions AS p ON p.hobt_id = l.resource_associated_entity_id
+            JOIN sys.indexes AS i ON i.object_id = p.object_id AND i.index_id = p.index_id
+            WHERE l.resource_database_id = DB_ID() AND l.request_session_id = @session AND l.request_status = N'GRANT'
+              AND l.resource_type IN (N'KEY', N'PAGE', N'RID')
+            """,
+            connection);
+        command.Parameters.AddWithValue("@session", session);
+        var locks = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            locks.Add(reader.GetString(0));
+        }
+
+        return locks;
     }
 
     private static async Task ExecuteAsync(SqlConnection connection, SqlTransaction transaction, string sql, params (string Name, string Value)[] parameters)

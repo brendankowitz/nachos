@@ -114,17 +114,26 @@ internal sealed class WorkQueueState
     /// <summary>
     /// The single dream item the lease holds, by the store's record.
     /// </summary>
-    /// <exception cref="LeaseLostException">The lease is no longer held.</exception>
+    /// <exception cref="LeaseLostException">
+    /// The lease is no longer held, or its item is gone (a deletion purge removes items without releasing their lease).
+    /// </exception>
     /// <exception cref="ArgumentException">The lease does not hold exactly one dream item.</exception>
     public QueuedItem RequireDreamItem(WorkLease lease)
     {
         RequireHeld(lease);
         var ids = _leases[lease.WorkUnitKey].ItemIds;
-        var item = ids.Count == 1 ? _items.Find(candidate => ids.Contains(candidate.Id)) : null;
-        return item is { TaskType: WorkTaskType.Dream }
-            ? item
-            : throw new ArgumentException($"The lease on '{lease.WorkUnitKey}' does not hold exactly one dream item.", nameof(lease));
+        if (ids.Count != 1)
+        {
+            throw NotOneDreamItem(lease);
+        }
+
+        var itemId = ids.Single();
+        var item = _items.Find(candidate => candidate.Id == itemId) ?? throw new LeaseLostException(lease.WorkUnitKey);
+        return item.TaskType == WorkTaskType.Dream ? item : throw NotOneDreamItem(lease);
     }
+
+    private static ArgumentException NotOneDreamItem(WorkLease lease) =>
+        new($"The lease on '{lease.WorkUnitKey}' does not hold exactly one dream item.", nameof(lease));
 
     /// <summary>Completes the lease's items with exactly <paramref name="error"/>: null clears an earlier attempt's error.</summary>
     /// <exception cref="LeaseLostException">The lease is no longer held.</exception>

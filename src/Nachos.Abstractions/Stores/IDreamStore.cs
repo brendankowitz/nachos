@@ -26,17 +26,20 @@ public interface IDreamStore
     /// Starts (or resumes) the leased dream: completes it when its resource is being deleted or, for an unstarted idle
     /// item, a gate of <paramref name="thresholds"/> fails; otherwise persists the snapshot on first start.
     /// </summary>
-    /// <exception cref="LeaseLostException">The lease is no longer held.</exception>
+    /// <exception cref="LeaseLostException">The lease is no longer held, or its item is gone.</exception>
     /// <exception cref="ArgumentException">The lease does not hold exactly one dream item.</exception>
     Task<DreamBegin> BeginAsync(WorkLease lease, DreamGateThresholds thresholds, CancellationToken ct);
 
     /// <summary>Applies one phase of the leased dream in one fenced transaction, completing the item when asked.</summary>
-    /// <exception cref="LeaseLostException">The lease is no longer held; nothing was written.</exception>
+    /// <exception cref="LeaseLostException">The lease is no longer held, or its item is gone; nothing was written.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// A created conclusion's level is not deductive, inductive or contradiction; nothing was written.
+    /// </exception>
     /// <exception cref="ArgumentException">The lease does not hold exactly one dream item.</exception>
     Task<DreamCommitResult> CommitAsync(WorkLease lease, DreamRequest request, DreamCommit commit, CancellationToken ct);
 
     /// <summary>Completes the leased dream without effect, fenced; <see cref="DreamOutcome.Deleted"/> when its resource is being deleted.</summary>
-    /// <exception cref="LeaseLostException">The lease is no longer held.</exception>
+    /// <exception cref="LeaseLostException">The lease is no longer held, or its item is gone.</exception>
     /// <exception cref="ArgumentException">The lease does not hold exactly one dream item.</exception>
     Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct);
 }

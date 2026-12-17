@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -18,7 +17,7 @@ namespace Nachos.DataLayer.SqlServer.Tests;
 /// test, so the database cannot live on the instance). The schema is deployed through <see cref="SchemaGate"/>, exactly
 /// as a store with automatic deployment enabled would on first use.
 /// </summary>
-internal sealed partial class SqlTestDatabase
+internal sealed class SqlTestDatabase
 {
     private static readonly ConditionalWeakTable<object, ConcurrentDictionary<string, Lazy<Task<SqlTestDatabase>>>> Databases = [];
 
@@ -119,10 +118,31 @@ internal sealed partial class SqlTestDatabase
     }
 
     /// <summary>
-    /// Creates an empty database through <paramref name="fixture"/> and, when <c>NACHOS_TEST_DATABASE_PREFIX</c> is set,
-    /// renames it from <c>nachos_&lt;guid&gt;</c> to <c>&lt;prefix&gt;_&lt;guid&gt;</c>.
+    /// Appends a source link from conclusion <paramref name="derivedId"/> to <paramref name="sourceId"/>, both of workspace
+    /// <paramref name="workspace"/>, straight into <c>dbo.ConclusionSources</c>: no public operation can cite a conclusion
+    /// created later, so this is how a test stores a source cycle.
     /// </summary>
-    public static async Task<string> CreateDatabaseAsync(SqlServerFixture fixture) => await ApplyPrefixAsync(await fixture.CreateDatabaseAsync());
+    public async Task AddConclusionSourceAsync(string workspace, string derivedId, string sourceId)
+    {
+        const string Sql = """
+            INSERT dbo.ConclusionSources (DerivedId, Position, SourceId)
+            SELECT d.Id, (SELECT ISNULL(MAX(cs.Position) + 1, 0) FROM dbo.ConclusionSources cs WHERE cs.DerivedId = d.Id), s.Id
+            FROM dbo.Workspaces w
+            JOIN dbo.Conclusions d ON d.WorkspaceId = w.Id AND d.PublicId = @derived
+            JOIN dbo.Conclusions s ON s.WorkspaceId = w.Id AND s.PublicId = @source
+            WHERE w.Name = @workspace;
+            """;
+        await using var connection = new SqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(Sql, connection);
+        command.Parameters.AddWithValue("@workspace", workspace);
+        command.Parameters.AddWithValue("@derived", derivedId);
+        command.Parameters.AddWithValue("@source", sourceId);
+        if (await command.ExecuteNonQueryAsync() != 1)
+        {
+            throw new InvalidOperationException($"No conclusions '{derivedId}' and '{sourceId}' in workspace '{workspace}'.");
+        }
+    }
 
     private static Task<SqlTestDatabase> GetAsync(object fixture, string purpose, Func<Task<string>> createDatabase) =>
         Databases.GetValue(fixture, _ => new())
@@ -133,54 +153,11 @@ internal sealed partial class SqlTestDatabase
     {
         var options = new SqlServerOptions
         {
-            ConnectionString = await ApplyPrefixAsync(await createDatabase()),
+            ConnectionString = await createDatabase(),
             AutomaticSchemaDeploymentEnabled = true,
         };
         var gate = new SchemaGate(new SchemaDeployer(options), options);
         await gate.EnsureAsync(CancellationToken.None);
         return new SqlTestDatabase(options, gate);
     }
-
-    /// <summary>
-    /// Renames a fresh <c>nachos_&lt;guid&gt;</c> database to <c>&lt;prefix&gt;_&lt;guid&gt;</c> when the run sets
-    /// <c>NACHOS_TEST_DATABASE_PREFIX</c> (so concurrent runs on one server are told apart); without it the name is kept.
-    /// The prefix is validated before it reaches SQL, which cannot parameterize a database name.
-    /// </summary>
-    private static async Task<string> ApplyPrefixAsync(string connectionString)
-    {
-        var prefix = Environment.GetEnvironmentVariable("NACHOS_TEST_DATABASE_PREFIX");
-        if (string.IsNullOrEmpty(prefix))
-        {
-            return connectionString;
-        }
-
-        if (!DatabasePrefix().IsMatch(prefix))
-        {
-            throw new InvalidOperationException(
-                $"NACHOS_TEST_DATABASE_PREFIX '{prefix}' must be a lowercase letter followed by up to 15 lowercase letters, digits or underscores.");
-        }
-
-        var builder = new SqlConnectionStringBuilder(connectionString);
-        const string Default = "nachos_";
-        var name = builder.InitialCatalog;
-        if (!name.StartsWith(Default, StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException($"The test database '{name}' does not start with '{Default}'.");
-        }
-
-        var renamed = prefix + "_" + name[Default.Length..];
-        builder.InitialCatalog = "master";
-        await using (var connection = new SqlConnection(builder.ConnectionString))
-        {
-            await connection.OpenAsync();
-            await using var command = new SqlCommand($"ALTER DATABASE [{name}] MODIFY NAME = [{renamed}];", connection);
-            await command.ExecuteNonQueryAsync();
-        }
-
-        builder.InitialCatalog = renamed;
-        return builder.ConnectionString;
-    }
-
-    [GeneratedRegex("^[a-z][a-z0-9_]{0,15}$", RegexOptions.CultureInvariant)]
-    private static partial Regex DatabasePrefix();
 }
