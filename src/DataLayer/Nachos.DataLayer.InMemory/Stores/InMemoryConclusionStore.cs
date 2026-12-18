@@ -160,6 +160,11 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 var replacements = changes.Replacements
                     .Select(r => (r.ConclusionId, r.Content, Embedding: VectorMath.OwnOptional(r.Embedding, nameof(changes))))
                     .ToList();
+                var corroborated = changes.Corroborations.ToHashSet(StringComparer.Ordinal);
+                var corroborationSources = (changes.CorroborationSources ?? new Dictionary<string, IReadOnlyList<string>>())
+                    .Where(pair => corroborated.Contains(pair.Key) && pair.Value.Count > 0)
+                    .Select(pair => (ConclusionId: pair.Key, MessageIds: pair.Value.ToArray()))
+                    .ToList();
                 var workspace = state.RequireWorkspace(changes.WorkspaceName);
                 lock (workspace.Gate)
                 {
@@ -179,12 +184,19 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                         var touched = inserted.Select(c => (c.ObserverName, c.ObservedName)).ToHashSet();
 
                         // A replacement is a re-derivation, counted once unless the same id is already corroborated.
-                        var corroborated = changes.Corroborations.ToHashSet(StringComparer.Ordinal);
                         var rederived = changes.Corroborations
                             .Concat(replacements.Select(r => r.ConclusionId).Where(id => !corroborated.Contains(id)));
                         foreach (var id in rederived)
                         {
                             Change(workspace, id, touched, c => c with { Record = c.Record with { TimesDerived = c.Record.TimesDerived + 1 } });
+                        }
+
+                        foreach (var (id, messageIds) in corroborationSources)
+                        {
+                            Change(workspace, id, touched, c => c with
+                            {
+                                Record = c.Record with { InternalMetadata = MergeSourceMessageIds(c.Record.InternalMetadata, messageIds) },
+                            });
                         }
 
                         foreach (var (id, content, embedding) in replacements)
@@ -231,17 +243,98 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
             },
             ct);
 
+    /// <remarks>
+    /// One critical section under the workspace gate (D37): the lifecycle check, the row's tombstone, then
+    /// <see cref="CascadeAndRefresh"/> from it. Nothing is enqueued when no live row matched.
+    /// </remarks>
     public Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct) =>
         state.Run(
             () =>
             {
+                ArgumentNullException.ThrowIfNull(publicId);
                 var workspace = state.RequireWorkspace(workspaceName);
                 lock (workspace.Gate)
                 {
-                    Change(workspace, publicId, touched: null, c => c with { DeletedAt = state.Clock.GetUtcNow() });
+                    workspace.RequireNotDeleting();
+                    if (workspace.Conclusions.GetValueOrDefault(publicId) is not { IsLive: true } stored)
+                    {
+                        return;
+                    }
+
+                    var now = state.Clock.GetUtcNow();
+                    workspace.Conclusions[publicId] = stored with { DeletedAt = now };
+                    CascadeAndRefresh(state, workspace, [publicId], [(stored.Record.ObserverName, stored.Record.ObservedName)], now);
                 }
             },
             ct);
+
+    public Task<IReadOnlyList<ConclusionRecord>> ListDerivedFromAsync(
+        string workspaceName,
+        string observerName,
+        string observedName,
+        IReadOnlyList<string> sourcePublicIds,
+        int limit,
+        CancellationToken ct) =>
+        state.Run<IReadOnlyList<ConclusionRecord>>(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(sourcePublicIds);
+                ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+                var sources = sourcePublicIds.ToHashSet(StringComparer.Ordinal);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    return
+                    [
+                        .. workspace.Conclusions.Values
+                            .Where(c => c.IsLive && c.InCollection(observerName, observedName) && c.Record.SourceIds.Any(sources.Contains))
+                            .OrderBy(c => c.Order)
+                            .Take(limit)
+                            .Select(c => Out(workspace, c.Record)),
+                    ];
+                }
+            },
+            ct);
+
+    /// <summary>
+    /// The aftermath of tombstoning or removing conclusions, under the workspace gate the caller holds (D11, D28, D37):
+    /// runs the support cascade (<see cref="ConclusionSupportCascade"/>) from <paramref name="goneIds"/>, then, unless the
+    /// workspace is being deleted, enqueues one unscoped deletion <see cref="DreamType.CardRefresh"/>, available
+    /// <see cref="DreamDefaults.DeletionRefreshDelay"/> after <paramref name="now"/>, for each pair of
+    /// <paramref name="pairs"/> and each pair the cascade tombstoned in.
+    /// </summary>
+    internal static void CascadeAndRefresh(
+        InMemoryState state,
+        WorkspaceEntry workspace,
+        IReadOnlyCollection<string> goneIds,
+        IEnumerable<(string ObserverName, string ObservedName)> pairs,
+        DateTimeOffset now)
+    {
+        var refreshed = pairs.ToHashSet();
+        var live = workspace.Conclusions.Values.Where(c => c.IsLive).ToList();
+        if (ConclusionSupportCascade.Run(workspace, goneIds, now) > 0)
+        {
+            refreshed.UnionWith(live
+                .Where(c => !workspace.Conclusions[c.Record.PublicId].IsLive)
+                .Select(c => (c.Record.ObserverName, c.Record.ObservedName)));
+        }
+
+        if (refreshed.Count == 0 || workspace.IsDeleting)
+        {
+            return;
+        }
+
+        lock (state.Queue.Gate)
+        {
+            foreach (var (observer, observed) in refreshed.OrderBy(pair => pair.ObserverName, StringComparer.Ordinal).ThenBy(pair => pair.ObservedName, StringComparer.Ordinal))
+            {
+                state.Queue.EnqueueDream(
+                    new DreamRequest(workspace.Name, DreamType.CardRefresh, observer, observed, Rebuild: false, SessionName: null, DreamTrigger.Deletion),
+                    now + DreamDefaults.DeletionRefreshDelay,
+                    now);
+            }
+        }
+    }
 
     public Task<int> PurgeTombstonesAsync(TimeSpan retention, CancellationToken ct) =>
         state.Run(
@@ -370,6 +463,18 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
             workspace.Conclusions[publicId] = change(stored);
             touched?.Add((stored.Record.ObserverName, stored.Record.ObservedName));
         }
+    }
+
+    /// <summary>
+    /// A copy of <paramref name="metadata"/> with <c>source_message_ids</c> replaced by the ordered, ordinally
+    /// de-duplicated union of the ids already there and <paramref name="messageIds"/>.
+    /// </summary>
+    private static JsonObject MergeSourceMessageIds(JsonObject metadata, string[] messageIds)
+    {
+        var merged = metadata.DeepClone().AsObject();
+        IEnumerable<string> existing = merged["source_message_ids"] is JsonArray ids ? [.. ids.Select(id => id!.GetValue<string>())] : [];
+        merged["source_message_ids"] = new JsonArray([.. existing.Concat(messageIds).Distinct(StringComparer.Ordinal).Select(id => JsonValue.Create(id))]);
+        return merged;
     }
 
     /// <summary>A public id unused in the workspace, so the insert cannot fail on a (astronomically unlikely) collision.</summary>

@@ -767,8 +767,139 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
         (await LiveContentsAsync(store, workspace)).ShouldBe(["kept", "self"], ignoreOrder: true);
     }
 
+    // ---------------------------------------------------------------- session purge and workspace deletion (D26, D28)
+
+    /// <summary>
+    /// A session purge step that tombstones conclusions enqueues its pair's delayed card refresh; a workspace deletion
+    /// accepted afterwards removes it with the workspace's pending work.
+    /// </summary>
+    [Fact]
+    public async Task PurgeStepThenAcceptance()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, lease, target) = await ArrangeSessionJobAsync(store);
+
+        await store.Deletion.PurgeBatchAsync(lease, target, 500, Ct);
+        (await RefreshIdsAsync(workspace)).ShouldHaveSingleItem();
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+        (await RefreshIdsAsync(workspace)).ShouldHaveSingleItem();
+
+        await PurgeWorkspaceAsync(store, workspace);
+        (await RefreshIdsAsync(workspace)).ShouldBeEmpty();
+    }
+
+    /// <summary>A session purge step under an accepted workspace deletion enqueues nothing and does not fail (D28).</summary>
+    [Fact]
+    public async Task AcceptanceThenPurgeStep()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, lease, target) = await ArrangeSessionJobAsync(store);
+
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+        await store.Deletion.PurgeBatchAsync(lease, target, 500, Ct);
+
+        (await RefreshIdsAsync(workspace)).ShouldBeEmpty();
+        (await UnsupportedLiveCountAsync(workspace)).ShouldBe(0);
+    }
+
+    /// <summary>
+    /// The session purge step and the workspace deletion acceptance serialize on the workspace row: a pending refresh exists
+    /// only when the step committed first (its item precedes the workspace job's), and none survives the workspace purge.
+    /// </summary>
+    [Fact]
+    public async Task ConcurrentSessionPurgeAndWorkspaceAcceptanceRace()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        for (var iteration = 0; iteration < Iterations; iteration++)
+        {
+            await Database.ResetQueueAsync();
+            var (workspace, lease, target) = await ArrangeSessionJobAsync(store);
+
+            var step = Task.Run(() => store.Deletion.PurgeBatchAsync(lease, target, 500, Ct));
+            var acceptance = Task.Run(() => store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct));
+            await Task.WhenAll(step, acceptance);
+
+            var jobId = (await acceptance).JobId;
+            (await RefreshIdsAsync(workspace)).ShouldAllBe(id => id < jobId, $"iteration {iteration}");
+            (await RefreshIdsAsync(workspace)).Count.ShouldBeLessThanOrEqualTo(1, $"iteration {iteration}");
+            (await UnsupportedLiveCountAsync(workspace)).ShouldBe(0, $"iteration {iteration}");
+
+            await PurgeWorkspaceAsync(store, workspace);
+            (await RefreshIdsAsync(workspace)).ShouldBeEmpty($"iteration {iteration}");
+        }
+    }
+
+    /// <summary>
+    /// A manual rebuild of the pair races the purge step that enqueues the pair's deletion refresh. The step takes the unit's
+    /// application lock only after its conclusions and before any work item row, and runs no work item step in a batch that
+    /// removed conclusions; the producer takes the lock before the unit's rows and touches no conclusion. Neither runs a
+    /// retry, so a deadlock would surface as error 1205. Either order leaves one pending manual rebuild, due now.
+    /// </summary>
+    [Fact]
+    public async Task PurgeStepAndProducerLockNeverDeadlockUnretried()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        for (var iteration = 0; iteration < Iterations; iteration++)
+        {
+            await Database.ResetQueueAsync();
+            var (workspace, lease, target) = await ArrangeSessionJobAsync(store);
+
+            var step = Task.Run(() => store.Deletion.PurgeBatchAsync(lease, target, 500, Ct));
+            var schedule = Task.Run(() => ScheduleOnceAsync(workspace));
+            await Task.WhenAll(step, schedule);
+
+            (await schedule).ShouldBeOneOf(DreamScheduleResult.Scheduled, DreamScheduleResult.Promoted);
+            var item = (await ItemsAsync(workspace)).ShouldHaveSingleItem($"iteration {iteration}");
+            (item.State, item.Started, item.Trigger, item.Rebuild, item.AvailableAt)
+                .ShouldBe((DreamItemState.Open, false, DreamTrigger.Manual, true, Start), $"iteration {iteration}");
+        }
+    }
     // ---------------------------------------------------------------- helpers
 
+    /// <summary>
+    /// A session of alice and bob with one explicit conclusion and a deduction of the pair citing only it, the session's
+    /// deletion accepted and its job leased past its cancel step: its next purge step tombstones the deduction.
+    /// </summary>
+    private static async Task<(string Workspace, WorkLease Lease, DeletionTarget Target)> ArrangeSessionJobAsync(SqlMemoryStore store)
+    {
+        var (workspace, session) = await ArrangeSessionAsync(store);
+        var told = (await store.Conclusions.InsertAsync(workspace, [Told("told", session)], Ct)).Single();
+        await store.Conclusions.InsertAsync(workspace, [Inferred("deduced", ConclusionLevel.Deductive, told.PublicId)], Ct);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var lease = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, session);
+        await store.Deletion.CancelOtherWorkAsync(lease, target, Ct);
+        return (workspace, lease, target);
+    }
+
+    /// <summary>Runs the workspace's deletion job up to (not including) its removal, fencing any session job still running.</summary>
+    private static async Task PurgeWorkspaceAsync(SqlMemoryStore store, string workspace)
+    {
+        var lease = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Workspace(workspace);
+        lease.WorkUnitKey.ShouldBe(target.WorkUnitKey);
+        await store.Deletion.CancelOtherWorkAsync(lease, target, Ct);
+        while (await store.Deletion.PurgeBatchAsync(lease, target, 500, Ct))
+        {
+        }
+    }
+
+    /// <summary>The ids of the workspace's open card refresh items of (alice, bob), read straight from the table.</summary>
+    private async Task<IReadOnlyList<long>> RefreshIdsAsync(string workspace)
+    {
+        await using var connection = await OpenAsync();
+        await using var command = new SqlCommand(
+            "SELECT Id FROM dbo.WorkItems WHERE WorkUnitKey = @key AND Status IN (0, 1) ORDER BY Id", connection);
+        command.Parameters.AddWithValue("@key", RefreshKey(workspace, Alice, Bob));
+        var ids = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            ids.Add(reader.GetInt64(0));
+        }
+
+        return ids;
+    }
     private async Task ShouldKeepTheManualRequestAsync(string workspace, DreamScheduleResult scheduled, DreamBegin begun)
     {
         var items = await ItemsAsync(workspace);

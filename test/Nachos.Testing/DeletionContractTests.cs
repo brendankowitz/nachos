@@ -19,8 +19,14 @@ public abstract class DeletionContractTests : M3ContractTestBase
     private const string SessionDeleting = "session is being deleted";
     private const string WorkspaceDeleting = "workspace is being deleted";
 
+    /// <summary>Gates a manual dream ignores.</summary>
+    private static readonly DreamGateThresholds Gates = new(2, TimeSpan.FromHours(1), TimeSpan.FromHours(8));
+
     private static NewConclusion Conclusion(string? session) =>
         new("alice", "bob", session, ConclusionLevel.Explicit, "bob likes tea", null, [], null);
+
+    /// <summary>Every stored dream item (E4), read past the store's public surface.</summary>
+    protected abstract Task<IReadOnlyList<DreamItemSnapshot>> ReadDreamItemsAsync(IMemoryStore store);
 
     [Fact]
     public async Task DeleteSession_Repeat_ReturnsSameJob()
@@ -263,4 +269,383 @@ public abstract class DeletionContractTests : M3ContractTestBase
         (await store.Deletion.ListJobsAsync(await NewWorkspaceAsync(store), new PageRequest(), Ct)).Items.ShouldBeEmpty();
         await Should.ThrowAsync<NotFoundException>(() => store.Deletion.ListJobsAsync(Unique("ws"), new PageRequest(), Ct));
     }
+
+    /// <summary>A purge's tombstones cascade to the fixpoint (D11, D38): a chain of derived conclusions falls together.</summary>
+    [Fact]
+    public async Task DerivedOfDerivedChainTombstonesToFixpoint()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session));
+        var elsewhere = await AddAsync(store, workspace, Told("bob likes jazz", session: null));
+        var first = await AddAsync(store, workspace, Inferred("bob enjoys hot drinks", stated.PublicId));
+        var second = await AddAsync(store, workspace, Inferred("bob owns a kettle", first.PublicId));
+        var third = await AddAsync(store, workspace, Inferred("bob boils water daily", second.PublicId));
+        var survivor = await AddAsync(store, workspace, Inferred("bob has routines", third.PublicId, elsewhere.PublicId));
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        await RunSessionJobAsync(store, workspace, session, batchSize: 1);
+
+        foreach (var gone in new[] { stated, first, second, third })
+        {
+            (await store.Conclusions.GetAsync(workspace, gone.PublicId, Ct)).ShouldBeNull(gone.Content);
+        }
+
+        (await store.Conclusions.GetAsync(workspace, survivor.PublicId, Ct)).ShouldNotBeNull("one of its sources is still live");
+        (await store.Conclusions.GetAsync(workspace, elsewhere.PublicId, Ct)).ShouldNotBeNull();
+    }
+
+    /// <summary>
+    /// One delayed, unscoped deletion refresh per pair whose conclusions the purge tombstoned (D11), however many fell in
+    /// it; a pair the purge did not touch gets none.
+    /// </summary>
+    [Fact]
+    public async Task PurgeEnqueuesOneDelayedCardRefreshPerPair()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        var aboutBob = await AddAsync(store, workspace, Told("bob likes tea", session));
+        var aboutAlice = await AddAsync(store, workspace, Told("alice likes jazz", session, "bob", "alice"));
+        var carolKnows = await AddAsync(store, workspace, Told("bob likes rain", session: null, "carol", "bob"));
+        await AddAsync(store, workspace, Inferred("bob enjoys hot drinks", aboutBob.PublicId));
+        await AddAsync(store, workspace, Inferred("bob owns a teapot", aboutBob.PublicId));
+        await AddAsync(store, workspace, InferredFor("alice enjoys music", "bob", "alice", aboutAlice.PublicId));
+        var carolInferred = await AddAsync(store, workspace, InferredFor("bob owns boots", "carol", "bob", carolKnows.PublicId));
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        await RunSessionJobAsync(store, workspace, session);
+
+        (await DreamItemsAsync(store, workspace)).ShouldBe(
+            [DeletionRefresh(workspace, "alice", "bob"), DeletionRefresh(workspace, "bob", "alice")], ignoreOrder: true);
+        (await store.Conclusions.GetAsync(workspace, carolInferred.PublicId, Ct)).ShouldNotBeNull();
+    }
+
+    /// <summary>
+    /// D28: the purge reads its workspace's lifecycle under the admission it holds and enqueues nothing once the workspace
+    /// is being deleted (its own job removes the workspace's work anyway). Guard.
+    /// </summary>
+    [Fact]
+    public async Task PurgeEnqueuesNothingForAWorkspaceBeingDeleted()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session));
+        var derived = await AddAsync(store, workspace, Inferred("bob enjoys hot drinks", stated.PublicId));
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, session);
+        await store.Deletion.CancelOtherWorkAsync(job, target, Ct);
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+
+        while (await store.Deletion.PurgeBatchAsync(job, target, 500, Ct))
+        {
+        }
+
+        (await store.Conclusions.GetAsync(workspace, derived.PublicId, Ct)).ShouldBeNull("the purge still tombstones");
+        (await DreamItemsAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    /// <summary>D28: a session purge never fails because its workspace is being deleted.</summary>
+    [Fact]
+    public async Task PurgeDoesNotThrowConflictWhenWorkspaceDeleting()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session));
+        await AddAsync(store, workspace, Inferred("bob enjoys hot drinks", stated.PublicId));
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, session);
+        await store.Deletion.CancelOtherWorkAsync(job, target, Ct);
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+
+        for (var batch = 0; await store.Deletion.PurgeBatchAsync(job, target, 1, Ct); batch++)
+        {
+            batch.ShouldBeLessThan(50);
+        }
+
+        await store.Deletion.RemoveAsync(job, target, Ct);
+        (await store.Sessions.GetAsync(workspace, session, Ct)).ShouldBeNull();
+    }
+
+    /// <summary>D26: the deletion refresh is unscoped, whatever session's purge enqueued it.</summary>
+    [Fact]
+    public async Task PurgeRefreshItemHasNullSessionId()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session));
+        await AddAsync(store, workspace, Inferred("bob enjoys hot drinks", stated.PublicId));
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        await RunSessionJobAsync(store, workspace, session);
+
+        var refresh = (await DreamItemsAsync(store, workspace)).ShouldHaveSingleItem();
+        refresh.Trigger.ShouldBe(DreamTrigger.Deletion);
+        refresh.SessionName.ShouldBeNull();
+    }
+
+    /// <summary>Every batch that tombstones in a pair enqueues again; the pending dedupe keeps the first item (D5).</summary>
+    [Fact]
+    public async Task RepeatedBatchesCoalesceOnePendingRefresh()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        var derived = new List<ConclusionRecord>();
+        foreach (var content in new[] { "bob likes tea", "bob likes rain", "bob likes cats" })
+        {
+            var stated = await AddAsync(store, workspace, Told(content, session));
+            derived.Add(await AddAsync(store, workspace, Inferred($"{content}, so he says", stated.PublicId)));
+        }
+
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, session);
+        await store.Deletion.CancelOtherWorkAsync(job, target, Ct);
+
+        // One row per batch, a second apart: record when each batch that tombstoned ran.
+        var tombstonedAt = new List<DateTimeOffset>();
+        for (var batch = 0; ; batch++)
+        {
+            batch.ShouldBeLessThan(50);
+            var at = clock.GetUtcNow();
+            var more = await store.Deletion.PurgeBatchAsync(job, target, 1, Ct);
+            var fallen = 0;
+            foreach (var conclusion in derived)
+            {
+                fallen += await store.Conclusions.GetAsync(workspace, conclusion.PublicId, Ct) is null ? 1 : 0;
+            }
+
+            if (fallen > tombstonedAt.Count)
+            {
+                tombstonedAt.Add(at);
+            }
+
+            if (!more)
+            {
+                break;
+            }
+
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        tombstonedAt.Count.ShouldBe(3);
+        (await DreamItemsAsync(store, workspace)).ShouldBe(
+            [DeletionRefresh(workspace, "alice", "bob") with { AvailableAt = tombstonedAt[0] + DreamDefaults.DeletionRefreshDelay }]);
+    }
+
+    /// <summary>The refresh is unscoped, so the session's own removal leaves it, due after the delay.</summary>
+    [Fact]
+    public async Task SessionDeletionKeepsItsPairsRefreshItem()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session));
+        await AddAsync(store, workspace, Inferred("bob enjoys hot drinks", stated.PublicId));
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        await RunSessionJobAsync(store, workspace, session);
+
+        (await store.Sessions.GetAsync(workspace, session, Ct)).ShouldBeNull();
+        (await DreamItemsAsync(store, workspace)).ShouldBe([DeletionRefresh(workspace, "alice", "bob")]);
+        (await AcquireAsync(store, WorkTaskType.Dream)).ShouldBeNull("the refresh waits out the delay");
+        clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull()
+            .WorkUnitKey.ShouldBe(WorkUnitKeys.Dream(DreamType.CardRefresh, workspace, "alice", "bob"));
+    }
+
+    /// <summary>D26: the workspace purge removes the refresh items a session purge left pending. Guard.</summary>
+    [Fact]
+    public async Task WorkspaceDeletionPurgesPendingRefresh()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session));
+        await AddAsync(store, workspace, Inferred("bob enjoys hot drinks", stated.PublicId));
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        await RunSessionJobAsync(store, workspace, session);
+        (await DreamItemsAsync(store, workspace)).ShouldBe([DeletionRefresh(workspace, "alice", "bob")]);
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Workspace(workspace);
+        await store.Deletion.CancelOtherWorkAsync(job, target, Ct);
+        while (await store.Deletion.PurgeBatchAsync(job, target, 500, Ct))
+        {
+        }
+
+        await store.Deletion.RemoveAsync(job, target, Ct);
+        (await DreamItemsAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    /// <summary>D37: a direct tombstone cascades across collections and refreshes every pair it tombstoned in.</summary>
+    [Fact]
+    public async Task DirectTombstoneCascadesAndEnqueuesRefresh()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, _) = await PeopleSessionAsync(store);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session: null));
+        var first = await AddAsync(store, workspace, Inferred("bob enjoys hot drinks", stated.PublicId));
+        var second = await AddAsync(store, workspace, InferredFor("bob owns a kettle", "carol", "bob", first.PublicId));
+        var untouched = await AddAsync(store, workspace, Told("alice likes jazz", session: null, "bob", "alice"));
+
+        await store.Conclusions.TombstoneAsync(workspace, stated.PublicId, Ct);
+
+        (await store.Conclusions.GetAsync(workspace, first.PublicId, Ct)).ShouldBeNull();
+        (await store.Conclusions.GetAsync(workspace, second.PublicId, Ct)).ShouldBeNull();
+        (await store.Conclusions.GetAsync(workspace, untouched.PublicId, Ct)).ShouldNotBeNull();
+        (await DreamItemsAsync(store, workspace)).ShouldBe(
+            [DeletionRefresh(workspace, "alice", "bob"), DeletionRefresh(workspace, "carol", "bob")], ignoreOrder: true);
+    }
+
+    /// <summary>
+    /// D37: tombstoning a missing or already tombstoned conclusion changes nothing and enqueues nothing. Guard.
+    /// </summary>
+    [Fact]
+    public async Task DirectTombstoneOfMissingConclusionEnqueuesNothing()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, _) = await PeopleSessionAsync(store);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session: null));
+        var omni = new DreamRequest(workspace, DreamType.Omni, "alice", "bob", false, null, DreamTrigger.Manual);
+        await store.Dreams.ScheduleAsync(omni, Start, Ct);
+        var dream = (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull();
+        (await store.Dreams.BeginAsync(dream, Gates, Ct)).Ended.ShouldBeNull();
+        // A dream commit tombstones without enqueueing a refresh (D27).
+        (await store.Dreams.CommitAsync(dream, omni, new DreamCommit([], [stated.PublicId], null, null, DreamPhase.Deduction, [], Complete: false), Ct))
+            .Tombstoned.ShouldBe(1);
+
+        await store.Conclusions.TombstoneAsync(workspace, stated.PublicId, Ct);
+        await store.Conclusions.TombstoneAsync(workspace, Unique("missing"), Ct);
+
+        (await DreamItemsAsync(store, workspace)).ShouldNotContain(item => item.Trigger == DreamTrigger.Deletion);
+    }
+
+    /// <summary>D37: a direct tombstone is a write admitted by the workspace, refused once it is being deleted.</summary>
+    [Fact]
+    public async Task DirectTombstoneConflictsWhenWorkspaceDeleting()
+    {
+        var (store, _) = await NewStoreAsync();
+        var workspace = await NewWorkspaceAsync(store);
+        await store.Peers.GetOrCreateAsync(workspace, "alice", null, null, Ct);
+        await store.Peers.GetOrCreateAsync(workspace, "bob", null, null, Ct);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session: null));
+        await AddAsync(store, workspace, Inferred("bob enjoys hot drinks", stated.PublicId));
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+
+        await ShouldConflictAsync(() => store.Conclusions.TombstoneAsync(workspace, stated.PublicId, Ct), WorkspaceDeleting);
+
+        (await DreamItemsAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    /// <summary>A pending dream scoped to the session is removed with it (D29); an unscoped one of the pair stays.</summary>
+    [Fact]
+    public async Task SessionPurgeRemovesPendingScopedDream()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        await store.Dreams.ScheduleAsync(
+            new DreamRequest(workspace, DreamType.Omni, "alice", "bob", false, session, DreamTrigger.Manual), Start, Ct);
+        await store.Dreams.ScheduleAsync(
+            new DreamRequest(workspace, DreamType.CardRefresh, "alice", "bob", false, null, DreamTrigger.Manual), Start, Ct);
+        (await DreamItemsAsync(store, workspace)).Count.ShouldBe(2);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        await RunSessionJobAsync(store, workspace, session);
+
+        (await DreamItemsAsync(store, workspace)).ShouldBe(
+        [
+            new DreamItemSnapshot(
+                WorkUnitKeys.Dream(DreamType.CardRefresh, workspace, "alice", "bob"),
+                DreamTrigger.Manual, false, false, DreamItemState.Open, null, Start, null, [], []),
+        ]);
+    }
+
+    /// <summary>
+    /// D42: a started dream scoped to the session loses its lease to the deletion job's fencing (not merely its item):
+    /// the holder can neither renew nor begin nor commit, and nothing more is written. Deduction output it committed earlier
+    /// stays, since its source is outside the session. Guard.
+    /// </summary>
+    [Fact]
+    public async Task SessionPurgeFencesStartedScopedDream()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        var elsewhere = await AddAsync(store, workspace, Told("bob likes jazz", session: null));
+        var omni = new DreamRequest(workspace, DreamType.Omni, "alice", "bob", false, session, DreamTrigger.Manual);
+        await store.Dreams.ScheduleAsync(omni, Start, Ct);
+        var dream = (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull();
+        (await store.Dreams.BeginAsync(dream, Gates, Ct)).Ended.ShouldBeNull();
+        var deduced = new NewConclusion("alice", "bob", null, ConclusionLevel.Deductive, "bob likes music", null, [elsewhere.PublicId], null);
+        (await store.Dreams.CommitAsync(dream, omni, new DreamCommit([deduced], [], null, null, DreamPhase.Deduction, [], Complete: false), Ct))
+            .Created.ShouldBe(1);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, session);
+
+        await store.Deletion.CancelOtherWorkAsync(job, target, Ct);
+
+        await Should.ThrowAsync<LeaseLostException>(() => store.WorkQueue.RenewAsync(dream, Lease, Ct));
+        await Should.ThrowAsync<LeaseLostException>(() => store.Dreams.BeginAsync(dream, Gates, Ct));
+        var late = new NewConclusion("alice", "bob", null, ConclusionLevel.Deductive, "bob likes concerts", null, [elsewhere.PublicId], null);
+        await Should.ThrowAsync<LeaseLostException>(
+            () => store.Dreams.CommitAsync(dream, omni, new DreamCommit([late], [], null, null, DreamPhase.Induction, [], Complete: true), Ct));
+        while (await store.Deletion.PurgeBatchAsync(job, target, 500, Ct))
+        {
+        }
+
+        await store.Deletion.RemoveAsync(job, target, Ct);
+        (await DreamItemsAsync(store, workspace)).ShouldBeEmpty();
+        var live = (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(), Ct)).Items;
+        live.Select(c => c.Content).ShouldBe(["bob likes jazz", "bob likes music"], ignoreOrder: true);
+    }
+
+    /// <summary>A workspace with alice, bob and carol as members of one session.</summary>
+    private static async Task<(string Workspace, string Session)> PeopleSessionAsync(IMemoryStore store)
+    {
+        var (workspace, session) = await NewSessionAsync(store);
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice", "bob", "carol"), Ct);
+        return (workspace, session);
+    }
+
+    private static NewConclusion Told(string content, string? session, string observer = "alice", string observed = "bob") =>
+        new(observer, observed, session, ConclusionLevel.Explicit, content, null, [], null);
+
+    private static NewConclusion Inferred(string content, params string[] sources) => InferredFor(content, "alice", "bob", sources);
+
+    private static NewConclusion InferredFor(string content, string observer, string observed, params string[] sources) =>
+        new(observer, observed, null, ConclusionLevel.Deductive, content, null, sources, null);
+
+    private static async Task<ConclusionRecord> AddAsync(IMemoryStore store, string workspace, NewConclusion conclusion) =>
+        (await store.Conclusions.InsertAsync(workspace, [conclusion], Ct)).Single();
+
+    /// <summary>Runs the session's whole deletion job under one lease.</summary>
+    private static async Task RunSessionJobAsync(IMemoryStore store, string workspace, string session, int batchSize = 500)
+    {
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, session);
+        await store.Deletion.CancelOtherWorkAsync(job, target, Ct);
+        while (await store.Deletion.PurgeBatchAsync(job, target, batchSize, Ct))
+        {
+        }
+
+        await store.Deletion.RemoveAsync(job, target, Ct);
+    }
+
+    private async Task<IReadOnlyList<DreamItemSnapshot>> DreamItemsAsync(IMemoryStore store, string workspace) =>
+        [.. (await ReadDreamItemsAsync(store)).Where(item => item.WorkUnitKey.Contains($":{workspace}:", StringComparison.Ordinal))];
+
+    /// <summary>The pending deletion refresh of a pair, as enqueued at <see cref="M3ContractTestBase.Start"/>.</summary>
+    private static DreamItemSnapshot DeletionRefresh(string workspace, string observer, string observed) =>
+        new(
+            WorkUnitKeys.Dream(DreamType.CardRefresh, workspace, observer, observed),
+            DreamTrigger.Deletion,
+            false,
+            false,
+            DreamItemState.Open,
+            null,
+            Start + DreamDefaults.DeletionRefreshDelay,
+            null,
+            [],
+            []);
 }

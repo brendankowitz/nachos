@@ -293,7 +293,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             return;
         }
 
-        var targets = await ResolveTargetsAsync(db, workspaceId, changes.Corroborations, replacements, ct);
+        var targets = await ResolveTargetsAsync(db, workspaceId, changes.Corroborations, changes.CorroborationSources, replacements, ct);
 
         await SqlWorkQueue.CompleteItemsAsync(db, lease, now, error: null, ct);
 
@@ -349,23 +349,171 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         ];
     }
 
+    /// <remarks>
+    /// One transaction (D37): the workspace's S admission (<see cref="WriteAdmission.AdmitWorkspaceAsync"/>), the row's
+    /// tombstone, then <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when no live row matched.
+    /// </remarks>
     public async Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct)
     {
         ReentryGuard.ThrowIfReentered();
         ArgumentNullException.ThrowIfNull(publicId);
         await using var db = await runtime.OpenAsync(ct);
-        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
-        await db.Database.ExecuteSqlRawAsync(
-            """
-            UPDATE dbo.Conclusions SET DeletedAt = @now
-            WHERE WorkspaceId = @workspace AND PublicId = @publicId AND DATALENGTH(PublicId) = DATALENGTH(@publicId) AND DeletedAt IS NULL
-            """,
-            [
-                SqlParameters.Time("@now", runtime.Clock.GetUtcNow()),
+        var now = runtime.Clock.GetUtcNow();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        var workspaceId = await WriteAdmission.AdmitWorkspaceAsync(db, workspaceName, ct);
+        var tombstoned = await db.Database
+            .SqlQueryRaw<TombstonedRow>(
+                """
+                UPDATE dbo.Conclusions SET DeletedAt = @now
+                OUTPUT inserted.Id, inserted.CollectionId
+                WHERE WorkspaceId = @workspace AND PublicId = @publicId AND DATALENGTH(PublicId) = DATALENGTH(@publicId) AND DeletedAt IS NULL
+                """,
+                SqlParameters.Time("@now", now),
                 SqlParameters.Long("@workspace", workspaceId),
-                SqlParameters.Text("@publicId", publicId),
+                SqlParameters.Text("@publicId", publicId))
+            .ToListAsync(ct);
+        if (tombstoned is [var row])
+        {
+            await CascadeAndRefreshAsync(db, workspaceId, workspaceName, [row.Id], [row.CollectionId], now, ct);
+        }
+
+        await transaction.CommitAsync(ct);
+    }
+
+    /// <remarks>
+    /// One snapshot statement over the collection's live rows, seeking each row's source links; a source matches by exact
+    /// public id (<c>BIN2</c> and length, as <see cref="ResolveSourcesAsync"/>), tombstoned or not.
+    /// </remarks>
+    public async Task<IReadOnlyList<ConclusionRecord>> ListDerivedFromAsync(
+        string workspaceName,
+        string observerName,
+        string observedName,
+        IReadOnlyList<string> sourcePublicIds,
+        int limit,
+        CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(sourcePublicIds);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        await using var db = await runtime.OpenAsync(ct);
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
+        if (sourcePublicIds.Count == 0)
+        {
+            return [];
+        }
+
+        if (await FindScopeAsync(db, workspaceId, observerName, observedName, sessionName: null, ct) is not { } scope)
+        {
+            return [];
+        }
+
+        var rows = await db.Database
+            .SqlQueryRaw<ConclusionRow>(
+                string.Concat(
+                    "SELECT TOP (@limit) * FROM (",
+                    SelectRows,
+                    """
+                     WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL AND EXISTS (
+                        SELECT 1 FROM dbo.ConclusionSources AS cs
+                        JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId AND src.WorkspaceId = @workspace
+                        JOIN OPENJSON(@ids) AS j
+                          ON src.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(src.PublicId) = DATALENGTH(j.[value])
+                        WHERE cs.DerivedId = c.Id)) AS r
+                    ORDER BY r.Id
+                    """),
+                SqlParameters.Int("@limit", limit),
+                SqlParameters.Long("@collection", scope.CollectionId),
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.LongText("@ids", JsonSerializer.Serialize(sourcePublicIds.Distinct(StringComparer.Ordinal))))
+            .ToListAsync(ct);
+        return await ToRecordsAsync(db, workspaceId, workspaceName, rows, ct);
+    }
+
+    /// <summary>
+    /// The aftermath of tombstoning or removing conclusions inside the caller's transaction, which holds the workspace's S
+    /// admission (D11, D28, D37): runs the support cascade (<see cref="ConclusionSupportCascade"/>) from
+    /// <paramref name="goneIds"/>, then enqueues one unscoped deletion <see cref="DreamType.CardRefresh"/>, available
+    /// <see cref="DreamDefaults.DeletionRefreshDelay"/> after <paramref name="now"/>, for each collection of
+    /// <paramref name="collectionIds"/> and each collection the cascade tombstoned in, through the already-admitted
+    /// <see cref="DreamEnqueue.EnqueueAdmittedAsync"/> (nothing under a workspace being deleted).
+    /// </summary>
+    /// <remarks>
+    /// The cascade reports only how many rows fell, so the fallen rows are found again by walking the source links from
+    /// <paramref name="goneIds"/> to rows tombstoned at exactly <paramref name="now"/>, with a seen set (links may form
+    /// cycles). A row another writer tombstoned at the same instant on that path is counted too: one spare refresh.
+    /// </remarks>
+    /// <exception cref="DreamEnqueueContentionException">A unit's application lock timed out or was a deadlock victim.</exception>
+    internal static async Task CascadeAndRefreshAsync(
+        NachosDbContext db,
+        long workspaceId,
+        string workspaceName,
+        IReadOnlyCollection<long> goneIds,
+        IEnumerable<long> collectionIds,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var collections = new SortedSet<long>(collectionIds);
+        if (await ConclusionSupportCascade.RunAsync(db, workspaceId, goneIds, now, ct) > 0)
+        {
+            collections.UnionWith(await FallenCollectionsAsync(db, workspaceId, goneIds, now, ct));
+        }
+
+        if (collections.Count == 0)
+        {
+            return;
+        }
+
+        var pairs = await db.Database
+            .SqlQueryRaw<PairRow>(
+                """
+                SELECT o.Name AS ObserverName, d.Name AS ObservedName
+                FROM dbo.Collections AS k
+                JOIN dbo.Peers AS o ON o.Id = k.ObserverPeerId
+                JOIN dbo.Peers AS d ON d.Id = k.ObservedPeerId
+                WHERE k.WorkspaceId = @workspace AND k.Id IN (SELECT CAST([value] AS bigint) FROM OPENJSON(@ids))
+                """,
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.LongText("@ids", JsonSerializer.Serialize(collections)))
+            .ToListAsync(ct);
+        await DreamEnqueue.EnqueueAdmittedAsync(
+            db,
+            workspaceId,
+            [
+                .. pairs.Select(pair => new DreamRequest(
+                    workspaceName, DreamType.CardRefresh, pair.ObserverName, pair.ObservedName, Rebuild: false, SessionName: null, DreamTrigger.Deletion)),
             ],
+            now + DreamDefaults.DeletionRefreshDelay,
+            now,
             ct);
+    }
+
+    /// <summary>The collections of the rows the cascade from <paramref name="goneIds"/> tombstoned at <paramref name="now"/>.</summary>
+    private static async Task<HashSet<long>> FallenCollectionsAsync(
+        NachosDbContext db, long workspaceId, IReadOnlyCollection<long> goneIds, DateTimeOffset now, CancellationToken ct)
+    {
+        var seen = new HashSet<long>(goneIds);
+        var collections = new HashSet<long>();
+        IReadOnlyCollection<long> frontier = goneIds;
+        while (frontier.Count > 0)
+        {
+            var fallen = await db.Database
+                .SqlQueryRaw<TombstonedRow>(
+                    """
+                    SELECT DISTINCT d.Id, d.CollectionId
+                    FROM dbo.ConclusionSources AS cs
+                    JOIN OPENJSON(@frontier) WITH (Id bigint '$') AS f ON f.Id = cs.SourceId
+                    JOIN dbo.Conclusions AS d ON d.Id = cs.DerivedId
+                    WHERE d.WorkspaceId = @workspace AND d.DeletedAt = @now
+                    """,
+                    SqlParameters.LongText("@frontier", JsonSerializer.Serialize(frontier)),
+                    SqlParameters.Long("@workspace", workspaceId),
+                    SqlParameters.Time("@now", now))
+                .ToListAsync(ct);
+            frontier = [.. fallen.Where(row => seen.Add(row.Id)).Select(row => row.Id)];
+            collections.UnionWith(fallen.Select(row => row.CollectionId));
+        }
+
+        return collections;
     }
 
     /// <remarks>
@@ -637,13 +785,14 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
     /// <summary>
     /// The live conclusions a derivation corroborates or replaces, in <c>Id</c> order, each with how much it is re-derived
-    /// (each corroboration counts; a replacement counts once unless the id is also corroborated) and its last replacement.
-    /// Missing and tombstoned ids are left out.
+    /// (each corroboration counts; a replacement counts once unless the id is also corroborated), its last replacement and
+    /// the message ids that corroborated it, if any. Missing and tombstoned ids are left out.
     /// </summary>
     private static async Task<List<Target>> ResolveTargetsAsync(
         NachosDbContext db,
         long workspaceId,
         IReadOnlyList<string> corroborations,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? corroborationSources,
         List<OwnedReplacement> replacements,
         CancellationToken ct)
     {
@@ -672,7 +821,8 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
                 var replacementCount = replacements.Count(r => string.Equals(r.ConclusionId, row.PublicId, StringComparison.Ordinal));
                 var increment = corroborated.TryGetValue(row.PublicId, out var count) ? count : replacementCount;
                 var replacement = replacements.LastOrDefault(r => string.Equals(r.ConclusionId, row.PublicId, StringComparison.Ordinal));
-                return new Target(row.Id, row.CollectionId, increment, replacement);
+                var sources = corroborated.ContainsKey(row.PublicId) ? corroborationSources?.GetValueOrDefault(row.PublicId) : null;
+                return new Target(row.Id, row.CollectionId, increment, replacement, sources);
             }),
         ];
     }
@@ -689,7 +839,11 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         }
     }
 
-    /// <summary>Applies corroborations and replacements, one row at a time in <c>Id</c> order; a row tombstoned meanwhile is left alone.</summary>
+    /// <summary>
+    /// Applies corroborations and replacements, one row at a time in <c>Id</c> order; a row tombstoned meanwhile is left
+    /// alone. A row with corroborating message ids is first read under an update lock, so the merge of its
+    /// <c>source_message_ids</c> loses no concurrent metadata write.
+    /// </summary>
     private static async Task RederiveAsync(NachosDbContext db, List<Target> targets, CancellationToken ct)
     {
         foreach (var target in targets)
@@ -700,6 +854,12 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
                 SqlParameters.Long("@id", target.Id),
             };
             var assignments = "TimesDerived = TimesDerived + @increment";
+            if (target.Sources is { Count: > 0 } sources && await ReadMetadataForUpdateAsync(db, target.Id, ct) is { } stored)
+            {
+                parameters.Add(SqlParameters.LongText("@metadata", MergeSourceMessageIds(stored, sources)));
+                assignments += ", InternalMetadata = @metadata";
+            }
+
             if (target.Replacement is { } replacement)
             {
                 parameters.Add(SqlParameters.LongText("@content", replacement.Content));
@@ -718,6 +878,27 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             var sql = string.Concat("UPDATE dbo.Conclusions SET ", assignments, " WHERE Id = @id AND DeletedAt IS NULL");
             await db.Database.ExecuteSqlRawAsync(sql, parameters, ct);
         }
+    }
+
+    /// <summary>The row's stored internal metadata, update-locked to commit; null when it is gone or tombstoned.</summary>
+    private static async Task<string?> ReadMetadataForUpdateAsync(NachosDbContext db, long id, CancellationToken ct) =>
+        (await db.Database
+            .SqlQueryRaw<string>(
+                "SELECT InternalMetadata AS [Value] FROM dbo.Conclusions WITH (UPDLOCK, ROWLOCK) WHERE Id = @id AND DeletedAt IS NULL",
+                SqlParameters.Long("@id", id))
+            .ToListAsync(ct))
+        .SingleOrDefault();
+
+    /// <summary>
+    /// <paramref name="stored"/> with <c>source_message_ids</c> replaced by the ordered, ordinally de-duplicated union of
+    /// the ids already there and <paramref name="sources"/>.
+    /// </summary>
+    private static string MergeSourceMessageIds(string stored, IReadOnlyList<string> sources)
+    {
+        var metadata = SqlJson.FromStorage(stored);
+        IEnumerable<string> existing = metadata["source_message_ids"] is JsonArray ids ? [.. ids.Select(id => id!.GetValue<string>())] : [];
+        metadata["source_message_ids"] = new JsonArray([.. existing.Concat(sources).Distinct(StringComparer.Ordinal).Select(id => JsonValue.Create(id))]);
+        return SqlJson.ToStorage(metadata, JsonField.InternalMetadata);
     }
 
     private static async Task<IReadOnlyList<ConclusionRecord>> ToRecordsAsync(
@@ -780,7 +961,11 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
     private sealed record References(long CollectionId, long? SessionId);
 
-    private sealed record Target(long Id, long CollectionId, int Increment, OwnedReplacement? Replacement);
+    private sealed record Target(long Id, long CollectionId, int Increment, OwnedReplacement? Replacement, IReadOnlyList<string>? Sources);
+
+    private sealed record TombstonedRow(long Id, long CollectionId);
+
+    private sealed record PairRow(string ObserverName, string ObservedName);
 
     private sealed record CollectionRow(int NewExplicitCount, DateTimeOffset? LastActivityAt, DateTimeOffset? LastDreamAt, DateTimeOffset CreatedAt);
 

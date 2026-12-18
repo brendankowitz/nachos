@@ -1,4 +1,6 @@
+using System.Text.Json.Nodes;
 using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
@@ -288,4 +290,93 @@ public abstract class M3StoreContractTests : M3ContractTestBase
 
         await store.WorkQueue.RenewAsync(lease, Lease, Ct);
     }
+
+    /// <summary>D10: corroboration appends the re-deriving messages to <c>source_message_ids</c>, the ids already there first.</summary>
+    [Fact]
+    public async Task CorroborationMergesSourceMessageIdsInOrder()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ObservedSessionAsync(store);
+        var told = await ProvenancedAsync(store, workspace, session, "bob likes tea", "m1", "m2");
+
+        await CorroborateAsync(store, workspace, session, [told.PublicId], new() { [told.PublicId] = ["m3", "m4"] });
+
+        var after = (await store.Conclusions.GetAsync(workspace, told.PublicId, Ct)).ShouldNotBeNull();
+        SourceMessageIds(after).ShouldBe(["m1", "m2", "m3", "m4"]);
+        after.TimesDerived.ShouldBe(2);
+        after.InternalMetadata["prompt"]!.GetValue<string>().ShouldBe("deriver.v1");
+    }
+
+    /// <summary>D10: the union is ordinal and de-duplicated, both against the ids already there and within the supply.</summary>
+    [Fact]
+    public async Task CorroborationUnionIsDeduplicated()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ObservedSessionAsync(store);
+        var told = await ProvenancedAsync(store, workspace, session, "bob likes tea", "m1", "m2");
+        var bare = (await store.Conclusions.InsertAsync(
+            workspace, [new NewConclusion("alice", "bob", session, ConclusionLevel.Explicit, "bob likes rain", null, [], null)], Ct)).Single();
+
+        await CorroborateAsync(
+            store,
+            workspace,
+            session,
+            [told.PublicId, bare.PublicId],
+            new() { [told.PublicId] = ["m2", "M1", "m3", "m3", "m1"], [bare.PublicId] = ["m5", "m5", "m4"] });
+
+        SourceMessageIds((await store.Conclusions.GetAsync(workspace, told.PublicId, Ct)).ShouldNotBeNull()).ShouldBe(["m1", "m2", "M1", "m3"]);
+        SourceMessageIds((await store.Conclusions.GetAsync(workspace, bare.PublicId, Ct)).ShouldNotBeNull()).ShouldBe(["m5", "m4"]);
+    }
+
+    /// <summary>
+    /// D10: sources are optional; without them a corroboration still counts each occurrence and leaves the provenance as
+    /// it was. Guard.
+    /// </summary>
+    [Fact]
+    public async Task CorroborationWithoutSourcesKeepsTimesDerivedBehaviour()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ObservedSessionAsync(store);
+        var told = await ProvenancedAsync(store, workspace, session, "bob likes tea", "m1");
+
+        await CorroborateAsync(store, workspace, session, [told.PublicId, told.PublicId], sources: null);
+
+        var after = (await store.Conclusions.GetAsync(workspace, told.PublicId, Ct)).ShouldNotBeNull();
+        after.TimesDerived.ShouldBe(3);
+        SourceMessageIds(after).ShouldBe(["m1"]);
+    }
+
+    /// <summary>A workspace with alice (observing others) and bob as members of one session.</summary>
+    private static async Task<(string Workspace, string Session)> ObservedSessionAsync(IMemoryStore store)
+    {
+        var (workspace, session) = await NewSessionAsync(store);
+        await store.Sessions.AddPeersAsync(
+            workspace, session, new Dictionary<string, SessionPeerConfig> { ["alice"] = new(ObserveOthers: true), ["bob"] = new() }, Ct);
+        return (workspace, session);
+    }
+
+    /// <summary>An explicit conclusion of (alice, bob) whose provenance names <paramref name="messageIds"/>.</summary>
+    private static async Task<ConclusionRecord> ProvenancedAsync(
+        IMemoryStore store, string workspace, string session, string content, params string[] messageIds)
+    {
+        var metadata = new JsonObject
+        {
+            ["source_message_ids"] = new JsonArray([.. messageIds.Select(id => (JsonNode)id)]),
+            ["prompt"] = "deriver.v1",
+        };
+        return (await store.Conclusions.InsertAsync(
+            workspace, [new NewConclusion("alice", "bob", session, ConclusionLevel.Explicit, content, null, [], metadata)], Ct)).Single();
+    }
+
+    /// <summary>Commits a derivation of a new message from bob that only corroborates <paramref name="ids"/>.</summary>
+    private static async Task CorroborateAsync(
+        IMemoryStore store, string workspace, string session, IReadOnlyList<string> ids, Dictionary<string, IReadOnlyList<string>>? sources)
+    {
+        await store.Messages.AppendAsync(workspace, session, [Msg("bob", "I still like tea.")], null, [DeriveIntent.Derive], Ct);
+        var lease = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        await store.Conclusions.CommitDerivationAsync(lease, new DerivationChanges(workspace, [], ids, [], sources), Ct);
+    }
+
+    private static IReadOnlyList<string> SourceMessageIds(ConclusionRecord conclusion) =>
+        [.. conclusion.InternalMetadata["source_message_ids"]!.AsArray().Select(id => id!.GetValue<string>())];
 }

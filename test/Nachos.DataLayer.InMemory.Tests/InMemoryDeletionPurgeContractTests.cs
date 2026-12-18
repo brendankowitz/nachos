@@ -8,4 +8,7 @@ namespace Nachos.DataLayer.InMemory.Tests;
 public sealed class InMemoryDeletionPurgeContractTests : DeletionPurgeContractTests
 {
     protected override IMemoryStore CreateStore(TimeProvider clock) => new InMemoryMemoryStore(clock);
+
+    protected override Task<IReadOnlyList<DreamItemSnapshot>> ReadDreamItemsAsync(IMemoryStore store) =>
+        InMemoryDeletionContractTests.ReadDreamItems(store);
 }

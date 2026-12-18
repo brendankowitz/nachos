@@ -26,4 +26,6 @@ public sealed class SqlDeletionPurgeContractTests(SqlServerFixture fixture) : De
     protected override IMemoryStore CreateStore(TimeProvider clock) => Database.CreateStore(clock);
 
     protected override Task ResetQueueAsync(IMemoryStore store) => Database.ResetQueueAsync();
+
+    protected override Task<IReadOnlyList<DreamItemSnapshot>> ReadDreamItemsAsync(IMemoryStore store) => Database.ReadDreamItemsAsync();
 }
