@@ -1,0 +1,75 @@
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Nachos.Abstractions.Domain;
+using Nachos.Core.Memory;
+
+namespace Nachos.Core.Dreaming;
+
+/// <summary>
+/// What one dream specialist run reads: the collection, the request's optional session scope (D29), the visibility policy
+/// every read takes, and the card the agent starts from.
+/// </summary>
+/// <remarks>
+/// The policy is the one the run reads as the observer (M4 D8). The session scope narrows two tools only
+/// (<see cref="DreamToolset"/>); it never widens the policy.
+/// </remarks>
+public sealed class DreamAgentContext
+{
+    // Model-bound text, as the Deriver writes it: an escape spends budget on no information.
+    private static readonly JsonSerializerOptions ModelText = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>
+    /// A context over <paramref name="card"/>, the collection's live card (the begin-time card, or the one an earlier phase
+    /// committed), or null when there is none.
+    /// </summary>
+    /// <exception cref="ArgumentException"><paramref name="card"/> belongs to another workspace or collection.</exception>
+    public DreamAgentContext(DreamRequest request, PeerCardRecord? card, VisibilityPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(policy);
+        if (card is not null && (card.WorkspaceName != request.WorkspaceName || card.ObserverName != request.ObserverName
+            || card.ObservedName != request.ObservedName))
+        {
+            throw new ArgumentException("The card is not the card of the dream's collection.", nameof(card));
+        }
+
+        Request = request;
+        Policy = policy;
+        // A rebuild starts from no card (§11.10); a card the policy hides (§11.8) never reaches the model.
+        CardEntries = request.Rebuild || !policy.IncludesPeerCard ? null : card?.Entries;
+    }
+
+    public DreamRequest Request { get; }
+
+    public string WorkspaceName => Request.WorkspaceName;
+
+    public string ObserverName => Request.ObserverName;
+
+    public string ObservedName => Request.ObservedName;
+
+    /// <summary>The session the request is scoped to, or null.</summary>
+    public string? SessionName => Request.SessionName;
+
+    public VisibilityPolicy Policy { get; }
+
+    /// <summary>
+    /// The card entries the agent starts from, or null when it starts from no card: there is none, the request rebuilds it,
+    /// or the policy hides cards.
+    /// </summary>
+    public IReadOnlyList<string>? CardEntries { get; }
+
+    /// <summary>
+    /// The first user message of the run: one JSON document of the peers, the session scope, the rebuild flag and the card.
+    /// It holds nothing else, so it holds nothing the observer could not read.
+    /// </summary>
+    public string ToUserMessage() =>
+        new JsonObject
+        {
+            ["observer"] = ObserverName,
+            ["observed"] = ObservedName,
+            ["session_id"] = SessionName,
+            ["rebuild"] = Request.Rebuild,
+            ["peer_card"] = CardEntries is null ? null : new JsonArray([.. CardEntries.Select(entry => JsonValue.Create(entry))]),
+        }.ToJsonString(ModelText);
+}

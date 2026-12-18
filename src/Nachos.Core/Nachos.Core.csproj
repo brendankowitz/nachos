@@ -12,6 +12,9 @@
     <EmbeddedResource Include="Summarizer\Prompts\summary-long.v1.md" LogicalName="Nachos.Core.Summarizer.Prompts.summary-long.v1.md" />
     <EmbeddedResource Include="Dialectic\Prompts\dialectic.v1.md" LogicalName="Nachos.Core.Dialectic.Prompts.dialectic.v1.md" />
     <EmbeddedResource Include="Dialectic\Prompts\dialectic-synthesis.v1.md" LogicalName="Nachos.Core.Dialectic.Prompts.dialectic-synthesis.v1.md" />
+    <EmbeddedResource Include="Dreaming\Prompts\dream-deduction.v1.md" LogicalName="Nachos.Core.Dreaming.Prompts.dream-deduction.v1.md" />
+    <EmbeddedResource Include="Dreaming\Prompts\dream-induction.v1.md" LogicalName="Nachos.Core.Dreaming.Prompts.dream-induction.v1.md" />
+    <EmbeddedResource Include="Dreaming\Prompts\dream-card-refresh.v1.md" LogicalName="Nachos.Core.Dreaming.Prompts.dream-card-refresh.v1.md" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.AI" />

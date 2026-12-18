@@ -26,10 +26,13 @@ public static class NachosDeriverBuilderExtensions
 
     /// <summary>
     /// Offline AI for local runs and demos without a model: the <see cref="DeterministicEmbeddingGenerator"/>, and a chat
-    /// client that answers three agents: each Deriver request by returning every target-peer message, verbatim, as one
-    /// fact sourced from that message; each Summarizer request with the first characters of the newest messages; and each
+    /// client that answers six agents: each Deriver request by returning every target-peer message, verbatim, as one
+    /// fact sourced from that message; each Summarizer request with the first characters of the newest messages; each
     /// dialectic request from the conclusions already in its input, never calling a tool (a structured request gets a
-    /// minimal instance of its schema). Other agents' requests throw <see cref="NotSupportedException"/>.
+    /// minimal instance of its schema); and each request of the dream agents (<see cref="DreamAgentLoop.DeductionAgent"/>,
+    /// <see cref="DreamAgentLoop.InductionAgent"/> and <see cref="DreamAgentLoop.CardRefreshAgent"/>) with the final answer
+    /// "no changes" and no tool call, so a dream completes and changes nothing. Other agents' requests throw
+    /// <see cref="NotSupportedException"/>.
     /// </summary>
     /// <remarks>
     /// This is <b>not a memory-quality mode</b>: nothing is extracted, normalized into third-person facts or filtered, so

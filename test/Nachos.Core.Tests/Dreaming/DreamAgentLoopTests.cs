@@ -1,0 +1,271 @@
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging.Abstractions;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Domain;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dialectic.Tools;
+using Nachos.Core.Dreaming;
+using Nachos.Core.Llm;
+using Nachos.Core.Memory;
+using Nachos.Core.Tests.Memory;
+using Nachos.Core.Tokens;
+using Nachos.Testing;
+using Shouldly;
+
+namespace Nachos.Core.Tests.Dreaming;
+
+public sealed class DreamAgentLoopTests
+{
+    [Fact]
+    public async Task StopsOnFinalAnswer()
+    {
+        using var kit = new DreamLoopKit();
+        kit.Chat.EnqueueText("no changes needed");
+
+        var answer = await kit.RunAsync(DreamAgentLoop.InductionAgent);
+
+        answer.ShouldBe("no changes needed");
+        var request = kit.Chat.Requests.ShouldHaveSingleItem();
+        request.Messages.Select(m => m.Role).ShouldBe([ChatRole.System, ChatRole.User]);
+        request.Messages[0].Text.ShouldBe(DreamAgentLoop.Prompt(DreamAgentLoop.InductionAgent).Render(new Dictionary<string, string>()));
+        request.Messages[1].Text.ShouldBe(kit.Context.ToUserMessage());
+        request.Options!.Tools!.Select(tool => tool.Name).ShouldBe([DreamLoopKit.Echo]);
+        request.Options.ToolMode.ShouldBe(ChatToolMode.Auto);
+        kit.Echoed.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task ExecutesToolCallsAndFeedsResults()
+    {
+        using var kit = new DreamLoopKit();
+        kit.Model = new MalformedFirstCallClient(kit.Chat);
+        kit.Chat.EnqueueToolCalls((DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }), ("no_such_tool", new JsonObject()))
+            .EnqueueText("done");
+
+        var answer = await kit.RunAsync();
+
+        answer.ShouldBe("done");
+        var requests = kit.Chat.Requests;
+        requests.Count.ShouldBe(2);
+        // Arguments the adapter could not parse are answered with an error, without running the tool (as M4 does).
+        var afterMalformed = requests[0].Messages;
+        afterMalformed[^2].Contents.OfType<FunctionCallContent>().ShouldHaveSingleItem().CallId.ShouldBe("bad-call");
+        var malformed = afterMalformed[^1].Contents.OfType<FunctionResultContent>().ShouldHaveSingleItem();
+        malformed.CallId.ShouldBe("bad-call");
+        malformed.Result.ShouldBe(BoundDialecticTool.ErrorResult("the arguments are not valid JSON"));
+
+        // Every call of a turn is answered in order: a known tool with its result, an unknown one with an error.
+        var next = requests[1].Messages;
+        next[^2].Role.ShouldBe(ChatRole.Assistant);
+        next[^1].Role.ShouldBe(ChatRole.Tool);
+        var calls = next[^2].Contents.OfType<FunctionCallContent>().ToList();
+        var results = next[^1].Contents.OfType<FunctionResultContent>().ToList();
+        calls.Select(call => call.Name).ShouldBe([DreamLoopKit.Echo, "no_such_tool"]);
+        results.Select(result => result.CallId).ShouldBe(calls.Select(call => call.CallId));
+        results.Select(result => result.Result).ShouldBe(["found tea", BoundDialecticTool.ErrorResult("unknown tool")]);
+        kit.Echoed.ShouldBe(["tea"]);
+    }
+
+    [Fact]
+    public async Task RoundCapThrowsSpecialistException()
+    {
+        using var kit = new DreamLoopKit();
+        kit.Options.MaxToolRounds = 2;
+        kit.Chat.CallWhileToolsOffered(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }, "unreachable");
+
+        var error = await Should.ThrowAsync<DreamSpecialistException>(() => kit.RunAsync());
+
+        error.Reason.ShouldBe(DreamPartialReason.ToolRoundCap);
+        kit.Echoed.Count.ShouldBe(2, "only MaxToolRounds rounds of tool calls run");
+        kit.Chat.Requests.Count.ShouldBe(3, "the call after the last round still asked for tools");
+    }
+
+    [Fact]
+    public async Task TransientProviderFailurePropagates()
+    {
+        // A provider failure, first call or later, propagates unchanged, so the queue can release the item without
+        // charging an attempt (§10.4).
+        using var kit = new DreamLoopKit();
+        var busy = new HttpRequestException("busy", null, HttpStatusCode.ServiceUnavailable);
+        kit.Chat.EnqueueFailure(busy);
+        (await Should.ThrowAsync<HttpRequestException>(() => kit.RunAsync())).ShouldBeSameAs(busy);
+
+        var later = new HttpRequestException("too many", null, HttpStatusCode.TooManyRequests);
+        kit.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueFailure(later);
+        (await Should.ThrowAsync<HttpRequestException>(() => kit.RunAsync())).ShouldBeSameAs(later);
+
+        // A lost lease or a cancellation inside a tool is never turned into a tool result.
+        var lost = new LeaseLostException("dream:omni:W:bob:alice");
+        kit.Chat.EnqueueToolCall("lose_lease", []);
+        (await Should.ThrowAsync<LeaseLostException>(() => kit.RunAsync(tools: [new TestFunction("lose_lease", _ => throw lost)])))
+            .ShouldBeSameAs(lost);
+        using var cts = new CancellationTokenSource();
+        kit.Chat.EnqueueToolCall("cancel", []);
+        await Should.ThrowAsync<OperationCanceledException>(() => kit.RunAsync(tools: [new TestFunction("cancel", _ =>
+        {
+            cts.Cancel();
+            cts.Token.ThrowIfCancellationRequested();
+            return "never";
+        })], ct: cts.Token));
+    }
+
+    [Fact]
+    public async Task ChargesInputBudget()
+    {
+        using var kit = new DreamLoopKit();
+        kit.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueText("done");
+        var budget = new InputBudget(100_000);
+
+        await kit.RunAsync(budget: budget);
+
+        // The budget holds exactly what the last call sent: the prompt, the context, the declarations and the round.
+        kit.Chat.Requests.Count.ShouldBe(2);
+        var last = kit.Chat.Requests[^1];
+        budget.Remaining.ShouldBe(100_000 - ModelInputRendering.Count(kit.Counter, last.Messages, last.Options!.Tools));
+        var fixedPart = kit.Chat.Requests[0];
+        var fixedTokens = ModelInputRendering.Count(kit.Counter, fixedPart.Messages, fixedPart.Options!.Tools);
+
+        // A round that does not fit is not run: the specialist answers without tools, within what was charged.
+        using var tight = new DreamLoopKit();
+        tight.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueText("out of room");
+        (await tight.RunAsync(budget: new InputBudget(fixedTokens + 5))).ShouldBe("out of room");
+        tight.Echoed.ShouldBeEmpty();
+        tight.Chat.Requests.Count.ShouldBe(2);
+        tight.Chat.Requests[1].Options!.Tools.ShouldBeNull();
+        tight.Chat.Requests[1].Messages.Count.ShouldBe(2);
+
+        // A prompt and context that do not fit end the specialist before any model call.
+        using var tiny = new DreamLoopKit();
+        var error = await Should.ThrowAsync<DreamSpecialistException>(() => tiny.RunAsync(budget: new InputBudget(fixedTokens - 1)));
+        error.Reason.ShouldBeNull();
+        tiny.Chat.Requests.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task TagsAgentAndPromptOnEveryCall()
+    {
+        foreach (var agent in DreamAgentLoop.Agents)
+        {
+            using var kit = new DreamLoopKit();
+            kit.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueText("done");
+
+            await kit.RunAsync(agent);
+
+            var requests = kit.Chat.Requests;
+            requests.Count.ShouldBe(2);
+            var prompt = DreamAgentLoop.Prompt(agent);
+            prompt.Id.ShouldBe(agent);
+            prompt.Version.ShouldBe("1");
+            foreach (var request in requests)
+            {
+                var tags = request.Options!.AdditionalProperties!;
+                tags[AgentCallTags.AgentTag].ShouldBe(agent);
+                tags[AgentCallTags.WorkspaceTag].ShouldBe(MemoryFixture.W);
+                tags[AgentCallTags.PromptTag].ShouldBe($"{agent}@1");
+            }
+
+            // One pin per run (M4 D12): every call after the first success stays on the provider that answered it.
+            requests[0].Options!.AdditionalProperties![FallbackPin.PropertyKey].ShouldBeOfType<FallbackPin>()
+                .ShouldBeSameAs(requests[1].Options!.AdditionalProperties![FallbackPin.PropertyKey]);
+        }
+
+        using var unknown = new DreamLoopKit();
+        await Should.ThrowAsync<ArgumentException>(() =>
+            unknown.CreateLoop().RunAsync("dream", DreamAgentLoop.Prompt(DreamAgentLoop.DeductionAgent), unknown.Context, [],
+                new InputBudget(100_000), CancellationToken.None));
+        unknown.Chat.Requests.ShouldBeEmpty();
+    }
+
+    /// <summary>Answers its first call with a tool call whose arguments did not parse, then defers to <paramref name="then"/>.</summary>
+    private sealed class MalformedFirstCallClient(IChatClient then) : IChatClient
+    {
+        private int _calls;
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            Interlocked.Increment(ref _calls) == 1
+                ? Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
+                    [new FunctionCallContent("bad-call", DreamLoopKit.Echo) { Exception = new JsonException("cut short") }])))
+                : then.GetResponseAsync(messages, options, cancellationToken);
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+}
+
+/// <summary>
+/// A <see cref="DreamAgentLoop"/> over scripted chat (or <see cref="Model"/>), in which bob dreams about alice in workspace W
+/// with one tool, <see cref="Echo"/>, that answers <c>found {query}</c>.
+/// </summary>
+internal sealed class DreamLoopKit : IDisposable
+{
+    public const string Echo = DreamToolNames.SearchMessages;
+
+    private NachosChatClients? _clients;
+
+    public ScriptedChatClient Chat { get; } = new();
+
+    /// <summary>Answers instead of <see cref="Chat"/> when set before the first run.</summary>
+    public IChatClient? Model { get; set; }
+
+    public TiktokenTokenCounter Counter { get; } = new();
+
+    public DreamOptions Options { get; } = new();
+
+    public List<string> Echoed { get; } = [];
+
+    public DreamAgentContext Context { get; } = new(
+        new DreamRequest(MemoryFixture.W, DreamType.Omni, "bob", "alice", false, null, DreamTrigger.Idle), null,
+        VisibilityPolicy.Unrestricted);
+
+    public DreamAgentLoop CreateLoop()
+    {
+        _clients ??= new NachosChatClients(
+            new LlmOptions { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } }, _ => Model ?? Chat,
+            NullLogger.Instance);
+        return new DreamAgentLoop(_clients, Counter, Microsoft.Extensions.Options.Options.Create(Options));
+    }
+
+    public AIFunction EchoTool() => new TestFunction(Echo, arguments =>
+    {
+        var query = ((JsonElement)arguments["query"]!).GetString()!;
+        Echoed.Add(query);
+        return $"found {query}";
+    });
+
+    public Task<string> RunAsync(
+        string agent = DreamAgentLoop.DeductionAgent,
+        IReadOnlyList<AIFunction>? tools = null,
+        InputBudget? budget = null,
+        CancellationToken ct = default) =>
+        CreateLoop().RunAsync(agent, DreamAgentLoop.Prompt(agent), Context, tools ?? [EchoTool()],
+            budget ?? new InputBudget(Options.MaxInputTokens), ct);
+
+    public void Dispose() => _clients?.Dispose();
+}
+
+/// <summary>A tool whose result is the text <paramref name="invoke"/> returns; its exceptions propagate unchanged.</summary>
+internal sealed class TestFunction(string name, Func<AIFunctionArguments, string> invoke) : AIFunction
+{
+    private static readonly JsonElement Schema =
+        JsonElement.Parse("""{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}""");
+
+    public override string Name => name;
+
+    public override string Description => $"The {name} test tool.";
+
+    public override JsonElement JsonSchema => Schema;
+
+    protected override ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken) =>
+        ValueTask.FromResult<object?>(invoke(arguments));
+}

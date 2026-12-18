@@ -31,6 +31,13 @@ public sealed class DependencyRuleTests
     }
 
     [Fact]
+    public void DreamSourceNameMatchesTelemetry()
+    {
+        // D12: ServiceDefaults registers the dream source and meter by a repeated name; this pins it to the one Core emits.
+        Nachos.ServiceDefaults.Extensions.DreamSourceName.ShouldBe(Nachos.Core.Dreaming.DreamTelemetry.SourceName);
+    }
+
+    [Fact]
     public void Abstractions_ReferencesOnlyBcl()
     {
         var references = ReferenceNames(typeof(Nachos.Abstractions.AssemblyMarker));
