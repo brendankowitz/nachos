@@ -80,8 +80,7 @@ internal static class DreamEnqueue
     /// <summary>
     /// Maps an <c>sp_getapplock</c> result: granted (0 or 1) returns; a timeout (-1) or deadlock victim (-3) is retryable
     /// contention; a cancelled request (-2) is the caller's cancellation when <paramref name="ct"/> is cancelled and
-    /// otherwise retryable contention (the server cancels requests too); anything else (-999, a parameter or call error) is
-    /// a failure.
+    /// otherwise a non-retryable server cancellation. Other results (-999, a parameter or call error) are failures.
     /// </summary>
     internal static void ThrowIfLockFailed(int result, string resource, CancellationToken ct)
     {
@@ -96,7 +95,7 @@ internal static class DreamEnqueue
             case -2 when ct.IsCancellationRequested:
                 throw new OperationCanceledException($"The application lock '{resource}' request was cancelled.", ct);
             case -2:
-                throw new DreamEnqueueContentionException($"The application lock '{resource}' request was cancelled by the server.");
+                throw new InvalidOperationException($"The application lock '{resource}' request was cancelled by the server (result -2).");
             default:
                 throw new InvalidOperationException($"The application lock '{resource}' failed with result {result}.");
         }
@@ -349,7 +348,6 @@ internal static class DreamEnqueue
 }
 
 /// <summary>
-/// A dream producer's or a collection's support application lock timed out (-1), was chosen as a deadlock victim (-3) or
-/// was cancelled by the server under a live token (-2): retryable.
+/// A dream producer's or a collection's support application lock timed out (-1) or was chosen as a deadlock victim (-3).
 /// </summary>
 internal sealed class DreamEnqueueContentionException(string message) : Exception(message);

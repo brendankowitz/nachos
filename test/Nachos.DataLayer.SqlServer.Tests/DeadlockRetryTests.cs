@@ -145,17 +145,13 @@ public sealed class DeadlockRetryTests
         Should.NotThrow(() => DreamEnqueue.ThrowIfLockFailed(1, Resource, CancellationToken.None));
     }
 
-    /// <summary>
-    /// <c>sp_getapplock</c> returns -2 when its request is cancelled, which the server also does for reasons of its own
-    /// (an attention or a killed request): with the caller's token live that is contention, retried like a timeout.
-    /// </summary>
     [Fact]
-    public async Task LockResultMinus2WithALiveTokenIsRetriedContention()
+    public async Task LockResultMinus2WithALiveTokenFailsWithoutRetry()
     {
         using var live = new CancellationTokenSource();
         var calls = 0;
 
-        var thrown = await Should.ThrowAsync<DreamEnqueueContentionException>(() => DeadlockRetry.RunAsync<int>(
+        var thrown = await Should.ThrowAsync<InvalidOperationException>(() => DeadlockRetry.RunAsync<int>(
             ct =>
             {
                 calls++;
@@ -165,7 +161,9 @@ public sealed class DeadlockRetryTests
             live.Token));
 
         thrown.Message.ShouldContain(Resource);
-        calls.ShouldBe(3);
+        thrown.Message.ShouldContain("-2");
+        thrown.Message.ShouldContain("cancelled by the server");
+        calls.ShouldBe(1);
     }
 
     [Fact]
