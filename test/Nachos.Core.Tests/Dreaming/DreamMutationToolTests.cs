@@ -228,7 +228,9 @@ public sealed class DreamMutationToolTests
         await CallAsync(tool, Items(
             Induction("alice prefers tea", "preference", "high", green.PublicId, black.PublicId),
             Induction("alice drinks tea in the morning", "behavior", "medium", green.PublicId, black.PublicId),
-            Induction("alice tries new teas", "tendency", "low", green.PublicId, black.PublicId)));
+            Induction("alice tries new teas", "tendency", "low", green.PublicId, black.PublicId),
+            Induction("alice is curious", "personality", "medium", green.PublicId, black.PublicId),
+            Induction("alice drinks tea when it rains", "correlation", "low", green.PublicId, black.PublicId)));
 
         var stored = await CommitAsync(f, staged);
         stored.Select(c => (c.Content, (string?)c.InternalMetadata["pattern_type"], (double?)c.InternalMetadata["confidence"]))
@@ -237,6 +239,8 @@ public sealed class DreamMutationToolTests
                 ("alice prefers tea", "preference", 0.9),
                 ("alice drinks tea in the morning", "behavior", 0.6),
                 ("alice tries new teas", "tendency", 0.3),
+                ("alice is curious", "personality", 0.6),
+                ("alice drinks tea when it rains", "correlation", 0.3),
             ],
             ignoreOrder: true);
     }

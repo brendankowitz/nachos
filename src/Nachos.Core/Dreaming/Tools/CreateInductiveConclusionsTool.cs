@@ -29,8 +29,6 @@ public sealed class CreateInductiveConclusionsTool : AIFunction
 
     private static readonly PromptTemplate Prompt = DreamAgentLoop.Prompt(DreamAgentLoop.InductionAgent);
 
-    private static readonly string[] PatternTypes = ["preference", "behavior", "personality", "tendency", "correlation"];
-
     private static readonly JsonElement Schema = JsonElement.Parse(
         """
         {"type":"object","properties":{"items":{"type":"array","minItems":1,"items":{"type":"object","properties":{"content":{"type":"string","minLength":1,"description":"The pattern, as one plain sentence about the observed peer."},"source_ids":{"type":"array","minItems":2,"items":{"type":"string"},"description":"The ids of at least two different conclusions that show the pattern."},"pattern_type":{"type":"string","enum":["preference","behavior","personality","tendency","correlation"]},"confidence":{"type":"string","enum":["high","medium","low"]}},"required":["content","source_ids","pattern_type","confidence"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false}
@@ -48,6 +46,15 @@ public sealed class CreateInductiveConclusionsTool : AIFunction
         _conclusions = conclusions;
         _context = context;
         _staged = staged;
+    }
+
+    private enum PatternType
+    {
+        Preference,
+        Behavior,
+        Personality,
+        Tendency,
+        Correlation,
     }
 
     public override string Name => DreamToolNames.CreateInductiveConclusions;
@@ -98,9 +105,15 @@ public sealed class CreateInductiveConclusionsTool : AIFunction
     {
         ToolArguments.RejectUnknown(item, "content", "source_ids", "pattern_type", "confidence");
         var content = ToolArguments.RequiredString(item, "content", MaxContentCharacters);
-        var patternType = Text(item, "pattern_type") is { } type && PatternTypes.Contains(type, StringComparer.Ordinal)
-            ? type
-            : throw new ToolArgumentException($"pattern_type must be one of {string.Join(", ", PatternTypes)}.");
+        var patternType = Text(item, "pattern_type") switch
+        {
+            "preference" => PatternType.Preference,
+            "behavior" => PatternType.Behavior,
+            "personality" => PatternType.Personality,
+            "tendency" => PatternType.Tendency,
+            "correlation" => PatternType.Correlation,
+            _ => throw new ToolArgumentException("pattern_type must be one of preference, behavior, personality, tendency, correlation."),
+        };
         double confidence = Text(item, "confidence") switch
         {
             "high" => 0.9,
@@ -132,10 +145,20 @@ public sealed class CreateInductiveConclusionsTool : AIFunction
             {
                 ["prompt_id"] = Prompt.Id,
                 ["prompt_version"] = Prompt.Version,
-                ["pattern_type"] = patternType,
+                ["pattern_type"] = WireName(patternType),
                 ["confidence"] = confidence,
             });
     }
+
+    private static string WireName(PatternType type) => type switch
+    {
+        PatternType.Preference => "preference",
+        PatternType.Behavior => "behavior",
+        PatternType.Personality => "personality",
+        PatternType.Tendency => "tendency",
+        PatternType.Correlation => "correlation",
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Unknown pattern type."),
+    };
 
     private static string? Text(JsonObject item, string name) =>
         item[name] is JsonValue value && value.GetValueKind() == JsonValueKind.String ? value.GetValue<string>() : null;

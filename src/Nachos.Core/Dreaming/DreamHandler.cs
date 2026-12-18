@@ -31,9 +31,12 @@ namespace Nachos.Core.Dreaming;
 /// counted as failed by <see cref="OnDeadLettered"/>. A partial or cancelled completion is also logged as a warning.
 /// </para>
 /// <para>
-/// Failures take the queue's normal path: a run that throws is rethrown unchanged, and a type with no registered run is an
-/// <see cref="InvalidOperationException"/>, which is not transient. A lost lease (<see cref="LeaseLostException"/>)
-/// propagates without an outcome, and the span is marked not recorded: the new owner reports the dream.
+/// Failures take the queue's normal path: a run that throws is rethrown unchanged, and a type with no registered run, or a
+/// run that returns an outcome other than a completion (succeeded, partially succeeded, cancelled or deleted), is an
+/// <see cref="InvalidOperationException"/>, which is not transient. A lost lease (<see cref="LeaseLostException"/>), or an
+/// <see cref="OperationCanceledException"/> once the handler's token is cancelled (the lease keeper found the lease lost, or
+/// the worker is stopping), propagates unchanged without an outcome, and the span is marked not recorded, with no error:
+/// the dream was not handled here.
 /// </para>
 /// <para>Scoped, because it resolves configuration through the scoped <see cref="IConfigurationResolver"/> and runs through scoped runs.</para>
 /// </remarks>
@@ -75,7 +78,9 @@ public sealed partial class DreamHandler : IWorkHandler
     public WorkBatchPolicy BatchPolicy => WorkBatchPolicy.Immediate;
 
     /// <exception cref="LeaseLostException">The lease was lost; the new owner runs the dream.</exception>
-    /// <exception cref="InvalidOperationException">No <see cref="IDreamRun"/> is registered for the dream's type.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// No <see cref="IDreamRun"/> is registered for the dream's type, or the run returned an outcome that is not a completion.
+    /// </exception>
     public async Task HandleAsync(WorkLease lease, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(lease);
@@ -87,8 +92,10 @@ public sealed partial class DreamHandler : IWorkHandler
         {
             outcome = await RunAsync(lease, begin, cancellationToken).ConfigureAwait(false);
         }
-        catch (LeaseLostException)
+        catch (Exception ex) when (ex is LeaseLostException || (ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
+            // The lease is lost (the lease keeper cancels the token when a renewal finds it so) or the worker is stopping: the
+            // dream was not handled here, so its span is dropped and nothing is counted (D12).
             if (span is not null)
             {
                 span.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
@@ -121,7 +128,17 @@ public sealed partial class DreamHandler : IWorkHandler
     }
 
     /// <returns>The outcome of the transition that ended the item: Begin's, the cancellation's, or the run's last commit's.</returns>
+    /// <exception cref="InvalidOperationException">That outcome is not a completion (D43).</exception>
     private async Task<DreamOutcome> RunAsync(WorkLease lease, DreamBegin begin, CancellationToken ct)
+    {
+        var outcome = await EndAsync(lease, begin, ct).ConfigureAwait(false);
+        return outcome is DreamOutcome.Succeeded or DreamOutcome.PartiallySucceeded or DreamOutcome.Cancelled or DreamOutcome.Deleted
+            ? outcome
+            : throw new InvalidOperationException(
+                $"A {begin.Request.Type} dream ended {outcome}; only a completion is reported, and failing is the queue's.");
+    }
+
+    private async Task<DreamOutcome> EndAsync(WorkLease lease, DreamBegin begin, CancellationToken ct)
     {
         if (begin.Ended is { } ended)
         {

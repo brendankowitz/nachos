@@ -6,6 +6,7 @@ using System.Runtime.ExceptionServices;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
@@ -195,7 +196,12 @@ public sealed class DreamHandlerTests
     {
         // No run is registered for card_refresh: the handler fails the way any handler does, and the queue retries and
         // dead-letters it under its usual policy (three attempts here), with no transient release.
-        await using var host = new DreamHost();
+        await using var host = new DreamHost(services: services => services.RemoveAllKeyed<IDreamRun>(DreamType.CardRefresh));
+        await using (var scope = host.Services.CreateAsyncScope())
+        {
+            scope.ServiceProvider.GetKeyedService<IDreamRun>(DreamType.CardRefresh).ShouldBeNull("the premise: no card refresh run");
+        }
+
         await host.SeedAsync();
         await host.ScheduleAsync(DreamHost.Refresh(DreamTrigger.Manual));
         using var probe = TelemetryProbe.Start();
@@ -432,7 +438,7 @@ public sealed class DreamHandlerTests
         // Lost before Begin: nothing was handled.
         await Should.ThrowAsync<LeaseLostException>(() => host.HandleAsync(lease));
         probe.Outcomes.ShouldBeEmpty();
-        probe.Spans.ShouldBeEmpty();
+        probe.Ended.ShouldBeEmpty();
 
         // Lost during the run: the span is not recorded and nothing is counted; the new owner reports the dream.
         await using var during = new DreamHost();
@@ -444,7 +450,71 @@ public sealed class DreamHandlerTests
 
         await Should.ThrowAsync<LeaseLostException>(() => during.HandleAsync(running));
         probe.Outcomes.ShouldBeEmpty();
-        probe.Spans.ShouldBeEmpty();
+        var span = probe.Ended.ShouldHaveSingleItem();
+        span.Recorded.ShouldBeFalse();
+        span.Status.ShouldBe(ActivityStatusCode.Unset, "a lost lease is not an error");
+        span.GetTagItem("error.type").ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CancelledHandlerEmitsNothing()
+    {
+        // The lease keeper cancels the handler's token when a renewal finds the lease lost, and shutdown cancels it too: the
+        // run's OperationCanceledException then ends the dream as a lost lease does.
+        var omni = new FakeRun();
+        await using var host = new DreamHost(omni: omni);
+        await host.SeedAsync();
+        await host.ScheduleAsync(DreamHost.Omni());
+        using var cancel = new CancellationTokenSource();
+        omni.OnRun = ct =>
+        {
+            cancel.Cancel();
+            ct.ThrowIfCancellationRequested();
+        };
+        using var probe = TelemetryProbe.Start();
+
+        await Should.ThrowAsync<OperationCanceledException>(async () => await host.HandleAsync(await host.LeaseAsync(), cancel.Token));
+
+        probe.Outcomes.ShouldBeEmpty();
+        var span = probe.Ended.ShouldHaveSingleItem();
+        span.Recorded.ShouldBeFalse();
+        span.Status.ShouldBe(ActivityStatusCode.Unset, "a cancelled handler is not an error");
+        span.GetTagItem("error.type").ShouldBeNull();
+
+        // Guard: a cancellation the handler was not asked for (a timeout, say) is a failure like any other.
+        await using var timedOut = new DreamHost(omni: omni);
+        await timedOut.SeedAsync();
+        await timedOut.ScheduleAsync(DreamHost.Omni());
+        omni.OnRun = _ => throw new OperationCanceledException();
+
+        await Should.ThrowAsync<OperationCanceledException>(async () => await timedOut.HandleAsync(await timedOut.LeaseAsync()));
+
+        probe.Outcomes.ShouldBeEmpty();
+        var failed = probe.Spans.ShouldHaveSingleItem();
+        failed.Status.ShouldBe(ActivityStatusCode.Error);
+        failed.GetTagItem("error.type").ShouldBe(typeof(OperationCanceledException).FullName);
+    }
+
+    [Fact]
+    public async Task RunReturningFailedOrUnknownIsAFailure()
+    {
+        // A run reports only a completion; failing is the queue's job, and unknown is never reported (D12, D43).
+        DreamOutcome[] invalid = [DreamOutcome.Failed, DreamOutcome.Unknown];
+        foreach (var outcome in invalid)
+        {
+            var omni = new FakeRun();
+            omni.Outcomes.Enqueue(outcome);
+            await using var host = new DreamHost(omni: omni);
+            await host.SeedAsync();
+            await host.ScheduleAsync(DreamHost.Omni());
+            using var probe = TelemetryProbe.Start();
+
+            var ex = await Should.ThrowAsync<InvalidOperationException>(async () => await host.HandleAsync(await host.LeaseAsync()));
+
+            ex.Message.ShouldContain(outcome.ToString(), Case.Sensitive, outcome.ToString());
+            probe.Outcomes.ShouldBeEmpty(outcome.ToString());
+            probe.Spans.ShouldHaveSingleItem(outcome.ToString()).Status.ShouldBe(ActivityStatusCode.Error, outcome.ToString());
+        }
     }
 
     [Fact]
@@ -500,7 +570,13 @@ internal sealed class DreamHost : IAsyncDisposable
 
     /// <param name="omni">Replaces the omni run when set.</param>
     /// <param name="cardRefresh">Registers a card refresh run when set.</param>
-    public DreamHost(IDreamRun? omni = null, IDreamRun? cardRefresh = null, Action<DreamOptions>? dream = null, int maxAttempts = 3)
+    /// <param name="services">Changes the registrations last, after the dreamer and the runs above.</param>
+    public DreamHost(
+        IDreamRun? omni = null,
+        IDreamRun? cardRefresh = null,
+        Action<DreamOptions>? dream = null,
+        int maxAttempts = 3,
+        Action<IServiceCollection>? services = null)
     {
         Model = new HookedChat(Chat);
         Fixture = new WorkerFixture(handlerType: null, configureNachos: options => options.Deriver.MaxAttempts = maxAttempts, configure: builder =>
@@ -524,6 +600,8 @@ internal sealed class DreamHost : IAsyncDisposable
             {
                 builder.Services.AddKeyedSingleton<IDreamRun>(DreamType.CardRefresh, cardRefresh);
             }
+
+            services?.Invoke(builder.Services);
         });
     }
 
@@ -593,12 +671,15 @@ internal sealed class DreamHost : IAsyncDisposable
     }
 
     /// <summary>Runs the registered dream handler on <paramref name="lease"/>, in a scope of its own, as a worker would.</summary>
-    public async Task HandleAsync(WorkLease lease)
+    public Task HandleAsync(WorkLease lease) => HandleAsync(lease, Ct);
+
+    /// <inheritdoc cref="HandleAsync(WorkLease)"/>
+    public async Task HandleAsync(WorkLease lease, CancellationToken cancellationToken)
     {
         var scope = Services.CreateAsyncScope();
         await using (scope)
         {
-            await Handler(scope.ServiceProvider).HandleAsync(lease, Ct);
+            await Handler(scope.ServiceProvider).HandleAsync(lease, cancellationToken);
         }
     }
 
@@ -653,11 +734,15 @@ internal sealed class FakeRun : IDreamRun
 
     public ConcurrentQueue<DreamOutcome> Outcomes { get; } = new();
 
+    /// <summary>Runs, with the handler's token, after the call is recorded and before an outcome is returned.</summary>
+    public Action<CancellationToken>? OnRun { get; set; }
+
     public IReadOnlyList<DreamRunContext> Calls => [.. _calls];
 
     public Task<DreamOutcome> RunAsync(DreamRunContext context, CancellationToken ct)
     {
         _calls.Enqueue(context);
+        OnRun?.Invoke(ct);
         return Task.FromResult(Outcomes.TryDequeue(out var outcome) ? outcome : DreamOutcome.Succeeded);
     }
 }
@@ -706,7 +791,7 @@ internal sealed class TelemetryProbe : IDisposable
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStopped = activity =>
             {
-                if (ReferenceEquals(Current.Value, this) && activity.Recorded)
+                if (ReferenceEquals(Current.Value, this))
                 {
                     lock (_spans)
                     {
@@ -744,7 +829,10 @@ internal sealed class TelemetryProbe : IDisposable
     }
 
     /// <summary>The recorded <c>nachos.dream</c> spans, in the order they ended.</summary>
-    public IReadOnlyList<Activity> Spans
+    public IReadOnlyList<Activity> Spans => [.. Ended.Where(span => span.Recorded)];
+
+    /// <summary>Every <c>nachos.dream</c> span that ended, recorded or not, in the order they ended.</summary>
+    public IReadOnlyList<Activity> Ended
     {
         get
         {
