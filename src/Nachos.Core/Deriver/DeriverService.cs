@@ -11,6 +11,7 @@ using Nachos.Abstractions.Filtering;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
 using Nachos.Core.Configuration;
+using Nachos.Core.Dreaming;
 using Nachos.Core.Llm;
 using Nachos.Core.Tokens;
 using Nachos.Core.Worker;
@@ -66,6 +67,8 @@ public sealed partial class DeriverService : IWorkHandler
     private readonly ConclusionDeduplicator _deduplicator;
     private readonly DeriverOptions _options;
     private readonly WorkerMetrics _metrics;
+    // Poked after each commit, so the dream scheduler can look at the new activity (D7).
+    private readonly IDreamTrigger _dreamTrigger;
     private readonly ILogger<DeriverService> _logger;
     private readonly string _embeddingModel;
 
@@ -78,6 +81,7 @@ public sealed partial class DeriverService : IWorkHandler
         ConclusionDeduplicator deduplicator,
         IOptions<NachosOptions> options,
         WorkerMetrics metrics,
+        IDreamTrigger dreamTrigger,
         ILogger<DeriverService> logger)
     {
         ArgumentNullException.ThrowIfNull(store);
@@ -88,6 +92,7 @@ public sealed partial class DeriverService : IWorkHandler
         ArgumentNullException.ThrowIfNull(deduplicator);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(metrics);
+        ArgumentNullException.ThrowIfNull(dreamTrigger);
         ArgumentNullException.ThrowIfNull(logger);
         _store = store;
         _chatClients = chatClients;
@@ -97,6 +102,7 @@ public sealed partial class DeriverService : IWorkHandler
         _deduplicator = deduplicator;
         _options = options.Value.Deriver;
         _metrics = metrics;
+        _dreamTrigger = dreamTrigger;
         _logger = logger;
         _embeddingModel = EmbeddingModelName.Of(embeddings);
         BatchPolicy = new WorkBatchPolicy(_options.EligibilityTokens, _options.MaxAge, _options.BatchTokenTarget);
@@ -129,6 +135,7 @@ public sealed partial class DeriverService : IWorkHandler
         }
 
         await _store.Conclusions.CommitDerivationAsync(lease, derivation.Changes, cancellationToken).ConfigureAwait(false);
+        _dreamTrigger.Poke();
         _metrics.RecordDerivation(derivation.Facts, derivation.ObserverFacts, derivation.Changes.Inserts.Count);
         LogCommitted(
             lease.WorkUnitKey,

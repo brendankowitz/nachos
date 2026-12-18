@@ -10,9 +10,9 @@ public static class NachosWorkerServiceCollectionExtensions
 {
     /// <summary>
     /// Runs the background workers in this host: the <see cref="QueueConsumerService"/> (with the Deriver and the Summarizer, see
-    /// <see cref="NachosDeriverBuilderExtensions.AddDeriver"/>, and the <see cref="DeletionService"/>) and the
-    /// <see cref="ReconcilerService"/>. Options bind from <c>Worker</c>, <c>Reconciler</c> and <c>Deletion</c> and are
-    /// validated at host start.
+    /// <see cref="NachosDeriverBuilderExtensions.AddDeriver"/>, and the <see cref="DeletionService"/>), the
+    /// <see cref="ReconcilerService"/> and the dream scheduler (<see cref="NachosDreamerBuilderExtensions.AddDreamer"/>). Options
+    /// bind from <c>Worker</c>, <c>Reconciler</c>, <c>Deletion</c> and <c>Dream</c> and are validated at host start.
     /// </summary>
     /// <remarks>
     /// The Deriver needs a chat client and an embedding generator (<c>UseChatClient</c> and <c>UseEmbeddingGenerator</c>,
@@ -61,6 +61,8 @@ public static class NachosWorkerServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IWorkHandler, DeletionService>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, QueueConsumerService>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, ReconcilerService>());
+        // After the consumer and the reconciler: hosted services start in registration order.
+        builder.AddDreamer();
         return builder;
     }
 }

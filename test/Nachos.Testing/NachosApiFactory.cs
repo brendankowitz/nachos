@@ -15,6 +15,7 @@ using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Nachos.Core.Keys;
 using Nachos.Core.Worker;
+using Nachos.Hosting;
 
 namespace Nachos.Testing;
 
@@ -62,6 +63,11 @@ public class NachosApiFactory : WebApplicationFactory<Program>
                     && d.ImplementationType is { } type && (type == typeof(QueueConsumerService) || type == typeof(ReconcilerService))).ToList())
                 {
                     services.Remove(loop);
+                }
+
+                foreach (var forward in services.Where(DreamSchedulerRegistration.IsHostedForward).ToList())
+                {
+                    services.Remove(forward);
                 }
             }
         });

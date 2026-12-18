@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Nachos.Core.Deriver;
+using Nachos.Core.Dreaming;
 using Nachos.Core.Llm;
 using Nachos.Core.Worker;
 using Nachos.Hosting;
@@ -10,12 +11,14 @@ public static class NachosDeriverBuilderExtensions
 {
     /// <summary>
     /// Registers the Deriver as the scoped <see cref="IWorkHandler"/> for representation work. It needs a chat client
-    /// (<c>UseChatClient</c>, <c>UseAzureOpenAI</c> or <see cref="UseFakeAI"/>) and an embedding generator.
+    /// (<c>UseChatClient</c>, <c>UseAzureOpenAI</c> or <see cref="UseFakeAI"/>) and an embedding generator. Its
+    /// <see cref="IDreamTrigger"/> is a <see cref="NoOpDreamTrigger"/> unless <c>AddDreamer</c> registers the scheduler.
     /// </summary>
     public static NachosBuilder AddDeriver(this NachosBuilder builder)
     {
         ArgumentNullException.ThrowIfNull(builder);
         builder.Services.TryAddSingleton<WorkerMetrics>();
+        builder.Services.TryAddSingleton<IDreamTrigger, NoOpDreamTrigger>();
         builder.Services.TryAddScoped<ConclusionDeduplicator>();
         builder.Services.TryAddEnumerable(ServiceDescriptor.Scoped<IWorkHandler, DeriverService>());
         return builder;
