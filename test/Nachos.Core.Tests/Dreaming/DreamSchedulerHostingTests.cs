@@ -14,6 +14,9 @@ namespace Nachos.Core.Tests.Dreaming;
 /// The scheduler is one instance serving as the trigger and the hosted service (D41), and the API test host leaves it
 /// stopped unless worker loops are on (E5).
 /// </summary>
+// The API test hosts install a name-based Nachos.Llm listener through ServiceDefaults, which would invalidate
+// TelemetryTests' no-listener cases if they ran concurrently.
+[Collection("Nachos.Llm activity source")]
 public sealed class DreamSchedulerHostingTests
 {
     [Fact]
