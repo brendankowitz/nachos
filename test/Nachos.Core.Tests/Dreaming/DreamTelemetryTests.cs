@@ -13,6 +13,9 @@ public sealed class DreamTelemetryTests
     [Fact]
     public async Task SourceExposesOnlyTheDreamSpanAndOutcomeCounter()
     {
+        // The source is process-wide, so tests running in parallel emit dream spans too; only spans stopped within this
+        // test's execution context are its own.
+        var ownContext = new AsyncLocal<bool> { Value = true };
         var spans = new List<Activity>();
         var instruments = new HashSet<string>(StringComparer.Ordinal);
         using var activities = new ActivityListener
@@ -21,6 +24,11 @@ public sealed class DreamTelemetryTests
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStopped = activity =>
             {
+                if (!ownContext.Value)
+                {
+                    return;
+                }
+
                 lock (spans)
                 {
                     spans.Add(activity);

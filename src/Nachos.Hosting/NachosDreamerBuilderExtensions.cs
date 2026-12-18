@@ -1,4 +1,10 @@
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using Nachos.Abstractions.Domain;
 using Nachos.Core.Dreaming;
+using Nachos.Core.Llm;
+using Nachos.Core.Tokens;
+using Nachos.Core.Worker;
 using Nachos.Hosting;
 
 namespace Microsoft.Extensions.DependencyInjection;
@@ -6,9 +12,12 @@ namespace Microsoft.Extensions.DependencyInjection;
 public static class NachosDreamerBuilderExtensions
 {
     /// <summary>
-    /// Runs the dream scheduler in this host (<see cref="DreamScheduler"/>, one instance serving as the hosted service and as the
-    /// <see cref="IDreamTrigger"/> the deriver pokes). <see cref="DreamOptions"/> bind from <c>Dream</c> and are validated at
-    /// host start. Calling it again is harmless.
+    /// Runs dreams in this host: the dream scheduler (<see cref="DreamScheduler"/>, one instance serving as the hosted service
+    /// and as the <see cref="IDreamTrigger"/> the deriver pokes) and the <see cref="DreamHandler"/> that runs leased dream
+    /// items, dispatching each to the <see cref="IDreamRun"/> keyed by its <see cref="DreamType"/> (<see cref="OmniDream"/>
+    /// for <see cref="DreamType.Omni"/>). The dream agents need a chat client (<c>UseChatClient</c>, <c>UseAzureOpenAI</c>
+    /// or <c>UseFakeAI</c>). <see cref="DreamOptions"/> bind from <c>Dream</c> and are validated at host start. Calling it
+    /// again is harmless.
     /// </summary>
     public static NachosBuilder AddDreamer(this NachosBuilder builder)
     {
@@ -34,6 +43,18 @@ public static class NachosDreamerBuilderExtensions
                 "Dream:MaxInputTokens and Dream:MaxDeletionsPerSpecialist must be positive.")
             .ValidateOnStart();
         DreamSchedulerRegistration.AddDreamScheduler(builder.Services);
+        // A factory, so the chat model is resolved when a dream first runs instead of being required by start-up validation:
+        // a host that keeps these registrations without a chat model (an API host whose work handlers, DreamHandler among
+        // them, were removed) still starts. A worker host needs the chat model anyway, for the Deriver it registers.
+        builder.Services.TryAddSingleton(provider => new DreamAgentLoop(
+            provider.GetRequiredService<NachosChatClients>(),
+            provider.GetRequiredService<ITokenCounter>(),
+            provider.GetRequiredService<IOptions<DreamOptions>>()));
+        builder.Services.TryAddScoped<DreamToolset>();
+        builder.Services.TryAddScoped<DeductionSpecialist>();
+        builder.Services.TryAddScoped<InductionSpecialist>();
+        builder.Services.TryAddKeyedScoped<IDreamRun, OmniDream>(DreamType.Omni);
+        builder.Services.TryAddEnumerable(ServiceDescriptor.Scoped<IWorkHandler, DreamHandler>());
         return builder;
     }
 }

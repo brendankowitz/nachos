@@ -19,7 +19,9 @@ namespace Nachos.Core.Worker;
 /// <para>
 /// While a handler runs its lease is renewed every third of <see cref="DeriverOptions.LeaseDuration"/>. A handler that
 /// returns has completed the unit. One that throws has its exception logged here, once, and the lease failed with an
-/// exponential, jittered retry delay; items on their <see cref="DeriverOptions.MaxAttempts"/>th attempt are dead-lettered.
+/// exponential, jittered retry delay; items on their <see cref="DeriverOptions.MaxAttempts"/>th attempt are dead-lettered,
+/// and once the store has recorded that, the handler's <see cref="IWorkHandler.OnDeadLettered"/> is called (a hook that
+/// throws is logged and changes nothing).
 /// A lost lease (<see cref="LeaseLostException"/>) ends the unit without failing it, since it has a new owner.
 /// </para>
 /// <para>
@@ -318,7 +320,33 @@ public sealed partial class QueueConsumerService : BackgroundService
             return;
         }
 
-        _metrics.RecordDeadLettered(lease.Items.Count(item => item.Attempts >= maxAttempts));
+        var deadLettered = lease.Items.Count(item => item.Attempts >= maxAttempts);
+        _metrics.RecordDeadLettered(deadLettered);
+        if (deadLettered > 0)
+        {
+            await NotifyDeadLetteredAsync(lease).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Tells the handler of the lease's task type, in a scope of its own, that the store has dead-lettered items of
+    /// <paramref name="lease"/> (D31). The transition is persisted by now, so a hook that throws is logged and changes nothing.
+    /// </summary>
+    private async Task NotifyDeadLetteredAsync(WorkLease lease)
+    {
+        try
+        {
+            var taskType = lease.Items[0].TaskType;
+            var scope = _scopes.CreateAsyncScope();
+            await using (scope.ConfigureAwait(false))
+            {
+                scope.ServiceProvider.GetServices<IWorkHandler>().Single(h => h.TaskType == taskType).OnDeadLettered(lease);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogDeadLetterHookFailed(ex, lease.WorkUnitKey);
+        }
     }
 
     /// <summary>
@@ -383,6 +411,9 @@ public sealed partial class QueueConsumerService : BackgroundService
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Failing the lease on work unit {WorkUnitKey} failed; the unit is retried when the lease expires.")]
     private partial void LogFailFailed(Exception exception, string workUnitKey);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "The dead-letter hook of work unit {WorkUnitKey} failed; the unit stays dead-lettered.")]
+    private partial void LogDeadLetterHookFailed(Exception exception, string workUnitKey);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Work unit {WorkUnitKey} stopped after its lease was lost.")]
     private partial void LogStoppedAfterLeaseLost(Exception exception, string workUnitKey);
