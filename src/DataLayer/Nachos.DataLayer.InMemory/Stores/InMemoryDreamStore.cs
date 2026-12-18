@@ -225,9 +225,12 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         var tombstoned = tombstonedIds.Count + ConclusionSupportCascade.Run(workspace, tombstonedIds, now);
 
         var created = 0;
+
+        // Twins are compared over sources that still exist: a purged source no longer counts, as on SQL, whose link rows
+        // to a purged source drop out of the comparison.
         var existing = workspace.Conclusions.Values
             .Where(c => c.IsLive && c.InCollection(observer, observed))
-            .Select(c => DedupeKey(c.Record.Content, c.Record.Level, c.Record.SourceIds))
+            .Select(c => DedupeKey(c.Record.Content, c.Record.Level, c.Record.SourceIds.Where(workspace.Conclusions.ContainsKey)))
             .ToHashSet();
         foreach (var row in commit.Created)
         {
@@ -387,6 +390,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         (content, level, string.Join('\n', sourceIds.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
 
     /// <summary>Store-owned, validated copies of the commit's input; no lock is held.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">A created conclusion's level, or a partial reason, is not one a dream commits.</exception>
     private static OwnedCommit Own(DreamCommit commit)
     {
         ArgumentNullException.ThrowIfNull(commit.Created);
@@ -396,6 +400,13 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         {
             throw new ArgumentOutOfRangeException(nameof(commit), misplaced.Level, "A dream creates only deductive, inductive or contradiction conclusions.");
         }
+
+        // Progress is recorded after the commit's writes, which this provider cannot roll back: reject an undefined reason first.
+        foreach (var reason in commit.PartialReasons)
+        {
+            _ = DreamOutcomes.ReasonName(reason);
+        }
+
         return new OwnedCommit(
             [
                 .. commit.Created.Select(c => new OwnedConclusion(

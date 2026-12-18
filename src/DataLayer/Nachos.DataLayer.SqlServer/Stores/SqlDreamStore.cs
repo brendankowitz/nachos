@@ -321,16 +321,16 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     }
 
     /// <summary>
-    /// The lease's open item. Locked, it is read as a producer's dedupe read does (spec §13.1): through the unit index, so its
-    /// update lock is taken on the index key before the row. A producer seeking the unit then waits on that key holding nothing
-    /// of the item, rather than holding the key while waiting on the row this transaction is about to update.
+    /// The lease's open item. Locked, it is read by its clustered key alone, as a claim locks the unit's first open row and a
+    /// producer the unit's rows in ascending id (D26, spec §13.1): this transaction then holds no unit-index key while it
+    /// waits on the row, so it never closes a cycle with a producer or claim that holds the row and wants such a key.
     /// </summary>
     /// <exception cref="LeaseLostException">The lease's item no longer exists.</exception>
     private static async Task<ItemRow> ReadItemAsync(NachosDbContext db, WorkLease lease, bool locked, CancellationToken ct)
     {
         var sql = string.Concat(
             "SELECT i.Id, i.Payload, i.SessionId, s.Name AS SessionName FROM dbo.WorkItems AS i",
-            locked ? " WITH (UPDLOCK, ROWLOCK, FORCESEEK (IX_WorkItems_Status_WorkUnitKey_Id (Status, WorkUnitKey, Id)))" : string.Empty,
+            locked ? " WITH (UPDLOCK, ROWLOCK, INDEX(PK_WorkItems), FORCESEEK)" : string.Empty,
             """
              LEFT JOIN dbo.Sessions AS s ON s.Id = i.SessionId
             WHERE i.Id = @id AND i.Status IN (0, 1) AND i.TaskType = @dream
@@ -463,7 +463,10 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
 
         var sources = await ResolveConclusionsAsync(db, workspaceId, rows.SelectMany(row => row.SourceIds), ct);
-        var live = await LockLiveSourcesAsync(db, collectionId, sources.Values.Select(source => source.Id), ct);
+
+        // A source of another collection can never support the row (a conclusion's collection is fixed), so it is not locked.
+        var live = await LockLiveSourcesAsync(
+            db, collectionId, sources.Values.Where(source => source.CollectionId == collectionId).Select(source => source.Id), ct);
         var seen = new HashSet<(string Content, ConclusionLevel Level, string Sources)>();
         var (created, dropped) = (0, 0);
         foreach (var row in rows)
@@ -490,7 +493,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         return (created, dropped);
     }
 
-    /// <summary>The ids of <paramref name="ids"/> live in the collection, read under their update locks in <c>Id</c> order.</summary>
+    /// <summary>
+    /// The ids of <paramref name="ids"/> live in the collection, read under their update locks in <c>Id</c> order. Every id
+    /// given is locked, so the caller passes only ids it has resolved to this collection: another collection's rows, which a
+    /// concurrent dream of that collection may hold, are never touched.
+    /// </summary>
     private static async Task<HashSet<long>> LockLiveSourcesAsync(NachosDbContext db, long collectionId, IEnumerable<long> ids, CancellationToken ct)
     {
         var sorted = ids.Distinct().Order().ToList();
@@ -793,6 +800,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         (content, level, string.Join('\n', sourceIds.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
 
     /// <summary>Validated, storable copies of the commit's input; no round trip.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">A created conclusion's level, or a partial reason, is not one a dream commits.</exception>
     private static OwnedCommit Own(DreamCommit commit)
     {
         ArgumentNullException.ThrowIfNull(commit.Created);
@@ -802,6 +810,12 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         {
             throw new ArgumentOutOfRangeException(nameof(commit), misplaced.Level, "A dream creates only deductive, inductive or contradiction conclusions.");
         }
+
+        foreach (var reason in commit.PartialReasons)
+        {
+            _ = DreamOutcomes.ReasonName(reason);
+        }
+
         return new OwnedCommit(
             [
                 .. commit.Created.Select(c => new OwnedConclusion(

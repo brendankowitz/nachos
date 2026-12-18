@@ -283,6 +283,31 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         items[1].ShouldBe(Pending(DreamType.CardRefresh, workspace, DreamTrigger.Deletion, due));
     }
 
+    /// <summary>
+    /// A manual request onto a started refresh with a delayed deletion successor promotes the successor (D5): manual, widened
+    /// to the request's rebuild and made due now; the started item is untouched.
+    /// </summary>
+    [Fact]
+    public async Task ManualOntoStartedWithDeletionSuccessorPromotesSuccessor()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        await store.Dreams.BeginAsync(await LeaseDreamAsync(store), Gates, Ct);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start + DreamDefaults.DeletionRefreshDelay, Ct);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var now = clock.GetUtcNow();
+
+        (await store.Dreams.ScheduleAsync(Refresh(workspace, rebuild: true), now, Ct)).ShouldBe(DreamScheduleResult.Promoted);
+
+        var items = await ItemsAsync(store, workspace);
+        items.Count.ShouldBe(2);
+        items[0].Started.ShouldBeTrue();
+        items[0].Rebuild.ShouldBeFalse();
+        items[0].AvailableAt.ShouldBe(Start);
+        items[1].ShouldBe(Pending(DreamType.CardRefresh, workspace, DreamTrigger.Manual, now, rebuild: true));
+    }
+
     [Fact]
     public async Task DeletionSuccessorIsNeverIdleCancelled()
     {
@@ -859,6 +884,71 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         (await CollectionAsync(store, workspace)).NewExplicitCount.ShouldBe(2);
     }
 
+    /// <summary>
+    /// The interval gate runs from the later of <c>LastDreamAt</c> and the latest dead-lettered omni (D34): a failure whose
+    /// terminal <c>CompletedAt</c> is later than an earlier successful dream restarts the interval, rather than the earlier
+    /// success (or whichever is non-null first) deciding it.
+    /// </summary>
+    [Fact]
+    public async Task IntervalRunsFromAFailureLaterThanTheLastDream()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await DreamOnceAsync(store, workspace);
+        await DeriveAsync(store, workspace, session, Told("a", session), Told("b", session));
+        clock.Advance(TimeSpan.FromHours(9));
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Idle), clock.GetUtcNow(), Ct);
+        var lease = await LeaseDreamAsync(store);
+        (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
+        clock.Advance(Hour);
+        await store.WorkQueue.FailAsync(lease, "llm down", TimeSpan.Zero, 1, Ct);
+        var failedAt = clock.GetUtcNow();
+        (await CandidatesAsync(store, workspace, 1)).ShouldHaveSingleItem()
+            .ShouldBe(new DreamCandidate(workspace, Alice, Bob, 2, Start, Start, failedAt, false));
+
+        // Long past the last dream, just below the interval from the failure: not due.
+        clock.Advance(Gates.MinInterval - TimeSpan.FromSeconds(1));
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Idle), clock.GetUtcNow(), Ct);
+        (await store.Dreams.BeginAsync(await LeaseDreamAsync(store), Gates, Ct)).Ended.ShouldBe(DreamOutcome.Cancelled);
+        (await ItemsAsync(store, workspace))[^1].Error.ShouldBe(NotDue);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Idle), clock.GetUtcNow(), Ct);
+        (await store.Dreams.BeginAsync(await LeaseDreamAsync(store), Gates, Ct)).Ended.ShouldBeNull();
+    }
+
+    /// <summary>Of two dead-lettered omni dreams of the pair, the later one starts the interval (D34: the latest).</summary>
+    [Fact]
+    public async Task IntervalRunsFromTheLatestOfTwoFailures()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await DeriveAsync(store, workspace, session, Told("a", session), Told("b", session));
+        clock.Advance(2 * Hour);
+        var lease = await BegunOmniAsync(store, workspace);
+        clock.Advance(Hour);
+        await store.WorkQueue.FailAsync(lease, "llm down", TimeSpan.Zero, 1, Ct);
+        clock.Advance(3 * Hour);
+        await store.Dreams.ScheduleAsync(Omni(workspace), clock.GetUtcNow(), Ct);
+        lease = await LeaseDreamAsync(store);
+        (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
+        clock.Advance(Hour);
+        await store.WorkQueue.FailAsync(lease, "llm down", TimeSpan.Zero, 1, Ct);
+        var latest = clock.GetUtcNow();
+        (await CandidatesAsync(store, workspace, 1)).ShouldHaveSingleItem()
+            .ShouldBe(new DreamCandidate(workspace, Alice, Bob, 2, Start, null, latest, false));
+
+        // Long past the interval from the first failure, just below it from the latest: not due.
+        clock.Advance(Gates.MinInterval - TimeSpan.FromSeconds(1));
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Idle), clock.GetUtcNow(), Ct);
+        (await store.Dreams.BeginAsync(await LeaseDreamAsync(store), Gates, Ct)).Ended.ShouldBe(DreamOutcome.Cancelled);
+        (await ItemsAsync(store, workspace))[^1].Error.ShouldBe(NotDue);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Idle), clock.GetUtcNow(), Ct);
+        (await store.Dreams.BeginAsync(await LeaseDreamAsync(store), Gates, Ct)).Ended.ShouldBeNull();
+    }
+
     // ---------------------------------------------------------------- commit (D7, D21, D22, D27)
 
     [Fact]
@@ -1268,6 +1358,55 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         (await LiveAsync(store, workspace)).ShouldNotContain(c => c.Content == "d");
     }
 
+    /// <summary>
+    /// The twin rule compares source sets as they stand: a purged source no longer counts, so a live conclusion that cited
+    /// it and a surviving source is a twin of the same conclusion over that survivor alone.
+    /// </summary>
+    [Fact]
+    public async Task CommitTwinDedupeIgnoresPurgedSources()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a", "x");
+        var lease = await BegunOmniAsync(store, workspace);
+        (await store.Dreams.CommitAsync(
+            lease, Omni(workspace), Step(DreamPhase.Deduction, [Inferred("d", ConclusionLevel.Deductive, ids["a"], ids["x"])]), Ct))
+            .Created.ShouldBe(1);
+        await store.Conclusions.TombstoneAsync(workspace, ids["x"], Ct);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await store.Conclusions.PurgeTombstonesAsync(TimeSpan.Zero, Ct);
+
+        var result = await store.Dreams.CommitAsync(
+            lease, Omni(workspace), Step(DreamPhase.Induction, [Inferred("d", ConclusionLevel.Deductive, ids["a"])]), Ct);
+
+        (result.Created, result.Dropped).ShouldBe((0, 0));
+        (await LiveAsync(store, workspace)).Count(c => c.Content == "d").ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Every partial reason is validated before the commit writes anything: an undefined one fails the commit with no
+    /// tombstone, conclusion, counter or progress written, and the lease can still commit.
+    /// </summary>
+    [Fact]
+    public async Task CommitWithAnUndefinedPartialReasonChangesNothing()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a", "b");
+        var lease = await BegunOmniAsync(store, workspace);
+        var collection = await CollectionAsync(store, workspace);
+
+        await Should.ThrowAsync<ArgumentOutOfRangeException>(store.Dreams.CommitAsync(lease, Omni(workspace), new DreamCommit(
+            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [ids["b"]], null, null, DreamPhase.Induction,
+            [DreamPartialReason.ToolRoundCap, (DreamPartialReason)99], Complete: true), Ct));
+
+        (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["a", "b"], ignoreOrder: true);
+        (await CollectionAsync(store, workspace)).ShouldBe(collection);
+        var item = (await ItemsAsync(store, workspace)).ShouldHaveSingleItem();
+        (item.State, item.PhasesDone.Count, item.PartialReasons.Count).ShouldBe((DreamItemState.Open, 0, 0));
+        (await store.Dreams.CommitAsync(lease, Omni(workspace), Finish(DreamPhase.Induction), Ct)).Terminal.ShouldBe(DreamOutcome.Succeeded);
+    }
+
     [Fact]
     public async Task CommitIgnoresTombstoneIdFromAnotherCollection()
     {
@@ -1406,10 +1545,10 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     }
 
     [Fact]
-    public async Task CommitLocksCollectionBeforeSources()
+    public async Task CommitAppliesTombstonesCascadeReresolutionAndCountersAsOneUnit()
     {
-        // The lock order itself is observable only on SQL (SqlDreamConcurrencyTests records it); every provider must show
-        // its effect: one commit applies tombstones, the cascade, re-resolution and counters as a single unit.
+        // The lock order itself is observable only on SQL (SqlDreamConcurrencyTests records it); here every provider shows
+        // that one commit applies tombstones, the cascade, re-resolution against them and the counters together.
         var (store, _) = await NewStoreAsync();
         var (workspace, session) = await ArrangeAsync(store);
         var ids = await SeedAsync(store, workspace, session, "a", "b");

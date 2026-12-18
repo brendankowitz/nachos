@@ -11,7 +11,8 @@ namespace Nachos.DataLayer.SqlServer.Storage;
 /// <summary>
 /// The single SQL writer of dream items (D5, D26, D29): every producer applies the dedupe table to a unit only while it
 /// holds the unit's transaction-owned application lock (<see cref="LockResource"/>), so two producers of one unit never
-/// both insert. The lock is taken after the producer's admission S locks (spec §13.1) and before the unit's item rows.
+/// both insert. The lock is taken after the producer's admission S locks (spec §13.1) and before the unit's item rows,
+/// which are locked by clustered key in ascending id, as a claim locks them.
 /// </summary>
 internal static class DreamEnqueue
 {
@@ -118,9 +119,17 @@ internal static class DreamEnqueue
     }
 
     /// <summary>
-    /// The dedupe table (D5, D29) over the unit's open items, read under update locks by seek (a scan would lock other
-    /// units' rows, which their claimers hold): inserts an item, promotes the unstarted one, or does nothing.
+    /// The dedupe table (D5, D29) over the unit's open items: inserts an item, promotes the unstarted one, or does nothing.
     /// </summary>
+    /// <remarks>
+    /// The items are found by an unlocked read (every producer of the unit is serialized by its application lock, so each
+    /// committed insert is visible), then update-locked one at a time by clustered key in ascending id, as a claim locks the
+    /// unit's first open row before anything else of it and a worker locks only its item's row (D26, spec §13.1). Each row
+    /// is re-read under its lock; one a worker ended meanwhile is no longer open and drops out (an ended item never
+    /// reopens), and a started_at a worker set meanwhile is seen. Index keys are locked only by the promotion, under the
+    /// row it already holds. Seeking the unit index under update locks instead would hold a key a claim holding the first
+    /// row then waits on.
+    /// </remarks>
     private static async Task<DreamScheduleResult> ApplyAsync(
         NachosDbContext db,
         long workspaceId,
@@ -131,16 +140,20 @@ internal static class DreamEnqueue
         DateTimeOffset now,
         CancellationToken ct)
     {
-        var open = await db.Database
-            .SqlQueryRaw<OpenItemRow>(
-                """
-                SELECT i.Id, i.Payload, i.SessionId
-                FROM dbo.WorkItems AS i WITH (UPDLOCK, READCOMMITTEDLOCK, FORCESEEK)
-                WHERE i.WorkUnitKey = @key AND i.Status IN (0, 1)
-                ORDER BY i.Id
-                """,
+        var candidates = await db.Database
+            .SqlQueryRaw<long>(
+                "SELECT i.Id AS [Value] FROM dbo.WorkItems AS i WITH (FORCESEEK) WHERE i.WorkUnitKey = @key AND i.Status IN (0, 1) ORDER BY i.Id",
                 SqlParameters.Text("@key", key))
             .ToListAsync(ct);
+        var open = new List<OpenItemRow>(candidates.Count);
+        foreach (var id in candidates)
+        {
+            if (await LockOpenItemAsync(db, id, key, ct) is { } item)
+            {
+                open.Add(item);
+            }
+        }
+
         var unstarted = open
             .Select(item => (Row: item, Payload: SqlJson.FromStorage(item.Payload)))
             .FirstOrDefault(item => !DreamPayload.IsStarted(item.Payload));
@@ -202,6 +215,23 @@ internal static class DreamEnqueue
             ct);
         return DreamScheduleResult.Promoted;
     }
+
+    /// <summary>
+    /// Update-locks the item's clustered row alone and reads it as last committed; null when it is no longer an open item of
+    /// the unit.
+    /// </summary>
+    private static async Task<OpenItemRow?> LockOpenItemAsync(NachosDbContext db, long id, string key, CancellationToken ct) =>
+        (await db.Database
+            .SqlQueryRaw<OpenItemRow>(
+                """
+                SELECT i.Id, i.Payload, i.SessionId
+                FROM dbo.WorkItems AS i WITH (UPDLOCK, READCOMMITTEDLOCK, INDEX(PK_WorkItems), FORCESEEK)
+                WHERE i.Id = @id AND i.WorkUnitKey = @key AND i.Status IN (0, 1)
+                """,
+                SqlParameters.Long("@id", id),
+                SqlParameters.Text("@key", key))
+            .ToListAsync(ct))
+        .SingleOrDefault();
 
     private sealed record OpenItemRow(long Id, string Payload, long? SessionId);
 

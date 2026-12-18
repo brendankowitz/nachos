@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.Globalization;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
@@ -9,6 +11,7 @@ using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
 using Nachos.DataLayer.SqlServer.Schema;
+using Nachos.DataLayer.SqlServer.Search;
 using Nachos.DataLayer.SqlServer.Storage;
 using Nachos.DataLayer.SqlServer.Stores;
 using Nachos.Testing;
@@ -29,6 +32,9 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
     private const string Alice = "alice";
     private const string Bob = "bob";
     private const int Iterations = 20;
+
+    /// <summary>The schedule-and-claim race closes a cycle only on a narrow interleaving, so it runs more often.</summary>
+    private const int RaceIterations = 50;
 
     /// <summary>
     /// How much of an application lock's name to match in <c>sys.dm_tran_locks.resource_description</c>, which shows a
@@ -118,12 +124,13 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
     }
 
     /// <summary>
-    /// Begin locks the lease's item as a producer's dedupe read does (spec §13.1): the unit-index key, then the item's row.
-    /// A producer seeking the unit then waits on that key holding nothing of the item, so the two never deadlock. Here a
-    /// blocker holds the row: Begin, waiting on it, already holds the index key.
+    /// Begin locks the lease's item by its clustered row alone, as a claim does and before any unit-index key (spec §13.1, D26):
+    /// a producer locks the unit's rows clustered-first in ascending id and touches index keys only under a row it holds,
+    /// so a worker holding an index key while waiting on a row would close a cycle with it. Here a blocker holds the row:
+    /// Begin, waiting on it, holds no key of the unit index.
     /// </summary>
     [Fact]
-    public async Task BeginLocksTheUnitIndexKeyBeforeTheItemRow()
+    public async Task BeginLocksTheItemRowBeforeAnyUnitIndexKey()
     {
         var store = Database.CreateStore(new FakeTimeProvider(Start));
         var workspace = await ArrangeAsync(store);
@@ -143,7 +150,100 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
         await blocking.RollbackAsync();
 
         (await begin.WaitAsync(TimeSpan.FromSeconds(30))).Ended.ShouldBe(DreamOutcome.Cancelled);
-        held.ShouldContain("WorkItems.IX_WorkItems_Status_WorkUnitKey_Id");
+        held.ShouldNotContain("WorkItems.IX_WorkItems_Status_WorkUnitKey_Id");
+    }
+
+    /// <summary>
+    /// A producer locks the unit's open items clustered row first, in ascending id, as a claim does (D26): held up at the
+    /// second item's row, it holds the first item's row and no key of the unit index. A producer seeking the unit index
+    /// under its update locks would hold an index key where a claim holds the first row and wants that key.
+    /// </summary>
+    [Fact]
+    public async Task ProducerLocksTheUnitsItemRowsBeforeAnyUnitIndexKey()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        var (_, successor) = await ArrangeStartedRefreshWithSuccessorAsync(store, workspace);
+        await using var blocker = await OpenAsync();
+        var blockerSession = await SessionIdAsync(blocker);
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        await ExecuteAsync(
+            blocker,
+            blocking,
+            "SELECT Id FROM dbo.WorkItems WITH (UPDLOCK, ROWLOCK, INDEX(PK_WorkItems), FORCESEEK) WHERE Id = @id",
+            ("@id", successor.ToString(CultureInfo.InvariantCulture)));
+
+        var schedule = Task.Run(() => store.Dreams.ScheduleAsync(ManualRebuild(workspace), Start, Ct));
+        var waiting = WaitForRowLockWaiterAsync("WorkItems", blockerSession);
+        if (await Task.WhenAny(waiting, schedule) == schedule)
+        {
+            await blocking.RollbackAsync();
+            throw new ShouldAssertException($"The schedule ended without waiting on the successor's row: {schedule.Status} {schedule.Exception}");
+        }
+
+        var held = await HeldRowLocksAsync(await waiting);
+        await blocking.RollbackAsync();
+
+        (await schedule.WaitAsync(TimeSpan.FromSeconds(30))).ShouldBe(DreamScheduleResult.Promoted);
+        held.ShouldContain("WorkItems.PK_WorkItems");
+        held.ShouldNotContain("WorkItems.IX_WorkItems_Status_WorkUnitKey_Id");
+    }
+
+    // ---------------------------------------------------------------- schedule racing a claim (D26)
+
+    /// <summary>
+    /// A schedule promoting a unit's second item never deadlocks with a claim of that unit: both take the unit's first open
+    /// row before anything else of it. The producer runs a single attempt in its own transaction, so a deadlock surfaces as
+    /// error 1205 rather than being retried away; the claim logs and skips a unit whose claim was a deadlock victim, so the
+    /// capturing logger catches one there. The claim either leases the unit, or (passing over a row the producer holds)
+    /// returns nothing and leases it on a retry.
+    /// </summary>
+    [Fact]
+    public async Task ScheduleRacingClaimNeverSurfacesADeadlock()
+    {
+        var logger = new DeadlockLog();
+        var store = new SqlMemoryStore(Database.Options, Database.Gate, new FullTextIndexState(), new FakeTimeProvider(Start), logger);
+        for (var iteration = 0; iteration < RaceIterations; iteration++)
+        {
+            await Database.ResetQueueAsync();
+            var workspace = await ArrangeAsync(store);
+            var (lease, _) = await ArrangeStartedRefreshWithSuccessorAsync(store, workspace);
+            await store.WorkQueue.ReleaseAsync(lease, TimeSpan.Zero, Ct);
+
+            var schedule = Task.Run(() => ScheduleOnceAsync(workspace));
+            var claim = Task.Run(() => AcquireAsync(store, WorkTaskType.Dream));
+            await Task.WhenAll(schedule, claim);
+
+            await ShouldPromoteAndLeaseAsync(store, workspace, await schedule, await claim, $"iteration {iteration}");
+            logger.Deadlocks.ShouldBeEmpty($"iteration {iteration}");
+        }
+    }
+
+    [Theory]
+    [InlineData("schedule first")]
+    [InlineData("claim first")]
+    public async Task ScheduleAndClaimInEitherOrder(string order)
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        var (lease, _) = await ArrangeStartedRefreshWithSuccessorAsync(store, workspace);
+        await store.WorkQueue.ReleaseAsync(lease, TimeSpan.Zero, Ct);
+
+        DreamScheduleResult scheduled;
+        WorkLease? claimed;
+        if (order == "schedule first")
+        {
+            scheduled = await ScheduleOnceAsync(workspace);
+            claimed = await AcquireAsync(store, WorkTaskType.Dream);
+        }
+        else
+        {
+            claimed = await AcquireAsync(store, WorkTaskType.Dream);
+            scheduled = await ScheduleOnceAsync(workspace);
+        }
+
+        claimed.ShouldNotBeNull();
+        await ShouldPromoteAndLeaseAsync(store, workspace, scheduled, claimed, order);
     }
 
     // ---------------------------------------------------------------- schedule and workspace deletion (D26)
@@ -556,14 +656,21 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
     }
 
     /// <summary>
-    /// A dream commit locks its collection before any conclusion or source row (spec §13.1): held up at the collection, it
-    /// holds no key, page or row lock of either table yet, though it tombstones one conclusion and creates one over another.
+    /// A dream commit locks its collection's clustered row before any conclusion or source row (spec §13.1): held up there, it
+    /// holds no key, page or row lock of either table yet, though it tombstones one conclusion and creates one over another,
+    /// and no key of any other Collections index. The step commit writes no collection counter, so only the locking read
+    /// itself can make it wait: a read through the covering candidate index (keyed on Id too) would pass the blocker by.
     /// </summary>
-    [Fact]
-    public async Task CommitLocksTheCollectionBeforeConclusionsAndSources()
+    [Theory]
+    [InlineData("complete")]
+    [InlineData("step")]
+    public async Task CommitLocksTheCollectionBeforeConclusionsAndSources(string commitKind)
     {
         var store = Database.CreateStore(new FakeTimeProvider(Start));
         var (workspace, _, seeds) = await ArrangeRaceAsync(store);
+        var (commitInput, terminal) = commitKind == "complete"
+            ? (seeds.Commit, (DreamOutcome?)DreamOutcome.Succeeded)
+            : (seeds.Commit with { Complete = false, Phase = DreamPhase.Deduction }, null);
         await using var blocker = await OpenAsync();
         var blockerSession = await SessionIdAsync(blocker);
         await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
@@ -583,19 +690,81 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
             ("@observer", Alice),
             ("@observed", Bob));
 
-        var commit = Task.Run(() => store.Dreams.CommitAsync(seeds.Dream, Omni(workspace, DreamTrigger.Manual), seeds.Commit, Ct));
-        var waiter = await WaitForRowLockWaiterAsync("Collections", blockerSession);
+        var commit = Task.Run(() => store.Dreams.CommitAsync(seeds.Dream, Omni(workspace, DreamTrigger.Manual), commitInput, Ct));
+        var waiting = WaitForRowLockWaiterAsync("Collections", blockerSession);
+        if (await Task.WhenAny(waiting, commit) == commit)
+        {
+            await blocking.RollbackAsync();
+            throw new ShouldAssertException($"The commit ended without waiting on the collection's clustered row: {commit.Status} {commit.Exception}");
+        }
+
+        var waiter = await waiting;
         var locks = await ReadCollectionLockTraceAsync(blockerSession, waiter);
+        var statement = await ReadWaitingStatementAsync(waiter);
         await blocking.RollbackAsync();
 
-        (await commit.WaitAsync(TimeSpan.FromSeconds(30))).Terminal.ShouldBe(DreamOutcome.Succeeded);
+        (await commit.WaitAsync(TimeSpan.FromSeconds(30))).Terminal.ShouldBe(terminal);
+        // The current optimizer may choose the clustered key even without the hint. Pin the
+        // directive on the actual blocked statement as well as the locks that it took.
+        statement.ShouldContain("INDEX(PK_Collections)");
         var key = locks.Where(l => l is { Table: "Collections", IndexId: 1, Type: "KEY", Status: "GRANT", Mode: "X" } && l.Session == blockerSession)
             .ShouldHaveSingleItem();
         locks.ShouldContain(l => l.Session == waiter && l.Table == "Collections" && l.IndexId == 1
             && l.Type == "KEY" && l.Status == "WAIT" && l.Mode == "U" && l.Resource == key.Resource);
+        locks.ShouldNotContain(l => l.Session == waiter && l.Table == "Collections" && l.Type == "KEY" && l.IndexId != 1 && l.Status == "GRANT");
         locks.ShouldNotContain(l => l.Session == waiter && (l.Table == "Conclusions" || l.Table == "ConclusionSources")
             && l.Status == "GRANT" && (l.Mode == "U" || l.Mode == "X"));
         (await LiveContentsAsync(store, workspace)).ShouldBe(["kept", "deduced"], ignoreOrder: true);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /// <summary>
+    /// A commit update-locks only the cited sources of its own collection (D27): a source of another pair's collection is
+    /// dropped as unsupported without being locked, so a writer holding that row never stalls the commit.
+    /// </summary>
+    [Fact]
+    public async Task CommitDoesNotLockACitedSourceOfAnotherCollection()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, session) = await ArrangeSessionAsync(store);
+        var kept = (await SeedAsync(store, workspace, session, "kept"))["kept"];
+        await AppendFromBobAsync(store, workspace, session);
+        var derivation = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        await store.Conclusions.CommitDerivationAsync(
+            derivation,
+            new DerivationChanges(workspace, [new NewConclusion(Bob, Bob, session, ConclusionLevel.Explicit, "self", null, [], null)], [], []),
+            Ct);
+        var foreign = (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: PageRequest.MaxSize), Ct))
+            .Items.Single(c => c.Content == "self").PublicId;
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+        var dream = await LeaseDreamAsync(store);
+        (await store.Dreams.BeginAsync(dream, Gates, Ct)).Ended.ShouldBeNull();
+        await using var blocker = await OpenAsync();
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        await ExecuteAsync(
+            blocker,
+            blocking,
+            """
+            DECLARE @id bigint = (SELECT c.Id FROM dbo.Conclusions AS c JOIN dbo.Workspaces AS w ON w.Id = c.WorkspaceId
+                                  WHERE w.Name = @workspace AND c.PublicId = @publicId);
+            SELECT Id FROM dbo.Conclusions WITH (XLOCK, ROWLOCK, INDEX(1), FORCESEEK) WHERE Id = @id;
+            """,
+            ("@workspace", workspace),
+            ("@publicId", foreign));
+
+        var commit = Task.Run(() => store.Dreams.CommitAsync(
+            dream,
+            Omni(workspace, DreamTrigger.Manual),
+            new DreamCommit([Inferred("deduced", ConclusionLevel.Deductive, kept, foreign)], [], null, null, DreamPhase.Induction, [], Complete: true),
+            Ct));
+        var finished = await Task.WhenAny(commit, Task.Delay(TimeSpan.FromSeconds(15))) == commit;
+        await blocking.RollbackAsync();
+
+        finished.ShouldBeTrue("The commit waited on a source of another collection.");
+        var result = await commit;
+        (result.Created, result.Dropped).ShouldBe((0, 1));
+        (await LiveContentsAsync(store, workspace)).ShouldBe(["kept", "self"], ignoreOrder: true);
     }
 
     // ---------------------------------------------------------------- helpers
@@ -677,6 +846,57 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
 
     private static DreamCommit OverSource(string source) =>
         new([Inferred("over source", ConclusionLevel.Deductive, source)], [], null, null, DreamPhase.Induction, [], Complete: true);
+
+    /// <summary>
+    /// A begun manual card refresh of alice's card of bob, and behind it a delayed deletion successor (the unit's second open
+    /// item); returns the refresh's lease and the successor's id.
+    /// </summary>
+    private async Task<(WorkLease Lease, long Successor)> ArrangeStartedRefreshWithSuccessorAsync(SqlMemoryStore store, string workspace)
+    {
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Manual, rebuild: false), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+        (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
+        (await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion, rebuild: false), Start + DreamDefaults.DeletionRefreshDelay, Ct))
+            .ShouldBe(DreamScheduleResult.Scheduled);
+        await using var connection = await OpenAsync();
+        await using var command = new SqlCommand("SELECT MAX(Id) FROM dbo.WorkItems WHERE WorkUnitKey = @key", connection);
+        command.Parameters.AddWithValue("@key", RefreshKey(workspace, Alice, Bob));
+        return (lease, (long)(await command.ExecuteScalarAsync())!);
+    }
+
+    private static DreamRequest Refresh(string workspace, DreamTrigger trigger, bool rebuild) =>
+        new(workspace, DreamType.CardRefresh, Alice, Bob, rebuild, null, trigger);
+
+    private static DreamRequest ManualRebuild(string workspace) => Refresh(workspace, DreamTrigger.Manual, rebuild: true);
+
+    /// <summary>
+    /// One producer attempt of a manual rebuild in its own transaction, with no deadlock retry, so a deadlock victim surfaces
+    /// as error 1205.
+    /// </summary>
+    private async Task<DreamScheduleResult> ScheduleOnceAsync(string workspace)
+    {
+        await using var db = Context();
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, Ct);
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspace, Ct);
+        var result = await DreamEnqueue.ScheduleAdmittedAsync(db, workspaceId, ManualRebuild(workspace), sessionId: null, Start, Start, Ct);
+        await transaction.CommitAsync(Ct);
+        return result;
+    }
+
+    /// <summary>
+    /// The manual rebuild promoted the successor (made manual, rebuilding and due now) beside the untouched started refresh,
+    /// and the unit is leased: by the raced claim, or by a retry when that claim passed over a row the producer held.
+    /// </summary>
+    private async Task ShouldPromoteAndLeaseAsync(SqlMemoryStore store, string workspace, DreamScheduleResult scheduled, WorkLease? claimed, string because)
+    {
+        scheduled.ShouldBe(DreamScheduleResult.Promoted, because);
+        var lease = claimed ?? await AcquireAsync(store, WorkTaskType.Dream);
+        lease.ShouldNotBeNull(because).WorkUnitKey.ShouldBe(RefreshKey(workspace, Alice, Bob), because);
+        var items = await ItemsAsync(workspace);
+        items.Count.ShouldBe(2, because);
+        (items[0].Started, items[0].Trigger, items[0].Rebuild).ShouldBe((true, DreamTrigger.Manual, false), because);
+        (items[1].Started, items[1].Trigger, items[1].Rebuild, items[1].AvailableAt).ShouldBe((false, DreamTrigger.Manual, true, Start), because);
+    }
 
     /// <summary>What a purge step does to a source (Task 2's caller): tombstone it, then run the cascade, in one transaction.</summary>
     private async Task PurgeSourceAsync(string workspace, string source)
@@ -915,6 +1135,23 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
         return locks;
     }
 
+    private async Task<string> ReadWaitingStatementAsync(int session)
+    {
+        await using var connection = await OpenAsync();
+        await using var command = new SqlCommand(
+            """
+            SELECT SUBSTRING(t.text, r.statement_start_offset / 2 + 1,
+                (CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(t.text) ELSE r.statement_end_offset END
+                    - r.statement_start_offset) / 2 + 1)
+            FROM sys.dm_exec_requests AS r
+            CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+            WHERE r.session_id = @session;
+            """,
+            connection);
+        command.Parameters.AddWithValue("@session", session);
+        return (await command.ExecuteScalarAsync()).ShouldBeOfType<string>();
+    }
+
     private async Task<IReadOnlyList<RowLock>> ReadCollectionLockTraceAsync(int blocker, int waiter)
     {
         await using var connection = await OpenAsync();
@@ -965,6 +1202,27 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
     }
 
     private sealed record RaceSeeds(WorkLease Dream, WorkLease Derivation, DreamCommit Commit);
+
+    /// <summary>Records every log entry whose exception is a deadlock victim (a claim logs one and skips the unit).</summary>
+    private sealed class DeadlockLog : ILogger<SqlMemoryStore>
+    {
+        private readonly ConcurrentQueue<string> _deadlocks = new();
+
+        public IReadOnlyCollection<string> Deadlocks => _deadlocks;
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (exception is not null && SqlErrors.IsDeadlockVictim(exception))
+            {
+                _deadlocks.Enqueue(formatter(state, exception));
+            }
+        }
+    }
 
     /// <summary>A one-shot pause: the first caller of <see cref="WaitAsync"/> signals <see cref="Reached"/> and waits for <see cref="Release"/>.</summary>
     private sealed class Pause
