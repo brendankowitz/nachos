@@ -1,4 +1,5 @@
 using System.Data;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.SqlClient;
@@ -351,7 +352,8 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
     /// <remarks>
     /// One transaction (D37): the workspace's S admission (<see cref="WriteAdmission.AdmitWorkspaceAsync"/>), the row's
-    /// tombstone, then <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when no live row matched.
+    /// collection support lock (<see cref="LockSupportAsync"/>), the row's tombstone, then
+    /// <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when no live row matched.
     /// </remarks>
     public async Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct)
     {
@@ -361,6 +363,18 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         var now = runtime.Clock.GetUtcNow();
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         var workspaceId = await WriteAdmission.AdmitWorkspaceAsync(db, workspaceName, ct);
+        await LockSupportAsync(
+            db,
+            await db.Database
+                .SqlQueryRaw<long>(
+                    """
+                    SELECT CollectionId AS [Value] FROM dbo.Conclusions
+                    WHERE WorkspaceId = @workspace AND PublicId = @publicId AND DATALENGTH(PublicId) = DATALENGTH(@publicId)
+                    """,
+                    SqlParameters.Long("@workspace", workspaceId),
+                    SqlParameters.Text("@publicId", publicId))
+                .ToListAsync(ct),
+            ct);
         var tombstoned = await db.Database
             .SqlQueryRaw<TombstonedRow>(
                 """
@@ -485,6 +499,39 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             now + DreamDefaults.DeletionRefreshDelay,
             now,
             ct);
+    }
+
+    /// <summary>
+    /// Takes the support lock of each of <paramref name="collectionIds"/>, in ascending id: an exclusive application lock
+    /// (<c>nachos:support:</c> and the id) owned by the caller's transaction. Every writer that removes or tombstones
+    /// conclusions and then runs the support cascade outside a dream commit (a session's purge, a direct tombstone) takes
+    /// it before its first conclusion lock. Sources and dependents share their collection (D27), so two such writers on
+    /// one collection run one after the other: neither can hold its own source's delete while its cascade waits for a
+    /// dependent the other has locked and the other reads that source.
+    /// </summary>
+    /// <remarks>
+    /// An application lock rather than the collection row (which a dream commit update-locks, D27): a dream worker locks
+    /// its item before that row, and these writers lock the card refresh items after the cascade. Only these writers take
+    /// the lock, after the workspace and session admission and before any conclusion, refresh application lock or item.
+    /// </remarks>
+    /// <exception cref="DreamEnqueueContentionException">A lock timed out or was a deadlock victim (transient).</exception>
+    internal static async Task LockSupportAsync(NachosDbContext db, IEnumerable<long> collectionIds, CancellationToken ct)
+    {
+        foreach (var collectionId in collectionIds.Distinct().Order())
+        {
+            var resource = string.Create(CultureInfo.InvariantCulture, $"nachos:support:{collectionId}");
+            var result = await db.Database
+                .SqlQueryRaw<int>(
+                    """
+                    DECLARE @result int;
+                    EXEC @result = sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @timeout;
+                    SELECT @result AS [Value];
+                    """,
+                    SqlParameters.Text("@resource", resource),
+                    SqlParameters.Int("@timeout", DreamEnqueue.LockTimeoutMilliseconds))
+                .ToListAsync(ct);
+            DreamEnqueue.ThrowIfLockFailed(result.Single(), resource);
+        }
     }
 
     /// <summary>The collections of the rows the cascade from <paramref name="goneIds"/> tombstoned at <paramref name="now"/>.</summary>

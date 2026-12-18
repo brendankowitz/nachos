@@ -670,10 +670,11 @@ public sealed class SqlDeletionBarrierTests(SqlServerFixture fixture) : IAsyncLi
     }
 
     /// <summary>
-    /// Two session jobs each remove one of a conclusion's two sources at once. The first batch is held open after its
-    /// conclusion step (on an uncommitted lock of its session's messages) while the second runs. Each batch's own snapshot
-    /// still shows the other's source live, so without the dependent's lock neither would tombstone it; with it, the second
-    /// batch waits for the first to commit and then sees both sources gone.
+    /// Two session jobs each remove one of a conclusion's two sources at once. The first batch is held open in its cascade
+    /// (on an uncommitted lock of the dependent) while the second starts. Each batch's own snapshot still shows the other's
+    /// source live, so neither may tombstone the dependent alone, and neither may hold its own source's delete while it
+    /// waits for the other's: the second waits on the collection's support lock before it touches a conclusion, then sees
+    /// both sources gone. Both jobs complete (no deadlock victim) and the dependent is tombstoned once.
     /// </summary>
     [Fact]
     public async Task OverlappingSessionPurges_TombstoneSharedDependent()
@@ -684,7 +685,7 @@ public sealed class SqlDeletionBarrierTests(SqlServerFixture fixture) : IAsyncLi
         await store.Sessions.GetOrCreateAsync(workspace, second, null, null, null, Ct);
         await store.Sessions.AddPeersAsync(workspace, first, Members("alice", "bob"), Ct);
         await store.Messages.AppendAsync(workspace, first, new MessageAppend([Msg("held")]), Ct);
-        var a =(await store.Conclusions.InsertAsync(workspace, [Conclusion("bob likes tea", first)], Ct)).Single();
+        var a = (await store.Conclusions.InsertAsync(workspace, [Conclusion("bob likes tea", first)], Ct)).Single();
         var b = (await store.Conclusions.InsertAsync(workspace, [Conclusion("bob likes jazz", second)], Ct)).Single();
         var dependent = (await store.Conclusions.InsertAsync(
             workspace, [Conclusion("bob has calm tastes", null, ConclusionLevel.Inductive, a.PublicId, b.PublicId)], Ct)).Single();
@@ -697,20 +698,11 @@ public sealed class SqlDeletionBarrierTests(SqlServerFixture fixture) : IAsyncLi
         await using var blocker = await OpenAsync();
         await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
         await ExecuteAsync(
-            blocker,
-            blocking,
-            "UPDATE m SET Content = m.Content FROM dbo.Messages AS m JOIN dbo.Sessions AS s ON s.Id = m.SessionId WHERE s.Name = @session",
-            ("@session", first));
+            blocker, blocking, "UPDATE dbo.Conclusions SET DeletedAt = DeletedAt WHERE PublicId = @name", ("@name", dependent.PublicId));
         var firstBatch = store.Deletion.PurgeBatchAsync(firstJob, DeletionTarget.Session(workspace, first), 500, Ct);
         await WaitForLockWaitersAsync(1);
         var secondBatch = store.Deletion.PurgeBatchAsync(secondJob, DeletionTarget.Session(workspace, second), 500, Ct);
-        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
-        {
-            while (!secondBatch.IsCompleted && await CountLockWaitersAsync() < 2)
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
-            }
-        }
+        await WaitForLockWaitersAsync(2);
 
         await blocking.RollbackAsync();
         await firstBatch;
@@ -725,6 +717,8 @@ public sealed class SqlDeletionBarrierTests(SqlServerFixture fixture) : IAsyncLi
             await store.Deletion.RemoveAsync(lease, target, Ct);
         }
 
+        (await store.Deletion.ListJobsAsync(workspace, new PageRequest(), Ct)).Items.Select(job => job.Status)
+            .ShouldBe([JobStatus.Completed, JobStatus.Completed]);
         (await store.Conclusions.GetAsync(workspace, dependent.PublicId, Ct)).ShouldBeNull("both of its sources were removed");
         (await ScalarAsync("SELECT COUNT(*) FROM dbo.Conclusions WHERE PublicId = @name AND DeletedAt IS NOT NULL", dependent.PublicId))
             .ShouldBe(1);
@@ -762,13 +756,6 @@ public sealed class SqlDeletionBarrierTests(SqlServerFixture fixture) : IAsyncLi
         await store.WorkQueue.RenewAsync(lease, Lease, Ct);
     }
 
-    private async Task<int> CountLockWaitersAsync()
-    {
-        await using var connection = await OpenAsync();
-        await using var command = new SqlCommand(
-            "SELECT COUNT(*) FROM sys.dm_exec_requests WHERE database_id = DB_ID() AND wait_type LIKE N'LCK[_]M[_]%'", connection);
-        return (int)(await command.ExecuteScalarAsync())!;
-    }
 
     private static async Task ShouldRejectWritesAsync(SqlMemoryStore store, string workspace, string session)
     {

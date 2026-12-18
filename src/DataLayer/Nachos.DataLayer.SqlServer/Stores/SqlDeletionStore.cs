@@ -286,14 +286,28 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
 
     /// <summary>
     /// Deletes up to <paramref name="budget"/> of the target's rows, step by step in the purge order, and says whether any
-    /// step still has rows. The caller holds the fence and the target's parent locks. The conclusions a session's batch
-    /// removed start the cascade and the deletion card refreshes (<see cref="SqlConclusionStore.CascadeAndRefreshAsync"/>).
+    /// step still has rows. The caller holds the fence and the target's parent locks. A session's batch first takes the
+    /// support locks of its conclusions' collections (<see cref="SqlConclusionStore.LockSupportAsync"/>), before any row
+    /// lock of the batch; the conclusions it removed start the cascade and the deletion card refreshes
+    /// (<see cref="SqlConclusionStore.CascadeAndRefreshAsync"/>).
     /// </summary>
     private async Task<bool> PurgeAsync(
         NachosDbContext db, WorkLease lease, DeletionTarget target, DeletionScope scope, int budget, CancellationToken ct)
     {
         var sql = scope.SessionId is null ? WorkspacePurge : SessionPurge;
         var now = runtime.Clock.GetUtcNow();
+        if (scope.SessionId is not null)
+        {
+            await SqlConclusionStore.LockSupportAsync(
+                db,
+                await db.Database
+                    .SqlQueryRaw<long>(
+                        "SELECT DISTINCT CollectionId AS [Value] FROM dbo.Conclusions WHERE WorkspaceId = @workspace AND SessionId = @session",
+                        ScopeParameters(scope))
+                    .ToListAsync(ct),
+                ct);
+        }
+
         var batch = (await db.Database
                 .SqlQueryRaw<PurgeBatchRow>(
                     sql,
