@@ -43,7 +43,10 @@ public sealed partial class DreamScheduler : BackgroundService, IDreamTrigger
     // Completed by a poke; replaced at the start of each scan, so a poke during the scan completes the one the wait reads.
     private TaskCompletionSource _poked = NewSignal();
 
-    /// <summary>Creates the scheduler; <see cref="DreamOptions.ScanIntervalSeconds"/> must be positive.</summary>
+    /// <summary>
+    /// Creates the scheduler; <see cref="DreamOptions.ScanIntervalSeconds"/> must be from 1 to
+    /// <see cref="DreamOptions.MaxScanIntervalSeconds"/>.
+    /// </summary>
     public DreamScheduler(IServiceScopeFactory scopes, TimeProvider clock, IOptions<DreamOptions> options, ILogger<DreamScheduler> logger)
     {
         ArgumentNullException.ThrowIfNull(scopes);
@@ -51,10 +54,13 @@ public sealed partial class DreamScheduler : BackgroundService, IDreamTrigger
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(logger);
 
-        // Feeds Task.Delay between scans; a non-positive one would spin. AddDreamer validates the same rule at start-up, but a
-        // scheduler built directly bypasses it.
+        // Feeds Task.Delay between scans: a non-positive one would spin, and one whose longest failure wait exceeds the timer
+        // would throw on that wait and end the scheduler. AddDreamer validates the same rule at start-up, but a scheduler built
+        // directly bypasses it.
         var settings = options.Value;
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(settings.ScanIntervalSeconds, 0, nameof(DreamOptions.ScanIntervalSeconds));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(
+            settings.ScanIntervalSeconds, DreamOptions.MaxScanIntervalSeconds, nameof(DreamOptions.ScanIntervalSeconds));
         _scopes = scopes;
         _clock = clock;
         _options = settings;

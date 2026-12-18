@@ -104,6 +104,52 @@ public sealed class DreamGateTests
     }
 
     /// <summary>
+    /// The largest valid intervals reach back past the start of the calendar; the gates compare elapsed time, so they still
+    /// evaluate, and a collection with any history is simply not due.
+    /// </summary>
+    [Fact]
+    public void LargestIntervalsEvaluateWithoutOverflow()
+    {
+        var options = new DreamOptions { MinNewExplicit = 50, IdleMinutes = int.MaxValue, MinIntervalHours = 256_204_778 };
+
+        DreamGate.Evaluate(Due, options, Now).ShouldBe(DreamGateResult.NotDue(Reason.NotIdle));
+        DreamGate.Evaluate(Due with { LastActivityAt = DateTimeOffset.MinValue }, options, Now)
+            .ShouldBe(DreamGateResult.NotDue(Reason.NotIdle));
+        DreamGate.Evaluate(Due with { LastActivityAt = null }, options, Now).ShouldBe(DreamGateResult.NotDue(Reason.WithinInterval));
+        DreamGate.Evaluate(Due with { LastActivityAt = null, LastDreamAt = null, LastFailedOmniAt = DateTimeOffset.MinValue }, options, Now)
+            .ShouldBe(DreamGateResult.NotDue(Reason.WithinInterval));
+        DreamGate.Evaluate(Due with { LastActivityAt = null, LastDreamAt = null, LastFailedOmniAt = null }, options, Now)
+            .ShouldBe(DreamGateResult.Due);
+    }
+
+    /// <summary>The store's recheck of an idle dream (D33) takes the largest valid thresholds without overflowing.</summary>
+    [Fact]
+    public async Task StoreRecheckTakesTheLargestThresholds()
+    {
+        var clock = new FakeTimeProvider(Now);
+        var store = new InMemoryMemoryStore(clock);
+        var options = new DreamOptions { MinNewExplicit = 1, IdleMinutes = int.MaxValue, MinIntervalHours = 256_204_778 };
+        await store.Workspaces.GetOrCreateAsync("ws", null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(
+            "ws", "s", null, null,
+            new Dictionary<string, SessionPeerConfig> { ["alice"] = new(ObserveOthers: true), ["bob"] = new() },
+            Ct);
+        await store.Messages.AppendAsync("ws", "s", [new NewMessage("bob", "news", 5, null, null)], null, [DeriveIntent.Derive], Ct);
+        var derivation = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        await store.Conclusions.CommitDerivationAsync(
+            derivation,
+            new DerivationChanges("ws", [new NewConclusion("alice", "bob", "s", ConclusionLevel.Explicit, "bob likes tea", null, [], null)], [], []),
+            Ct);
+
+        clock.Advance(TimeSpan.FromHours(2));
+        var request = new DreamRequest("ws", DreamType.Omni, "alice", "bob", false, null, DreamTrigger.Idle);
+        await store.Dreams.ScheduleAsync(request, clock.GetUtcNow(), Ct);
+        var lease = (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull();
+
+        (await store.Dreams.BeginAsync(lease, options.ToThresholds(), Ct)).Ended.ShouldBe(DreamOutcome.Cancelled);
+    }
+
+    /// <summary>
     /// D20 over the real store: conclusions a dream creates never raise <see cref="CollectionRecord.NewExplicitCount"/> or move
     /// <see cref="CollectionRecord.LastActivityAt"/>, so dream output alone never makes the pair due again.
     /// </summary>

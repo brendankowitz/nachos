@@ -7,6 +7,7 @@ using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Configuration;
 using Nachos.Core.Deriver;
+using Nachos.Core.Dreaming;
 using Nachos.Core.Llm;
 using Nachos.Core.Worker;
 using Nachos.Testing;
@@ -480,6 +481,27 @@ public sealed class DeriverTests : IDisposable
         }
 
         return store;
+    }
+
+    // ---------------------------------------------------------------- dream trigger
+
+    /// <summary>A commit pokes the dream scheduler once (D7); a commit that fails, here over a lost lease, does not.</summary>
+    [Fact]
+    public async Task Commit_PokesTheDreamTriggerOnlyWhenItSucceeds()
+    {
+        var trigger = Substitute.For<IDreamTrigger>();
+        using var fixture = new DeriverFixture(configureAi: builder => builder.UseFakeAI().Services.AddSingleton(trigger));
+        await fixture.SeedAsync();
+        await fixture.SayAsync("alice", "I live in Paris.");
+        var stale = await fixture.AcquireAsync("first");
+        fixture.Clock.Advance(TimeSpan.FromMinutes(6));
+        var current = await fixture.AcquireAsync("second");
+
+        await Should.ThrowAsync<LeaseLostException>(() => fixture.HandleAsync(stale));
+        trigger.DidNotReceive().Poke();
+
+        await fixture.HandleAsync(current);
+        trigger.Received(1).Poke();
     }
 
     // ---------------------------------------------------------------- corroboration and replacement across retries

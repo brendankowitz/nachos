@@ -5,6 +5,8 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
@@ -275,6 +277,45 @@ public sealed class DreamSchedulerTests
 
         Volatile.Read(ref fired).ShouldBe(1, "advancing by the recorded wait should fire its timer");
     }
+
+    /// <summary>A scheduler built without <c>AddDreamer</c> still refuses a scan interval its longest failure wait cannot use.</summary>
+    [Fact]
+    public void ConstructionRejectsAScanIntervalBeyondTheTimer()
+    {
+        var failure = Should.Throw<ArgumentOutOfRangeException>(() => Construct(536_871));
+
+        failure.ParamName.ShouldBe(nameof(DreamOptions.ScanIntervalSeconds));
+        Should.Throw<ArgumentOutOfRangeException>(() => Construct(int.MaxValue))
+            .ParamName.ShouldBe(nameof(DreamOptions.ScanIntervalSeconds));
+    }
+
+    [Fact]
+    public void ConstructionAcceptsTheLargestScanInterval()
+    {
+        using var scheduler = Construct(536_870);
+    }
+
+    /// <summary>At the largest scan interval the scheduler reaches its longest failure wait and keeps running.</summary>
+    [Fact]
+    public async Task LongestFailureWaitAtTheLargestScanIntervalFitsTheTimer()
+    {
+        var scan = TimeSpan.FromSeconds(536_870);
+        await using var harness = await Harness.StartAsync(
+            dreams => dreams.Pages = (_, _) => throw new InvalidOperationException("store down"),
+            configure: options => options.ScanIntervalSeconds = (int)scan.TotalSeconds);
+
+        await harness.RunTicksAsync(5);
+
+        harness.Clock.Waits.Take(5).ShouldBe([scan, scan * 2, scan * 4, scan * 8, scan * 8]);
+        harness.Scheduler.ExecuteTask.ShouldNotBeNull().IsCompleted.ShouldBeFalse();
+    }
+
+    private static DreamScheduler Construct(int scanIntervalSeconds) =>
+        new(
+            new ServiceCollection().BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
+            TimeProvider.System,
+            Options.Create(new DreamOptions { ScanIntervalSeconds = scanIntervalSeconds }),
+            NullLogger<DreamScheduler>.Instance);
 
     /// <summary>A candidate of (<paramref name="observer"/>, bob) that every gate lets through at <see cref="Start"/>.</summary>
     private static DreamCandidate Candidate(string observer, string workspace = "ws") =>

@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Domain;
 using Nachos.Core.Dreaming;
 using Shouldly;
@@ -43,16 +44,20 @@ public sealed class DreamOptionsTests
         failure.Message.ShouldContain(key);
     }
 
+    /// <summary>
+    /// 536,871 seconds is the first scan interval whose longest failure wait (8x) exceeds the timer's limit; 256,204,779 hours
+    /// is the first interval beyond <see cref="TimeSpan.MaxValue"/>.
+    /// </summary>
     [Theory]
-    [InlineData(nameof(DreamOptions.IdleMinutes), DreamOptions.IdleMinutesLimit)]
-    [InlineData(nameof(DreamOptions.MinIntervalHours), DreamOptions.MinIntervalHoursLimit)]
-    [InlineData(nameof(DreamOptions.ScanIntervalSeconds), DreamOptions.ScanIntervalSecondsLimit)]
-    [InlineData(nameof(DreamOptions.CandidateBatchSize), DreamOptions.MaxCandidateBatchSize)]
-    [InlineData(nameof(DreamOptions.MaxToolRounds), DreamOptions.ToolRoundsLimit)]
-    public void RejectsValuesBeyondTheirMaximum(string key, int maximum)
+    [InlineData(nameof(DreamOptions.ScanIntervalSeconds), "536871")]
+    [InlineData(nameof(DreamOptions.ScanIntervalSeconds), "2147483647")]
+    [InlineData(nameof(DreamOptions.MinIntervalHours), "256204779")]
+    [InlineData(nameof(DreamOptions.MinIntervalHours), "2147483647")]
+    [InlineData(nameof(DreamOptions.CandidateBatchSize), "1001")]
+    [InlineData(nameof(DreamOptions.MaxToolRounds), "51")]
+    public void RejectsValuesBeyondTheirMaximum(string key, string value)
     {
-        var failure = Should.Throw<OptionsValidationException>(() =>
-            Resolve(new() { [$"Dream:{key}"] = (maximum + 1).ToString(CultureInfo.InvariantCulture) }));
+        var failure = Should.Throw<OptionsValidationException>(() => Resolve(new() { [$"Dream:{key}"] = value }));
 
         failure.Message.ShouldContain(key);
     }
@@ -62,19 +67,50 @@ public sealed class DreamOptionsTests
     {
         var options = Resolve(new()
         {
-            ["Dream:IdleMinutes"] = DreamOptions.IdleMinutesLimit.ToString(CultureInfo.InvariantCulture),
-            ["Dream:MinIntervalHours"] = DreamOptions.MinIntervalHoursLimit.ToString(CultureInfo.InvariantCulture),
-            ["Dream:ScanIntervalSeconds"] = DreamOptions.ScanIntervalSecondsLimit.ToString(CultureInfo.InvariantCulture),
-            ["Dream:CandidateBatchSize"] = DreamOptions.MaxCandidateBatchSize.ToString(CultureInfo.InvariantCulture),
-            ["Dream:MaxToolRounds"] = DreamOptions.ToolRoundsLimit.ToString(CultureInfo.InvariantCulture),
+            ["Dream:IdleMinutes"] = int.MaxValue.ToString(CultureInfo.InvariantCulture),
+            ["Dream:MinIntervalHours"] = "256204778",
+            ["Dream:ScanIntervalSeconds"] = "536870",
+            ["Dream:CandidateBatchSize"] = "1000",
+            ["Dream:MaxToolRounds"] = "50",
         });
 
-        options.ToThresholds().ShouldBe(new(50, TimeSpan.FromDays(365), TimeSpan.FromDays(365)));
-        // The scheduler's longest failure wait must fit a timer, which waits at most uint.MaxValue - 1 milliseconds.
-        (TimeSpan.FromSeconds(options.ScanIntervalSeconds) * DreamDefaults.MaxTickBackoffFactor)
-            .ShouldBeLessThan(TimeSpan.FromMilliseconds(uint.MaxValue - 1));
-        options.CandidateBatchSize.ShouldBe(DreamOptions.MaxCandidateBatchSize);
-        options.MaxToolRounds.ShouldBe(DreamOptions.ToolRoundsLimit);
+        options.ToThresholds().ShouldBe(new(50, TimeSpan.FromMinutes(int.MaxValue), TimeSpan.FromHours(256_204_778)));
+        options.CandidateBatchSize.ShouldBe(1000);
+        options.MaxToolRounds.ShouldBe(50);
+    }
+
+    /// <summary>D6 sets no upper bound on the intervals; values far beyond a year are valid.</summary>
+    [Fact]
+    public void AcceptsLargeIntervals()
+    {
+        var options = Resolve(new()
+        {
+            ["Dream:IdleMinutes"] = "1051200",
+            ["Dream:MinIntervalHours"] = "17520",
+            ["Dream:ScanIntervalSeconds"] = "172800",
+        });
+
+        options.ToThresholds().ShouldBe(new(50, TimeSpan.FromDays(730), TimeSpan.FromDays(730)));
+        options.ScanIntervalSeconds.ShouldBe(172800);
+    }
+
+    /// <summary>
+    /// The scan interval's maximum is exact: the scheduler's longest failure wait at 536,870 seconds is accepted by the timer
+    /// with either clock, and at 536,871 seconds it is not.
+    /// </summary>
+    [Fact]
+    public void LargestScanIntervalIsTheLongestTimerWait()
+    {
+        using var stopped = new CancellationTokenSource();
+        stopped.Cancel();
+        foreach (var clock in new[] { TimeProvider.System, new FakeTimeProvider() })
+        {
+            Should.NotThrow(() => { _ = Task.Delay(TimeSpan.FromSeconds(536_870) * DreamDefaults.MaxTickBackoffFactor, clock, stopped.Token); });
+            Should.Throw<ArgumentOutOfRangeException>(() =>
+            {
+                _ = Task.Delay(TimeSpan.FromSeconds(536_871) * DreamDefaults.MaxTickBackoffFactor, clock, stopped.Token);
+            });
+        }
     }
 
     /// <summary>The options as <c>AddDreamer</c> registers them, bound from <paramref name="settings"/>.</summary>

@@ -16,15 +16,13 @@ public static class NachosDreamerBuilderExtensions
         builder.Services.AddOptions<DreamOptions>()
             .BindConfiguration("Dream")
             .Validate(o => o.MinNewExplicit >= 1, "Dream:MinNewExplicit must be positive.")
+            .Validate(o => o.IdleMinutes >= 1, "Dream:IdleMinutes must be positive.")
             .Validate(
-                o => o.IdleMinutes is >= 1 and <= DreamOptions.IdleMinutesLimit,
-                $"Dream:IdleMinutes must be from 1 to {DreamOptions.IdleMinutesLimit}.")
+                o => o.MinIntervalHours >= 1 && o.MinIntervalHours <= TimeSpan.MaxValue.TotalHours,
+                $"Dream:MinIntervalHours must be from 1 to {(long)TimeSpan.MaxValue.TotalHours}, the longest TimeSpan in hours.")
             .Validate(
-                o => o.MinIntervalHours is >= 1 and <= DreamOptions.MinIntervalHoursLimit,
-                $"Dream:MinIntervalHours must be from 1 to {DreamOptions.MinIntervalHoursLimit}.")
-            .Validate(
-                o => o.ScanIntervalSeconds is >= 1 and <= DreamOptions.ScanIntervalSecondsLimit,
-                $"Dream:ScanIntervalSeconds must be from 1 to {DreamOptions.ScanIntervalSecondsLimit}.")
+                o => o.ScanIntervalSeconds is >= 1 and <= DreamOptions.MaxScanIntervalSeconds,
+                $"Dream:ScanIntervalSeconds must be from 1 to {DreamOptions.MaxScanIntervalSeconds}, so that its longest failure wait fits the timer.")
             .Validate(
                 o => o.CandidateBatchSize is >= 1 and <= DreamOptions.MaxCandidateBatchSize,
                 $"Dream:CandidateBatchSize must be from 1 to {DreamOptions.MaxCandidateBatchSize}.")
