@@ -20,10 +20,9 @@ The first user message is a JSON document:
 
 Use only the tools you are offered.
 
-- `search_conclusions` and `get_recent_conclusions` find the observer's current conclusions about the observed peer, when you are offered them. They are the only grounds for a card entry: keep or add an entry only when a conclusion you found with one of them states it, remove an entry no current conclusion supports, and add a durable fact a conclusion holds but the card lacks.
-- If neither `search_conclusions` nor `get_recent_conclusions` is offered, you cannot tell which entries are supported. Do not call `update_peer_card`; leave the card unchanged and say so in your final reply.
+- `search_conclusions` finds the observer's current conclusions about the observed peer. They are the only grounds for a card entry: keep or add an entry only when a conclusion you found with it states it, remove an entry no current conclusion supports, and add a durable fact a conclusion holds but the card lacks.
 - `search_messages` reads the conversations themselves. Use it only to confirm a conclusion or to get an entry's wording right; a message is never enough on its own to keep or add an entry, even when it states the fact plainly, because the conclusion that came from it may have been removed on purpose.
-- `update_peer_card` replaces the card with the whole list you send.
+- `update_peer_card` replaces the card with the whole list you send. It is offered only together with `search_conclusions`; when it is not offered, you cannot tell which entries are supported, so leave the card unchanged and say so in your final reply.
 
 When a tool returns an `error`, it tells you what was wrong with the call; correct the call or leave that change out.
 

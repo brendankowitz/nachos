@@ -15,9 +15,9 @@ public static class NachosDreamerBuilderExtensions
     /// Runs dreams in this host: the dream scheduler (<see cref="DreamScheduler"/>, one instance serving as the hosted service
     /// and as the <see cref="IDreamTrigger"/> the deriver pokes) and the <see cref="DreamHandler"/> that runs leased dream
     /// items, dispatching each to the <see cref="IDreamRun"/> keyed by its <see cref="DreamType"/> (<see cref="OmniDream"/>
-    /// for <see cref="DreamType.Omni"/>). The dream agents need a chat client (<c>UseChatClient</c>, <c>UseAzureOpenAI</c>
-    /// or <c>UseFakeAI</c>). <see cref="DreamOptions"/> bind from <c>Dream</c> and are validated at host start. Calling it
-    /// again is harmless.
+    /// for <see cref="DreamType.Omni"/>, <see cref="CardRefreshDream"/> for <see cref="DreamType.CardRefresh"/>). The dream
+    /// agents need a chat client (<c>UseChatClient</c>, <c>UseAzureOpenAI</c> or <c>UseFakeAI</c>). <see cref="DreamOptions"/>
+    /// bind from <c>Dream</c> and are validated at host start. Calling it again is harmless.
     /// </summary>
     public static NachosBuilder AddDreamer(this NachosBuilder builder)
     {
@@ -53,7 +53,9 @@ public static class NachosDreamerBuilderExtensions
         builder.Services.TryAddScoped<DreamToolset>();
         builder.Services.TryAddScoped<DeductionSpecialist>();
         builder.Services.TryAddScoped<InductionSpecialist>();
+        builder.Services.TryAddScoped<CardRefreshSpecialist>();
         builder.Services.TryAddKeyedScoped<IDreamRun, OmniDream>(DreamType.Omni);
+        builder.Services.TryAddKeyedScoped<IDreamRun, CardRefreshDream>(DreamType.CardRefresh);
         builder.Services.TryAddEnumerable(ServiceDescriptor.Scoped<IWorkHandler, DreamHandler>());
         return builder;
     }
