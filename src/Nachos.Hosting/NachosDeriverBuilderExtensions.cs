@@ -31,7 +31,7 @@ public static class NachosDeriverBuilderExtensions
     /// dialectic request from the conclusions already in its input, never calling a tool (a structured request gets a
     /// minimal instance of its schema); and each request of the dream agents (<see cref="DreamAgentLoop.DeductionAgent"/>,
     /// <see cref="DreamAgentLoop.InductionAgent"/> and <see cref="DreamAgentLoop.CardRefreshAgent"/>) with the final answer
-    /// "no changes" and no tool call, so a dream completes and changes nothing. Other agents' requests throw
+    /// "no changes" and no tool call. Other agents' requests throw
     /// <see cref="NotSupportedException"/>.
     /// </summary>
     /// <remarks>
