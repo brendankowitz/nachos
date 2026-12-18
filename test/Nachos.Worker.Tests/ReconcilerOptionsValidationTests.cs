@@ -43,7 +43,9 @@ public sealed class ReconcilerOptionsValidationTests
             settings[key] = value;
         }
 
-        var builder = Host.CreateApplicationBuilder();
+        // Pinned to Production: a Development environment (the CI scripts set one) turns on DI scope validation, whose
+        // pre-existing captive-store error at Build would mask the options validation this test is about.
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { EnvironmentName = Environments.Production });
         builder.Configuration.AddInMemoryCollection(settings);
         builder.Services.AddNachosWorkerHost(builder.Configuration);
         using var host = builder.Build();
