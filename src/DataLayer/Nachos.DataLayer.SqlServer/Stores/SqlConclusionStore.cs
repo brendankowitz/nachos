@@ -539,7 +539,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
                     SqlParameters.Text("@resource", resource),
                     SqlParameters.Int("@timeout", DreamEnqueue.LockTimeoutMilliseconds))
                 .ToListAsync(ct);
-            DreamEnqueue.ThrowIfLockFailed(result.Single(), resource);
+            DreamEnqueue.ThrowIfLockFailed(result.Single(), resource, ct);
         }
     }
 
