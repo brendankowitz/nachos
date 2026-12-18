@@ -284,10 +284,14 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 var workspace = state.RequireWorkspace(workspaceName);
                 lock (workspace.Gate)
                 {
+                    // A purged source's id stays in its dependents' SourceIds; like SQL's join to existing rows, only
+                    // sources still stored (live or tombstoned) find them.
                     return
                     [
                         .. workspace.Conclusions.Values
-                            .Where(c => c.IsLive && c.InCollection(observerName, observedName) && c.Record.SourceIds.Any(sources.Contains))
+                            .Where(c => c.IsLive
+                                && c.InCollection(observerName, observedName)
+                                && c.Record.SourceIds.Any(id => sources.Contains(id) && workspace.Conclusions.ContainsKey(id)))
                             .OrderBy(c => c.Order)
                             .Take(limit)
                             .Select(c => Out(workspace, c.Record)),

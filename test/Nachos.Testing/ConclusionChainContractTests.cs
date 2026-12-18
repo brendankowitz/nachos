@@ -1,6 +1,7 @@
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
+using Nachos.Abstractions.Work;
 using Shouldly;
 using Xunit;
 
@@ -82,6 +83,36 @@ public abstract class ConclusionChainContractTests : M3ContractTestBase
 
         (await store.Conclusions.ListDerivedFromAsync(workspace, Alice, Bob, [], 10, Ct)).ShouldBeEmpty();
         (await store.Conclusions.ListDerivedFromAsync(workspace, Alice, Bob, [Unique("missing")], 10, Ct)).ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// A source purged with its session is gone, not merely tombstoned: it no longer finds the dependent it supported,
+    /// while the dependent stays live on its surviving source, which still finds it.
+    /// </summary>
+    [Fact]
+    public async Task DerivedFromIgnoresPurgedSource()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, purged) = await NewPairAsync(store);
+        var kept = Unique("sess");
+        await store.Sessions.GetOrCreateAsync(workspace, kept, null, null, Members(Alice, Bob), Ct);
+        var a = await AddAsync(store, workspace, "a", purged);
+        var b = await AddAsync(store, workspace, "b", kept);
+        var dependent = await AddAsync(store, workspace, "from both", null, a, b);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, purged, Ct);
+        var lease = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, purged);
+        await store.Deletion.CancelOtherWorkAsync(lease, target, Ct);
+        while (await store.Deletion.PurgeBatchAsync(lease, target, 500, Ct))
+        {
+        }
+
+        await store.Deletion.RemoveAsync(lease, target, Ct);
+
+        (await store.Conclusions.GetAsync(workspace, a, Ct)).ShouldBeNull();
+        (await store.Conclusions.GetAsync(workspace, dependent, Ct)).ShouldNotBeNull();
+        (await store.Conclusions.ListDerivedFromAsync(workspace, Alice, Bob, [a], 10, Ct)).ShouldBeEmpty();
+        (await store.Conclusions.ListDerivedFromAsync(workspace, Alice, Bob, [b], 10, Ct)).Select(c => c.PublicId).ShouldBe([dependent]);
     }
 
     private static async Task<(string Workspace, string Session)> NewPairAsync(IMemoryStore store)
