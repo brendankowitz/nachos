@@ -372,7 +372,8 @@ internal static class WriteAdmission
     /// The ids of the lease's items that are still open, read by key under <paramref name="hints"/> (S, or U when the caller
     /// goes on to change them, so the lock is never converted from S) held to commit: after the lease row and before the
     /// parent rows. A deletion item superseded by its workspace's job is no longer open, so a lease taken on it just before
-    /// that job fenced the unit cannot purge alongside the workspace job.
+    /// that job fenced the unit cannot purge alongside the workspace job. The seek is pinned to the clustered key: a seek on
+    /// the status index would lock every open item's key, and a worker completing its own item would then wait on the job.
     /// </summary>
     private static async Task<HashSet<long>> OpenItemsAsync(NachosDbContext db, WorkLease lease, string hints, CancellationToken ct)
     {
@@ -380,7 +381,7 @@ internal static class WriteAdmission
         var ids = await db.Database
             .SqlQueryRaw<long>(
                 string.Concat(
-                    "SELECT i.Id AS [Value] FROM dbo.WorkItems AS i WITH (", hints, ", FORCESEEK) ",
+                    "SELECT i.Id AS [Value] FROM dbo.WorkItems AS i WITH (", hints, ", INDEX(PK_WorkItems), FORCESEEK) ",
                     "JOIN OPENJSON(@ids) WITH (Id bigint '$') AS j ON i.Id = j.Id WHERE i.Status IN (0, 1)"),
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(lease.Items.Select(item => item.Id).Order())))
             .ToListAsync(ct);

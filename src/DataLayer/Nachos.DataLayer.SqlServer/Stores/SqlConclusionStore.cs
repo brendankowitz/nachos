@@ -503,16 +503,25 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
     /// <summary>
     /// Takes the support lock of each of <paramref name="collectionIds"/>, in ascending id: an exclusive application lock
-    /// (<c>nachos:support:</c> and the id) owned by the caller's transaction. Every writer that removes or tombstones
-    /// conclusions and then runs the support cascade outside a dream commit (a session's purge, a direct tombstone) takes
-    /// it before its first conclusion lock. Sources and dependents share their collection (D27), so two such writers on
-    /// one collection run one after the other: neither can hold its own source's delete while its cascade waits for a
-    /// dependent the other has locked and the other reads that source.
+    /// (<c>nachos:support:</c> and the id) owned by the caller's transaction. Every writer that tombstones or removes
+    /// conclusions and runs the support cascade takes it before its first conclusion lock: a session's purge, a direct
+    /// tombstone, and a dream's begin and commit (<see cref="SqlDreamStore"/>). Two such writers on one collection run one
+    /// after the other, so neither can hold its own source's delete while its cascade waits for a dependent the other has
+    /// locked and the other reads that source.
     /// </summary>
     /// <remarks>
-    /// An application lock rather than the collection row (which a dream commit update-locks, D27): a dream worker locks
-    /// its item before that row, and these writers lock the card refresh items after the cascade. Only these writers take
-    /// the lock, after the workspace and session admission and before any conclusion, refresh application lock or item.
+    /// <para>
+    /// An application lock rather than the collection row (which a dream commit update-locks, D27): a purge or a direct
+    /// tombstone holds it while it update-locks the card refresh items it enqueues onto, after the cascade. Every holder
+    /// takes it after its workspace and session admission and before any conclusion, collection row, refresh application
+    /// lock or work item; a dream worker takes it before its own item (D-21), so it never holds an item a refresh enqueue
+    /// waits on while it waits here.
+    /// </para>
+    /// <para>
+    /// The lock serializes writers per collection. Every production path keeps a row's sources and dependents in its
+    /// collection (D27: a derivation or a dream cites only its own pair's rows), but a direct insert can seed a link across
+    /// collections; such a cascade crosses collections the lock does not cover, and a cycle there is transient (1205).
+    /// </para>
     /// </remarks>
     /// <exception cref="DreamEnqueueContentionException">A lock timed out or was a deadlock victim (transient).</exception>
     internal static async Task LockSupportAsync(NachosDbContext db, IEnumerable<long> collectionIds, CancellationToken ct)

@@ -717,6 +717,173 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
         (await LiveContentsAsync(store, workspace)).ShouldBe(["kept", "deduced"], ignoreOrder: true);
     }
 
+    /// <summary>
+    /// The dream's fenced transitions take the pair's support lock after their admission and before their item (lease,
+    /// admission, support, item, collection, conclusions), as a direct tombstone takes it before the card refresh items it
+    /// enqueues onto. An omni commit held up on a conclusion holds the support lock; a started card refresh's begin and a
+    /// direct tombstone of a dependent both wait on it, and all three complete. Before the transitions took the support
+    /// lock, the begin closed a cycle with the other two: error 1205.
+    /// </summary>
+    [Fact]
+    public async Task DreamTransitionsTakeTheSupportLockBeforeTheirItem()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, session) = await ArrangeSessionAsync(store);
+        var source = (await SeedAsync(store, workspace, session, "source"))["source"];
+        var dependent = (await store.Conclusions.InsertAsync(workspace, [Inferred("dependent", ConclusionLevel.Deductive, source)], Ct))
+            .Single().PublicId;
+        await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+        var omni = await LeaseDreamAsync(store);
+        omni.WorkUnitKey.ShouldBe(OmniKey(workspace));
+        (await store.Dreams.BeginAsync(omni, Gates, Ct)).Ended.ShouldBeNull();
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Manual, rebuild: false), Start, Ct);
+        var refresh = await LeaseDreamAsync(store);
+        refresh.WorkUnitKey.ShouldBe(RefreshKey(workspace, Alice, Bob));
+        (await store.Dreams.BeginAsync(refresh, Gates, Ct)).Ended.ShouldBeNull();
+        await using var blocker = await OpenAsync();
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        await ExecuteAsync(
+            blocker,
+            blocking,
+            """
+            DECLARE @id bigint = (SELECT c.Id FROM dbo.Conclusions AS c JOIN dbo.Workspaces AS w ON w.Id = c.WorkspaceId
+                                  WHERE w.Name = @workspace AND c.PublicId = @publicId);
+            SELECT Id FROM dbo.Conclusions WITH (XLOCK, ROWLOCK, INDEX(1), FORCESEEK) WHERE Id = @id;
+            """,
+            ("@workspace", workspace),
+            ("@publicId", source));
+
+        var commit = Task.Run(() => store.Dreams.CommitAsync(
+            omni, Omni(workspace, DreamTrigger.Manual), new DreamCommit([], [source], null, null, DreamPhase.Induction, [], Complete: true), Ct));
+        await WaitForLockWaitersAsync(1);
+        var begin = Task.Run(() => store.Dreams.BeginAsync(refresh, Gates, Ct));
+        await WaitForLockWaitersAsync(2);
+        var tombstone = Task.Run(() => store.Conclusions.TombstoneAsync(workspace, dependent, Ct));
+        await WaitForLockWaitersAsync(3);
+        await blocking.RollbackAsync();
+
+        (string Name, Task Task)[] parties = [("commit", commit), ("begin", begin), ("tombstone", tombstone)];
+        try
+        {
+            await Task.WhenAll(parties.Select(party => party.Task)).WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        catch (Exception)
+        {
+            throw new ShouldAssertException(string.Join(
+                "; ", parties.Select(party => $"{party.Name}: {party.Task.Status} {party.Task.Exception?.GetBaseException().Message}")));
+        }
+
+        (await commit).Terminal.ShouldBe(DreamOutcome.Succeeded);
+        (await begin).Ended.ShouldBeNull();
+        (await LiveContentsAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// A direct tombstone holds the pair's support lock while it waits on a conclusion and then enqueues the pair's refresh
+    /// onto its started item, so a resumed begin of that refresh waits on the support lock before it takes its item, and
+    /// both complete. Taken after the item instead, the begin holds the item the tombstone enqueues onto: error 1205.
+    /// </summary>
+    [Fact]
+    public async Task CardRefreshBeginTakesTheSupportLockBeforeItsItem()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, session) = await ArrangeSessionAsync(store);
+        var source = (await SeedAsync(store, workspace, session, "source"))["source"];
+        var dependent = (await store.Conclusions.InsertAsync(workspace, [Inferred("dependent", ConclusionLevel.Deductive, source)], Ct))
+            .Single().PublicId;
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Manual, rebuild: false), Start, Ct);
+        var refresh = await LeaseDreamAsync(store);
+        refresh.WorkUnitKey.ShouldBe(RefreshKey(workspace, Alice, Bob));
+        (await store.Dreams.BeginAsync(refresh, Gates, Ct)).Ended.ShouldBeNull();
+        await using var blocker = await OpenAsync();
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        await ExecuteAsync(
+            blocker,
+            blocking,
+            """
+            DECLARE @id bigint = (SELECT c.Id FROM dbo.Conclusions AS c JOIN dbo.Workspaces AS w ON w.Id = c.WorkspaceId
+                                  WHERE w.Name = @workspace AND c.PublicId = @publicId);
+            SELECT Id FROM dbo.Conclusions WITH (XLOCK, ROWLOCK, INDEX(1), FORCESEEK) WHERE Id = @id;
+            """,
+            ("@workspace", workspace),
+            ("@publicId", dependent));
+
+        var tombstone = Task.Run(() => store.Conclusions.TombstoneAsync(workspace, dependent, Ct));
+        await WaitForLockWaitersAsync(1);
+        var begin = Task.Run(() => store.Dreams.BeginAsync(refresh, Gates, Ct));
+        await WaitForLockWaitersAsync(2);
+        await blocking.RollbackAsync();
+
+        (string Name, Task Task)[] parties = [("tombstone", tombstone), ("begin", begin)];
+        try
+        {
+            await Task.WhenAll(parties.Select(party => party.Task)).WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        catch (Exception)
+        {
+            throw new ShouldAssertException(string.Join(
+                "; ", parties.Select(party => $"{party.Name}: {party.Task.Status} {party.Task.Exception?.GetBaseException().Message}")));
+        }
+
+        (await begin).Ended.ShouldBeNull();
+        (await LiveContentsAsync(store, workspace)).ShouldBe(["source"]);
+    }
+
+    /// <summary>
+    /// A dream commit that creates over an explicit conclusion and tombstones its deduction races the session purge step
+    /// that removes the explicit conclusion, cascades and enqueues the pair's refresh. Neither retries, so a deadlock would
+    /// surface as error 1205; whichever commits first, no live conclusion is left over only tombstoned sources.
+    /// </summary>
+    [Fact]
+    public async Task CommitRacingSessionPurgeStepNeverDeadlocks()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        for (var iteration = 0; iteration < Iterations; iteration++)
+        {
+            await Database.ResetQueueAsync();
+            var (workspace, lease, target) = await ArrangeSessionJobAsync(store);
+            var live = (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: PageRequest.MaxSize), Ct))
+                .Items.ToDictionary(c => c.Content, c => c.PublicId);
+            await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
+            var dream = await LeaseDreamAsync(store);
+            (await store.Dreams.BeginAsync(dream, Gates, Ct)).Ended.ShouldBeNull();
+            var changes = new DreamCommit(
+                [Inferred("over told", ConclusionLevel.Deductive, live["told"])], [live["deduced"]], null, null, DreamPhase.Induction, [], Complete: true);
+
+            var commit = Task.Run(() => store.Dreams.CommitAsync(dream, Omni(workspace, DreamTrigger.Manual), changes, Ct));
+            var step = Task.Run(() => store.Deletion.PurgeBatchAsync(lease, target, 500, Ct));
+            await Task.WhenAll(commit, step);
+
+            (await commit).Terminal.ShouldBeOneOf(DreamOutcome.Succeeded, DreamOutcome.PartiallySucceeded);
+            (await UnsupportedLiveCountAsync(workspace)).ShouldBe(0, $"iteration {iteration}");
+            (await LiveContentsAsync(store, workspace)).ShouldBeEmpty($"iteration {iteration}");
+        }
+    }
+
+    /// <summary>
+    /// A dream commit that creates over a source races a direct tombstone of that source, which cascades and enqueues the
+    /// pair's refresh. Neither retries, so a deadlock would surface as error 1205; whichever commits first, no live
+    /// conclusion is left over only tombstoned sources.
+    /// </summary>
+    [Fact]
+    public async Task CommitRacingDirectTombstoneNeverDeadlocks()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        for (var iteration = 0; iteration < Iterations; iteration++)
+        {
+            await Database.ResetQueueAsync();
+            var (workspace, source, lease) = await ArrangePurgeRaceAsync(store);
+
+            var commit = Task.Run(() => store.Dreams.CommitAsync(lease, Omni(workspace, DreamTrigger.Manual), OverSource(source), Ct));
+            var tombstone = Task.Run(() => store.Conclusions.TombstoneAsync(workspace, source, Ct));
+            await Task.WhenAll(commit, tombstone);
+
+            (await commit).Terminal.ShouldBeOneOf(DreamOutcome.Succeeded, DreamOutcome.PartiallySucceeded);
+            (await UnsupportedLiveCountAsync(workspace)).ShouldBe(0, $"iteration {iteration}");
+            (await LiveContentsAsync(store, workspace)).ShouldBeEmpty($"iteration {iteration}");
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /// <summary>
