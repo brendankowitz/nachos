@@ -10,6 +10,13 @@ namespace Nachos.Core.Dreaming;
 /// </summary>
 public sealed class DreamSpecialistException : NachosException
 {
+    /// <summary>
+    /// The code that starts the message when the provider marked the final answer as cut short (finish reason
+    /// <c>length</c> or <c>content_filter</c>). It is not a <see cref="DreamPartialReason"/>: the failure adds no partial
+    /// reason beyond the failed phase, so callers and logs match it on the message.
+    /// </summary>
+    public const string FinalAnswerIncomplete = "final_answer_incomplete";
+
     public DreamSpecialistException(string message, DreamPartialReason? reason)
         : base(message)
     {

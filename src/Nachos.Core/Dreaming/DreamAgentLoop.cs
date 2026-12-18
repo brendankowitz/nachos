@@ -32,7 +32,9 @@ namespace Nachos.Core.Dreaming;
 /// Failures: a call the adapter could not parse or that names a tool not offered is answered with
 /// <see cref="BoundDialecticTool.ErrorResult"/>, as in M4; running past <see cref="DreamOptions.MaxToolRounds"/> rounds of
 /// tool calls throws <see cref="DreamSpecialistException"/> with <see cref="DreamPartialReason.ToolRoundCap"/>; an answer
-/// that is blank, missing, or still calls a tool after the tools were withdrawn throws it with no reason. Nothing else
+/// that is blank, missing, still calls a tool after the tools were withdrawn, or that the provider marked as cut short
+/// (finish reason <c>length</c> or <c>content_filter</c>, message code
+/// <see cref="DreamSpecialistException.FinalAnswerIncomplete"/>) throws it with no reason. Nothing else
 /// is caught: provider failures (transient ones included, so the queue can release without charging an attempt),
 /// <c>LeaseLostException</c> and cancellation propagate unchanged.
 /// </para>
@@ -88,7 +90,7 @@ public sealed class DreamAgentLoop
     /// <exception cref="DreamSpecialistException">
     /// The model still called tools after <see cref="DreamOptions.MaxToolRounds"/> rounds, the prompt and context do not fit
     /// <paramref name="budget"/>, a result no longer fit after its tool ran, or the run ended without a final answer (blank
-    /// or missing text, or a tool call when no tools were offered).
+    /// or missing text, a tool call when no tools were offered, or an answer marked as cut short).
     /// </exception>
     public async Task<string> RunAsync(
         string agent,
@@ -130,11 +132,12 @@ public sealed class DreamAgentLoop
         var pipeline = _chatClients.ForAgent(agent);
         for (var round = 0; ; round++)
         {
-            var reply = LastAssistantMessage(await pipeline.GetResponseAsync(transcript, options, ct).ConfigureAwait(false));
+            var response = await pipeline.GetResponseAsync(transcript, options, ct).ConfigureAwait(false);
+            var reply = LastAssistantMessage(response);
             var calls = reply.Contents.OfType<FunctionCallContent>().ToList();
             if (calls.Count == 0)
             {
-                return FinalAnswer(agent, reply);
+                return FinalAnswer(agent, reply, response.FinishReason);
             }
 
             if (round == _maxToolRounds)
@@ -163,17 +166,29 @@ public sealed class DreamAgentLoop
         var final = options.Clone();
         final.Tools = null;
         final.ToolMode = null;
-        return FinalAnswer(agent, LastAssistantMessage(await pipeline.GetResponseAsync(transcript, final, ct).ConfigureAwait(false)));
+        var answer = await pipeline.GetResponseAsync(transcript, final, ct).ConfigureAwait(false);
+        return FinalAnswer(agent, LastAssistantMessage(answer), answer.FinishReason);
     }
 
     /// <summary>
-    /// The text of <paramref name="reply"/> when it is a final answer: some text and no tool call. Anything else ends the run,
-    /// so a specialist never reports success, and its staged changes are never committed, without one.
+    /// The text of <paramref name="reply"/> when it is a final answer: some text, no tool call, and not marked by the
+    /// provider as cut short. Anything else ends the run, so a specialist never reports success, and its staged changes
+    /// are never committed, without one. A missing <paramref name="finishReason"/> is accepted: not every client reports it.
     /// </summary>
-    private static string FinalAnswer(string agent, ChatMessage reply) =>
-        string.IsNullOrWhiteSpace(reply.Text) || reply.Contents.OfType<FunctionCallContent>().Any()
+    private static string FinalAnswer(string agent, ChatMessage reply, ChatFinishReason? finishReason)
+    {
+        if (finishReason is { } cut && (cut == ChatFinishReason.Length || cut == ChatFinishReason.ContentFilter))
+        {
+            throw new DreamSpecialistException(
+                $"{DreamSpecialistException.FinalAnswerIncomplete}: the {agent} specialist's final answer stopped with finish "
+                + $"reason '{cut.Value}'.",
+                reason: null);
+        }
+
+        return string.IsNullOrWhiteSpace(reply.Text) || reply.Contents.OfType<FunctionCallContent>().Any()
             ? throw new DreamSpecialistException($"The {agent} specialist ended without a final answer.", reason: null)
             : reply.Text;
+    }
 
     /// <summary>
     /// Answers every call of <paramref name="reply"/> in order, admitting the round whole before any tool runs.

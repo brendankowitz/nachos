@@ -185,11 +185,7 @@ public sealed class DreamAgentLoopTests
     [Fact]
     public async Task BlankAnswerAfterBudgetExhaustionFailsTheSpecialist()
     {
-        using var probe = new DreamLoopKit();
-        probe.Chat.EnqueueText("done");
-        await probe.RunAsync();
-        var fixedPart = probe.Chat.Requests[0];
-        var fixedTokens = ModelInputRendering.Count(probe.Counter, fixedPart.Messages, fixedPart.Options!.Tools);
+        var fixedTokens = await DreamLoopKit.FixedTokensAsync();
 
         // The round does not fit, so the specialist is asked once more without tools and answers with nothing.
         using var blank = new DreamLoopKit();
@@ -206,6 +202,90 @@ public sealed class DreamAgentLoopTests
         (await Should.ThrowAsync<DreamSpecialistException>(() => calling.RunAsync(budget: new InputBudget(fixedTokens + 5))))
             .Reason.ShouldBeNull();
         calling.Echoed.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("length")]
+    [InlineData("content_filter")]
+    public async Task TruncatedFinalAnswerFailsTheSpecialist(string finishReason)
+    {
+        // Text the provider marked as cut short (out of output tokens, or filtered) is an unfinished answer: the specialist
+        // fails rather than reporting success, so nothing it staged is committed.
+        var reason = new ChatFinishReason(finishReason);
+        reason.ShouldBeOneOf(ChatFinishReason.Length, ChatFinishReason.ContentFilter);
+        using var kit = new DreamLoopKit();
+        kit.Model = new FinishReasonClient(kit.Chat, _ => reason);
+        kit.Chat.EnqueueText("I updated the card and");
+
+        var error = await Should.ThrowAsync<DreamSpecialistException>(() => kit.RunAsync());
+
+        error.Reason.ShouldBeNull();
+        error.Message.ShouldStartWith(DreamSpecialistException.FinalAnswerIncomplete + ":");
+        error.Message.ShouldContain($"'{finishReason}'");
+        kit.Chat.Requests.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task TruncatedAnswerAfterBudgetExhaustionFailsTheSpecialist()
+    {
+        var fixedTokens = await DreamLoopKit.FixedTokensAsync();
+
+        // The round does not fit, so the specialist answers once more without tools, and that answer is cut short.
+        using var kit = new DreamLoopKit();
+        kit.Model = new FinishReasonClient(kit.Chat,
+            options => options?.Tools is null ? ChatFinishReason.Length : ChatFinishReason.ToolCalls);
+        kit.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueText("from what I read so far");
+
+        var error = await Should.ThrowAsync<DreamSpecialistException>(() => kit.RunAsync(budget: new InputBudget(fixedTokens + 5)));
+
+        error.Reason.ShouldBeNull();
+        error.Message.ShouldStartWith(DreamSpecialistException.FinalAnswerIncomplete + ":");
+        kit.Echoed.ShouldBeEmpty();
+        kit.Chat.Requests.Count.ShouldBe(2);
+        kit.Chat.Requests[1].Options!.Tools.ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("stop")]
+    public async Task NullOrStopFinishReasonIsAccepted(string? finishReason)
+    {
+        // Guard: clients that report no finish reason, or a normal stop, still complete on both final-answer paths.
+        ChatFinishReason? reason = finishReason is null ? null : new ChatFinishReason(finishReason);
+        using var kit = new DreamLoopKit();
+        kit.Model = new FinishReasonClient(kit.Chat, _ => reason);
+        kit.Chat.EnqueueText("no changes needed");
+        (await kit.RunAsync()).ShouldBe("no changes needed");
+
+        var fixedTokens = await DreamLoopKit.FixedTokensAsync();
+        using var tight = new DreamLoopKit();
+        tight.Model = new FinishReasonClient(tight.Chat, options => options?.Tools is null ? reason : ChatFinishReason.ToolCalls);
+        tight.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueText("out of room");
+        (await tight.RunAsync(budget: new InputBudget(fixedTokens + 5))).ShouldBe("out of room");
+        tight.Chat.Requests[1].Options!.Tools.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task ResultThatNoLongerFitsAfterItsToolRanFailsTheSpecialist()
+    {
+        // Guard: the round fits with its placeholder result, the tool runs, and its real result does not fit. The tool may
+        // have staged a change the agent would never see, so the specialist fails instead of answering without it.
+        var fixedTokens = await DreamLoopKit.FixedTokensAsync();
+        using var kit = new DreamLoopKit();
+        var runs = 0;
+        var large = new TestFunction(DreamLoopKit.Echo, _ =>
+        {
+            runs++;
+            return string.Join(' ', Enumerable.Repeat("tea", 2_000));
+        });
+        kit.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueText("unreachable");
+
+        var error = await Should.ThrowAsync<DreamSpecialistException>(() =>
+            kit.RunAsync(tools: [large], budget: new InputBudget(fixedTokens + 200)));
+
+        error.Reason.ShouldBeNull();
+        runs.ShouldBe(1, "the round fit, so its tool ran");
+        kit.Chat.Requests.Count.ShouldBe(1, "the result that did not fit was never sent");
     }
 
     [Fact]
@@ -254,6 +334,31 @@ public sealed class DreamAgentLoopTests
                 ? Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
                     [new FunctionCallContent("bad-call", DreamLoopKit.Echo) { Exception = new JsonException("cut short") }])))
                 : then.GetResponseAsync(messages, options, cancellationToken);
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    /// <summary>
+    /// Defers to <paramref name="then"/> and marks each response with the finish reason <paramref name="finish"/> picks for
+    /// the call's options, as a provider reports why it stopped.
+    /// </summary>
+    private sealed class FinishReasonClient(IChatClient then, Func<ChatOptions?, ChatFinishReason?> finish) : IChatClient
+    {
+        public async Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var response = await then.GetResponseAsync(messages, options, cancellationToken);
+            response.FinishReason = finish(options);
+            return response;
+        }
 
         public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
             IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -337,6 +442,19 @@ internal sealed class DreamLoopKit : IDisposable
         CancellationToken ct = default) =>
         CreateLoop().RunAsync(agent, DreamAgentLoop.Prompt(agent), Context, tools ?? [EchoTool()],
             budget ?? new InputBudget(Options.MaxInputTokens), ct);
+
+    /// <summary>
+    /// What a run charges before its first call with <see cref="EchoTool"/> offered: the prompt, the context and the
+    /// declarations. A budget a few tokens above it fits no round, so the run reaches the answer without tools.
+    /// </summary>
+    public static async Task<int> FixedTokensAsync()
+    {
+        using var probe = new DreamLoopKit();
+        probe.Chat.EnqueueText("done");
+        await probe.RunAsync();
+        var fixedPart = probe.Chat.Requests[0];
+        return ModelInputRendering.Count(probe.Counter, fixedPart.Messages, fixedPart.Options!.Tools);
+    }
 
     public void Dispose() => _clients?.Dispose();
 }

@@ -97,6 +97,37 @@ public sealed class DreamToolsScopeTests
         DreamToolKit.ConclusionIds(await DreamToolKit.CallAsync(hidden, DreamToolNames.SearchConclusions, new() { ["query"] = "tea" }))
             .ShouldBe([memory.InS2.PublicId], "the unscoped tool still reads only what the policy shows");
     }
+    [Fact]
+    public async Task RecentConclusionsDefaultToTwentyCapAtFiftyAndFilterByLevel()
+    {
+        // Guard: get_recent_conclusions' limit defaults to 20 and accepts at most 50 (51 is an error the model can act on,
+        // not clamped), and level keeps only that level; newest first throughout.
+        using var f = await new MemoryFixture().SeedAsync();
+        var explicitOnes = new List<ConclusionRecord>();
+        for (var i = 0; i < 51; i++)
+        {
+            explicitOnes.Add(await f.AddAsync($"alice fact {i}"));
+        }
+
+        var deductive = await f.AddAsync("alice prefers tea to coffee", level: ConclusionLevel.Deductive);
+        string[] newestExplicit = [.. explicitOnes.AsEnumerable().Reverse().Select(c => c.PublicId)];
+        var tools = DreamToolKit.Tools(f, DreamAgentLoop.DeductionAgent, DreamToolKit.Context());
+
+        DreamToolKit.ConclusionIds(await DreamToolKit.CallAsync(tools, DreamToolNames.GetRecentConclusions))
+            .ShouldBe([deductive.PublicId, .. newestExplicit[..19]]);
+        DreamToolKit.ConclusionIds(await DreamToolKit.CallAsync(tools, DreamToolNames.GetRecentConclusions, new() { ["limit"] = 50 }))
+            .ShouldBe([deductive.PublicId, .. newestExplicit[..49]]);
+        var tooMany = await DreamToolKit.CallAsync(tools, DreamToolNames.GetRecentConclusions, new() { ["limit"] = 51 });
+        tooMany.Select(p => p.Key).ShouldBe(["error"]);
+        tooMany["error"]!.GetValue<string>().ShouldBe("limit must be an integer from 1 to 50.");
+
+        DreamToolKit.ConclusionIds(await DreamToolKit.CallAsync(tools, DreamToolNames.GetRecentConclusions,
+                new() { ["level"] = ConclusionLevelNames.Deductive }))
+            .ShouldBe([deductive.PublicId]);
+        DreamToolKit.ConclusionIds(await DreamToolKit.CallAsync(tools, DreamToolNames.GetRecentConclusions,
+                new() { ["level"] = ConclusionLevelNames.Explicit, ["limit"] = 50 }))
+            .ShouldBe(newestExplicit[..50]);
+    }
 }
 
 /// <summary>
