@@ -40,7 +40,7 @@ public sealed class DeadlockRetryTests
             _ =>
             {
                 calls++;
-                DreamEnqueue.ThrowIfLockFailed(-1, Resource);
+                DreamEnqueue.ThrowIfLockFailed(-1, Resource, CancellationToken.None);
                 return Task.FromResult(0);
             },
             CancellationToken.None));
@@ -137,13 +137,44 @@ public sealed class DeadlockRetryTests
     [Fact]
     public void ContentionExceptionFromLockResultMinus1AndMinus3()
     {
-        Should.Throw<DreamEnqueueContentionException>(() => DreamEnqueue.ThrowIfLockFailed(-1, Resource)).Message.ShouldContain(Resource);
-        Should.Throw<DreamEnqueueContentionException>(() => DreamEnqueue.ThrowIfLockFailed(-3, Resource)).Message.ShouldContain(Resource);
-        Should.Throw<OperationCanceledException>(() => DreamEnqueue.ThrowIfLockFailed(-2, Resource));
-        var other = Should.Throw<Exception>(() => DreamEnqueue.ThrowIfLockFailed(-999, Resource));
+        Should.Throw<DreamEnqueueContentionException>(() => DreamEnqueue.ThrowIfLockFailed(-1, Resource, CancellationToken.None)).Message.ShouldContain(Resource);
+        Should.Throw<DreamEnqueueContentionException>(() => DreamEnqueue.ThrowIfLockFailed(-3, Resource, CancellationToken.None)).Message.ShouldContain(Resource);
+        var other = Should.Throw<Exception>(() => DreamEnqueue.ThrowIfLockFailed(-999, Resource, CancellationToken.None));
         other.ShouldBeOfType<InvalidOperationException>();
-        Should.NotThrow(() => DreamEnqueue.ThrowIfLockFailed(0, Resource));
-        Should.NotThrow(() => DreamEnqueue.ThrowIfLockFailed(1, Resource));
+        Should.NotThrow(() => DreamEnqueue.ThrowIfLockFailed(0, Resource, CancellationToken.None));
+        Should.NotThrow(() => DreamEnqueue.ThrowIfLockFailed(1, Resource, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task LockResultMinus2WithALiveTokenFailsWithoutRetry()
+    {
+        using var live = new CancellationTokenSource();
+        var calls = 0;
+
+        var thrown = await Should.ThrowAsync<InvalidOperationException>(() => DeadlockRetry.RunAsync<int>(
+            ct =>
+            {
+                calls++;
+                DreamEnqueue.ThrowIfLockFailed(-2, Resource, ct);
+                return Task.FromResult(0);
+            },
+            live.Token));
+
+        thrown.Message.ShouldContain(Resource);
+        thrown.Message.ShouldContain("-2");
+        thrown.Message.ShouldContain("cancelled by the server");
+        calls.ShouldBe(1);
+    }
+
+    [Fact]
+    public void LockResultMinus2WithACancelledTokenIsTheCallersCancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        var thrown = Should.Throw<OperationCanceledException>(() => DreamEnqueue.ThrowIfLockFailed(-2, Resource, cancellation.Token));
+
+        thrown.CancellationToken.ShouldBe(cancellation.Token);
     }
 
     [Fact]

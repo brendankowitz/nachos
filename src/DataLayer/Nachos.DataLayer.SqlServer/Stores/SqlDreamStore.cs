@@ -16,7 +16,8 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// <remarks>
 /// Every fenced transition (<see cref="BeginAsync"/>, <see cref="CommitAsync"/>, <see cref="CancelAsync"/>) is one
 /// transaction in the lock order of spec §13.1: the fence (the lease row, update-locked to commit), the deletion barrier's
-/// S locks (<see cref="WriteAdmission.AdmitWorkerAsync"/>), the lease's dream item (update-locked, so the started state and
+/// S locks (<see cref="WriteAdmission.AdmitWorkerAsync"/>), for a begin or commit the pair's support lock
+/// (<see cref="SqlConclusionStore.LockSupportAsync"/>), the lease's dream item (update-locked, so the started state and
 /// the persisted progress it reads are authoritative), the pair's collection (update-locked), then the conclusions
 /// (tombstones, their cascade, the created rows' sources, the inserts), the peer card, the item's progress and completion,
 /// and last the lease release. None of them takes a dream unit's application lock: only producers do
@@ -128,7 +129,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         var workspaceId = await RequireWorkspaceOfAsync(db, lease, workspaceName, ct);
         await SqlWorkQueue.RequireHeldAsync(db, lease, ct);
-        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceName, ct);
+        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceId, workspaceName, lockSupport: true, ct);
         var payload = SqlJson.FromStorage(item.Payload);
         var request = DreamPayload.RequestOf(workspaceName, payload);
         if (!admitted)
@@ -186,7 +187,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             throw new ArgumentException($"The request names '{key}', but the lease holds '{lease.WorkUnitKey}'.", nameof(request));
         }
 
-        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceName, ct);
+        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceId, workspaceName, lockSupport: true, ct);
         if (!admitted)
         {
             await CompleteAsync(db, transaction, lease, item.Id, payload: null, DreamOutcomes.ResourceDeleted, now, ct);
@@ -257,9 +258,9 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         await using var db = await runtime.OpenAsync(ct);
         var now = runtime.Clock.GetUtcNow();
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
-        await RequireWorkspaceOfAsync(db, lease, workspaceName, ct);
+        var workspaceId = await RequireWorkspaceOfAsync(db, lease, workspaceName, ct);
         await SqlWorkQueue.RequireHeldAsync(db, lease, ct);
-        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceName, ct);
+        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceId, workspaceName, lockSupport: false, ct);
         await CompleteAsync(db, transaction, lease, item.Id, payload: null, admitted ? error : DreamOutcomes.ResourceDeleted, now, ct);
         return admitted ? DreamOutcome.Cancelled : DreamOutcome.Deleted;
     }
@@ -298,17 +299,36 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         await Lookups.FindWorkspaceIdAsync(db, workspaceName, ct) ?? throw new LeaseLostException(lease.WorkUnitKey);
 
     /// <summary>
-    /// The deletion barrier, then the lease's item under its update lock. The barrier names the item's scoped session, read
-    /// first from the snapshot; a promotion can still clear that scope before the item's lock is granted (never set it), in
-    /// which case the barrier is re-taken for the workspace alone. False when the dream runs under a resource being deleted
-    /// or gone: its workspace or its scoped session (D30).
+    /// The deletion barrier, the pair's support lock, then the lease's item under its update lock. The barrier names the
+    /// item's scoped session, read first from the snapshot; a promotion can still clear that scope before the item's lock is
+    /// granted (never set it), in which case the barrier is re-taken for the workspace alone. False when the dream runs under
+    /// a resource being deleted or gone: its workspace or its scoped session (D30).
     /// </summary>
+    /// <remarks>
+    /// With <paramref name="lockSupport"/>, whatever the admission (a cleared scope can admit it after the item's lock), the
+    /// pair's collection is found by snapshot reads (a dream
+    /// item's pair never changes) and its support lock taken (<see cref="SqlConclusionStore.LockSupportAsync"/>) before the
+    /// item: a direct tombstone or a session's purge holds that lock while it waits on a card refresh's item it enqueues
+    /// onto, so a transition holding its item must never wait for it. A collection that does not exist yet has no
+    /// conclusions to tombstone, so no lock is taken; one created concurrently can at worst close a transient cycle (1205).
+    /// </remarks>
     /// <exception cref="LeaseLostException">The lease's item no longer exists (its session was purged).</exception>
+    /// <exception cref="DreamEnqueueContentionException">The support lock timed out or was a deadlock victim (transient).</exception>
     private static async Task<(ItemRow Item, bool Admitted)> AdmitAndLockItemAsync(
-        NachosDbContext db, WorkLease lease, string workspaceName, CancellationToken ct)
+        NachosDbContext db, WorkLease lease, long workspaceId, string workspaceName, bool lockSupport, CancellationToken ct)
     {
         var seen = await ReadItemAsync(db, lease, locked: false, ct);
         var admitted = await WriteAdmission.AdmitWorkerAsync(db, workspaceName, SessionsOf(seen), [], ct);
+        if (lockSupport)
+        {
+            var request = DreamPayload.RequestOf(workspaceName, SqlJson.FromStorage(seen.Payload));
+            if (await FindPeersAsync(db, workspaceId, request, ct) is ({ } observer, { } observed)
+                && await FindCollectionIdAsync(db, workspaceId, observer, observed, ct) is { } collectionId)
+            {
+                await SqlConclusionStore.LockSupportAsync(db, [collectionId], ct);
+            }
+        }
+
         var item = await ReadItemAsync(db, lease, locked: true, ct);
         if (item.SessionId != seen.SessionId)
         {

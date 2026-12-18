@@ -1,4 +1,5 @@
 using System.Data;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Nachos.Abstractions;
@@ -162,8 +163,11 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     /// One transaction: the fence, the parent rows' S locks (<see cref="WriteAdmission.AdmitDeletionJobAsync"/>), then one
     /// SQL batch that deletes <c>TOP</c> the rows left in each step in turn (<see cref="SessionSteps"/>,
     /// <see cref="WorkspaceSteps"/>) and reports whether any are left. The progress is the set of rows left, so a resumed
-    /// job needs no stored checkpoint and nothing of the worker that stopped. The dependents of each batch's removed
-    /// conclusions are re-evaluated in the same transaction, so a lost lease cannot strand them.
+    /// job needs no stored checkpoint and nothing of the worker that stopped. In a session's purge, a batch that removes
+    /// conclusions ends there (D26), and in the same transaction runs the support cascade from them and enqueues the
+    /// deletion card refreshes (<see cref="SqlConclusionStore.CascadeAndRefreshAsync"/>, D9, D11, D38), so a lost lease
+    /// cannot strand them. Ending the batch keeps the refresh's application lock ahead of the work item rows a later
+    /// step deletes: a scoped dream's item shares its unit with the unscoped refresh.
     /// </remarks>
     public async Task<bool> PurgeBatchAsync(WorkLease lease, DeletionTarget target, int batchSize, CancellationToken ct)
     {
@@ -176,7 +180,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         await SqlWorkQueue.RequireHeldAsync(db, lease, ct);
         var scope = await WriteAdmission.FindDeletionScopeAsync(db, lease, target, ct);
         await WriteAdmission.AdmitDeletionJobAsync(db, lease, scope, ct);
-        var more = await PurgeAsync(db, lease, scope, batchSize, ct);
+        var more = await PurgeAsync(db, lease, target, scope, batchSize, ct);
         await transaction.CommitAsync(ct);
         return more;
     }
@@ -185,7 +189,8 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     /// One transaction: the fence (the job's own lease row), then X on the target's row
     /// (<see cref="WriteAdmission.LockDeletionTargetAsync"/>), then whatever rows are left, the row itself and the lease.
     /// A session's deletion item stays, as its record in <c>W/jobs</c>; a workspace's items all go with it, since they
-    /// reference its row.
+    /// reference its row. A session's purge runs batch after batch until no rows are left, since a batch that removes
+    /// conclusions ends there.
     /// </remarks>
     public async Task RemoveAsync(WorkLease lease, DeletionTarget target, CancellationToken ct)
     {
@@ -197,7 +202,9 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         await SqlWorkQueue.RequireHeldAsync(db, lease, ct);
         var scope = await WriteAdmission.FindDeletionScopeAsync(db, lease, target, ct);
         await WriteAdmission.LockDeletionTargetAsync(db, lease, scope, ct);
-        await PurgeAsync(db, lease, scope, int.MaxValue, ct);
+        while (await PurgeAsync(db, lease, target, scope, int.MaxValue, ct))
+        {
+        }
 
         if (scope.SessionId is { } sessionId)
         {
@@ -279,22 +286,46 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
 
     /// <summary>
     /// Deletes up to <paramref name="budget"/> of the target's rows, step by step in the purge order, and says whether any
-    /// step still has rows. The caller holds the fence and the target's parent locks.
+    /// step still has rows. The caller holds the fence and the target's parent locks. A session's batch first takes the
+    /// support locks of its conclusions' collections (<see cref="SqlConclusionStore.LockSupportAsync"/>), before any row
+    /// lock of the batch; the conclusions it removed start the cascade and the deletion card refreshes
+    /// (<see cref="SqlConclusionStore.CascadeAndRefreshAsync"/>).
     /// </summary>
-    private async Task<bool> PurgeAsync(NachosDbContext db, WorkLease lease, DeletionScope scope, int budget, CancellationToken ct)
+    private async Task<bool> PurgeAsync(
+        NachosDbContext db, WorkLease lease, DeletionTarget target, DeletionScope scope, int budget, CancellationToken ct)
     {
         var sql = scope.SessionId is null ? WorkspacePurge : SessionPurge;
-        var more = await db.Database
-            .SqlQueryRaw<bool>(
-                sql,
-                [
-                    .. ScopeParameters(scope),
-                    SqlParameters.Int("@batch", budget),
-                    SqlParameters.Text("@own", lease.WorkUnitKey),
-                    SqlParameters.Time("@now", runtime.Clock.GetUtcNow()),
-                ])
-            .ToListAsync(ct);
-        return more.Single();
+        var now = runtime.Clock.GetUtcNow();
+        if (scope.SessionId is not null)
+        {
+            await SqlConclusionStore.LockSupportAsync(
+                db,
+                await db.Database
+                    .SqlQueryRaw<long>(
+                        "SELECT DISTINCT CollectionId AS [Value] FROM dbo.Conclusions WHERE WorkspaceId = @workspace AND SessionId = @session",
+                        ScopeParameters(scope))
+                    .ToListAsync(ct),
+                ct);
+        }
+
+        var batch = (await db.Database
+                .SqlQueryRaw<PurgeBatchRow>(
+                    sql,
+                    [
+                        .. ScopeParameters(scope),
+                        SqlParameters.Int("@batch", budget),
+                        SqlParameters.Text("@own", lease.WorkUnitKey),
+                        SqlParameters.Time("@now", now),
+                    ])
+                .ToListAsync(ct))
+            .Single();
+        if (scope.SessionId is not null && batch.Removed is { } removed)
+        {
+            await SqlConclusionStore.CascadeAndRefreshAsync(
+                db, scope.WorkspaceId, target.WorkspaceName, JsonSerializer.Deserialize<long[]>(removed)!, [], now, ct);
+        }
+
+        return batch.More;
     }
 
     /// <summary>The predicate on <c>dbo.WorkItems</c> (as <paramref name="alias"/>) of the items under the target.</summary>
@@ -307,14 +338,15 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         : [SqlParameters.Long("@workspace", scope.WorkspaceId)];
 
     /// <summary>
-    /// A session's purge order: message chunks, summaries, its explicit conclusions (each batch's removed ones then
-    /// tombstone their dependents, D7), its work items other than the job's own, membership windows, memberships, messages.
+    /// A session's purge order: message chunks, summaries, its explicit conclusions (a batch that removes any ends there,
+    /// and they start the support cascade, D7, D26), its work items other than the job's own, membership windows,
+    /// memberships, messages.
     /// </summary>
     private static readonly PurgeStep[] SessionSteps =
     [
         PurgeStep.Rows("dbo.MessageEmbeddings", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
         PurgeStep.Rows("dbo.SessionSummaries", "r.SessionId = @session"),
-        PurgeStep.Conclusions("r.WorkspaceId = @workspace AND r.SessionId = @session", TombstoneDependents),
+        PurgeStep.Conclusions("r.WorkspaceId = @workspace AND r.SessionId = @session", afterDelete: "IF EXISTS (SELECT 1 FROM @gone) SET @left = 0;"),
         PurgeStep.Rows("dbo.WorkItems", "r.WorkspaceId = @workspace AND r.SessionId = @session AND " + NotOwnUnit, " WITH (FORCESEEK)"),
         PurgeStep.Rows("dbo.SessionPeerWindows", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
         PurgeStep.Rows("dbo.SessionPeers", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
@@ -350,28 +382,6 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
 
     /// <summary>Every work item of the target but those of the job's own unit, compared exactly (<c>=</c> ignores trailing spaces).</summary>
     private const string NotOwnUnit = "NOT (r.WorkUnitKey = @own AND DATALENGTH(r.WorkUnitKey) = DATALENGTH(@own))";
-
-    /// <summary>
-    /// D7: a conclusion that cites one this batch removed (<c>@gone</c>) is tombstoned when none of its sources is still
-    /// live (present and not tombstoned). Candidates come from a snapshot read; only they are updated, by key.
-    /// </summary>
-    /// <remarks>
-    /// The candidates are first locked (X, by a no-op update in <c>Id</c> order), and only then re-evaluated by a new
-    /// statement, whose snapshot starts once the locks are granted. Otherwise two jobs that each remove one of a
-    /// conclusion's two sources would each still see the other's source live in their own snapshot, and neither would
-    /// tombstone it. With the lock, the second job waits for the first to commit and then sees both sources gone.
-    /// </remarks>
-    private const string TombstoneDependents = """
-        INSERT @dependents (Id) SELECT DISTINCT cs.DerivedId FROM dbo.ConclusionSources AS cs JOIN @gone AS g ON g.Id = cs.SourceId;
-        UPDATE d SET DeletedAt = d.DeletedAt
-        FROM dbo.Conclusions AS d WITH (FORCESEEK) JOIN @dependents AS x ON x.Id = d.Id
-        WHERE d.DeletedAt IS NULL;
-        UPDATE d SET DeletedAt = @now
-        FROM dbo.Conclusions AS d WITH (FORCESEEK) JOIN @dependents AS x ON x.Id = d.Id
-        WHERE d.DeletedAt IS NULL AND NOT EXISTS (
-            SELECT 1 FROM dbo.ConclusionSources AS cs JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId
-            WHERE cs.DerivedId = d.Id AND src.WorkspaceId = d.WorkspaceId AND src.DeletedAt IS NULL);
-        """;
 
     /// <summary>Inserts the target's deletion item, available now, and returns its id.</summary>
     private async Task<long> EnqueueAsync(
@@ -426,6 +436,9 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         }
     }
 
+    /// <summary>A purge batch's result: whether rows are left, and the conclusions it removed as a JSON array (null when none).</summary>
+    private sealed record PurgeBatchRow(bool More, string? Removed);
+
     /// <summary>A unit with open items under the target; <c>IsDeletion</c> when one of them is a deletion.</summary>
     private sealed record OpenUnit(string WorkUnitKey, bool IsDeletion);
 
@@ -446,8 +459,8 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
             $"EXISTS (SELECT 1 FROM {table} AS r WHERE {predicate})");
 
         /// <summary>
-        /// Conclusions, in any order (each batch re-evaluates the dependents of exactly the ones it removed), with their own
-        /// source rows (which reference them); <paramref name="afterDelete"/> runs with the removed ids in <c>@gone</c>.
+        /// Conclusions, in any order (each batch cascades from exactly the ones it removed), with their own source rows
+        /// (which reference them); <paramref name="afterDelete"/> runs with the removed ids in <c>@gone</c>.
         /// Source rows that name a removed conclusion stay: reads leave purged sources out.
         /// </summary>
         public static PurgeStep Conclusions(string predicate, string afterDelete) => new(
@@ -463,15 +476,19 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
             """,
             $"EXISTS (SELECT 1 FROM dbo.Conclusions AS r WHERE {predicate})");
 
-        /// <summary>The whole batch over <c>@batch</c> rows; its one result is whether any step has rows left.</summary>
+        /// <summary>
+        /// The whole batch over <c>@batch</c> rows; its one result row says whether any step has rows left and lists the
+        /// conclusions it removed (a JSON array, null when none).
+        /// </summary>
         public static string Batch(IReadOnlyList<PurgeStep> steps) => string.Join(
             Environment.NewLine,
             [
                 "DECLARE @left int = @batch;",
                 "DECLARE @gone TABLE (Id bigint PRIMARY KEY);",
-                "DECLARE @dependents TABLE (Id bigint PRIMARY KEY);",
+
                 .. steps.Select(step => step.Delete),
-                $"SELECT CAST(CASE WHEN {string.Join(" OR ", steps.Select(step => step.Remaining))} THEN 1 ELSE 0 END AS bit) AS [Value];",
+                $"SELECT CAST(CASE WHEN {string.Join(" OR ", steps.Select(step => step.Remaining))} THEN 1 ELSE 0 END AS bit) AS More,",
+                "    (SELECT '[' + STRING_AGG(CAST(Id AS varchar(max)), ',') + ']' FROM @gone) AS Removed;",
             ]);
     }
 

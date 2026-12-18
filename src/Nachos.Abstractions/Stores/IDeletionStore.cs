@@ -52,21 +52,25 @@ public interface IDeletionStore
     /// <summary>
     /// Deletes at most <paramref name="batchSize"/> of the target's remaining rows, children first, and checkpoints the
     /// progress durably, so a job that loses its lease resumes where it stopped (the rows left may be the checkpoint). A
-    /// session's rows go in this order: message chunks, summaries, its explicit conclusions (then each conclusion citing
-    /// one of those is tombstoned when none of its sources is still live, present and not tombstoned), its work items
-    /// other than its deletion, memberships, messages. A workspace's rows go children first, ending with collections, peer
-    /// cards, idempotency records, its grants and peers: its sessions' rows (a provider may take them session by session
-    /// or table by table) and all its conclusions, none of them tombstoned, before the sessions themselves.
+    /// session's rows go in this order: message chunks, summaries, its explicit conclusions (then the support cascade
+    /// tombstones, to a fixpoint, every conclusion left with sources none of which is still live, present and not
+    /// tombstoned), its work items other than its deletion (which include its pending and started session-scoped dreams),
+    /// memberships, messages. A workspace's rows go children first, ending with collections, peer cards, idempotency
+    /// records, its grants and peers: its sessions' rows (a provider may take them session by session or table by table)
+    /// and all its conclusions, none of them tombstoned, and all its work items, pending card refreshes included, before
+    /// the sessions themselves.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The tombstoning must survive a lost lease between removing a conclusion and re-evaluating its dependents. A provider
-    /// may tombstone the dependents of each batch's removed conclusions in the same transaction, which needs no stored id
-    /// list, or keep a durable checkpoint of the removed ids; either meets the contract.
+    /// The cascade must survive a lost lease between removing a conclusion and re-evaluating its dependents: a provider
+    /// runs it over each batch's removed conclusions in the same transaction.
     /// </para>
     /// <para>
-    /// Tombstoning does not cascade: a conclusion citing one that this job only tombstoned (not removed) is not
-    /// re-evaluated.
+    /// <b>Card refresh.</b> In the same transaction, a session batch that tombstones conclusions enqueues one unscoped
+    /// <see cref="DreamType.CardRefresh"/> with <see cref="DreamTrigger.Deletion"/>, available
+    /// <see cref="DreamDefaults.DeletionRefreshDelay"/> later, for each collection whose conclusions it tombstoned, through
+    /// the dream dedupe (one pending item per pair; a pending manual item is left as it is). Under a workspace being
+    /// deleted it enqueues nothing and does not fail. A transient producer-lock failure propagates for the job to retry.
     /// </para>
     /// </remarks>
     /// <returns>True while rows remain; false once only the target's own row is left.</returns>

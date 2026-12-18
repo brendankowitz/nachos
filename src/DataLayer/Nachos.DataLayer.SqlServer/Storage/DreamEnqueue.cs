@@ -79,22 +79,25 @@ internal static class DreamEnqueue
 
     /// <summary>
     /// Maps an <c>sp_getapplock</c> result: granted (0 or 1) returns; a timeout (-1) or deadlock victim (-3) is retryable
-    /// contention; a cancelled request (-2) is cancellation; anything else (-999, a parameter or call error) is a failure.
+    /// contention; a cancelled request (-2) is the caller's cancellation when <paramref name="ct"/> is cancelled and
+    /// otherwise a non-retryable server cancellation. Other results (-999, a parameter or call error) are failures.
     /// </summary>
-    internal static void ThrowIfLockFailed(int result, string resource)
+    internal static void ThrowIfLockFailed(int result, string resource, CancellationToken ct)
     {
         switch (result)
         {
             case >= 0:
                 return;
             case -1:
-                throw new DreamEnqueueContentionException($"The dream producer lock '{resource}' timed out.");
+                throw new DreamEnqueueContentionException($"The application lock '{resource}' timed out.");
             case -3:
-                throw new DreamEnqueueContentionException($"The dream producer lock '{resource}' was chosen as a deadlock victim.");
+                throw new DreamEnqueueContentionException($"The application lock '{resource}' was chosen as a deadlock victim.");
+            case -2 when ct.IsCancellationRequested:
+                throw new OperationCanceledException($"The application lock '{resource}' request was cancelled.", ct);
             case -2:
-                throw new OperationCanceledException($"The dream producer lock '{resource}' request was cancelled.");
+                throw new InvalidOperationException($"The application lock '{resource}' request was cancelled by the server (result -2).");
             default:
-                throw new InvalidOperationException($"The dream producer lock '{resource}' failed with result {result}.");
+                throw new InvalidOperationException($"The application lock '{resource}' failed with result {result}.");
         }
     }
 
@@ -115,7 +118,7 @@ internal static class DreamEnqueue
                 SqlParameters.Text("@resource", resource),
                 SqlParameters.Int("@timeout", LockTimeoutMilliseconds))
             .ToListAsync(ct);
-        ThrowIfLockFailed(result.Single(), resource);
+        ThrowIfLockFailed(result.Single(), resource, ct);
     }
 
     /// <summary>
@@ -344,5 +347,7 @@ internal static class DreamEnqueue
     }
 }
 
-/// <summary>A dream producer's application lock timed out (-1) or was chosen as a deadlock victim (-3): retryable.</summary>
+/// <summary>
+/// A dream producer's or a collection's support application lock timed out (-1) or was chosen as a deadlock victim (-3).
+/// </summary>
 internal sealed class DreamEnqueueContentionException(string message) : Exception(message);

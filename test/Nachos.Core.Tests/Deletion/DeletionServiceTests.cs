@@ -88,8 +88,8 @@ public sealed class DeletionServiceTests
         (await _store.Conclusions.GetAsync(Workspace, derived[1].PublicId, Ct)).ShouldNotBeNull().SourceIds.ShouldBe([elsewhere.PublicId]);
         var listed = await _store.Conclusions.ListAsync(Workspace, null, ConclusionOrder.CreatedAt, new PageRequest(), Ct);
         listed.Items.Select(c => c.PublicId).ShouldBe([elsewhere.PublicId, derived[1].PublicId], ignoreOrder: true);
-        // D7: M3 enqueues no dream for the tombstoned conclusion.
-        (await _store.WorkQueue.GetStatusAsync(Workspace, null, null, null, Ct)).Totals.Pending.ShouldBe(0);
+        // D11: the tombstone enqueues one delayed deletion card refresh for its pair.
+        (await _store.WorkQueue.GetStatusAsync(Workspace, null, null, null, Ct)).Totals.Pending.ShouldBe(1);
     }
 
     [Fact]

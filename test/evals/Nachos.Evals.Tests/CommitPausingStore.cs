@@ -286,6 +286,15 @@ internal sealed class CommitPausingStore : IMemoryStore
         public Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct) =>
             inner.TombstoneAsync(workspaceName, publicId, ct);
 
+        public Task<IReadOnlyList<ConclusionRecord>> ListDerivedFromAsync(
+            string workspaceName,
+            string observerName,
+            string observedName,
+            IReadOnlyList<string> sourcePublicIds,
+            int limit,
+            CancellationToken ct) =>
+            inner.ListDerivedFromAsync(workspaceName, observerName, observedName, sourcePublicIds, limit, ct);
+
         public Task<int> PurgeTombstonesAsync(TimeSpan retention, CancellationToken ct) => inner.PurgeTombstonesAsync(retention, ct);
     }
 }
