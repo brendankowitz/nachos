@@ -15,9 +15,16 @@ public static class NachosDreamerBuilderExtensions
         ArgumentNullException.ThrowIfNull(builder);
         builder.Services.AddOptions<DreamOptions>()
             .BindConfiguration("Dream")
+            .Validate(o => o.MinNewExplicit >= 1, "Dream:MinNewExplicit must be positive.")
             .Validate(
-                o => o.MinNewExplicit >= 1 && o.IdleMinutes >= 1 && o.MinIntervalHours >= 1 && o.ScanIntervalSeconds >= 1,
-                "Dream:MinNewExplicit, Dream:IdleMinutes, Dream:MinIntervalHours and Dream:ScanIntervalSeconds must be positive.")
+                o => o.IdleMinutes is >= 1 and <= DreamOptions.IdleMinutesLimit,
+                $"Dream:IdleMinutes must be from 1 to {DreamOptions.IdleMinutesLimit}.")
+            .Validate(
+                o => o.MinIntervalHours is >= 1 and <= DreamOptions.MinIntervalHoursLimit,
+                $"Dream:MinIntervalHours must be from 1 to {DreamOptions.MinIntervalHoursLimit}.")
+            .Validate(
+                o => o.ScanIntervalSeconds is >= 1 and <= DreamOptions.ScanIntervalSecondsLimit,
+                $"Dream:ScanIntervalSeconds must be from 1 to {DreamOptions.ScanIntervalSecondsLimit}.")
             .Validate(
                 o => o.CandidateBatchSize is >= 1 and <= DreamOptions.MaxCandidateBatchSize,
                 $"Dream:CandidateBatchSize must be from 1 to {DreamOptions.MaxCandidateBatchSize}.")

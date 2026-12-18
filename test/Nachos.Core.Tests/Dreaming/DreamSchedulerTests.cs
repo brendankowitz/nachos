@@ -260,6 +260,22 @@ public sealed class DreamSchedulerTests
         lease.WorkUnitKey.ShouldBe(WorkUnitKeys.Dream(DreamType.Omni, "ws", "alice", "bob"));
     }
 
+    /// <summary>A wait the test clock reports already has its timer, so advancing the clock by it fires the timer.</summary>
+    [Fact]
+    public async Task RecordedWaitHasItsTimerRegistered()
+    {
+        var clock = new RecordingClock(Start);
+        var fired = 0;
+        var creating = Task.Run(() =>
+            clock.CreateTimer(_ => Interlocked.Exchange(ref fired, 1), null, Scan, Timeout.InfiniteTimeSpan));
+
+        await EventuallyAsync(() => clock.Waits.Count == 1, "the timer's wait should be recorded");
+        clock.Advance(Scan);
+        using var timer = await creating;
+
+        Volatile.Read(ref fired).ShouldBe(1, "advancing by the recorded wait should fire its timer");
+    }
+
     /// <summary>A candidate of (<paramref name="observer"/>, bob) that every gate lets through at <see cref="Start"/>.</summary>
     private static DreamCandidate Candidate(string observer, string workspace = "ws") =>
         new(workspace, observer, "bob", 60, Start - TimeSpan.FromHours(2), null, null, false);
@@ -366,8 +382,10 @@ public sealed class DreamSchedulerTests
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
+            // Registered before it is published: a test that sees the wait and advances the clock must fire this timer.
+            var timer = base.CreateTimer(callback, state, dueTime, period);
             _waits.Enqueue(dueTime);
-            return base.CreateTimer(callback, state, dueTime, period);
+            return timer;
         }
     }
 

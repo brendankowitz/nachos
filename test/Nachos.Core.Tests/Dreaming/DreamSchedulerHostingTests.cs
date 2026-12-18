@@ -60,6 +60,24 @@ public sealed class DreamSchedulerHostingTests
         factory.Services.GetRequiredService<IDreamTrigger>().ShouldBeSameAs(factory.Services.GetRequiredService<DreamScheduler>());
     }
 
+    /// <summary>
+    /// A second call adds nothing, and an unrelated keyed <see cref="DreamScheduler"/> does not count as an earlier call.
+    /// </summary>
+    [Fact]
+    public void AddDreamSchedulerTwiceRegistersOneHostedForward()
+    {
+        var services = new ServiceCollection();
+        services.AddKeyedSingleton<DreamScheduler>("elsewhere");
+
+        DreamSchedulerRegistration.AddDreamScheduler(services);
+        DreamSchedulerRegistration.AddDreamScheduler(services);
+
+        services.Where(DreamSchedulerRegistration.IsHostedForward).ShouldHaveSingleItem();
+        services.Where(descriptor => descriptor.ServiceType == typeof(DreamScheduler) && !descriptor.IsKeyedService)
+            .ShouldHaveSingleItem();
+        services.Where(descriptor => descriptor.ServiceType == typeof(IDreamTrigger)).ShouldHaveSingleItem();
+    }
+
     /// <summary>Adds an unrelated hosted-service factory descriptor before the base factory's removal clause runs.</summary>
     private sealed class UnrelatedHostedServiceFactory(IHostedService unrelated) : NachosApiFactory
     {

@@ -20,7 +20,7 @@ public static class DreamSchedulerRegistration
     public static IServiceCollection AddDreamScheduler(IServiceCollection services)
     {
         ArgumentNullException.ThrowIfNull(services);
-        if (services.Any(descriptor => descriptor.ServiceType == typeof(DreamScheduler)))
+        if (services.Any(descriptor => !descriptor.IsKeyedService && descriptor.ServiceType == typeof(DreamScheduler)))
         {
             return services;
         }
