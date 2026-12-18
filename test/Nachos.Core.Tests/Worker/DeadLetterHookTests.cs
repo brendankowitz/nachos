@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
 using Nachos.Core.Dreaming;
 using Nachos.Core.Tests.Dreaming;
 using Nachos.Core.Worker;
@@ -133,6 +135,35 @@ public sealed class DeadLetterHookTests
             .ShouldBe(2, "the earlier attempts are warnings");
     }
 
+    [Fact]
+    public async Task RejectedFinalFailureDoesNotCallTheHook()
+    {
+        // (guard) A final failure the store rejects (the lease was lost before it was recorded) dead-letters nothing, so the
+        // hook is never called; the unit's new owner decides what happens to it.
+        var handler = new HookedHandler();
+        await using var fixture = NewFixture(handler);
+        await fixture.SeedAsync();
+        await fixture.SayAsync("one");
+        handler.Behavior = _ => throw new InvalidOperationException("always broken");
+        var store = new FinalFailRejectingStore(fixture.Store);
+        var consumer = ActivatorUtilities.CreateInstance<QueueConsumerService>(fixture.Services, store);
+        await consumer.StartAsync(CancellationToken.None);
+        try
+        {
+            await Pump.UntilAsync(fixture.Clock, () => store.RejectedFails == 1, Step);
+        }
+        finally
+        {
+            // Stopping waits for the loop to finish the unit, dead-letter hook included.
+            await consumer.StopAsync(CancellationToken.None);
+            consumer.Dispose();
+        }
+
+        handler.DeadLettered.ShouldBeEmpty();
+        fixture.Store.Failures.Count.ShouldBe(2, "the earlier attempts were failed as usual");
+        (await fixture.QueueAsync()).DeadLettered.ShouldBe(0);
+    }
+
     private static WorkerFixture NewFixture(HookedHandler handler)
     {
         var fixture = new WorkerFixture(handlerType: null, configure: builder => builder.Services.AddSingleton<IWorkHandler>(handler));
@@ -192,5 +223,73 @@ public sealed class DeadLetterHookTests
             Interlocked.Increment(ref _runs);
             throw new InvalidOperationException("The run is broken.");
         }
+    }
+
+    /// <summary>
+    /// A store whose work queue rejects, with <see cref="LeaseLostException"/>, every failure that would dead-letter an item,
+    /// as a store does when the lease was lost before the failure was recorded; everything else goes to the store it wraps.
+    /// </summary>
+    private sealed class FinalFailRejectingStore(IMemoryStore inner) : IMemoryStore, IWorkQueue
+    {
+        private int _rejectedFails;
+
+        public int RejectedFails => Volatile.Read(ref _rejectedFails);
+
+        public IWorkspaceStore Workspaces => inner.Workspaces;
+        public IPeerStore Peers => inner.Peers;
+        public ISessionStore Sessions => inner.Sessions;
+        public IMessageStore Messages => inner.Messages;
+        public IGrantStore Grants => inner.Grants;
+        public IIdempotencyStore Idempotency => inner.Idempotency;
+        public IConclusionStore Conclusions => inner.Conclusions;
+        public IPeerCardStore PeerCards => inner.PeerCards;
+        public IWorkQueue WorkQueue => this;
+        public IEmbeddingStore Embeddings => inner.Embeddings;
+        public ISummaryStore Summaries => inner.Summaries;
+        public IMessageSearch Search => inner.Search;
+        public IDeletionStore Deletion => inner.Deletion;
+        public IDreamStore Dreams => inner.Dreams;
+
+        public bool IsTransientFailure(Exception exception) => inner.IsTransientFailure(exception);
+
+        public bool IsUnavailableFailure(Exception exception) => inner.IsUnavailableFailure(exception);
+
+        public Task<WorkLease?> TryAcquireAsync(
+            string owner, IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> taskTypes, TimeSpan leaseDuration, CancellationToken ct) =>
+            inner.WorkQueue.TryAcquireAsync(owner, taskTypes, leaseDuration, ct);
+
+        public Task<WorkLease?> TryLeaseAsync(string workUnitKey, string owner, TimeSpan leaseDuration, CancellationToken ct) =>
+            inner.WorkQueue.TryLeaseAsync(workUnitKey, owner, leaseDuration, ct);
+
+        public Task RenewAsync(WorkLease lease, TimeSpan leaseDuration, CancellationToken ct) =>
+            inner.WorkQueue.RenewAsync(lease, leaseDuration, ct);
+
+        public Task CompleteAsync(WorkLease lease, CancellationToken ct) => inner.WorkQueue.CompleteAsync(lease, ct);
+
+        public Task ReleaseAsync(WorkLease lease, TimeSpan retryDelay, CancellationToken ct) =>
+            inner.WorkQueue.ReleaseAsync(lease, retryDelay, ct);
+
+        public Task FailAsync(WorkLease lease, string reason, TimeSpan retryDelay, int maxAttempts, CancellationToken ct)
+        {
+            if (lease.Items.Any(item => item.Attempts >= maxAttempts))
+            {
+                Interlocked.Increment(ref _rejectedFails);
+                return Task.FromException(new LeaseLostException(lease.WorkUnitKey));
+            }
+
+            return inner.WorkQueue.FailAsync(lease, reason, retryDelay, maxAttempts, ct);
+        }
+
+        public Task<QueueStatusRecord> GetStatusAsync(
+            string workspaceName, string? observerName, string? senderName, string? sessionName, CancellationToken ct) =>
+            inner.WorkQueue.GetStatusAsync(workspaceName, observerName, senderName, sessionName, ct);
+
+        public Task<QueueBacklog> GetBacklogAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> taskTypes, CancellationToken ct) =>
+            inner.WorkQueue.GetBacklogAsync(taskTypes, ct);
+
+        public Task<int> CountOutstandingAsync(string workspaceName, CancellationToken ct) =>
+            inner.WorkQueue.CountOutstandingAsync(workspaceName, ct);
+
+        public Task<int> PruneSucceededAsync(TimeSpan retention, CancellationToken ct) => inner.WorkQueue.PruneSucceededAsync(retention, ct);
     }
 }

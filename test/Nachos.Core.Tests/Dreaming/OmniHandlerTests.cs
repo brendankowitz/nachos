@@ -310,6 +310,27 @@ public sealed class OmniHandlerTests
     }
 
     [Fact]
+    public async Task DeletionMidRunEndsBeforeInduction()
+    {
+        // (guard) The resource starts being deleted while deduction runs: the store discards the deduction commit and ends
+        // the item Deleted, and the run returns that outcome without running induction.
+        await using var host = new DreamHost();
+        await ArrangeAsync(host);
+        host.Model.BeforeCall = call => call == 1 ? host.BeginDeletingWorkspaceAsync() : Task.CompletedTask;
+        host.Chat.EnqueueText("nothing to deduce").EnqueueText("nothing to induce");
+        using var probe = TelemetryProbe.Start();
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        host.Agents().ShouldBe([DreamAgentLoop.DeductionAgent], "no induction model call");
+        var item = host.Item();
+        item.State.ShouldBe(DreamItemState.Succeeded);
+        item.Error.ShouldBe(DreamOutcomes.ResourceDeleted);
+        item.PhasesDone.ShouldBeEmpty("the discarded commit recorded no phase");
+        probe.Outcomes.ShouldBe([("omni", "deleted")]);
+    }
+
+    [Fact]
     public async Task StoreContentionInCommitIsReleasedNotFailed()
     {
         // (guard) D-21: contention the store reports from the deduction commit reaches the consumer unchanged and is released;
