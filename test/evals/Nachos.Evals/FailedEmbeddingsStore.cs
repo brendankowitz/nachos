@@ -48,6 +48,8 @@ internal sealed class FailedEmbeddingsStore(IMemoryStore inner, Func<Task>? betw
 
     public IDeletionStore Deletion => inner.Deletion;
 
+    public IDreamStore Dreams => inner.Dreams;
+
     public bool IsTransientFailure(Exception exception) => inner.IsTransientFailure(exception);
 
     public bool IsUnavailableFailure(Exception exception) => inner.IsUnavailableFailure(exception);

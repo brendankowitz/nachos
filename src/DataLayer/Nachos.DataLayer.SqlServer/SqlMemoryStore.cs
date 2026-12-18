@@ -65,6 +65,7 @@ public sealed class SqlMemoryStore : IMemoryStore
         Summaries = new SqlSummaryStore(runtime);
         Search = new SqlMessageSearch(runtime, fullTextIndex);
         Deletion = new SqlDeletionStore(runtime);
+        Dreams = new SqlDreamStore(runtime);
     }
 
     public IWorkspaceStore Workspaces { get; }
@@ -93,15 +94,17 @@ public sealed class SqlMemoryStore : IMemoryStore
 
     public IDeletionStore Deletion { get; }
 
+    public IDreamStore Dreams { get; }
+
     public bool IsTransientFailure(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        return SqlErrors.IsTransient(exception);
+        return SqlErrors.IsTransient(exception) || exception is DreamEnqueueContentionException;
     }
 
     public bool IsUnavailableFailure(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        return SqlErrors.IsTransient(exception) || SqlErrors.IsConnectionFailure(exception);
+        return IsTransientFailure(exception) || SqlErrors.IsConnectionFailure(exception);
     }
 }

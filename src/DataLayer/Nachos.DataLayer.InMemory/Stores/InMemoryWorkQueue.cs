@@ -120,6 +120,18 @@ internal sealed class InMemoryWorkQueue(InMemoryState state) : IWorkQueue
             },
             ct);
 
+    public Task<int> CountOutstandingAsync(string workspaceName, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                state.RequireWorkspace(workspaceName);
+                lock (state.Queue.Gate)
+                {
+                    return state.Queue.CountOutstanding(workspaceName, state.Clock.GetUtcNow());
+                }
+            },
+            ct);
+
     /// <summary>The bound of the SQL <c>Owner</c> column, so both providers reject the same owners.</summary>
     private static void RequireOwner(string owner)
     {

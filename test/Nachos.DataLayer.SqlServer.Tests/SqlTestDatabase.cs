@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -7,6 +8,7 @@ using Nachos.DataLayer.SqlServer.Schema;
 using Nachos.DataLayer.SqlServer.Search;
 using Nachos.DataLayer.SqlServer.Storage;
 using Nachos.DataLayer.SqlServer.Stores;
+using Nachos.Testing;
 
 namespace Nachos.DataLayer.SqlServer.Tests;
 
@@ -75,6 +77,71 @@ internal sealed class SqlTestDatabase
         await connection.OpenAsync();
         await using var command = new SqlCommand("DELETE dbo.WorkItems; DELETE dbo.WorkUnitLeases;", connection);
         await command.ExecuteNonQueryAsync();
+    }
+
+    /// <summary>
+    /// Every dream item of the database (D23), read straight from <c>dbo.WorkItems</c> with its session name, so the dream
+    /// contract inspects the stored payload and row columns rather than the queue status.
+    /// </summary>
+    public async Task<IReadOnlyList<DreamItemSnapshot>> ReadDreamItemsAsync()
+    {
+        const string Sql = """
+            SELECT w.WorkUnitKey, w.Payload, w.Status, w.Error, w.AvailableAt, s.Name
+            FROM dbo.WorkItems w LEFT JOIN dbo.Sessions s ON s.Id = w.SessionId
+            WHERE w.TaskType = 3
+            ORDER BY w.Id;
+            """;
+        await using var connection = new SqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(Sql, connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        var items = new List<DreamItemSnapshot>();
+        while (await reader.ReadAsync())
+        {
+            var key = reader.GetString(0);
+            items.Add(DreamItemSnapshot.Parse(
+                key,
+                JsonNode.Parse(reader.GetString(1))?.AsObject() ?? throw new FormatException($"Dream item '{key}' has a null payload."),
+                reader.GetByte(2) switch
+                {
+                    0 or 1 => DreamItemState.Open,
+                    2 => DreamItemState.Succeeded,
+                    3 => DreamItemState.DeadLettered,
+                    var other => throw new InvalidOperationException($"Unknown work item status {other}."),
+                },
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetFieldValue<DateTimeOffset>(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5)));
+        }
+
+        return items;
+    }
+
+    /// <summary>
+    /// Appends a source link from conclusion <paramref name="derivedId"/> to <paramref name="sourceId"/>, both of workspace
+    /// <paramref name="workspace"/>, straight into <c>dbo.ConclusionSources</c>: no public operation can cite a conclusion
+    /// created later, so this is how a test stores a source cycle.
+    /// </summary>
+    public async Task AddConclusionSourceAsync(string workspace, string derivedId, string sourceId)
+    {
+        const string Sql = """
+            INSERT dbo.ConclusionSources (DerivedId, Position, SourceId)
+            SELECT d.Id, (SELECT ISNULL(MAX(cs.Position) + 1, 0) FROM dbo.ConclusionSources cs WHERE cs.DerivedId = d.Id), s.Id
+            FROM dbo.Workspaces w
+            JOIN dbo.Conclusions d ON d.WorkspaceId = w.Id AND d.PublicId = @derived
+            JOIN dbo.Conclusions s ON s.WorkspaceId = w.Id AND s.PublicId = @source
+            WHERE w.Name = @workspace;
+            """;
+        await using var connection = new SqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(Sql, connection);
+        command.Parameters.AddWithValue("@workspace", workspace);
+        command.Parameters.AddWithValue("@derived", derivedId);
+        command.Parameters.AddWithValue("@source", sourceId);
+        if (await command.ExecuteNonQueryAsync() != 1)
+        {
+            throw new InvalidOperationException($"No conclusions '{derivedId}' and '{sourceId}' in workspace '{workspace}'.");
+        }
     }
 
     private static Task<SqlTestDatabase> GetAsync(object fixture, string purpose, Func<Task<string>> createDatabase) =>

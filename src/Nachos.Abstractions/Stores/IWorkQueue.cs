@@ -94,6 +94,14 @@ public interface IWorkQueue
     /// </summary>
     Task<QueueBacklog> GetBacklogAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> taskTypes, CancellationToken ct);
 
+    /// <summary>
+    /// The workspace's outstanding work (D40), by the store clock: its open items (pending or waiting for a retry) that are
+    /// derivations, or under an unexpired lease, or not dreams, or dreams whose <c>AvailableAt</c> has come. Only a delayed,
+    /// unleased dream is not yet outstanding; a derivation below its batch threshold or in retry backoff still is.
+    /// </summary>
+    /// <exception cref="NotFoundException">The workspace does not exist.</exception>
+    Task<int> CountOutstandingAsync(string workspaceName, CancellationToken ct);
+
     /// <summary>Deletes succeeded items completed at least <paramref name="retention"/> ago, in every workspace.</summary>
     /// <returns>How many items were deleted.</returns>
     Task<int> PruneSucceededAsync(TimeSpan retention, CancellationToken ct);

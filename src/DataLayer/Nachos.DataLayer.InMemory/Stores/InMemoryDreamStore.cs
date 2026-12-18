@@ -1,0 +1,449 @@
+using System.Text.Json.Nodes;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
+using Nachos.Abstractions.Work;
+using Nachos.DataLayer.InMemory.Storage;
+using DreamPayload = Nachos.DataLayer.InMemory.Storage.WorkQueueState.DreamPayload;
+
+namespace Nachos.DataLayer.InMemory.Stores;
+
+/// <remarks>
+/// Every fenced transition takes the workspace gate, then the queue gate (the order every other store uses), checks the
+/// lease against the stored item, and only then changes state by steps that cannot fail, so the lease check, the writes
+/// and the item's completion are one atomic step (spec §13.1). Caller input is copied before any lock.
+/// </remarks>
+internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
+{
+    /// <summary>Guards <see cref="_candidateIds"/>; always taken innermost.</summary>
+    private readonly Lock _candidateGate = new();
+
+    /// <summary>
+    /// The stable candidate cursor of each collection, by (workspace order, observer, observed): the stand-in for the SQL
+    /// <c>Collections.Id</c>, assigned on first sight in workspace and creation order, so it grows with creation.
+    /// </summary>
+    private readonly Dictionary<(long Workspace, string Observer, string Observed), long> _candidateIds = [];
+
+    private long _lastCandidateId;
+
+    public Task<DreamScheduleResult> ScheduleAsync(DreamRequest request, DateTimeOffset availableAt, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                var workspace = state.RequireWorkspace(request.WorkspaceName);
+                lock (workspace.Gate)
+                {
+                    workspace.RequireNotDeleting();
+                    if (request.SessionName is { } sessionName)
+                    {
+                        workspace.RequireWritableSession(sessionName);
+                    }
+
+                    workspace.RequirePeer(request.ObserverName);
+                    workspace.RequirePeer(request.ObservedName);
+                    lock (state.Queue.Gate)
+                    {
+                        return state.Queue.EnqueueDream(request, availableAt, state.Clock.GetUtcNow());
+                    }
+                }
+            },
+            ct);
+
+    public Task<DreamCandidatePage> ListCandidatesAsync(int minNewExplicit, long after, int limit, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentOutOfRangeException.ThrowIfNegative(minNewExplicit);
+                ArgumentOutOfRangeException.ThrowIfNegative(after);
+                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+                var candidates = new List<(long Id, DreamCandidate Candidate)>();
+                foreach (var workspace in state.AllWorkspaces().OrderBy(w => w.Order))
+                {
+                    lock (workspace.Gate)
+                    {
+                        if (workspace.IsDeleting)
+                        {
+                            continue;
+                        }
+
+                        lock (state.Queue.Gate)
+                        {
+                            foreach (var collection in workspace.Collections.Values.OrderBy(c => c.CreatedAt).ToList())
+                            {
+                                var id = CandidateId(workspace, collection);
+                                if (id > after && collection.NewExplicitCount >= minNewExplicit)
+                                {
+                                    candidates.Add((id, ToCandidate(collection)));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                var page = candidates.OrderBy(c => c.Id).Take(limit + 1).ToList();
+                return page.Count > limit
+                    ? new DreamCandidatePage([.. page.Take(limit).Select(c => c.Candidate)], page[limit - 1].Id)
+                    : new DreamCandidatePage([.. page.Select(c => c.Candidate)], NextAfter: null);
+            },
+            ct);
+
+    public Task<DreamBegin> BeginAsync(WorkLease lease, DreamGateThresholds thresholds, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(thresholds);
+                var workspace = RequireWorkspaceOf(lease);
+                lock (workspace.Gate)
+                {
+                    lock (state.Queue.Gate)
+                    {
+                        var item = state.Queue.RequireDreamItem(lease);
+                        var request = DreamPayload.RequestOf(workspace.Name, item.Payload);
+                        var now = state.Clock.GetUtcNow();
+                        if (IsUnderDeletion(workspace, item))
+                        {
+                            state.Queue.CompleteWithError(lease, DreamOutcomes.ResourceDeleted, now);
+                            return new DreamBegin(request, Snapshot: null, DreamOutcome.Deleted);
+                        }
+
+                        var started = DreamPayload.IsStarted(item.Payload);
+                        if (!started && request.Trigger == DreamTrigger.Idle && FailedGate(workspace, item, request, thresholds, now) is { } error)
+                        {
+                            state.Queue.CompleteWithError(lease, error, now);
+                            return new DreamBegin(request, Snapshot: null, DreamOutcome.Cancelled);
+                        }
+
+                        var collection = workspace.GetOrAddCollection(request.ObserverName, request.ObservedName, now);
+                        if (!started)
+                        {
+                            DreamPayload.MarkStarted(item.Payload, collection.NewExplicitCount, now);
+                        }
+
+                        return new DreamBegin(
+                            request,
+                            new DreamSnapshot(
+                                DreamPayload.SnapshotNewExplicit(item.Payload),
+                                collection.LastDreamAt,
+                                CardOf(workspace, request),
+                                DreamPayload.PhasesDone(item.Payload),
+                                DreamPayload.PartialReasons(item.Payload)),
+                            Ended: null);
+                    }
+                }
+            },
+            ct);
+
+    public Task<DreamCommitResult> CommitAsync(WorkLease lease, DreamRequest request, DreamCommit commit, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                ArgumentNullException.ThrowIfNull(commit);
+                var owned = Own(commit);
+                var workspace = RequireWorkspaceOf(lease);
+                lock (workspace.Gate)
+                {
+                    lock (state.Queue.Gate)
+                    {
+                        var item = state.Queue.RequireDreamItem(lease);
+                        var key = WorkUnitKeys.Dream(request.Type, request.WorkspaceName, request.ObserverName, request.ObservedName);
+                        if (!string.Equals(key, item.WorkUnitKey, StringComparison.Ordinal))
+                        {
+                            throw new ArgumentException($"The request names '{key}', but the lease holds '{item.WorkUnitKey}'.", nameof(request));
+                        }
+
+                        var now = state.Clock.GetUtcNow();
+                        if (IsUnderDeletion(workspace, item))
+                        {
+                            state.Queue.CompleteWithError(lease, DreamOutcomes.ResourceDeleted, now);
+                            return new DreamCommitResult(false, 0, 0, 0, Discarded: true, Card: null, DreamOutcome.Deleted);
+                        }
+
+                        return Apply(workspace, item, lease, request, owned, now);
+                    }
+                }
+            },
+            ct);
+
+    public Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                var error = reason switch
+                {
+                    DreamCancelReason.Disabled => DreamOutcomes.CancelledDisabled,
+                    _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, "Unknown cancel reason."),
+                };
+                var workspace = RequireWorkspaceOf(lease);
+                lock (workspace.Gate)
+                {
+                    lock (state.Queue.Gate)
+                    {
+                        var item = state.Queue.RequireDreamItem(lease);
+                        var deleted = IsUnderDeletion(workspace, item);
+                        state.Queue.CompleteWithError(lease, deleted ? DreamOutcomes.ResourceDeleted : error, state.Clock.GetUtcNow());
+                        return deleted ? DreamOutcome.Deleted : DreamOutcome.Cancelled;
+                    }
+                }
+            },
+            ct);
+
+    /// <summary>
+    /// The phase's writes (D7, D22, D27), in the SQL provider's order: the collection, the tombstones and their cascade, the
+    /// created conclusions re-resolved against what is live now, the card, then the item's progress and completion.
+    /// </summary>
+    private DreamCommitResult Apply(
+        WorkspaceEntry workspace, QueuedItem item, WorkLease lease, DreamRequest request, OwnedCommit commit, DateTimeOffset now)
+    {
+        var (observer, observed) = (request.ObserverName, request.ObservedName);
+        var collection = workspace.GetOrAddCollection(observer, observed, now);
+        if (commit.Complete && request.Type == DreamType.Omni)
+        {
+            workspace.Collections[(observer, observed)] = collection with
+            {
+                NewExplicitCount = Math.Max(0, collection.NewExplicitCount - DreamPayload.SnapshotNewExplicit(item.Payload)),
+                LastDreamAt = now,
+            };
+        }
+
+        var dropped = 0;
+        var tombstonedIds = new List<string>();
+        foreach (var id in commit.TombstonedIds)
+        {
+            if (workspace.Conclusions.GetValueOrDefault(id) is not { } stored || !stored.InCollection(observer, observed))
+            {
+                dropped++;
+            }
+            else if (stored.IsLive)
+            {
+                workspace.Conclusions[id] = stored with { DeletedAt = now };
+                tombstonedIds.Add(id);
+            }
+        }
+
+        var tombstoned = tombstonedIds.Count + ConclusionSupportCascade.Run(workspace, tombstonedIds, now);
+
+        var created = 0;
+
+        // Twins are compared over sources that still exist: a purged source no longer counts, as on SQL, whose link rows
+        // to a purged source drop out of the comparison.
+        var existing = workspace.Conclusions.Values
+            .Where(c => c.IsLive && c.InCollection(observer, observed))
+            .Select(c => DedupeKey(c.Record.Content, c.Record.Level, c.Record.SourceIds.Where(workspace.Conclusions.ContainsKey)))
+            .ToHashSet();
+        foreach (var row in commit.Created)
+        {
+            if (!IsSupported(workspace, row, observer, observed))
+            {
+                dropped++;
+                continue;
+            }
+
+            if (!existing.Add(DedupeKey(row.Source.Content, row.Source.Level, row.SourceIds)))
+            {
+                continue;
+            }
+
+            var record = new ConclusionRecord(
+                NewPublicId(workspace),
+                workspace.Name,
+                observer,
+                observed,
+                SessionName: null,
+                row.Source.Level,
+                row.Source.Content,
+                TimesDerived: 1,
+                row.SourceIds,
+                row.Metadata,
+                now);
+            var embeddingState = row.Embedding is null ? EmbeddingState.Pending : EmbeddingState.Synced;
+            workspace.Conclusions.Add(record.PublicId, new StoredConclusion(record, row.Embedding, embeddingState, null, state.NextOrder()));
+            created++;
+        }
+
+        var reasons = DreamPayload.PartialReasons(item.Payload).Concat(commit.PartialReasons).ToList();
+        var cardConflict = false;
+        if (commit.CardEntries is { } entries)
+        {
+            var current = workspace.PeerCards.GetValueOrDefault((observer, observed));
+            if (current?.UpdatedAt == commit.ExpectedCardUpdatedAt)
+            {
+                workspace.PeerCards[(observer, observed)] =
+                    new PeerCardRecord(workspace.Name, observer, observed, entries, now, PeerCardAuthor.Dream);
+            }
+            else
+            {
+                cardConflict = true;
+                reasons.Add(DreamPartialReason.CardConflict);
+            }
+        }
+
+        if (dropped > 0)
+        {
+            reasons.Add(DreamPartialReason.InvalidReference);
+        }
+
+        DreamPayload.RecordProgress(item.Payload, commit.Phase, reasons);
+        DreamOutcome? terminal = null;
+        if (commit.Complete)
+        {
+            var persisted = DreamPayload.PartialReasons(item.Payload);
+            state.Queue.CompleteWithError(lease, DreamOutcomes.PartialError(persisted), now);
+            terminal = persisted.Count == 0 ? DreamOutcome.Succeeded : DreamOutcome.PartiallySucceeded;
+        }
+
+        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, CardOf(workspace, request), terminal);
+    }
+
+    /// <summary>
+    /// True when a created conclusion still has the support it claims: it belongs to the dream's collection and every source
+    /// is a live conclusion of that collection, at least two for an inductive one and one otherwise (D27).
+    /// </summary>
+    private static bool IsSupported(WorkspaceEntry workspace, OwnedConclusion row, string observer, string observed) =>
+        string.Equals(row.Source.ObserverName, observer, StringComparison.Ordinal)
+        && string.Equals(row.Source.ObservedName, observed, StringComparison.Ordinal)
+        && row.SourceIds.Length >= (row.Source.Level == ConclusionLevel.Inductive ? 2 : 1)
+        && row.SourceIds.All(id => workspace.Conclusions.GetValueOrDefault(id) is { IsLive: true } source && source.InCollection(observer, observed));
+
+    /// <summary>
+    /// The gate an unstarted idle item fails now (D21, D34), or null: the activity gate (activity since the item was enqueued,
+    /// within the idle window, or a pending derivation) outranks the count and interval gates.
+    /// </summary>
+    private string? FailedGate(
+        WorkspaceEntry workspace, QueuedItem item, DreamRequest request, DreamGateThresholds thresholds, DateTimeOffset now)
+    {
+        var collection = workspace.Collections.GetValueOrDefault((request.ObserverName, request.ObservedName));
+        if (collection?.LastActivityAt is { } activity
+            && (now - activity < thresholds.Idle || activity > DreamPayload.EnqueuedAt(item.Payload)))
+        {
+            return DreamOutcomes.CancelledNewActivity;
+        }
+
+        if (state.Queue.HasPendingDerivation(workspace.Name, request.ObserverName, request.ObservedName))
+        {
+            return DreamOutcomes.CancelledNewActivity;
+        }
+
+        var lastAttempt = Latest(collection?.LastDreamAt, LastFailedOmniAt(workspace.Name, request.ObserverName, request.ObservedName));
+        return (collection?.NewExplicitCount ?? 0) < thresholds.MinNewExplicit || (lastAttempt is { } last && now - last < thresholds.MinInterval)
+            ? DreamOutcomes.CancelledNotDue
+            : null;
+    }
+
+    private DateTimeOffset? LastFailedOmniAt(string workspaceName, string observerName, string observedName) =>
+        state.Queue.LastDeadLetteredAt(WorkUnitKeys.Dream(DreamType.Omni, workspaceName, observerName, observedName));
+
+    private DreamCandidate ToCandidate(CollectionRecord collection) => new(
+        collection.WorkspaceName,
+        collection.ObserverName,
+        collection.ObservedName,
+        collection.NewExplicitCount,
+        collection.LastActivityAt,
+        collection.LastDreamAt,
+        LastFailedOmniAt(collection.WorkspaceName, collection.ObserverName, collection.ObservedName),
+        state.Queue.HasPendingDerivation(collection.WorkspaceName, collection.ObserverName, collection.ObservedName));
+
+    private long CandidateId(WorkspaceEntry workspace, CollectionRecord collection)
+    {
+        lock (_candidateGate)
+        {
+            var key = (workspace.Order, collection.ObserverName, collection.ObservedName);
+            if (!_candidateIds.TryGetValue(key, out var id))
+            {
+                id = ++_lastCandidateId;
+                _candidateIds.Add(key, id);
+            }
+
+            return id;
+        }
+    }
+
+    /// <exception cref="ArgumentException">The lease does not hold exactly one dream item.</exception>
+    /// <exception cref="LeaseLostException">The workspace is gone, and with it the lease's item.</exception>
+    private WorkspaceEntry RequireWorkspaceOf(WorkLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        if (lease.Items is not [{ TaskType: WorkTaskType.Dream, WorkspaceName: { } workspaceName }])
+        {
+            throw new ArgumentException($"The lease on '{lease.WorkUnitKey}' does not hold exactly one dream item.", nameof(lease));
+        }
+
+        return state.FindWorkspace(workspaceName) ?? throw new LeaseLostException(lease.WorkUnitKey);
+    }
+
+    /// <summary>True when the dream runs under a resource being deleted: its workspace or its scoped session (D30).</summary>
+    private static bool IsUnderDeletion(WorkspaceEntry workspace, QueuedItem item) =>
+        workspace.IsDeleting
+        || (item.SessionName is { } name && workspace.Sessions.GetValueOrDefault(name) is not { IsDeleting: false });
+
+    private static PeerCardRecord? CardOf(WorkspaceEntry workspace, DreamRequest request) =>
+        workspace.PeerCards.TryGetValue((request.ObserverName, request.ObservedName), out var card)
+            ? card with { Entries = [.. card.Entries] }
+            : null;
+
+    private static DateTimeOffset? Latest(DateTimeOffset? first, DateTimeOffset? second) =>
+        first is null ? second : second is null ? first : first > second ? first : second;
+
+    private static (string Content, ConclusionLevel Level, string Sources) DedupeKey(
+        string content, ConclusionLevel level, IEnumerable<string> sourceIds) =>
+        (content, level, string.Join('\n', sourceIds.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
+
+    /// <summary>Store-owned, validated copies of the commit's input; no lock is held.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">A created conclusion's level, or a partial reason, is not one a dream commits.</exception>
+    private static OwnedCommit Own(DreamCommit commit)
+    {
+        ArgumentNullException.ThrowIfNull(commit.Created);
+        ArgumentNullException.ThrowIfNull(commit.TombstonedConclusionIds);
+        ArgumentNullException.ThrowIfNull(commit.PartialReasons);
+        if (commit.Created.FirstOrDefault(c => c.Level is not (ConclusionLevel.Deductive or ConclusionLevel.Inductive or ConclusionLevel.Contradiction)) is { } misplaced)
+        {
+            throw new ArgumentOutOfRangeException(nameof(commit), misplaced.Level, "A dream creates only deductive, inductive or contradiction conclusions.");
+        }
+
+        // Progress is recorded after the commit's writes, which this provider cannot roll back: reject an undefined reason first.
+        foreach (var reason in commit.PartialReasons)
+        {
+            _ = DreamOutcomes.ReasonName(reason);
+        }
+
+        return new OwnedCommit(
+            [
+                .. commit.Created.Select(c => new OwnedConclusion(
+                    c,
+                    JsonCopy.Own(c.InternalMetadata, "internal_metadata"),
+                    VectorMath.OwnOptional(c.Embedding, nameof(commit)),
+                    [.. c.SourceIds.Distinct(StringComparer.Ordinal)])),
+            ],
+            [.. commit.TombstonedConclusionIds.Distinct(StringComparer.Ordinal)],
+            commit.CardEntries is null ? null : [.. commit.CardEntries],
+            commit.ExpectedCardUpdatedAt,
+            commit.Phase,
+            [.. commit.PartialReasons],
+            commit.Complete);
+    }
+
+    /// <summary>A public id unused in the workspace, so the insert cannot fail on a (astronomically unlikely) collision.</summary>
+    private static string NewPublicId(WorkspaceEntry workspace)
+    {
+        string id;
+        do
+        {
+            id = PublicId.New();
+        }
+        while (workspace.Conclusions.ContainsKey(id));
+
+        return id;
+    }
+
+    private sealed record OwnedConclusion(NewConclusion Source, JsonObject Metadata, float[]? Embedding, string[] SourceIds);
+
+    private sealed record OwnedCommit(
+        IReadOnlyList<OwnedConclusion> Created,
+        IReadOnlyList<string> TombstonedIds,
+        string[]? CardEntries,
+        DateTimeOffset? ExpectedCardUpdatedAt,
+        DreamPhase? Phase,
+        IReadOnlyList<DreamPartialReason> PartialReasons,
+        bool Complete);
+}

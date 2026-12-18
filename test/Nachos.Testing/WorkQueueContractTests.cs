@@ -896,4 +896,152 @@ public abstract class WorkQueueContractTests : IAsyncLifetime
         (await TotalsAsync(store, workspace)).ShouldBe(new QueueCounts(1, 0, 1, 0));
         (await store.WorkQueue.PruneSucceededAsync(TimeSpan.FromHours(1), Ct)).ShouldBe(0);
     }
+
+    // ---------------------------------------------------------------- CountOutstandingAsync (D40)
+
+    [Fact]
+    public async Task CountOutstanding_CountsRetryBackoffDerivationItem()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await AppendAsync(store, workspace, session, "bob");
+        var lease = (await AcquireAsync(store)).ShouldNotBeNull();
+
+        await store.WorkQueue.FailAsync(lease, "boom", TimeSpan.FromMinutes(10), 5, Ct);
+
+        (await AcquireAsync(store)).ShouldBeNull();
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task CountOutstanding_CountsRetryBackoffSummaryItem()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await store.Messages.AppendAsync(
+            workspace,
+            session,
+            new MessageAppend(
+                [.. Enumerable.Range(0, 20).Select(i => new NewMessage("bob", $"m{i}", 1, null, null))],
+                Summary: new SummaryIntent(20, 60)),
+            Ct);
+        var summary = new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Summary] = WorkBatchPolicy.Immediate };
+        var lease = (await store.WorkQueue.TryAcquireAsync("worker-1", summary, Lease, Ct)).ShouldNotBeNull();
+
+        await store.WorkQueue.FailAsync(lease, "boom", TimeSpan.FromMinutes(10), 5, Ct);
+
+        (await store.WorkQueue.TryAcquireAsync("worker-1", summary, Lease, Ct)).ShouldBeNull();
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task CountOutstanding_CountsDerivationBelowBatchThreshold()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await AppendAsync(store, workspace, session, "bob", tokens: 10);
+
+        (await store.WorkQueue.TryAcquireAsync("worker-1", Policy(1000, TimeSpan.FromHours(1), 1000), Lease, Ct)).ShouldBeNull();
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task CountOutstanding_ExcludesDelayedUnleasedDreamUntilDue()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(
+            store, new Dictionary<string, SessionPeerConfig> { ["alice"] = Observing(), ["bob"] = new() });
+        var due = Start + DreamDefaults.DeletionRefreshDelay;
+        await store.Dreams.ScheduleAsync(
+            new DreamRequest(workspace, DreamType.CardRefresh, "alice", "bob", false, null, DreamTrigger.Deletion), due, Ct);
+
+        (await TotalsAsync(store, workspace)).Pending.ShouldBe(1);
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(0);
+        clock.Advance(DreamDefaults.DeletionRefreshDelay - TimeSpan.FromTicks(1));
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(0);
+        clock.Advance(TimeSpan.FromTicks(1));
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task CountOutstanding_CountsLeasedItemsWhileLeaseIsLive()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await AppendAsync(store, workspace, session, "bob");
+
+        (await AcquireAsync(store)).ShouldNotBeNull();
+
+        (await TotalsAsync(store, workspace)).InProgress.ShouldBe(1);
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task CountOutstanding_DropsAfterCompletion()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await AppendAsync(store, workspace, session, "bob");
+        var lease = (await AcquireAsync(store)).ShouldNotBeNull();
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(1);
+
+        await store.WorkQueue.CompleteAsync(lease, Ct);
+
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CountOutstanding_StaleLeaseCompletionThrowsAndCountUnchanged()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await AppendAsync(store, workspace, session, "bob");
+        var stale = (await AcquireAsync(store)).ShouldNotBeNull();
+        clock.Advance(Lease + TimeSpan.FromSeconds(1));
+        (await AcquireAsync(store, "worker-2")).ShouldNotBeNull();
+
+        await Should.ThrowAsync<LeaseLostException>(() => store.WorkQueue.CompleteAsync(stale, Ct));
+
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task CountOutstanding_ExcludesDeadLetteredAndSucceeded()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        await AppendAsync(store, workspace, session, "bob");
+        await AppendAsync(store, workspace, session, "carol");
+        await AppendAsync(store, workspace, session, "dan");
+
+        await store.WorkQueue.CompleteAsync((await AcquireAsync(store)).ShouldNotBeNull(), Ct);
+        await store.WorkQueue.FailAsync((await AcquireAsync(store)).ShouldNotBeNull(), "boom", TimeSpan.Zero, 1, Ct);
+
+        (await TotalsAsync(store, workspace)).ShouldBe(new QueueCounts(1, 0, 1, 1));
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task CountOutstanding_IsWorkspaceScoped()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (one, oneSession) = await ArrangeAsync(store);
+        var (two, twoSession) = await ArrangeAsync(store);
+        var (idle, _) = await ArrangeAsync(store);
+        await AppendAsync(store, one, oneSession, "bob");
+        await AppendAsync(store, two, twoSession, "bob");
+        await AppendAsync(store, two, twoSession, "carol");
+
+        (await store.WorkQueue.CountOutstandingAsync(one, Ct)).ShouldBe(1);
+        (await store.WorkQueue.CountOutstandingAsync(two, Ct)).ShouldBe(2);
+        (await store.WorkQueue.CountOutstandingAsync(idle, Ct)).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CountOutstanding_MissingWorkspaceThrowsNotFound()
+    {
+        var (store, _) = await NewStoreAsync();
+
+        await Should.ThrowAsync<NotFoundException>(() => store.WorkQueue.CountOutstandingAsync(Unique("ws"), Ct));
+    }
 }

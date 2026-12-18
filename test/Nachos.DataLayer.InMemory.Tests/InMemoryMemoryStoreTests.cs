@@ -184,7 +184,7 @@ public sealed class InMemoryMemoryStoreTests
 
     /// <summary>
     /// One read and one write of each sub-store (Idempotency has only a read), a call with an already-canceled token
-    /// (the guard wins over cancellation) and each of the five test-only seeding entry points.
+    /// (the guard wins over cancellation) and each test-only seeding entry point.
     /// </summary>
     private static readonly Dictionary<string, Func<InMemoryMemoryStore, Task>> Reentries = new(StringComparer.Ordinal)
     {
@@ -231,9 +231,14 @@ public sealed class InMemoryMemoryStoreTests
             store.SeedConclusion("ws", "inner-conclusion", "inner", "inner", null, "inner fact", Start);
             return Task.CompletedTask;
         },
+        ["SeedConclusionSource"] = store =>
+        {
+            store.SeedConclusionSource("ws", "inner-derived", "inner-source");
+            return Task.CompletedTask;
+        },
     };
 
-    /// <summary>A sixth Seed* method must join the table above, or this fails.</summary>
+    /// <summary>New Seed* methods must join the table above.</summary>
     [Fact]
     public void ReentryTable_CoversEverySeedMethod()
     {
@@ -389,7 +394,7 @@ public sealed class InMemoryMemoryStoreTests
         var subStores = new[]
         {
             "Workspaces", "Peers", "Sessions", "Messages", "Grants", "Idempotency", "Conclusions", "PeerCards", "WorkQueue", "Embeddings",
-            "Summaries", "Search", "Deletion",
+            "Summaries", "Search", "Deletion", "Dreams",
         };
 
         typeof(IMemoryStore).GetInterfaces().ShouldBeEmpty();

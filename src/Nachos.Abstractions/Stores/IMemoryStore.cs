@@ -70,6 +70,9 @@ public interface IMemoryStore
     /// <summary>Deletion acceptance, the write barrier's lifecycle, and the deletion job's purge.</summary>
     IDeletionStore Deletion { get; }
 
+    /// <summary>Dream scheduling, candidates, and the dream run's fenced transitions.</summary>
+    IDreamStore Dreams { get; }
+
     /// <summary>
     /// True when <paramref name="exception"/>, thrown by an operation of this store, is a failure that retrying later
     /// can fix: a deadlock, a timeout, a dropped connection, or a database that is briefly unavailable or throttling.
