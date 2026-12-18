@@ -1,10 +1,14 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
 using Nachos.Core.Dreaming;
 using Nachos.Core.Tests.Worker;
+using Nachos.Core.Worker;
 using Nachos.Testing;
 using Shouldly;
 
@@ -305,6 +309,95 @@ public sealed class OmniHandlerTests
         }
     }
 
+    [Fact]
+    public async Task StoreContentionInCommitIsReleasedNotFailed()
+    {
+        // (guard) D-21: contention the store reports from the deduction commit reaches the consumer unchanged and is released;
+        // one attempt allowed, so a charged failure would dead-letter the dream.
+        await using var host = new DreamHost(maxAttempts: 1, services: services => ContendedStore.Register(services, ContendedCall.DeductionCommit));
+        var (tea, _) = await ArrangeAsync(host);
+        var deduce = Deduce("alice drinks tea every morning", tea.PublicId);
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.CreateDeductiveConclusions, deduce)
+            .EnqueueText("recorded one deduction")
+            .EnqueueToolCall(DreamToolNames.CreateDeductiveConclusions, deduce)
+            .EnqueueText("recorded one deduction")
+            .EnqueueText("no pattern yet");
+        using var probe = TelemetryProbe.Start();
+
+        await ConsumeThroughContentionAsync(host, probe, atRelease: () =>
+        {
+            host.Agents().ShouldBe([DreamAgentLoop.DeductionAgent, DreamAgentLoop.DeductionAgent]);
+            host.Item().PhasesDone.ShouldBeEmpty("the contended commit persisted nothing");
+        });
+
+        AssertSucceededOnceWithoutCharge(host, probe);
+        host.Agents().ShouldBe([
+            DreamAgentLoop.DeductionAgent, DreamAgentLoop.DeductionAgent,
+            DreamAgentLoop.DeductionAgent, DreamAgentLoop.DeductionAgent, DreamAgentLoop.InductionAgent]);
+        (await host.ConclusionsAsync()).Count(c => c.Level == ConclusionLevel.Deductive).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task StoreContentionInBeginIsReleasedNotFailed()
+    {
+        // (guard) D-21: contention the store reports from Begin reaches the consumer unchanged and is released, before any
+        // model call; one attempt allowed, so a charged failure would dead-letter the dream.
+        await using var host = new DreamHost(maxAttempts: 1, services: services => ContendedStore.Register(services, ContendedCall.Begin));
+        await ArrangeAsync(host);
+        host.Chat.EnqueueText("nothing to deduce").EnqueueText("nothing to induce");
+        using var probe = TelemetryProbe.Start();
+
+        await ConsumeThroughContentionAsync(host, probe, atRelease: () => host.Chat.Requests.ShouldBeEmpty());
+
+        AssertSucceededOnceWithoutCharge(host, probe);
+        host.Agents().ShouldBe([DreamAgentLoop.DeductionAgent, DreamAgentLoop.InductionAgent]);
+    }
+
+    /// <summary>
+    /// Runs a consumer on the host's <see cref="ContendedStore"/> until its first release, checks that the contended attempt
+    /// failed nothing and counted nothing, then runs it until the dream ends, and stops it, so every count is in.
+    /// </summary>
+    private static async Task ConsumeThroughContentionAsync(DreamHost host, TelemetryProbe probe, Action atRelease)
+    {
+        // The consumer, the handler and the run share the contended store, as they share the database store in production.
+        var store = host.Services.GetRequiredService<ContendedStore>();
+        var consumer = ActivatorUtilities.CreateInstance<QueueConsumerService>(host.Services, store);
+        await consumer.StartAsync(CancellationToken.None);
+        try
+        {
+            // Stops on whatever ends the contended attempt: a release, a failure, or a dream that ended without either.
+            await Pump.UntilAsync(
+                host.Clock,
+                () => !host.Store.Releases.IsEmpty || !host.Store.Failures.IsEmpty || host.Item().State != DreamItemState.Open,
+                Step);
+            host.Store.Failures.ShouldBeEmpty("contention is transient: released, not failed");
+            host.Item().State.ShouldBe(DreamItemState.Open, "the contended attempt ends nothing; the item is released");
+            probe.Outcomes.ShouldBeEmpty("a released dream has no outcome yet");
+            atRelease();
+
+            await Pump.UntilAsync(host.Clock, () => host.Item().State != DreamItemState.Open, Step);
+        }
+        finally
+        {
+            await consumer.StopAsync(CancellationToken.None);
+            consumer.Dispose();
+        }
+    }
+
+    private static void AssertSucceededOnceWithoutCharge(DreamHost host, TelemetryProbe probe)
+    {
+        var item = host.Item();
+        item.State.ShouldBe(DreamItemState.Succeeded);
+        item.Error.ShouldBeNull("contention is no partial reason");
+        item.PhasesDone.ShouldBe([DreamPhase.Deduction, DreamPhase.Induction]);
+        host.Store.Releases.ShouldHaveSingleItem().Items.ShouldHaveSingleItem().Attempts.ShouldBe(1);
+        host.Services.GetRequiredService<ContendedStore>().Begins.Select(lease => lease.Items.Single().Attempts)
+            .ShouldBe([1, 1], "the released attempt was given back");
+        host.Store.Failures.ShouldBeEmpty();
+        probe.Outcomes.ShouldBe([("omni", "succeeded")], "counted once, by the run that completed; never failed");
+    }
+
     /// <summary>Two explicit conclusions of bob about alice, then a manual omni dream of the pair.</summary>
     private static async Task<(ConclusionRecord Tea, ConclusionRecord Coffee)> ArrangeAsync(DreamHost host)
     {
@@ -334,4 +427,84 @@ public sealed class OmniHandlerTests
     /// <summary>The <c>peer_card</c> a specialist was given in its first user message.</summary>
     private static string[]? PeerCardOf(ChatRequest request) =>
         JsonNode.Parse(request.Messages[1].Text)!["peer_card"]?.AsArray().Select(entry => (string)entry!).ToArray();
+
+    private enum ContendedCall
+    {
+        Begin,
+        DeductionCommit,
+    }
+
+    /// <summary>
+    /// A store whose dream store fails once with <see cref="StoreContentionException"/>, from Begin or from the deduction
+    /// commit, and which reports that failure as transient, as the SQL store reports a deadlock (1205) or a
+    /// <c>DreamEnqueueContentionException</c>; both are internal to the data layer, so this test type stands in for them.
+    /// </summary>
+    private sealed class ContendedStore(IMemoryStore inner, ContendedCall call) : IMemoryStore, IDreamStore
+    {
+        private int _contentions = 1;
+
+        /// <summary>The lease of every <see cref="BeginAsync"/> call, the contended one included.</summary>
+        public ConcurrentQueue<WorkLease> Begins { get; } = new();
+
+        public IWorkspaceStore Workspaces => inner.Workspaces;
+        public IPeerStore Peers => inner.Peers;
+        public ISessionStore Sessions => inner.Sessions;
+        public IMessageStore Messages => inner.Messages;
+        public IGrantStore Grants => inner.Grants;
+        public IIdempotencyStore Idempotency => inner.Idempotency;
+        public IConclusionStore Conclusions => inner.Conclusions;
+        public IPeerCardStore PeerCards => inner.PeerCards;
+        public IWorkQueue WorkQueue => inner.WorkQueue;
+        public IEmbeddingStore Embeddings => inner.Embeddings;
+        public ISummaryStore Summaries => inner.Summaries;
+        public IMessageSearch Search => inner.Search;
+        public IDeletionStore Deletion => inner.Deletion;
+        public IDreamStore Dreams => this;
+
+        /// <summary>
+        /// Registers the store over the registered one, and the dream handler and the omni run on it; the test's consumer
+        /// uses it too (<see cref="ConsumeThroughContentionAsync"/>).
+        /// </summary>
+        public static void Register(IServiceCollection services, ContendedCall call)
+        {
+            services.AddSingleton(provider => new ContendedStore(provider.GetRequiredService<IMemoryStore>(), call));
+            services.Remove(services.Single(d => d.ServiceType == typeof(IWorkHandler) && d.ImplementationType == typeof(DreamHandler)));
+            services.AddScoped<IWorkHandler>(provider =>
+                ActivatorUtilities.CreateInstance<DreamHandler>(provider, provider.GetRequiredService<ContendedStore>()));
+            services.AddKeyedScoped<IDreamRun>(DreamType.Omni, (provider, _) =>
+                ActivatorUtilities.CreateInstance<OmniDream>(provider, provider.GetRequiredService<ContendedStore>()));
+        }
+
+        public bool IsTransientFailure(Exception exception) =>
+            exception is StoreContentionException || inner.IsTransientFailure(exception);
+
+        public bool IsUnavailableFailure(Exception exception) => inner.IsUnavailableFailure(exception);
+
+        public Task<DreamScheduleResult> ScheduleAsync(DreamRequest request, DateTimeOffset availableAt, CancellationToken ct) =>
+            inner.Dreams.ScheduleAsync(request, availableAt, ct);
+
+        public Task<DreamCandidatePage> ListCandidatesAsync(int minNewExplicit, long after, int limit, CancellationToken ct) =>
+            inner.Dreams.ListCandidatesAsync(minNewExplicit, after, limit, ct);
+
+        public Task<DreamBegin> BeginAsync(WorkLease lease, DreamGateThresholds thresholds, CancellationToken ct)
+        {
+            Begins.Enqueue(lease);
+            return call == ContendedCall.Begin && Contend()
+                ? Task.FromException<DreamBegin>(new StoreContentionException())
+                : inner.Dreams.BeginAsync(lease, thresholds, ct);
+        }
+
+        public Task<DreamCommitResult> CommitAsync(WorkLease lease, DreamRequest request, DreamCommit commit, CancellationToken ct) =>
+            call == ContendedCall.DeductionCommit && commit.Phase == DreamPhase.Deduction && Contend()
+                ? Task.FromException<DreamCommitResult>(new StoreContentionException())
+                : inner.Dreams.CommitAsync(lease, request, commit, ct);
+
+        public Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
+            inner.Dreams.CancelAsync(lease, reason, ct);
+
+        private bool Contend() => Interlocked.Exchange(ref _contentions, 0) == 1;
+    }
+
+    private sealed class StoreContentionException()
+        : Exception("Transaction was deadlocked on lock resources with another process and has been chosen as the deadlock victim.");
 }
