@@ -40,6 +40,7 @@ The card is a short list of durable facts about the observed peer:
 - At most 40 entries. Each starts with exactly one of `IDENTITY:`, `ATTRIBUTE:`, `RELATIONSHIP:` or `INSTRUCTION:`, with no duplicates.
 - Only durable identity facts (name, role, where they live, lasting attributes and relationships) and instructions the peer stated themselves for how to be treated.
 - Never an inferred trait, a guess about personality, a mood or a passing event.
+- Every entry you add or keep rests on a current conclusion you read with `get_recent_conclusions` or `search_conclusions`. A message may confirm an entry or settle its wording, but it is never an entry's only support.
 
 Change the card one entry at a time: each `update_peer_card` call sends the whole card with exactly one entry added, edited or removed. Leave the card alone when nothing durable changed.
 

@@ -145,6 +145,70 @@ public sealed class DreamAgentLoopTests
     }
 
     [Fact]
+    public async Task ChargesABoundReadToolResultOnce()
+    {
+        // A bound read tool charges its own result; the loop refunds the placeholder it held and must not charge it again.
+        using var kit = new DreamLoopKit();
+        using var f = await new MemoryFixture(kit.Counter).SeedAsync();
+        var memory = await DreamToolKit.SeedAsync(f);
+        var budget = new InputBudget(100_000);
+        var tools = DreamToolKit.Toolset(f).For(DreamAgentLoop.DeductionAgent, kit.Context, budget, []);
+        kit.Chat.EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject { ["limit"] = 2 }).EnqueueText("done");
+
+        (await kit.RunAsync(tools: tools, budget: budget)).ShouldBe("done");
+
+        var last = kit.Chat.Requests[^1];
+        var result = last.Messages[^1].Contents.OfType<FunctionResultContent>().ShouldHaveSingleItem().Result.ShouldBeOfType<string>();
+        DreamToolKit.ConclusionIds(JsonNode.Parse(result)!.AsObject())
+            .ShouldBe([memory.Deductive.PublicId, memory.Unattributed.PublicId], "the real tool ran over the store");
+        budget.Remaining.ShouldBe(100_000 - ModelInputRendering.Count(kit.Counter, last.Messages, last.Options!.Tools),
+            "the budget holds exactly what the last call sent");
+    }
+
+    [Fact]
+    public async Task BlankFinalAnswerFailsTheSpecialist()
+    {
+        // An answer with no text, or a response without an assistant message, is not a final answer: the specialist
+        // fails rather than reporting success, so nothing it staged is committed.
+        using var kit = new DreamLoopKit();
+        kit.Chat.EnqueueText(" \n ").EnqueueText("").EnqueueStream();
+
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var error = await Should.ThrowAsync<DreamSpecialistException>(() => kit.RunAsync(), $"attempt {attempt}");
+            error.Reason.ShouldBeNull();
+        }
+
+        kit.Chat.Requests.Count.ShouldBe(3);
+    }
+
+    [Fact]
+    public async Task BlankAnswerAfterBudgetExhaustionFailsTheSpecialist()
+    {
+        using var probe = new DreamLoopKit();
+        probe.Chat.EnqueueText("done");
+        await probe.RunAsync();
+        var fixedPart = probe.Chat.Requests[0];
+        var fixedTokens = ModelInputRendering.Count(probe.Counter, fixedPart.Messages, fixedPart.Options!.Tools);
+
+        // The round does not fit, so the specialist is asked once more without tools and answers with nothing.
+        using var blank = new DreamLoopKit();
+        blank.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueText("  ");
+        (await Should.ThrowAsync<DreamSpecialistException>(() => blank.RunAsync(budget: new InputBudget(fixedTokens + 5))))
+            .Reason.ShouldBeNull();
+        blank.Chat.Requests.Count.ShouldBe(2);
+        blank.Chat.Requests[1].Options!.Tools.ShouldBeNull();
+
+        // A tool call where no tools were offered is not an answer either, even with text beside it.
+        using var calling = new DreamLoopKit();
+        calling.Model = new ToolCallWithoutToolsClient(calling.Chat);
+        calling.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" });
+        (await Should.ThrowAsync<DreamSpecialistException>(() => calling.RunAsync(budget: new InputBudget(fixedTokens + 5))))
+            .Reason.ShouldBeNull();
+        calling.Echoed.ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task TagsAgentAndPromptOnEveryCall()
     {
         foreach (var agent in DreamAgentLoop.Agents)
@@ -190,6 +254,29 @@ public sealed class DreamAgentLoopTests
                 ? Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
                     [new FunctionCallContent("bad-call", DreamLoopKit.Echo) { Exception = new JsonException("cut short") }])))
                 : then.GetResponseAsync(messages, options, cancellationToken);
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    /// <summary>
+    /// Defers to <paramref name="then"/> while tools are offered; a call offering none gets text beside a tool call.
+    /// </summary>
+    private sealed class ToolCallWithoutToolsClient(IChatClient then) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            options?.Tools is { Count: > 0 }
+                ? then.GetResponseAsync(messages, options, cancellationToken)
+                : Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
+                    [new TextContent("one more look"), new FunctionCallContent("late-call", DreamLoopKit.Echo)])));
 
         public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
             IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>

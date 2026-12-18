@@ -31,7 +31,8 @@ namespace Nachos.Core.Dreaming;
 /// <para>
 /// Failures: a call the adapter could not parse or that names a tool not offered is answered with
 /// <see cref="BoundDialecticTool.ErrorResult"/>, as in M4; running past <see cref="DreamOptions.MaxToolRounds"/> rounds of
-/// tool calls throws <see cref="DreamSpecialistException"/> with <see cref="DreamPartialReason.ToolRoundCap"/>. Nothing else
+/// tool calls throws <see cref="DreamSpecialistException"/> with <see cref="DreamPartialReason.ToolRoundCap"/>; an answer
+/// that is blank, missing, or still calls a tool after the tools were withdrawn throws it with no reason. Nothing else
 /// is caught: provider failures (transient ones included, so the queue can release without charging an attempt),
 /// <c>LeaseLostException</c> and cancellation propagate unchanged.
 /// </para>
@@ -82,11 +83,12 @@ public sealed class DreamAgentLoop
     /// with <paramref name="toolset"/> (as <see cref="DreamToolset.For"/> bound it for this run) offered, until the model
     /// answers without calling a tool. <paramref name="budget"/> is the run's, sized by <see cref="DreamOptions.MaxInputTokens"/>.
     /// </summary>
-    /// <returns>The final answer's text.</returns>
+    /// <returns>The final answer's text, never blank.</returns>
     /// <exception cref="ArgumentException"><paramref name="agent"/> is not one of <see cref="Agents"/>.</exception>
     /// <exception cref="DreamSpecialistException">
     /// The model still called tools after <see cref="DreamOptions.MaxToolRounds"/> rounds, the prompt and context do not fit
-    /// <paramref name="budget"/>, or a result no longer fit after its tool ran.
+    /// <paramref name="budget"/>, a result no longer fit after its tool ran, or the run ended without a final answer (blank
+    /// or missing text, or a tool call when no tools were offered).
     /// </exception>
     public async Task<string> RunAsync(
         string agent,
@@ -132,7 +134,7 @@ public sealed class DreamAgentLoop
             var calls = reply.Contents.OfType<FunctionCallContent>().ToList();
             if (calls.Count == 0)
             {
-                return reply.Text;
+                return FinalAnswer(agent, reply);
             }
 
             if (round == _maxToolRounds)
@@ -161,8 +163,17 @@ public sealed class DreamAgentLoop
         var final = options.Clone();
         final.Tools = null;
         final.ToolMode = null;
-        return LastAssistantMessage(await pipeline.GetResponseAsync(transcript, final, ct).ConfigureAwait(false)).Text;
+        return FinalAnswer(agent, LastAssistantMessage(await pipeline.GetResponseAsync(transcript, final, ct).ConfigureAwait(false)));
     }
+
+    /// <summary>
+    /// The text of <paramref name="reply"/> when it is a final answer: some text and no tool call. Anything else ends the run,
+    /// so a specialist never reports success, and its staged changes are never committed, without one.
+    /// </summary>
+    private static string FinalAnswer(string agent, ChatMessage reply) =>
+        string.IsNullOrWhiteSpace(reply.Text) || reply.Contents.OfType<FunctionCallContent>().Any()
+            ? throw new DreamSpecialistException($"The {agent} specialist ended without a final answer.", reason: null)
+            : reply.Text;
 
     /// <summary>
     /// Answers every call of <paramref name="reply"/> in order, admitting the round whole before any tool runs.
