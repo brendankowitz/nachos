@@ -338,6 +338,23 @@ public sealed class ScheduleDreamEndpointTests : MemoryApiTest
     public Task DisabledReasoningConfigurationIs422() =>
         AssertDisabledConfigurationIs422("""{"configuration":{"reasoning":{"enabled":false}}}""");
 
+    /// <summary>
+    /// D24 tie-break: when dreaming is disabled and the named peer is unknown too, the disabled configuration (422) wins
+    /// over the store's not-found (404).
+    /// </summary>
+    [Theory]
+    [InlineData("""{"dream_type":"omni","observer":"nobody"}""")]
+    [InlineData("""{"dream_type":"omni","observer":"alice","observed":"nobody"}""")]
+    public async Task DisabledDreamingWinsOverUnknownPeer_Is422(string body)
+    {
+        await SeedPeers();
+        await Send(HttpMethod.Put, W, """{"configuration":{"dream":{"enabled":false}}}""");
+
+        Problem(await Post(Url, body, 422), 422, JsonValueKind.String);
+
+        (await Drain()).ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task ScheduleDreamForDeletingWorkspaceIs409()
     {
