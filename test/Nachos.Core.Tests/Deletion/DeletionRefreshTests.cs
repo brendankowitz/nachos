@@ -44,6 +44,7 @@ public sealed class DeletionRefreshTests
         await DeleteSessionAsync();
 
         // The session's conclusion is gone, and its dependents in two collections fell with it, to a fixpoint.
+        (await _store.Conclusions.GetAsync(Workspace, graph.Stated.PublicId, Ct)).ShouldBeNull();
         (await _store.Conclusions.GetAsync(Workspace, graph.Dependent.PublicId, Ct)).ShouldBeNull();
         (await _store.Conclusions.GetAsync(Workspace, graph.Transitive.PublicId, Ct)).ShouldBeNull();
         (await _store.Conclusions.GetAsync(Workspace, graph.Independent.PublicId, Ct)).ShouldNotBeNull();

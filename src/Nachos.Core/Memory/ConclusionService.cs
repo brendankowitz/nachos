@@ -95,6 +95,7 @@ public sealed partial class ConclusionService(
     /// or lock failure, which is not caught or translated here.
     /// </remarks>
     /// <exception cref="ConflictException">The workspace is being deleted.</exception>
+    /// <exception cref="NotFoundException">The workspace does not exist.</exception>
     public Task DeleteAsync(string workspaceName, string conclusionId, CancellationToken ct) =>
         store.Conclusions.TombstoneAsync(workspaceName, conclusionId, ct);
 
