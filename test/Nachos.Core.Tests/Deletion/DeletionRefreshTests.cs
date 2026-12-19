@@ -119,12 +119,20 @@ public sealed class DeletionRefreshTests
     public async Task DirectDeletionSurfacesStoreFailuresUnchanged()
     {
         var graph = await SeedAsync();
-        // D-23: the store's contention and an application-lock failure are not translated here (the API maps them).
+        // D-23: the store's contention and an application-lock failure are not translated here; HTTP mapping belongs to
+        // the API (Task 11). The contention surrogate is transient, as SQL's DreamEnqueueContentionException is; the
+        // application-lock failure is not. Both must surface as the same instance, so neither a transient-only
+        // translation nor a blanket one can pass.
         Exception[] failures =
         [
             new TimeoutException("the store lock timed out"),
             new InvalidOperationException("the application lock was not granted"),
         ];
+        var contention = failures[0];
+        var lockFailure = failures[1];
+        var classifier = new FailingTombstoneStore(_store, contention);
+        classifier.IsTransientFailure(contention).ShouldBeTrue("the surrogate stands in for the transient contention failure");
+        classifier.IsTransientFailure(lockFailure).ShouldBeFalse("the application-lock failure is not transient");
 
         foreach (var failure in failures)
         {
@@ -214,7 +222,10 @@ public sealed class DeletionRefreshTests
         public IDeletionStore Deletion => inner.Deletion;
         public IDreamStore Dreams => inner.Dreams;
 
-        public bool IsTransientFailure(Exception exception) => inner.IsTransientFailure(exception);
+        // The injected TimeoutException stands in for SQL's transient DreamEnqueueContentionException; the InMemory store
+        // classifies nothing as transient, so the double must, or a transient-only translation would go unnoticed.
+        public bool IsTransientFailure(Exception exception) =>
+            exception is TimeoutException || (exception is not InvalidOperationException && inner.IsTransientFailure(exception));
 
         public bool IsUnavailableFailure(Exception exception) => inner.IsUnavailableFailure(exception);
 
