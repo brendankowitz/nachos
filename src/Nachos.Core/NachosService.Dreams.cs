@@ -38,6 +38,6 @@ public sealed partial class NachosService
         // The store reports an unknown peer or session as not found and a deleting workspace or session as a conflict;
         // a dream that is already pending, running or covered by a pending one is a no-op, which is still success.
         var request = new DreamRequest(workspaceId, dreamType, observer, observed ?? observer, rebuild, sessionId, DreamTrigger.Manual);
-        await store.Dreams.ScheduleAsync(request, TimeProvider.System.GetUtcNow(), ct).ConfigureAwait(false);
+        await store.Dreams.ScheduleAsync(request, clock.GetUtcNow(), ct).ConfigureAwait(false);
     }
 }

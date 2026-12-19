@@ -113,6 +113,12 @@ public sealed partial class ScopeMatrixTests
     public async Task ActualRouteAndVerifiedPrincipal_EnforceNarrowestScope(string method, string template, string identity)
     {
         var route = AllRoutes().Single(route => route.Method == method && route.Template == template);
+        if (template == W + "/schedule_dream")
+        {
+            // The route carries no peer_id, so over HTTP a Peer arm is indistinguishable from Workspace; the arm itself is pinned.
+            RouteRequirements.For(method, template).ShouldBe(RouteAccess.Workspace);
+        }
+
         using var host = new AuthHost();
         await host.Seed();
         var messages = await host.Send("POST", Concrete(M), """{"messages":[{"content":"seed","peer_id":"p1"}]}""", AuthHost.Key("admin"), 201);

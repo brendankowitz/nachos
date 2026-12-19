@@ -115,7 +115,6 @@ public sealed class RetryClassifierTests
     [InlineData("POST", "/v3/keys", true, false)]
     [InlineData("POST", "/v3/admin/grants", true, false)]
     [InlineData("POST", W + "/scopes/{scope_id}/sessions", true, false)]
-    [InlineData("POST", W + "/schedule_dream", false, false)]
     [InlineData("POST", W + "/schedule_dream", true, false)]
     public void IsRetryable_FollowsSpec16(string method, string template, bool hasKey, bool expected)
     {

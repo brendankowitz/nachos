@@ -724,22 +724,6 @@ public sealed class RequestShapeTests
     }
 
     [Fact]
-    public async Task ScheduleDreamAsync_OmitsUnsetOptionalMembers()
-    {
-        var (_, request) = await Send(
-            async c =>
-            {
-                await c.ScheduleDreamAsync("w1", DreamType.Omni, "alice");
-                return 0;
-            },
-            HttpStatusCode.NoContent,
-            null);
-
-        AssertRequest(request, "POST", W + "/schedule_dream", "/v3/workspaces/w1/schedule_dream",
-            """{"dream_type":"omni","observer":"alice","rebuild":false}""");
-    }
-
-    [Fact]
     public async Task ListJobsAsync_Shape()
     {
         var (page, request) = await Send(

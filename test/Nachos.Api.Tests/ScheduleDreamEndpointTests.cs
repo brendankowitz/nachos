@@ -3,10 +3,12 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
 using Nachos.Api.Auth;
+using Nachos.DataLayer.InMemory;
 using Nachos.Api.Tests.Auth;
 using Nachos.Core.Llm;
 using Shouldly;
@@ -24,13 +26,40 @@ public sealed class ScheduleDreamEndpointTests : MemoryApiTest
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(5);
     private static readonly Dictionary<WorkTaskType, WorkBatchPolicy> Dreams = new() { [WorkTaskType.Dream] = WorkBatchPolicy.Immediate };
     private WebApplicationFactory<Program>? _host;
+    private FakeTimeProvider? _serviceClock;
+    private InMemoryMemoryStore? _ownStore;
 
     // The base class builds its own derived host; this test needs that host's store, so it keeps a handle to it.
+    // A test that sets _serviceClock and _ownStore before its first request gets a host whose registered TimeProvider
+    // and whose store run on different clocks.
     protected override HttpClient CreateClient()
     {
         _host = Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
-            services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(new DeterministicEmbeddingGenerator())));
+        {
+            services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(new DeterministicEmbeddingGenerator());
+            if (_serviceClock is not null)
+            {
+                services.AddSingleton<TimeProvider>(_serviceClock);
+                services.AddSingleton<IMemoryStore>(_ownStore!);
+            }
+        }));
         return _host.CreateClient();
+    }
+
+    /// <summary>Both the registered clock and the store's run on the returned fake clock, starting at a fixed instant.</summary>
+    private FakeTimeProvider UseOneClock()
+    {
+        var start = new DateTimeOffset(2031, 3, 4, 5, 6, 7, TimeSpan.Zero);
+        return UseClocks(start, start, shared: true);
+    }
+
+    /// <summary>The registered <see cref="TimeProvider"/> and the store run on separate fake clocks; returns the store's.</summary>
+    private FakeTimeProvider UseClocks(DateTimeOffset serviceNow, DateTimeOffset storeNow, bool shared = false)
+    {
+        _serviceClock = new FakeTimeProvider(serviceNow);
+        var storeClock = shared ? _serviceClock : new FakeTimeProvider(storeNow);
+        _ownStore = new InMemoryMemoryStore(storeClock);
+        return storeClock;
     }
 
     private IMemoryStore Store
@@ -38,7 +67,7 @@ public sealed class ScheduleDreamEndpointTests : MemoryApiTest
         get
         {
             _ = Client;
-            return _host!.Services.GetRequiredService<IMemoryStore>();
+            return _ownStore ?? _host!.Services.GetRequiredService<IMemoryStore>();
         }
     }
 
@@ -255,16 +284,40 @@ public sealed class ScheduleDreamEndpointTests : MemoryApiTest
     [Fact]
     public async Task ScopedRebuildOntoUnscopedPendingDeletionRefreshIs204NoOp()
     {
+        // A not-yet-due item, so that promoting, narrowing or replacing it would show: the guard is only proven if the
+        // request leaves the item exactly as it was, due time included.
+        var clock = UseOneClock();
         await SeedPeers();
-        (await Seed(DreamType.CardRefresh, DreamTrigger.Deletion, DateTimeOffset.UtcNow)).ShouldBe(DreamScheduleResult.Scheduled);
+        var due = clock.GetUtcNow().AddHours(1);
+        (await Seed(DreamType.CardRefresh, DreamTrigger.Deletion, due)).ShouldBe(DreamScheduleResult.Scheduled);
 
         await Post(Url, """{"dream_type":"card_refresh","observer":"alice","rebuild":true,"session_id":"s"}""", 204);
 
         // D29: the unscoped deletion refresh already covers the collection, so the request changes nothing.
+        (await Drain()).ShouldBeEmpty("a manual request must not pull the pending deletion refresh forward");
+        clock.Advance(TimeSpan.FromHours(1) - TimeSpan.FromTicks(1));
+        (await Drain()).ShouldBeEmpty("the due time is still exactly the seeded one");
+        clock.Advance(TimeSpan.FromTicks(1));
         var item = (await Drain()).ShouldHaveSingleItem();
         Trigger(item).ShouldBe("deletion");
         ((bool)item.Payload["rebuild"]!).ShouldBeFalse();
         ((string?)item.Payload["session_id"]).ShouldBeNull();
+        item.SessionName.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task AvailableAtComesFromTheRegisteredClock()
+    {
+        // The service stamps the item from the registered TimeProvider; the store judges "due" on its own, separate clock.
+        var serviceNow = new DateTimeOffset(2031, 3, 4, 5, 6, 7, TimeSpan.Zero);
+        var storeClock = UseClocks(serviceNow, serviceNow - TimeSpan.FromTicks(1));
+        await SeedPeers();
+
+        await Post(Url, """{"dream_type":"omni","observer":"alice"}""", 204);
+
+        (await Drain()).ShouldBeEmpty("AvailableAt is the service clock's now, one tick ahead of the store's");
+        storeClock.Advance(TimeSpan.FromTicks(1));
+        (await Drain()).ShouldHaveSingleItem().WorkUnitKey.ShouldBe(WorkUnitKeys.Dream(DreamType.Omni, "w", "alice", "alice"));
     }
 
     private async Task AssertDisabledConfigurationIs422(string configuration)
