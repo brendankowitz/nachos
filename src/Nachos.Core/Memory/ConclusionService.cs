@@ -85,6 +85,36 @@ public sealed partial class ConclusionService(
     }
 
     /// <summary>
+    /// The live conclusions of the observer→observed collection that cite any of <paramref name="sourcePublicIds"/>, in
+    /// insertion order, that the policy allows: the reverse of <see cref="ConclusionRecord.SourceIds"/>.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="limit"/> applies in the store, before visibility, so a hidden row consumes it and fewer than
+    /// <paramref name="limit"/> rows may come back. The rows are live, but a source id may name a tombstoned
+    /// conclusion that is still stored, so a caller that follows the reverse links authorizes each row it reaches.
+    /// </remarks>
+    public async Task<IReadOnlyList<ConclusionRecord>> ListDerivedFromAsync(
+        string workspaceName,
+        VisibilityPolicy policy,
+        string observerName,
+        string observedName,
+        IReadOnlyList<string> sourcePublicIds,
+        int limit,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(sourcePublicIds);
+        if (sourcePublicIds.Count == 0)
+        {
+            return [];
+        }
+
+        var derived = await store.Conclusions
+            .ListDerivedFromAsync(workspaceName, observerName, observedName, sourcePublicIds, limit, ct).ConfigureAwait(false);
+        return [.. derived.Where(policy.Allows)];
+    }
+
+    /// <summary>
     /// Tombstones the conclusion; a missing one is a no-op. In the store's one transaction every conclusion left without a
     /// live source is tombstoned too, transitively, and a delayed <c>card_refresh</c> is enqueued for each collection
     /// affected (none for a no-op).

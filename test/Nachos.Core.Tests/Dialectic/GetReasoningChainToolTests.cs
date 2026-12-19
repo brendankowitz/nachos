@@ -15,12 +15,17 @@ namespace Nachos.Core.Tests.Dialectic;
 
 public sealed class GetReasoningChainToolTests
 {
-    private static JsonObject Args(string conclusionId, int? depth = null)
+    private static JsonObject Args(string conclusionId, int? depth = null, string? direction = null)
     {
         var arguments = new JsonObject { ["conclusion_id"] = conclusionId };
         if (depth is not null)
         {
             arguments["depth"] = depth;
+        }
+
+        if (direction is not null)
+        {
+            arguments["direction"] = direction;
         }
 
         return arguments;
@@ -158,6 +163,132 @@ public sealed class GetReasoningChainToolTests
             SourcesOf(result, root).ShouldBe([middle.PublicId], "a rejected premise stays rejected");
             SourcesOf(result, middle).ShouldBe([leaf.PublicId], $"depth {depth}: a premise the walk did not reach is still read");
             reads.ShouldContain(leaf.PublicId);
+        }
+    }
+
+    [Fact]
+    public async Task DefaultDirectionIsPremisesAndUnchanged()
+    {
+        using var fixture = await new MemoryFixture().SeedAsync();
+        var premise = await fixture.InsertAsync("premise", level: ConclusionLevel.Explicit);
+        var root = await fixture.InsertAsync("root", [premise.PublicId]);
+        await fixture.InsertAsync("child", [root.PublicId]);
+
+        // Guard (M5 Task 8): mutation — make the default direction "both" in GetReasoningChainTool.ReadDirection; the child
+        // then joins the chain.
+        Ids(await ChainAsync(fixture, Args(root.PublicId))).ShouldBe([root.PublicId, premise.PublicId]);
+        Ids(await ChainAsync(fixture, Args(root.PublicId, direction: "premises"))).ShouldBe([root.PublicId, premise.PublicId]);
+    }
+
+    [Fact]
+    public async Task DirectionIsAnOptionalEnumArgument()
+    {
+        using var fixture = await new MemoryFixture().SeedAsync();
+        var root = await fixture.InsertAsync("root", level: ConclusionLevel.Explicit);
+        var tool = new GetReasoningChainTool(fixture.Conclusions);
+
+        tool.ParametersSchema.GetProperty("properties").TryGetProperty("direction", out var direction).ShouldBeTrue("direction is in the schema");
+        direction.GetProperty("enum").EnumerateArray().Select(v => v.GetString()).ShouldBe(["premises", "derived", "both"]);
+        direction.GetProperty("default").GetString().ShouldBe("premises");
+        tool.ParametersSchema.GetProperty("required").EnumerateArray().Select(v => v.GetString()).ShouldBe(["conclusion_id"]);
+
+        foreach (var invalid in new JsonNode?[] { "sideways", "", "Derived", 1, true })
+        {
+            var arguments = new JsonObject { ["conclusion_id"] = root.PublicId, ["direction"] = invalid };
+            await Should.ThrowAsync<ToolArgumentException>(
+                () => tool.InvokeAsync(ToolKit.Context(), arguments, CancellationToken.None), $"direction {invalid?.ToJsonString()}");
+        }
+    }
+
+    [Fact]
+    public async Task DerivedDirectionWalksConclusionsFromPremise()
+    {
+        using var fixture = await new MemoryFixture().SeedAsync();
+        var leaf = await fixture.InsertAsync("leaf", level: ConclusionLevel.Explicit);
+        var other = await fixture.InsertAsync("other", level: ConclusionLevel.Explicit);
+        var first = await fixture.InsertAsync("first", [leaf.PublicId]);
+        var unrelated = await fixture.InsertAsync("unrelated", [other.PublicId]);
+        var second = await fixture.InsertAsync("second", [leaf.PublicId, other.PublicId]);
+        var third = await fixture.InsertAsync("third", [first.PublicId], level: ConclusionLevel.Inductive);
+
+        var result = await ChainAsync(fixture, Args(leaf.PublicId, direction: "derived"));
+
+        Ids(result).ShouldBe([leaf.PublicId, first.PublicId, second.PublicId, third.PublicId],
+            "the root, then the conclusions citing it, level by level, in insertion order");
+        result.Conclusions.ShouldNotContain(c => c.PublicId == unrelated.PublicId);
+        SourcesOf(result, first).ShouldBe([leaf.PublicId]);
+        SourcesOf(result, second).ShouldBe([leaf.PublicId, other.PublicId], "a premise outside the chain is still a readable source");
+        SourcesOf(result, third).ShouldBe([first.PublicId]);
+        Ids(await ChainAsync(fixture, Args(first.PublicId, direction: "derived"))).ShouldBe([first.PublicId, third.PublicId],
+            "the walk goes only forward from the requested conclusion");
+        Ids(await ChainAsync(fixture, Args(third.PublicId, direction: "derived"))).ShouldBe([third.PublicId]);
+    }
+
+    [Fact]
+    public async Task BothDirectionsDeduplicate()
+    {
+        using var fixture = await new MemoryFixture().SeedAsync();
+        var premise = await fixture.InsertAsync("premise", level: ConclusionLevel.Explicit);
+        var root = await fixture.InsertAsync("root", [premise.PublicId]);
+        var first = await fixture.InsertAsync("first", [root.PublicId]);
+        // Cites the root and its premise, so more than one reverse link reaches it.
+        var second = await fixture.InsertAsync("second", [root.PublicId, premise.PublicId]);
+        // A diamond: both derived conclusions lead to it.
+        var joined = await fixture.InsertAsync("joined", [first.PublicId, second.PublicId]);
+
+        var result = await ChainAsync(fixture, Args(root.PublicId, direction: "both"));
+
+        Ids(result).ShouldBe([root.PublicId, premise.PublicId, first.PublicId, second.PublicId, joined.PublicId],
+            "root, premise levels, then derived levels; every conclusion once");
+        Ids(await ChainAsync(fixture, Args(root.PublicId, 1, "both")))
+            .ShouldBe([root.PublicId, premise.PublicId, first.PublicId, second.PublicId], "depth bounds each walk");
+        Ids(await ChainAsync(fixture, Args(root.PublicId, direction: "derived")))
+            .ShouldBe([root.PublicId, first.PublicId, second.PublicId, joined.PublicId]);
+    }
+
+    [Fact]
+    public async Task BothDirectionsShareTheConclusionCap()
+    {
+        using var fixture = await new MemoryFixture().SeedAsync();
+        var premises = new List<string>();
+        for (var i = 0; i < 30; i++)
+        {
+            premises.Add((await fixture.InsertAsync($"premise {i}", level: ConclusionLevel.Explicit)).PublicId);
+        }
+
+        var root = await fixture.InsertAsync("root", premises);
+        var derived = new List<string>();
+        for (var i = 0; i < 30; i++)
+        {
+            derived.Add((await fixture.InsertAsync($"derived {i}", [root.PublicId])).PublicId);
+        }
+
+        Ids(await ChainAsync(fixture, Args(root.PublicId, direction: "both")))
+            .ShouldBe([root.PublicId, .. premises, .. derived.Take(GetReasoningChainTool.MaxConclusions - 1 - premises.Count)]);
+        Ids(await ChainAsync(fixture, Args(root.PublicId, direction: "derived")))
+            .ShouldBe([root.PublicId, .. derived.Take(GetReasoningChainTool.MaxConclusions - 1)]);
+    }
+
+    [Fact]
+    public async Task DerivedWalkRespectsDepthBound()
+    {
+        using var fixture = await new MemoryFixture().SeedAsync();
+        var leaf = await fixture.InsertAsync("leaf", level: ConclusionLevel.Explicit);
+        var chain = new List<string> { leaf.PublicId };
+        for (var i = 1; i <= 6; i++)
+        {
+            chain.Add((await fixture.InsertAsync($"link {i}", [chain[^1]])).PublicId);
+        }
+
+        foreach (var depth in new[] { 1, 2, 3, 5 })
+        {
+            Ids(await ChainAsync(fixture, Args(leaf.PublicId, depth, "derived"))).ShouldBe(chain.Take(depth + 1), $"depth {depth}");
+        }
+
+        Ids(await ChainAsync(fixture, Args(leaf.PublicId, direction: "derived"))).ShouldBe(chain.Take(4), "the default depth is 3");
+        foreach (var depth in new[] { 0, 6 })
+        {
+            await Should.ThrowAsync<ToolArgumentException>(() => ChainAsync(fixture, Args(leaf.PublicId, depth, "derived")));
         }
     }
 

@@ -372,6 +372,11 @@ public sealed partial class DialecticService
     /// The charge is then corrected from the admitted entries' own counts to the kept entries' rendered share, which is
     /// within the half, so the session history, read next, has exactly what remains after them.
     /// </summary>
+    /// <remarks>
+    /// The higher-level rows are the ranked ones, then the conclusions that cite an explicit row and the ranking left out
+    /// (at most one prefetch of them); both come from the policy's reads, and neither is read under a session allowlist.
+    /// The query is embedded once for every ranked read.
+    /// </remarks>
     /// <returns>The tokens charged for the entries kept: their rendered share.</returns>
     private async Task<int> PrefetchAsync(
         DialecticRequest request,
@@ -382,12 +387,23 @@ public sealed partial class DialecticService
     {
         var take = request.Level == ReasoningLevel.Minimal ? MinimalPrefetch : Prefetch;
         // Without a generator the reads are newest first; with one, the query's first chunk ranks them, as in S/context.
+        // It is embedded once, whatever the number of reads that rank by it.
         var search = _embeddings is null ? null : _chunker?.Chunk(request.Query) is [var first, ..] ? first : request.Query;
-        var explicitRows = await RankAsync(request, LevelIs(ConclusionLevelNames.Explicit), take, search, ct).ConfigureAwait(false);
-        IReadOnlyList<ConclusionRecord> higherRows = request.Policy.SessionAllowlist is null
-            ? await RankAsync(request, LevelIn(ConclusionLevelNames.Deductive, ConclusionLevelNames.Inductive,
-                ConclusionLevelNames.Contradiction), take, search, ct).ConfigureAwait(false)
-            : [];
+        ReadOnlyMemory<float>? vector = search is null ? null : await QueryEmbedding.EmbedAsync(_embeddings, search, ct).ConfigureAwait(false);
+        var explicitRows = await RankAsync(request, LevelIs(ConclusionLevelNames.Explicit), take, search, vector, ct).ConfigureAwait(false);
+        IReadOnlyList<ConclusionRecord> higherRows = [];
+        if (request.Policy.SessionAllowlist is null)
+        {
+            var ranked = await RankAsync(request, LevelIn(ConclusionLevelNames.Deductive, ConclusionLevelNames.Inductive,
+                ConclusionLevelNames.Contradiction), take, search, vector, ct).ConfigureAwait(false);
+            // The conclusions drawn from the explicit rows, which the ranking may have left out.
+            var derived = explicitRows.Count == 0
+                ? []
+                : await _conclusions.ListDerivedFromAsync(request.WorkspaceName, request.Policy, request.ObserverName,
+                    request.ObservedName, [.. explicitRows.Select(c => c.PublicId)], take, ct).ConfigureAwait(false);
+            var listed = new HashSet<string>(explicitRows.Concat(ranked).Select(c => c.PublicId), StringComparer.Ordinal);
+            higherRows = [.. ranked, .. derived.Where(c => listed.Add(c.PublicId))];
+        }
         var projected = await ToolProjection.ProjectAsync(_conclusions, context, [.. explicitRows, .. higherRows], ct)
             .ConfigureAwait(false);
         var card = await _peerContext.GetCardAsync(
@@ -458,10 +474,11 @@ public sealed partial class DialecticService
     }
 
     private async Task<IReadOnlyList<ConclusionRecord>> RankAsync(
-        DialecticRequest request, FilterNode level, int take, string? search, CancellationToken ct)
+        DialecticRequest request, FilterNode level, int take, string? search, ReadOnlyMemory<float>? vector, CancellationToken ct)
     {
         var ranked = await _representations.RankAsync(request.WorkspaceName, request.ObserverName, request.ObservedName,
-            request.Policy, new RepresentationQuery(MaxConclusions: take, SearchQuery: search, SearchTopK: take, Filter: level), ct)
+            request.Policy, new RepresentationQuery(MaxConclusions: take, SearchQuery: search, SearchTopK: take, Filter: level,
+                SearchVector: vector), ct)
             .ConfigureAwait(false);
         return ranked.Conclusions;
     }
