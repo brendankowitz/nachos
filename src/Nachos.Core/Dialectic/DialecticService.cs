@@ -484,8 +484,10 @@ public sealed partial class DialecticService
         DialecticRequest request, FilterNode level, int take, string? search, ReadOnlyMemory<float>? vector, CancellationToken ct)
     {
         var ranked = await _representations.RankAsync(request.WorkspaceName, request.ObserverName, request.ObservedName,
-            request.Policy, new RepresentationQuery(MaxConclusions: take, SearchQuery: search, SearchTopK: take, Filter: level,
-                SearchVector: vector), ct)
+            request.Policy, new RepresentationQuery(MaxConclusions: take, SearchQuery: search, SearchTopK: take, Filter: level)
+            {
+                SearchVector = vector,
+            }, ct)
             .ConfigureAwait(false);
         return ranked.Conclusions;
     }
