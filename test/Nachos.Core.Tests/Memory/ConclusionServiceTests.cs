@@ -1,7 +1,10 @@
 using System.Text.Json.Nodes;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
+using Nachos.Core.Memory;
 using Nachos.Core.Tests.Deriver;
+using Nachos.Core.Tests.Dialectic;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Memory;
@@ -176,6 +179,32 @@ public sealed class ConclusionServiceTests
         await f.Service.DeleteConclusionAsync(W, created[1].Id);
         await f.Service.DeleteConclusionAsync(W, "missing");
         (await f.Service.GetConclusionAsync(W, created[0].Id)).Id.ShouldBe(created[0].Id);
+    }
+
+    [Fact]
+    public async Task ListDerivedFrom_ReturnsOnlyWhatThePolicyAllows_AfterTheLimit()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var source = await f.InsertAsync("alice likes tea", level: ConclusionLevel.Explicit, session: "S1");
+        var deduced = await f.InsertAsync("deduced from tea", [source.PublicId], level: ConclusionLevel.Deductive, session: "S1");
+        var otherSession = await f.InsertAsync("stated in S2", [source.PublicId], level: ConclusionLevel.Explicit, session: "S2");
+        var visible = await f.InsertAsync("stated in S1", [source.PublicId], level: ConclusionLevel.Explicit, session: "S1");
+        var onlyS1 = VisibilityPolicy.Create(["S1"], null);
+
+        async Task<string[]> DerivedAsync(VisibilityPolicy policy, int limit, params string[] sources) =>
+            [.. (await f.Conclusions.ListDerivedFromAsync(W, policy, "bob", "alice", sources, limit, default)).Select(c => c.PublicId)];
+
+        // Guard (M5 Task 8): mutation — return the store's rows without filtering them by the policy.
+        (await DerivedAsync(onlyS1, 10, source.PublicId)).ShouldBe([visible.PublicId],
+            "a deductive row and another session's explicit row are hidden");
+        (await DerivedAsync(VisibilityPolicy.Unrestricted, 10, source.PublicId))
+            .ShouldBe([deduced.PublicId, otherSession.PublicId, visible.PublicId], "insertion order, nothing hidden");
+
+        // The limit applies in the store, before visibility: the two hidden rows use it up.
+        (await DerivedAsync(onlyS1, 2, source.PublicId)).ShouldBeEmpty();
+        (await DerivedAsync(onlyS1, 3, source.PublicId)).ShouldBe([visible.PublicId]);
+
+        (await DerivedAsync(onlyS1, 10)).ShouldBeEmpty("no source ids, no rows");
     }
 
     [Fact]

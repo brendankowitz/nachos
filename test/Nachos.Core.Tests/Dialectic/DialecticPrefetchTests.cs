@@ -50,6 +50,29 @@ public sealed class DialecticPrefetchTests
     }
 
     [Fact]
+    public async Task PrefetchCapsTheDerivedConclusionsAtThePrefetchSize()
+    {
+        const int prefetch = 25; // the low level's prefetch size
+        using var f = await new DialecticFixture { WithEmbeddings = false }.SeedAsync();
+        var premise = await f.Memory.AddAsync("alice drinks tea");
+        var drawn = new List<string>();
+        for (var i = 0; i < (2 * prefetch) + 10; i++)
+        {
+            drawn.Add((await f.Memory.InsertAsync($"deduced fact {i}", [premise.PublicId])).PublicId);
+        }
+
+        f.Chat.EnqueueText("answer");
+
+        await f.AnswerAsync();
+
+        // Guard (M5 Task 8): mutation — pass 10000 instead of the prefetch size as the derived read's limit.
+        var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
+        DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe(
+            [.. drawn.AsEnumerable().Reverse().Take(prefetch), .. drawn.Take(prefetch)],
+            "the newest prefetch-size ranked rows, then only the oldest prefetch-size derived rows the ranking left out");
+    }
+
+    [Fact]
     public async Task PrefetchEmbedsTheQueryOnce()
     {
         using var f = await new DialecticFixture().SeedAsync();

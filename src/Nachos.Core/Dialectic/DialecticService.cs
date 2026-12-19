@@ -374,8 +374,8 @@ public sealed partial class DialecticService
     /// </summary>
     /// <remarks>
     /// The higher-level rows are the ranked ones, then the conclusions that cite an explicit row and the ranking left out
-    /// (at most one prefetch of them); both come from the policy's reads, and neither is read under a session allowlist.
-    /// The query is embedded once for every ranked read.
+    /// (at most the prefetch size of them); both come from the policy's reads, and neither is read under a session allowlist.
+    /// The query is embedded once and the vector is shared by every ranked read.
     /// </remarks>
     /// <returns>The tokens charged for the entries kept: their rendered share.</returns>
     private async Task<int> PrefetchAsync(

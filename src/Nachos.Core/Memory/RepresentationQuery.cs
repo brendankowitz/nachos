@@ -10,7 +10,8 @@ namespace Nachos.Core.Memory;
 /// <param name="Filter">A conclusion filter applied to every source.</param>
 /// <param name="SearchVector">
 /// The embedding of <paramref name="SearchQuery"/>, when the caller has already computed it: the builder then does not
-/// embed the query again. Ignored without a <paramref name="SearchQuery"/>.
+/// embed the query again. Ignored without a <paramref name="SearchQuery"/>. It must be <see cref="Nachos.Abstractions.Domain.VectorSpace.Dimensions"/>
+/// long; the caller has validated it, as with the other bounds.
 /// </param>
 public sealed record RepresentationQuery(
     int MaxConclusions = RepresentationQuery.DefaultMaxConclusions,
