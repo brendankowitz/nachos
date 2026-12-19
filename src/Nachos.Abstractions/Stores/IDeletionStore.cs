@@ -66,11 +66,12 @@ public interface IDeletionStore
     /// runs it over each batch's removed conclusions in the same transaction.
     /// </para>
     /// <para>
-    /// <b>Card refresh.</b> In the same transaction, a session batch that tombstones conclusions enqueues one unscoped
-    /// <see cref="DreamType.CardRefresh"/> with <see cref="DreamTrigger.Deletion"/>, available
-    /// <see cref="DreamDefaults.DeletionRefreshDelay"/> later, for each collection whose conclusions it tombstoned, through
-    /// the dream dedupe (one pending item per pair; a pending manual item is left as it is). Under a workspace being
-    /// deleted it enqueues nothing and does not fail. A transient producer-lock failure propagates for the job to retry.
+    /// <b>Card refresh.</b> In the same transaction, a session batch that removes or tombstones conclusions enqueues one
+    /// unscoped <see cref="DreamType.CardRefresh"/> with <see cref="DreamTrigger.Deletion"/>, available
+    /// <see cref="DreamDefaults.DeletionRefreshDelay"/> later, for each collection it removed conclusions from or
+    /// tombstoned conclusions in, through the dream dedupe (one pending item per pair; a pending manual item is left as it
+    /// is). Under a workspace being deleted it enqueues nothing and does not fail. A transient producer-lock failure
+    /// propagates for the job to retry.
     /// </para>
     /// </remarks>
     /// <returns>True while rows remain; false once only the target's own row is left.</returns>
