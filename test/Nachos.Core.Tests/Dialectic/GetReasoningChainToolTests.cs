@@ -9,6 +9,7 @@ using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Memory;
 using Nachos.Core.Tests.Memory;
+using Nachos.DataLayer.InMemory;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Dialectic;
@@ -230,20 +231,23 @@ public sealed class GetReasoningChainToolTests
         using var fixture = await new MemoryFixture().SeedAsync();
         var premise = await fixture.InsertAsync("premise", level: ConclusionLevel.Explicit);
         var root = await fixture.InsertAsync("root", [premise.PublicId]);
+        ((InMemoryMemoryStore)fixture.Store).SeedConclusionSource(MemoryFixture.W, premise.PublicId, root.PublicId);
         var first = await fixture.InsertAsync("first", [root.PublicId]);
         // Cites the root and its premise, so more than one reverse link reaches it.
         var second = await fixture.InsertAsync("second", [root.PublicId, premise.PublicId]);
         // A diamond: both derived conclusions lead to it.
         var joined = await fixture.InsertAsync("joined", [first.PublicId, second.PublicId]);
 
+        // Guard (M5 Task 8): mutation — the derived walk uses its own visited set seeded with the root
         var result = await ChainAsync(fixture, Args(root.PublicId, direction: "both"));
 
         Ids(result).ShouldBe([root.PublicId, premise.PublicId, first.PublicId, second.PublicId, joined.PublicId],
             "root, premise levels, then derived levels; every conclusion once");
+        Ids(result).Count(id => id == premise.PublicId).ShouldBe(1);
         Ids(await ChainAsync(fixture, Args(root.PublicId, 1, "both")))
             .ShouldBe([root.PublicId, premise.PublicId, first.PublicId, second.PublicId], "depth bounds each walk");
         Ids(await ChainAsync(fixture, Args(root.PublicId, direction: "derived")))
-            .ShouldBe([root.PublicId, first.PublicId, second.PublicId, joined.PublicId]);
+            .ShouldBe([root.PublicId, premise.PublicId, first.PublicId, second.PublicId, joined.PublicId]);
     }
 
     [Fact]
