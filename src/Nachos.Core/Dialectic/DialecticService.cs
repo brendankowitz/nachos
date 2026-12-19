@@ -373,8 +373,10 @@ public sealed partial class DialecticService
     /// within the half, so the session history, read next, has exactly what remains after them.
     /// </summary>
     /// <remarks>
-    /// The higher-level rows are the ranked ones, then the conclusions that cite an explicit row and the ranking left out
-    /// (at most the prefetch size of them); both come from the policy's reads, and neither is read under a session allowlist.
+    /// The higher-level rows are the ranked ones plus the conclusions that cite an explicit row and the ranking left out,
+    /// together within the prefetch size: the derived ones are guaranteed half of it, and more when the ranking leaves
+    /// slots unused, so a full ranking cannot crowd them out; the ranked ones, best first, fill the remainder.
+    /// Both come from the policy's reads, and neither is read under a session allowlist.
     /// The query is embedded once and the vector is shared by every ranked read.
     /// </remarks>
     /// <returns>The tokens charged for the entries kept: their rendered share.</returns>
@@ -396,13 +398,18 @@ public sealed partial class DialecticService
         {
             var ranked = await RankAsync(request, LevelIn(ConclusionLevelNames.Deductive, ConclusionLevelNames.Inductive,
                 ConclusionLevelNames.Contradiction), take, search, vector, ct).ConfigureAwait(false);
-            // The conclusions drawn from the explicit rows, which the ranking may have left out.
+            // The conclusions drawn from the explicit rows, which the ranking may have left out. The limit leaves room past
+            // the rows the ranking already returned, so those cannot crowd out the ones it did not.
             var derived = explicitRows.Count == 0
                 ? []
                 : await _conclusions.ListDerivedFromAsync(request.WorkspaceName, request.Policy, request.ObserverName,
-                    request.ObservedName, [.. explicitRows.Select(c => c.PublicId)], take, ct).ConfigureAwait(false);
+                    request.ObservedName, [.. explicitRows.Select(c => c.PublicId)], take + ranked.Count, ct).ConfigureAwait(false);
             var listed = new HashSet<string>(explicitRows.Concat(ranked).Select(c => c.PublicId), StringComparer.Ordinal);
-            higherRows = [.. ranked, .. derived.Where(c => listed.Add(c.PublicId))];
+            var derivedNew = derived.Where(c => listed.Add(c.PublicId)).ToList();
+            // Derived rows are guaranteed half the cap, more when the ranking leaves slots unused; the ranked rows take the rest.
+            var derivedTake = Math.Min(derivedNew.Count, Math.Max(take / 2, take - ranked.Count));
+            var rankedTake = Math.Min(ranked.Count, take - derivedTake);
+            higherRows = [.. ranked.Take(rankedTake), .. derivedNew.Take(derivedTake)];
         }
         var projected = await ToolProjection.ProjectAsync(_conclusions, context, [.. explicitRows, .. higherRows], ct)
             .ConfigureAwait(false);

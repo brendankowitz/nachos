@@ -28,8 +28,8 @@ public sealed class DialecticPrefetchTests
         var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
         DialecticFixture.Ids(document["explicit_conclusions"]).ShouldBe([premise.PublicId]);
         var higher = document["higher_level_conclusions"]!.AsArray();
-        DialecticFixture.Ids(higher).ShouldBe([.. newer.AsEnumerable().Reverse(), drawn.PublicId],
-            "the ranked higher-level rows first, newest first, then the derived row the ranking left out");
+        DialecticFixture.Ids(higher).ShouldBe([.. newer.AsEnumerable().Reverse().Take(24), drawn.PublicId],
+            "the ranked higher-level rows first, newest first, one fewer than the cap, then the derived row the ranking left out");
         higher[^1]!["source_ids"]!.AsArray().Select(id => id!.GetValue<string>()).ShouldBe([premise.PublicId]);
     }
 
@@ -49,10 +49,11 @@ public sealed class DialecticPrefetchTests
         DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe([other.PublicId, drawn.PublicId]);
     }
 
-    [Fact]
-    public async Task PrefetchCapsTheDerivedConclusionsAtThePrefetchSize()
+    [Theory]
+    [InlineData("minimal", 10)]
+    [InlineData("low", 25)]
+    public async Task PrefetchKeepsTheHigherLevelSectionWithinThePrefetchSize(string level, int prefetch)
     {
-        const int prefetch = 25; // the low level's prefetch size
         using var f = await new DialecticFixture { WithEmbeddings = false }.SeedAsync();
         var premise = await f.Memory.AddAsync("alice drinks tea");
         var drawn = new List<string>();
@@ -63,13 +64,76 @@ public sealed class DialecticPrefetchTests
 
         f.Chat.EnqueueText("answer");
 
-        await f.AnswerAsync();
+        await f.AnswerAsync(DialecticFixture.Ask(level: level));
 
-        // Guard (M5 Task 8): mutation — pass 10000 instead of the prefetch size as the derived read's limit.
+        // Guard (M5 Task 8): mutation — append the derived rows to the ranked ones with no combined cap, or pass 10000 as
+        // the derived read's limit. The ranking returns the newest rows, so the oldest derived ones are the extra rows.
+        var reserve = prefetch / 2;
         var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
         DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe(
-            [.. drawn.AsEnumerable().Reverse().Take(prefetch), .. drawn.Take(prefetch)],
-            "the newest prefetch-size ranked rows, then only the oldest prefetch-size derived rows the ranking left out");
+            [.. drawn.AsEnumerable().Reverse().Take(prefetch - reserve), .. drawn.Take(reserve)],
+            "at most the prefetch size in all: the newest ranked rows, then the derived rows' reserve of the oldest");
+    }
+
+    [Theory]
+    [InlineData("minimal", 10)]
+    [InlineData("low", 25)]
+    public async Task PrefetchReservesSlotsForDerivedConclusionsWhenTheRankingFillsTheCap(string level, int prefetch)
+    {
+        using var f = await new DialecticFixture { WithEmbeddings = false }.SeedAsync();
+        var premise = await f.Memory.AddAsync("alice drinks tea");
+        var reserve = prefetch / 2;
+        var drawn = new List<string>();
+        for (var i = 0; i < reserve + 3; i++)
+        {
+            drawn.Add((await f.Memory.InsertAsync($"drawn fact {i}", [premise.PublicId])).PublicId);
+        }
+
+        var newer = new List<string>();
+        for (var i = 0; i < prefetch + 3; i++)
+        {
+            newer.Add((await f.Memory.InsertAsync($"deduced fact {i}")).PublicId);
+        }
+
+        f.Chat.EnqueueText("answer");
+
+        await f.AnswerAsync(DialecticFixture.Ask(level: level));
+
+        // Guard (M5 Task 8): mutation — give the ranked rows the whole cap, so the derived rows never reach the model.
+        var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
+        DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe(
+            [.. newer.AsEnumerable().Reverse().Take(prefetch - reserve), .. drawn.Take(reserve)],
+            "the ranking fills the cap, yet the derived rows keep their reserve");
+    }
+
+    [Theory]
+    [InlineData("minimal", 10)]
+    [InlineData("low", 25)]
+    public async Task PrefetchBackfillsTheDerivedReserveItDoesNotUse(string level, int prefetch)
+    {
+        using var f = await new DialecticFixture { WithEmbeddings = false }.SeedAsync();
+        var premise = await f.Memory.AddAsync("alice drinks tea");
+        var drawn = new List<string>();
+        for (var i = 0; i < 2; i++)
+        {
+            drawn.Add((await f.Memory.InsertAsync($"drawn fact {i}", [premise.PublicId])).PublicId);
+        }
+
+        var newer = new List<string>();
+        for (var i = 0; i < prefetch + 3; i++)
+        {
+            newer.Add((await f.Memory.InsertAsync($"deduced fact {i}")).PublicId);
+        }
+
+        f.Chat.EnqueueText("answer");
+
+        await f.AnswerAsync(DialecticFixture.Ask(level: level));
+
+        // Guard (M5 Task 8): mutation — always cut the ranked rows to prefetch - reserve, leaving the unused reserve empty.
+        var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
+        DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe(
+            [.. newer.AsEnumerable().Reverse().Take(prefetch - 2), .. drawn],
+            "the two derived rows use two slots; the ranked rows take the rest of the cap");
     }
 
     [Fact]
