@@ -1,5 +1,6 @@
 using Nachos.Abstractions.Domain;
 using Nachos.Core.Tests.Memory;
+using Nachos.DataLayer.InMemory;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Dialectic;
@@ -134,6 +135,47 @@ public sealed class DialecticPrefetchTests
         DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe(
             [.. newer.AsEnumerable().Reverse().Take(prefetch - 2), .. drawn],
             "the two derived rows use two slots; the ranked rows take the rest of the cap");
+    }
+
+    [Theory]
+    [InlineData("minimal", 10)]
+    [InlineData("low", 25)]
+    public async Task PrefetchFillsUnusedRankedSlotsWithDerivedConclusions(string level, int prefetch)
+    {
+        using var f = await new DialecticFixture { WithEmbeddings = false }.SeedAsync();
+        var oldExplicit = new List<string>();
+        for (var i = 0; i < prefetch + 3; i++)
+        {
+            oldExplicit.Add((await f.Memory.AddAsync($"old explicit {i}")).PublicId);
+        }
+
+        var premise = await f.Memory.AddAsync("new explicit premise");
+        for (var i = 1; i < prefetch; i++)
+        {
+            await f.Memory.AddAsync($"new explicit {i}");
+        }
+
+        var store = (InMemoryMemoryStore)f.Memory.Store;
+        foreach (var citingId in oldExplicit)
+        {
+            store.SeedConclusionSource(MemoryFixture.W, citingId, premise.PublicId);
+        }
+
+        var ranked = new List<string>();
+        for (var i = 0; i < 2; i++)
+        {
+            ranked.Add((await f.Memory.AddAsync($"ranked deductive {i}", level: ConclusionLevel.Deductive)).PublicId);
+        }
+
+        f.Chat.EnqueueText("answer");
+
+        await f.AnswerAsync(DialecticFixture.Ask(level: level));
+
+        // Guard (M5 Task 8 r-m5-8): mutation — derivedTake uses take / 2 instead of Math.Max(take / 2, take - ranked.Count).
+        var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
+        DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe(
+            [.. ranked.AsEnumerable().Reverse(), .. oldExplicit.Take(prefetch - 2)],
+            "the two ranked rows are followed by derived explicit rows that fill every unused ranked slot");
     }
 
     [Fact]
