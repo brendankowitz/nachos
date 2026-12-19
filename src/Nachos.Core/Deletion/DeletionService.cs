@@ -21,7 +21,10 @@ namespace Nachos.Core.Deletion;
 /// <see cref="LifecycleState.Deleting"/>, so writes stay blocked, and is listed with its error in <c>W/jobs</c>.
 /// </para>
 /// <para>
-/// D7: tombstoned conclusions get no <c>card_refresh</c> dream in M3; the dream handler arrives in M5.
+/// A session purge also feeds the dreams: the store's purge step removes each session conclusion, tombstones every
+/// conclusion left without a live source to a fixpoint, and in the same transaction enqueues one delayed
+/// <c>card_refresh</c> per collection the cascade reached. This handler only drives those steps; a workspace being
+/// deleted gets no refresh.
 /// </para>
 /// </remarks>
 public sealed partial class DeletionService : IWorkHandler
