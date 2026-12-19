@@ -49,7 +49,7 @@ public sealed class RequestShapeTests
             .ToArray();
 
         missing.ShouldBeEmpty();
-        typeof(INachosClient).GetMethods().Length.ShouldBe(42);
+        typeof(INachosClient).GetMethods().Length.ShouldBe(43);
     }
 
     [Fact]
@@ -705,6 +705,38 @@ public sealed class RequestShapeTests
             null);
 
         AssertRequest(request, "DELETE", W, "/v3/workspaces/w1", null);
+    }
+
+    [Fact]
+    public async Task ScheduleDreamAsync_Shape()
+    {
+        var (_, request) = await Send(
+            async c =>
+            {
+                await c.ScheduleDreamAsync("w1", DreamType.CardRefresh, "alice", "bob", rebuild: true, sessionId: "s1");
+                return 0;
+            },
+            HttpStatusCode.NoContent,
+            null);
+
+        AssertRequest(request, "POST", W + "/schedule_dream", "/v3/workspaces/w1/schedule_dream",
+            """{"dream_type":"card_refresh","observer":"alice","observed":"bob","rebuild":true,"session_id":"s1"}""");
+    }
+
+    [Fact]
+    public async Task ScheduleDreamAsync_OmitsUnsetOptionalMembers()
+    {
+        var (_, request) = await Send(
+            async c =>
+            {
+                await c.ScheduleDreamAsync("w1", DreamType.Omni, "alice");
+                return 0;
+            },
+            HttpStatusCode.NoContent,
+            null);
+
+        AssertRequest(request, "POST", W + "/schedule_dream", "/v3/workspaces/w1/schedule_dream",
+            """{"dream_type":"omni","observer":"alice","rebuild":false}""");
     }
 
     [Fact]

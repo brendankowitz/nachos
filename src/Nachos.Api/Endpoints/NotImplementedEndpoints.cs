@@ -15,7 +15,7 @@ internal static class NotImplementedEndpoints
     public static IReadOnlyList<(string Method, string Path)> Routes { get; } =
     [
         ("POST", W + "/chat"),
-        ("POST", W + "/schedule_dream"), ("POST", W + "/scopes"), ("POST", W + "/scopes/list"),
+        ("POST", W + "/scopes"), ("POST", W + "/scopes/list"),
         ("GET", Q), ("POST", Q + "/sessions"), ("POST", Q + "/sessions/list"),
         ("DELETE", Q + "/sessions/{session_id}"), ("GET", Q + "/status"),
         ("POST", S + "/clone"), ("POST", S + "/messages/upload"),

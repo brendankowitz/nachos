@@ -228,6 +228,8 @@ public sealed class RetryBoundaryTests
     [InlineData("POST", "/v3/workspaces/w1/peers/p1/chat", "/v3/workspaces/{workspace_id}/peers/{peer_id}/chat", true)]
     [InlineData("POST", "/v3/keys", "/v3/keys", false)]
     [InlineData("POST", "/v3/workspaces/w1/conclusions", "/v3/workspaces/{workspace_id}/conclusions", true)]
+    [InlineData("POST", "/v3/workspaces/w1/schedule_dream", "/v3/workspaces/{workspace_id}/schedule_dream", false)]
+    [InlineData("POST", "/v3/workspaces/w1/schedule_dream", "/v3/workspaces/{workspace_id}/schedule_dream", true)]
     public async Task NeverRetryableRoute_IsSentOnce(string method, string path, string template, bool withKey)
     {
         var stub = new StubHandler((_, _) => Error(HttpStatusCode.ServiceUnavailable));
@@ -250,6 +252,17 @@ public sealed class RetryBoundaryTests
         var stub = new StubHandler((_, _) => Error(HttpStatusCode.ServiceUnavailable));
 
         await Should.ThrowAsync<Exception>(() => Client(Retry(stub)).CreateConclusionsAsync("w1", [new ConclusionCreate("c", "alice", "bob")]));
+
+        stub.Requests.Count.ShouldBe(1);
+        stub.Requests[0].IdempotencyKey.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task ScheduleDream_SendsNoKey_AndIsNotRetried()
+    {
+        var stub = new StubHandler((_, _) => Error(HttpStatusCode.ServiceUnavailable));
+
+        await Should.ThrowAsync<Exception>(() => Client(Retry(stub)).ScheduleDreamAsync("w1", Nachos.Abstractions.Domain.DreamType.Omni, "alice"));
 
         stub.Requests.Count.ShouldBe(1);
         stub.Requests[0].IdempotencyKey.ShouldBeNull();

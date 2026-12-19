@@ -419,6 +419,31 @@ public sealed class RoundTripTests
                 await s.Do("write under the deleted workspace", c => c.UpdateWorkspaceAsync("w", Obj("""{"a":1}""")));
                 await s.Do("both jobs, newest first", c => c.ListJobsAsync("w", new PageRequest(1, 1, Reverse: true)));
             }),
+        new(
+            "schedule dream",
+            [nameof(INachosClient.ScheduleDreamAsync)],
+            async s =>
+            {
+                await s.Do("dream in a missing workspace", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice"));
+                await s.Do("workspace", c => c.GetOrCreateWorkspaceAsync("w"));
+                await s.Do("peer", c => c.GetOrCreatePeerAsync("w", "alice"));
+                await s.Do("other peer", c => c.GetOrCreatePeerAsync("w", "bob"));
+                await s.Do("session", c => c.GetOrCreateSessionAsync("w", "s"));
+                await s.Do("omni dream", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice"));
+                await s.Do("the same dream again", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice"));
+                await s.Do("omni dream about another peer", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", "bob"));
+                await s.Do("card refresh with a rebuild", c => c.ScheduleDreamAsync("w", DreamType.CardRefresh, "alice", "bob", rebuild: true));
+                await s.Do("session-scoped dream", c => c.ScheduleDreamAsync("w", DreamType.Omni, "bob", sessionId: "s"));
+                await s.Do("rebuild on omni", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", rebuild: true));
+                await s.Do("dream for a missing peer", c => c.ScheduleDreamAsync("w", DreamType.Omni, "nobody"));
+                await s.Do("dream about a missing peer", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", "nobody"));
+                await s.Do("dream in a missing session", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", sessionId: "missing"));
+                await s.Do("dream with an invalid observer", c => c.ScheduleDreamAsync("w", DreamType.Omni, "not valid"));
+                await s.Do("disable dreaming", c => c.UpdateWorkspaceAsync("w", configuration: new WorkspaceConfiguration(Dream: new DreamConfiguration(Enabled: false))));
+                await s.Do("dream while disabled", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice"));
+                await s.Do("delete the session", c => c.DeleteSessionAsync("w", "s"));
+                await s.Do("dream in the deleting session", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", sessionId: "s"));
+            }),
     ];
 
     public static TheoryData<string> ScenarioNames => [.. Scenarios.Select(s => s.Name)];
