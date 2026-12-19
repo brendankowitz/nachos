@@ -419,6 +419,32 @@ public sealed class RoundTripTests
                 await s.Do("write under the deleted workspace", c => c.UpdateWorkspaceAsync("w", Obj("""{"a":1}""")));
                 await s.Do("both jobs, newest first", c => c.ListJobsAsync("w", new PageRequest(1, 1, Reverse: true)));
             }),
+        new(
+            "schedule dream",
+            [nameof(INachosClient.ScheduleDreamAsync)],
+            async s =>
+            {
+                await s.Do("dream in a missing workspace", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice"));
+                await s.Do("workspace", c => c.GetOrCreateWorkspaceAsync("w"));
+                await s.Do("peer", c => c.GetOrCreatePeerAsync("w", "alice"));
+                await s.Do("other peer", c => c.GetOrCreatePeerAsync("w", "bob"));
+                await s.Do("session", c => c.GetOrCreateSessionAsync("w", "s"));
+                await s.Do("omni dream", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice"));
+                await s.Do("the same dream again", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice"));
+                await s.Do("omni dream about another peer", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", "bob"));
+                await s.Do("card refresh with a rebuild", c => c.ScheduleDreamAsync("w", DreamType.CardRefresh, "alice", "bob", rebuild: true));
+                await s.Do("session-scoped dream", c => c.ScheduleDreamAsync("w", DreamType.Omni, "bob", sessionId: "s"));
+                await s.Do("rebuild on omni", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", rebuild: true));
+                await s.Do("dream for a missing peer", c => c.ScheduleDreamAsync("w", DreamType.Omni, "nobody"));
+                await s.Do("dream about a missing peer", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", "nobody"));
+                await s.Do("dream in a missing session", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", sessionId: "missing"));
+                await s.Do("dream with an invalid observer", c => c.ScheduleDreamAsync("w", DreamType.Omni, "not valid"));
+                // A deleting session is a conflict only while dreaming is enabled: a disabled configuration is rejected first.
+                await s.Do("delete the session", c => c.DeleteSessionAsync("w", "s"));
+                await s.Do("dream in the deleting session", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice", sessionId: "s"));
+                await s.Do("disable dreaming", c => c.UpdateWorkspaceAsync("w", configuration: new WorkspaceConfiguration(Dream: new DreamConfiguration(Enabled: false))));
+                await s.Do("dream while disabled", c => c.ScheduleDreamAsync("w", DreamType.Omni, "alice"));
+            }),
     ];
 
     public static TheoryData<string> ScenarioNames => [.. Scenarios.Select(s => s.Name)];
@@ -451,6 +477,43 @@ public sealed class RoundTripTests
         // retried (more than 1). A step added later that the client rejects before sending must change this rule.
         http.Sent.Where(step => step.Requests != 1).Select(step => $"{step.Label}: {step.Requests}").ShouldBeEmpty("requests per step");
         http.Sent.Count.ShouldBe(http.Entries.Count);
+    }
+
+    /// <summary>
+    /// A dream aimed at a session that is being deleted is a 409 and one against a workspace that has dreaming disabled is
+    /// a 422, on both clients. The two outcomes are only distinguishable when the conflict is attempted while dreaming is
+    /// still enabled (a disabled configuration is rejected first), so the scenario orders them that way.
+    /// </summary>
+    [Fact]
+    public async Task ScheduleDream_DeletingSessionIsAConflict_DisabledDreamingIsValidation_OnBothClients()
+    {
+        var scenario = Scenarios.Single(s => s.Name == "schedule dream");
+        using var harness = new RoundTripHarness();
+        var http = new Steps(harness.Http, Side.Http, () => harness.Wire.Requests.Count);
+        var inProcess = new Steps(harness.InProcess, Side.InProcess);
+
+        await scenario.Run(http);
+        await scenario.Run(inProcess);
+
+        // Both clients are checked before any assertion fails, so a failure names each side's actual outcome.
+        var mismatches = new List<string>();
+        foreach (var (side, steps) in new[] { ("HTTP", http), ("in-process", inProcess) })
+        {
+            foreach (var (label, expected) in new[]
+            {
+                ("dream in the deleting session", "ConflictException"),
+                ("dream while disabled", "NachosValidationException"),
+            })
+            {
+                var entry = steps.Entries.Single(e => e.StartsWith(label + " ", StringComparison.Ordinal));
+                if (!entry.StartsWith($"{label} !! {expected}: ", StringComparison.Ordinal))
+                {
+                    mismatches.Add($"{side}: expected {expected}, got {entry}");
+                }
+            }
+        }
+
+        mismatches.ShouldBeEmpty();
     }
 
     [Fact]

@@ -84,6 +84,10 @@ public sealed partial class ScopeMatrixTests
         // session returns 401. Workspace and admin keys pass the allowlist through as given.") is pinned by the Chat_* cases.
         // W/chat stays 501 until M6 ("requires a workspace- or admin-level key").
         new("POST", P + "/chat", """{"query":"q"}""", "peer"),
+        // M5 row (plan Task 11, D-14). Documented: workspace- and admin-level keys manage the workspace's reasoning; a
+        // peer- or session-scoped key does not. A manual dream is a workspace write, so it is a workspace route (the
+        // RouteRequirements default for an unlisted POST is admin, which would lock out workspace keys).
+        new("POST", W + "/schedule_dream", """{"dream_type":"omni","observer":"p1"}""", "workspace", 204),
     ];
 
     internal static Route[] AllRoutes()
@@ -109,6 +113,12 @@ public sealed partial class ScopeMatrixTests
     public async Task ActualRouteAndVerifiedPrincipal_EnforceNarrowestScope(string method, string template, string identity)
     {
         var route = AllRoutes().Single(route => route.Method == method && route.Template == template);
+        if (template == W + "/schedule_dream")
+        {
+            // The route carries no peer_id, so over HTTP a Peer arm is indistinguishable from Workspace; the arm itself is pinned.
+            RouteRequirements.For(method, template).ShouldBe(RouteAccess.Workspace);
+        }
+
         using var host = new AuthHost();
         await host.Seed();
         var messages = await host.Send("POST", Concrete(M), """{"messages":[{"content":"seed","peer_id":"p1"}]}""", AuthHost.Key("admin"), 201);

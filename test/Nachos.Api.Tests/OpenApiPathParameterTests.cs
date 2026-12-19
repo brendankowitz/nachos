@@ -58,6 +58,8 @@ public sealed class OpenApiPathParameterTests : ApiTest
     [InlineData("/v3/workspaces/{workspace_id}/peers/{peer_id}", "put", "workspace_id,peer_id")]
     [InlineData("/v3/workspaces/{workspace_id}/sessions/{session_id}/messages/{message_id}", "get",
         "workspace_id,session_id,message_id")]
+    [InlineData("/v3/workspaces/{workspace_id}/schedule_dream", "post", "workspace_id")]
+    [InlineData("/v3/workspaces/{workspace_id}/conclusions/{conclusion_id}", "delete", "workspace_id,conclusion_id")]
     public async Task ExistingImplementedPathParameters_RemainSingularRequiredStrings(string path, string method, string names)
     {
         var document = await Send(HttpMethod.Get, "/openapi/v1.json");
@@ -84,11 +86,11 @@ public sealed class OpenApiPathParameterTests : ApiTest
         query["page"].GetProperty("default").GetInt32().ShouldBe(1);
         query["size"].GetProperty("maximum").GetInt32().ShouldBe(100);
         query["size"].GetProperty("default").GetInt32().ShouldBe(50);
-        var responses = paths.GetProperty("/v3/workspaces/{workspace_id}/schedule_dream").GetProperty("post").GetProperty("responses");
+        var responses = paths.GetProperty("/v3/workspaces/{workspace_id}/scopes").GetProperty("post").GetProperty("responses");
         responses.EnumerateObject().Select(response => response.Name).ShouldBe(["501"]);
         responses.GetProperty("501").GetProperty("content").GetProperty("application/json").GetProperty("schema")
             .GetProperty("$ref").GetString().ShouldBe("#/components/schemas/ErrorResponse");
-        var deferred = await Send(HttpMethod.Post, W + "/schedule_dream", "{}", 501);
+        var deferred = await Send(HttpMethod.Post, W + "/scopes", "{}", 501);
         Problem(deferred, 501, JsonValueKind.String);
     }
 
