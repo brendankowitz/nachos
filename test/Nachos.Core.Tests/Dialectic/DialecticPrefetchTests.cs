@@ -67,8 +67,8 @@ public sealed class DialecticPrefetchTests
 
         await f.AnswerAsync(DialecticFixture.Ask(level: level));
 
-        // Guard (M5 Task 8): mutation — append the derived rows to the ranked ones with no combined cap, or pass 10000 as
-        // the derived read's limit. The ranking returns the newest rows, so the oldest derived ones are the extra rows.
+        // Guard (M5 Task 8): mutation — append the derived rows to the ranked ones with no combined cap. The ranking
+        // returns the newest rows, so the oldest derived ones are the extra rows.
         var reserve = prefetch / 2;
         var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
         DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe(
@@ -156,6 +156,7 @@ public sealed class DialecticPrefetchTests
         }
 
         var store = (InMemoryMemoryStore)f.Memory.Store;
+        // Synthetic data: production never stores explicit conclusions with sources; this pins the take - ranked.Count branch.
         foreach (var citingId in oldExplicit)
         {
             store.SeedConclusionSource(MemoryFixture.W, citingId, premise.PublicId);
@@ -176,6 +177,49 @@ public sealed class DialecticPrefetchTests
         DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe(
             [.. ranked.AsEnumerable().Reverse(), .. oldExplicit.Take(prefetch - 2)],
             "the two ranked rows are followed by derived explicit rows that fill every unused ranked slot");
+    }
+
+    [Theory]
+    [InlineData("minimal", 10)]
+    [InlineData("low", 25)]
+    public async Task PrefetchReadsPastTheRankedRowsToFillTheDerivedReserve(string level, int prefetch)
+    {
+        using var f = await new DialecticFixture { WithEmbeddings = false }.SeedAsync();
+        var ranked = new List<string>();
+        for (var i = 0; i < prefetch; i++)
+        {
+            ranked.Add((await f.Memory.InsertAsync($"ranked deductive {i}")).PublicId);
+        }
+
+        var reserve = prefetch / 2;
+        var seededExplicit = new List<string>();
+        for (var i = 0; i < reserve + 1; i++)
+        {
+            seededExplicit.Add((await f.Memory.AddAsync($"older explicit {i}")).PublicId);
+        }
+
+        var premise = await f.Memory.AddAsync("newest explicit premise");
+        for (var i = 1; i < prefetch; i++)
+        {
+            await f.Memory.AddAsync($"newest explicit {i}");
+        }
+
+        var store = (InMemoryMemoryStore)f.Memory.Store;
+        // Synthetic data: production never stores explicit conclusions with sources; this pins the full-ranking headroom branch.
+        foreach (var citingId in ranked.Concat(seededExplicit))
+        {
+            store.SeedConclusionSource(MemoryFixture.W, citingId, premise.PublicId);
+        }
+
+        f.Chat.EnqueueText("answer");
+
+        await f.AnswerAsync(DialecticFixture.Ask(level: level));
+
+        // Guard (M5 Task 8 r-m5-8): mutation — use take instead of take + ranked.Count for the derived read's limit.
+        var document = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem());
+        DialecticFixture.Ids(document["higher_level_conclusions"]).ShouldBe(
+            [.. ranked.AsEnumerable().Reverse().Take(prefetch - reserve), .. seededExplicit.Take(reserve)],
+            "the newest ranked rows are followed by the oldest seeded rows from beyond the ranked read limit");
     }
 
     [Fact]
