@@ -118,6 +118,18 @@ public sealed class CorpusTests
     }
 
     [Fact]
+    public void Parse_AcceptsADreamOfTwoPremisesFromTwoSessionsTheObserverSpeaksIn()
+    {
+        // The control for the dream cases of BrokenCorpora: each of them differs from this one in one respect.
+        var corpus = JsonNode.Parse(File.ReadAllText(Path.Combine(CorporaDirectory, "household-preferences.json")))!.AsObject();
+        Dream(corpus, "hp-basil-watering", Pattern, OatMilk, Thermostat);
+
+        var parsed = EvalCorpus.Parse(corpus.ToJsonString());
+
+        parsed.Questions.Single(q => q.Id == "hp-basil-watering").Offline.Dream.ShouldNotBeNull().Premises.ShouldBe([OatMilk, Thermostat]);
+    }
+
+    [Fact]
     public void Parse_RejectsAStructuredAnswerWrongInAnyOneValue()
     {
         var checkedValues = 0;
@@ -222,6 +234,13 @@ public sealed class CorpusTests
         { "null step", c => Steps(c, "hp-milk").Insert(0, null), "questions[0].offline.steps[0] is null" },
         { "null call", c => Steps(c, "hp-allergy")[0]!["calls"]!.AsArray().Add(null), "questions[2].offline.steps[0].calls[1] is null" },
         { "null expected tool call", c => Expected(c, "hp-never-met")["tool_calls"]!.AsArray().Add(null), "questions[6].offline.expected.tool_calls[1] is null" },
+        { "dream on a question that is not cross-session", c => Dream(c, "hp-milk", "Mara likes oat milk and warmth.", OatMilk, Thermostat), "a dream belongs to a cross-session question" },
+        { "dream with an empty pattern", c => Dream(c, "hp-basil-watering", " ", OatMilk, Thermostat), "the dream's pattern must not be empty" },
+        { "dream with fewer than two distinct premises", c => Dream(c, "hp-basil-watering", Pattern, OatMilk, OatMilk), "the dream must cite at least two different premises" },
+        { "dream premise the observer does not hold", c => Dream(c, "hp-basil-watering", Pattern, OatMilk, "Mara never said this."), "premise 'Mara never said this.' is not a message of 'mara' that 'mara' holds" },
+        { "dream premise from a peer other than the observed one", c => Dream(c, "hp-basil-watering", Pattern, OatMilk, "Sure. Please keep anything with peanuts out of the basket, I'm allergic to peanuts."), "is not a message of 'mara' that 'mara' holds" },
+        { "dream premises from one session", c => Dream(c, "hp-basil-watering", Pattern, OatMilk, "Noted. I'll cook with olive oil instead of butter this week, I prefer it."), "the dream's premises must come from at least two sessions" },
+        { "dream with a null premise", c => Dream(c, "hp-basil-watering", Pattern, OatMilk, null), "questions[4].offline.dream.premises[1] is null" },
         { "unknown argument", c => Arguments(c, "hp-milk")["limit"] = 5, "step 1 calls search_conclusions: unknown argument 'limit'" },
         { "missing required argument", c => Arguments(c, "hp-milk").Remove("query"), "search_conclusions: query is required" },
         { "argument of the wrong type", c => Arguments(c, "hp-milk")["query"] = 5, "query must be a string of 1 to 1000 characters" },
@@ -363,6 +382,19 @@ public sealed class CorpusTests
     private static JsonObject FirstCall(JsonObject corpus, string id) => Steps(corpus, id)[0]!["calls"]![0]!.AsObject();
 
     private static JsonObject Arguments(JsonObject corpus, string id) => FirstCall(corpus, id)["arguments"]!.AsObject();
+
+    // Two messages of mara, in two sessions she speaks in: premises a dream of her may cite.
+    private const string Pattern = "Mara looks after her sleep and her food.";
+    private const string OatMilk = "Can you add oat milk to the shopping list? I only drink oat milk these days.";
+    private const string Thermostat = "Thanks. Could we keep the thermostat at 19 degrees? Anything warmer and I can't sleep.";
+
+    /// <summary>Gives the question a dream of the pattern citing the premises: valid when its kind, and the premises, allow it.</summary>
+    private static void Dream(JsonObject corpus, string id, string pattern, params string?[] premises) =>
+        Script(corpus, id)["dream"] = new JsonObject
+        {
+            ["pattern"] = pattern,
+            ["premises"] = new JsonArray([.. premises.Select(premise => (JsonNode?)premise)]),
+        };
 
     private static JsonObject LoopCall(string tool) => new()
     {

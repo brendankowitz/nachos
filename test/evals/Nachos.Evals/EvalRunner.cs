@@ -67,9 +67,11 @@ internal static class EvalRunner
         // Before the memory is built, and kept attached while ingestion stops the worker, so the Deriver's calls, the
         // embeddings and every batch's dedup ratio, the last included, are recorded.
         using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, host.Embeddings);
-        // Only corpora with an ordinary question are built, asked and judged here, so the ordinary metrics do not depend on
-        // whether a comparison corpus is selected. The comparisons run apart, after every ordinary number is taken.
-        var asked = corpora.Where(corpus => corpus.OrdinaryQuestions.Count > 0).ToList();
+        // Only corpora with something to ask ordinarily are built, asked and judged here, so a comparison-only corpus (every
+        // question a dream comparison) adds nothing to the ordinary metrics, and a corpus of facts alone (no questions) is
+        // still ingested: its memory is what usage, dedup and precision measure. The comparisons run apart, after every
+        // ordinary number is taken.
+        var asked = corpora.Where(corpus => !corpus.ComparisonOnly).ToList();
         await host.IngestAsync(asked, QueueTimeout(settings.Mode), ct).ConfigureAwait(false);
         var judge = deployments is null ? null : new LlmJudge(host.ChatClients.ForAgent(LlmJudge.AgentName));
 

@@ -40,7 +40,9 @@ A corpus is `{ id, version, description, authorship, peers, sessions, facts, que
   containment string: the scripted answer must contain it, offline scoring checks it, and, except for a structured question,
   the reference `answer` contains it too. A cross-session question may also carry `offline.dream`
   (`{ pattern, premises[] }`): the dream conclusion the scripted dreamer returns and the two or more explicit messages it
-  cites, each spoken by the observer in a different session (checked by `EvalCorpus.Parse`).
+  cites: at least two distinct messages, each said by the observed peer (`target`, otherwise the observer) in a session the
+  observer also speaks in, so the observer holds it. Together they span at least two sessions; two of them may share one
+  (checked by `EvalCorpus.Parse`).
 
 ## Running offline
 

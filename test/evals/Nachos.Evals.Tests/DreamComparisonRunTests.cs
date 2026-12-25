@@ -229,6 +229,29 @@ public sealed class DreamComparisonRunTests(OfflineRunsFixture runs) : IClassFix
     }
 
     [Fact]
+    public async Task OfflineRunOfAFactsOnlyCorpus_StillIngestsItAndMeasuresItsMemory()
+    {
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var household = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory).Single(corpus => corpus.Id == "household-preferences");
+        var factsOnly = household with { Questions = [] };
+        factsOnly.ComparisonOnly.ShouldBeFalse("no question is not a comparison");
+
+        var results = await OfflineRunsFixture.RunAsync([factsOnly], test.Token);
+
+        results.Questions.ShouldBeEmpty();
+        results.Corpora.ShouldHaveSingleItem().Id.ShouldBe(factsOnly.Id);
+        // Ingesting the sessions embedded their messages, which a comparison-only run (the probe's calls alone) does not.
+        var probe = await OfflineRunsFixture.RunAsync(
+            [.. EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory).Where(corpus => corpus.ComparisonOnly)], test.Token);
+        EmbeddingCalls(results).ShouldBeGreaterThan(EmbeddingCalls(probe));
+        // The facts are what the worker's batches are measured against.
+        results.Metrics.DedupRatioMean.ShouldNotBeNull();
+        results.DreamComparisons.ShouldBeNull();
+    }
+
+    private static int EmbeddingCalls(EvalResults results) => results.Usage.Where(row => row.Operation == UsageOperation.Embeddings).Sum(row => row.Calls);
+
+    [Fact]
     public async Task ComparisonSectionIsDeterministicAcrossRuns()
     {
         using var test = new CancellationTokenSource(TimeSpan.FromSeconds(120));
