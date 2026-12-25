@@ -9,7 +9,8 @@ namespace Nachos.Evals.Tests;
 
 /// <summary>
 /// A store that holds the Deriver between its commit and its dedup sample: once a <see cref="IConclusionStore.CommitDerivationAsync"/>
-/// leaves its workspace with no pending or in-progress work, the commit is applied and then does not return until the
+/// leaves its workspace with no outstanding work (<see cref="IWorkQueue.CountOutstandingAsync"/>, which the eval host's drain
+/// waits on), the commit is applied and then does not return until the
 /// worker is stopped. The Deriver publishes <c>nachos.dedup.ratio</c> only after the commit returns, so the queue already
 /// reads as drained while that batch's sample is still unpublished. Once a commit is held its lease reads as lost, so
 /// the lease keeper cancels the commit's token at its next renewal, well before the worker stops; never earlier, though
@@ -209,9 +210,8 @@ internal sealed class CommitPausingStore : IMemoryStore
         {
             queue.Committing(lease);
             await inner.CommitDerivationAsync(lease, changes, ct).ConfigureAwait(false);
-            var status = await queue.Inner.GetStatusAsync(lease.Items[0].WorkspaceName!, null, null, null, CancellationToken.None)
-                .ConfigureAwait(false);
-            if (status.Totals is not { Pending: 0, InProgress: 0 })
+            // The drain's own measure (D40), not the queue's status: a dream delayed to a later time is pending, but not outstanding.
+            if (await queue.Inner.CountOutstandingAsync(lease.Items[0].WorkspaceName!, CancellationToken.None).ConfigureAwait(false) != 0)
             {
                 return;
             }

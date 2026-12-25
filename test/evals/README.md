@@ -21,6 +21,7 @@ and no text comes from a third-party dataset; each file says so in its `authorsh
 | `household-preferences` | 3 | 3 | 7 | Stated preferences, a peer's allergy, a dated conversation, a fact spread over two sessions, a structured answer with a retry, a peer the observer never met. |
 | `team-project` | 4 | 3 | 7 | Ownership, a deadline that moves, a decision spread over two sessions, a structured roster, a session-scoped fact, another peer's working preference, a peer never met. |
 | `travel-timeline` | 3 | 4 | 7 | Dates read from a time window, a date that changes, details spread over sessions, a peer's diet, a structured answer with a retry, a peer never met. |
+| `cross-session-dreaming` | 2 | 4 | 1 | A routine that no single message states: it is spread over two sessions, and the question carries an offline `dream` script. |
 
 A corpus is `{ id, version, description, authorship, peers, sessions, facts, questions }` (checked by `EvalCorpus.Parse`):
 
@@ -37,7 +38,9 @@ A corpus is `{ id, version, description, authorship, peers, sessions, facts, que
   each `{ role: loop|synthesis|retry, calls?: [{ tool, arguments }], answer? }`, and the `expected` outcome
   (`answer_contains`, the ordered `tool_calls`, and `content: null` for an abstention). `answer_contains` is the offline
   containment string: the scripted answer must contain it, offline scoring checks it, and, except for a structured question,
-  the reference `answer` contains it too.
+  the reference `answer` contains it too. A cross-session question may also carry `offline.dream`
+  (`{ pattern, premises[] }`): the dream conclusion the scripted dreamer returns and the two or more explicit messages it
+  cites, each spoken by the observer in a different session (checked by `EvalCorpus.Parse`).
 
 ## Running offline
 
@@ -77,7 +80,7 @@ Nachos.Evals report --results <run-id>.json --pricing <path>
 
 How a run works: one in-process host (`AddNachos` with the in-memory provider, `AddNachosWorker`) gets a fresh workspace per
 corpus. It creates the peers and the sessions with their members, appends every message with its `created_at`, starts the
-worker, and waits until `W/queue/status` shows no pending or in-progress work and nothing is left to embed. It then stops the
+worker, and waits until the queue has no outstanding work (pending or in progress; a dream not yet due and not leased is not counted, so a future-dated one cannot stall the wait) and nothing is left to embed. It then stops the
 worker and the reconciler and waits for them to finish, because the Deriver publishes a batch's dedup sample only after the
 commit that drains the queue; the usage recorder stays attached throughout, so the last batch's sample is counted. A timeout,
 a dead-lettered work item, or an embedding the reconciler gave up on and marked failed (its text would be missing from vector
@@ -85,6 +88,15 @@ reads) fails the run, as soon as it is seen, as does work still outstanding once
 service (the worker or the reconciler) whose work faults, or is cancelled other than by its stop, or whose stop itself fails: it is seen at the next
 poll or when the services stop, and reported by name once every service has stopped; no results are written. Then it asks every
 question at every level through `NachosService.ChatAsync` with `include_evidence: true`.
+
+### Offline dream comparison
+
+`DreamComparison.RunAsync` asks one `offline.dream` question twice over the same memory, offline only: a without-dream arm,
+then, after a manual dream (`EvalHost.DreamAsync`) with scripted models, a with-dream arm. It records what the actual
+dialectic prefetch held and the evidence of the answer, and `ToMarkdown` renders it. It is **offline wiring evidence**: it
+shows that a dream conclusion, with its two explicit premises, reaches the prefetch within the combined ranked/derived cap
+(10 at `minimal`, 25 otherwise). It does not measure model quality and makes no comparison with M4. It refuses any mode other
+than offline. It is exercised by `DreamComparisonTests`; there is no command-line hook.
 
 ## Running live (owner only)
 

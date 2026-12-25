@@ -14,7 +14,7 @@ public sealed class CorpusTests
     {
         var corpora = EvalCorpus.LoadDirectory(CorporaDirectory);
 
-        corpora.Select(c => c.Id).ShouldBe(["household-preferences", "team-project", "travel-timeline"]);
+        corpora.Select(c => c.Id).ShouldBe(["cross-session-dreaming", "household-preferences", "team-project", "travel-timeline"]);
         foreach (var corpus in corpora)
         {
             var peers = corpus.Peers.ToHashSet(StringComparer.Ordinal);

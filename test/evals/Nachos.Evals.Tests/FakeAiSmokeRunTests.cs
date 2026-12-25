@@ -79,7 +79,7 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         var all = await RunAsync("all", "--levels", "low");
         var subset = await RunAsync("subset", "--levels", "low", "--corpus", "team-project,travel-timeline");
 
-        CorpusIds(all).ShouldBe(["household-preferences", "team-project", "travel-timeline"]);
+        CorpusIds(all).ShouldBe(["cross-session-dreaming", "household-preferences", "team-project", "travel-timeline"]);
         CorpusIds(subset).ShouldBe(["team-project", "travel-timeline"]);
         subset["questions"]!.AsArray().Select(q => q!["corpus"]!.GetValue<string>()).Distinct()
             .ShouldBe(["team-project", "travel-timeline"]);
