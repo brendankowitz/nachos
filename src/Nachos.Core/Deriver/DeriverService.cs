@@ -399,6 +399,7 @@ public sealed partial class DeriverService : IWorkHandler
     {
         var inserts = new List<NewConclusion>();
         var corroborations = new List<string>();
+        var corroborationSources = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         var replacements = new List<ConclusionReplacement>();
         var observerFacts = 0;
         var observers = facts
@@ -421,11 +422,17 @@ public sealed partial class DeriverService : IWorkHandler
                 batch.WorkspaceName, observer, target, batch.SessionName, observed, ct).ConfigureAwait(false);
             inserts.AddRange(result.Inserts.Select(fact => new NewConclusion(
                 observer, target, batch.SessionName, ConclusionLevel.Explicit, fact.Content, fact.Embedding, [], Provenance(fact))));
-            corroborations.AddRange(result.Corroborations);
+            foreach (var corroboration in result.Corroborations)
+            {
+                corroborations.Add(corroboration.ConclusionId);
+                corroborationSources[corroboration.ConclusionId] = [.. corroborationSources
+                    .GetValueOrDefault(corroboration.ConclusionId, [])
+                    .Union(corroboration.SourceMessageIds, StringComparer.Ordinal)];
+            }
             replacements.AddRange(result.Replacements);
         }
 
-        return (new DerivationChanges(batch.WorkspaceName, inserts, corroborations, replacements), observerFacts);
+        return (new DerivationChanges(batch.WorkspaceName, inserts, corroborations, replacements, corroborationSources), observerFacts);
     }
 
     private JsonObject Provenance(DerivedFact fact) => new()

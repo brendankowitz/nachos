@@ -54,6 +54,7 @@ public sealed partial class ConclusionDeduplicator
         // Each matched conclusion is counted once per batch: null corroborates it, a value replaces its content.
         var matched = new Dictionary<string, ConclusionReplacement?>(StringComparer.Ordinal);
         var matchedOrder = new List<string>();
+        var matchedSources = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
 
         foreach (var fact in facts)
         {
@@ -65,6 +66,9 @@ public sealed partial class ConclusionDeduplicator
                 {
                     matchedOrder.Add(existing.PublicId);
                 }
+
+                matchedSources[existing.PublicId] =
+                    [.. matchedSources.GetValueOrDefault(existing.PublicId, []).Union(fact.SourceMessageIds, StringComparer.Ordinal)];
 
                 var best = replacement?.Content ?? existing.Content;
                 matched[existing.PublicId] = IsRicher(fact.Content, best)
@@ -89,7 +93,7 @@ public sealed partial class ConclusionDeduplicator
 
         return new DeduplicationResult(
             inserts,
-            [.. matchedOrder.Where(id => matched[id] is null)],
+            [.. matchedOrder.Where(id => matched[id] is null).Select(id => new Corroboration(id, matchedSources[id]))],
             [.. matchedOrder.Select(id => matched[id]).OfType<ConclusionReplacement>()]);
     }
 
