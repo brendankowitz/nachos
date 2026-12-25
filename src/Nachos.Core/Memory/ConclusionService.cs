@@ -84,7 +84,18 @@ public sealed partial class ConclusionService(
         return conclusion is not null && policy.Allows(conclusion) ? conclusion : null;
     }
 
-    /// <summary>Tombstones the conclusion; a missing one is a no-op.</summary>
+    /// <summary>
+    /// Tombstones the conclusion; a missing one is a no-op. In the store's one transaction every conclusion left without a
+    /// live source is tombstoned too, transitively, and a delayed <c>card_refresh</c> is enqueued for each collection
+    /// affected (none for a no-op).
+    /// </summary>
+    /// <remarks>
+    /// The behaviour is the store's and its failures propagate unchanged, so the caller maps them: a
+    /// <see cref="ConflictException"/> (HTTP 409) while the workspace is being deleted, and the store's contention
+    /// or lock failure, which is not caught or translated here.
+    /// </remarks>
+    /// <exception cref="ConflictException">The workspace is being deleted.</exception>
+    /// <exception cref="NotFoundException">The workspace does not exist.</exception>
     public Task DeleteAsync(string workspaceName, string conclusionId, CancellationToken ct) =>
         store.Conclusions.TombstoneAsync(workspaceName, conclusionId, ct);
 

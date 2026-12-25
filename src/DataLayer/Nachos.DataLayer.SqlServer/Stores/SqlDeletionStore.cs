@@ -288,8 +288,10 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     /// Deletes up to <paramref name="budget"/> of the target's rows, step by step in the purge order, and says whether any
     /// step still has rows. The caller holds the fence and the target's parent locks. A session's batch first takes the
     /// support locks of its conclusions' collections (<see cref="SqlConclusionStore.LockSupportAsync"/>), before any row
-    /// lock of the batch; the conclusions it removed start the cascade and the deletion card refreshes
-    /// (<see cref="SqlConclusionStore.CascadeAndRefreshAsync"/>).
+    /// lock of the batch; the conclusions it removed start the cascade, and the collections its <c>DELETE</c> removed them
+    /// from, with those the cascade reached, get the deletion card refreshes
+    /// (<see cref="SqlConclusionStore.CascadeAndRefreshAsync"/>). Those collections are among the ones it locked: the
+    /// session is being deleted, so no conclusion joins it between the lock and the batch.
     /// </summary>
     private async Task<bool> PurgeAsync(
         NachosDbContext db, WorkLease lease, DeletionTarget target, DeletionScope scope, int budget, CancellationToken ct)
@@ -322,7 +324,13 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         if (scope.SessionId is not null && batch.Removed is { } removed)
         {
             await SqlConclusionStore.CascadeAndRefreshAsync(
-                db, scope.WorkspaceId, target.WorkspaceName, JsonSerializer.Deserialize<long[]>(removed)!, [], now, ct);
+                db,
+                scope.WorkspaceId,
+                target.WorkspaceName,
+                JsonSerializer.Deserialize<long[]>(removed)!,
+                batch.RemovedFrom is { } removedFrom ? JsonSerializer.Deserialize<long[]>(removedFrom)! : [],
+                now,
+                ct);
         }
 
         return batch.More;
@@ -436,8 +444,11 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         }
     }
 
-    /// <summary>A purge batch's result: whether rows are left, and the conclusions it removed as a JSON array (null when none).</summary>
-    private sealed record PurgeBatchRow(bool More, string? Removed);
+    /// <summary>
+    /// A purge batch's result: whether rows are left, the conclusions it removed and the collections its <c>DELETE</c>
+    /// removed them from, each as a JSON array (null when none).
+    /// </summary>
+    private sealed record PurgeBatchRow(bool More, string? Removed, string? RemovedFrom);
 
     /// <summary>A unit with open items under the target; <c>IsDeletion</c> when one of them is a deletion.</summary>
     private sealed record OpenUnit(string WorkUnitKey, bool IsDeletion);
@@ -460,7 +471,8 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
 
         /// <summary>
         /// Conclusions, in any order (each batch cascades from exactly the ones it removed), with their own source rows
-        /// (which reference them); <paramref name="afterDelete"/> runs with the removed ids in <c>@gone</c>.
+        /// (which reference them); <paramref name="afterDelete"/> runs with the removed ids in <c>@gone</c>. The <c>DELETE</c>
+        /// outputs the collection of each row it removed into <c>@goneFrom</c>.
         /// Source rows that name a removed conclusion stay: reads leave purged sources out.
         /// </summary>
         public static PurgeStep Conclusions(string predicate, string afterDelete) => new(
@@ -469,7 +481,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
             BEGIN
                 INSERT @gone (Id) SELECT TOP (@left) r.Id FROM dbo.Conclusions AS r WHERE {predicate};
                 DELETE cs FROM dbo.ConclusionSources AS cs WITH (FORCESEEK) JOIN @gone AS g ON g.Id = cs.DerivedId;
-                DELETE c FROM dbo.Conclusions AS c WITH (FORCESEEK) JOIN @gone AS g ON g.Id = c.Id;
+                DELETE c OUTPUT deleted.CollectionId INTO @goneFrom (CollectionId) FROM dbo.Conclusions AS c WITH (FORCESEEK) JOIN @gone AS g ON g.Id = c.Id;
                 SET @left -= @@ROWCOUNT;
                 {afterDelete}
             END;
@@ -478,17 +490,19 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
 
         /// <summary>
         /// The whole batch over <c>@batch</c> rows; its one result row says whether any step has rows left and lists the
-        /// conclusions it removed (a JSON array, null when none).
+        /// conclusions it removed and their distinct collections (JSON arrays, null when none).
         /// </summary>
         public static string Batch(IReadOnlyList<PurgeStep> steps) => string.Join(
             Environment.NewLine,
             [
                 "DECLARE @left int = @batch;",
                 "DECLARE @gone TABLE (Id bigint PRIMARY KEY);",
+                "DECLARE @goneFrom TABLE (CollectionId bigint NOT NULL);",
 
                 .. steps.Select(step => step.Delete),
                 $"SELECT CAST(CASE WHEN {string.Join(" OR ", steps.Select(step => step.Remaining))} THEN 1 ELSE 0 END AS bit) AS More,",
-                "    (SELECT '[' + STRING_AGG(CAST(Id AS varchar(max)), ',') + ']' FROM @gone) AS Removed;",
+                "    (SELECT '[' + STRING_AGG(CAST(Id AS varchar(max)), ',') + ']' FROM @gone) AS Removed,",
+                "    (SELECT '[' + STRING_AGG(CAST(CollectionId AS varchar(max)), ',') + ']' FROM (SELECT DISTINCT CollectionId FROM @goneFrom) AS f) AS RemovedFrom;",
             ]);
     }
 
