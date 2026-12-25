@@ -12,7 +12,7 @@ public sealed record DeduplicationResult(
     IReadOnlyList<ConclusionReplacement> Replacements);
 
 /// <summary>
-/// An existing conclusion the batch derived again, and the batch's message ids that state it, in batch order and
-/// de-duplicated.
+/// An existing conclusion the batch derived again, and the source message ids of every fact that matched it: in the
+/// order of those facts, each fact's ids in message order, ordinally de-duplicated.
 /// </summary>
 public sealed record Corroboration(string ConclusionId, IReadOnlyList<string> SourceMessageIds);
