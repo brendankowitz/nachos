@@ -15,7 +15,6 @@
     <PackageReference Include="MessagePack" />
     <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" />
-    <!-- Pin the patched transitive YamlDotNet that Aspire brings in (GHSA-r5w3-c3gf-w53h). -->
     <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 
