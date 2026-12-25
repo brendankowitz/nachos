@@ -27,6 +27,14 @@ namespace Nachos.Evals.Tests;
 /// <see cref="RevealQueueStatus"/>, so a host waiting for a drained queue cannot stop the worker before the test lets it.
 /// Everything else passes through.
 /// </para>
+/// <para>
+/// Three hooks let a test reach the drain's count and the commit gate causally instead of waiting out a delay:
+/// <see cref="NextOutstandingCount"/> hands over what the host's own next <see cref="IWorkQueue.CountOutstandingAsync"/>
+/// measured (a poll that began after it was asked for, so the host had by then acted on the one before);
+/// <see cref="CommitGatesSettled"/> says every commit that began has made its gate decision; and, if asked for at
+/// construction, dream items stay out of the worker's admission (<see cref="IWorkQueue.TryAcquireAsync"/>) until
+/// <see cref="AdmitDreams"/>, so a due dream no lease holds stays queued for as long as the test needs.
+/// </para>
 /// </remarks>
 internal sealed class CommitPausingStore : IMemoryStore
 {
@@ -40,10 +48,12 @@ internal sealed class CommitPausingStore : IMemoryStore
     private readonly ControlledQueue _queue;
     private readonly PausingConclusionStore _conclusions;
 
-    public CommitPausingStore(IMemoryStore inner)
+    /// <param name="inner">The store to hold commits of.</param>
+    /// <param name="holdDreamAdmission">Whether the worker is kept from leasing dream items until <see cref="AdmitDreams"/>.</param>
+    public CommitPausingStore(IMemoryStore inner, bool holdDreamAdmission = false)
     {
         _inner = inner;
-        _queue = new ControlledQueue(inner.WorkQueue);
+        _queue = new ControlledQueue(inner.WorkQueue, holdDreamAdmission);
         _conclusions = new PausingConclusionStore(inner.Conclusions, _queue);
     }
 
@@ -72,6 +82,21 @@ internal sealed class CommitPausingStore : IMemoryStore
 
     /// <summary>Lets <see cref="IWorkQueue.GetStatusAsync"/> readers, waiting or yet to come, through.</summary>
     public void RevealQueueStatus() => _queue.RevealStatus();
+
+    /// <summary>
+    /// The outstanding count (<see cref="IWorkQueue.CountOutstandingAsync"/>) of the first call that begins after this one:
+    /// the host's drain polls it, so a second result in a row means the drain acted on the first and kept waiting.
+    /// </summary>
+    public Task<int> NextOutstandingCount() => _queue.NextCount();
+
+    /// <summary>
+    /// Whether every commit that began has made its gate decision (held, or let go), so <see cref="PausedCommits"/> is final
+    /// for them. A commit's lease ends inside it, so read this after observing that no lease is held.
+    /// </summary>
+    public bool CommitGatesSettled => _conclusions.GatesSettled;
+
+    /// <summary>Lets the worker lease dream items, if construction held them back.</summary>
+    public void AdmitDreams() => _queue.AdmitDreams();
 
     public IWorkspaceStore Workspaces => _inner.Workspaces;
 
@@ -107,13 +132,16 @@ internal sealed class CommitPausingStore : IMemoryStore
 
     /// <summary>
     /// The work queue, recording the worker's stopping token from its acquisitions, reporting a lease lost at its renewal
-    /// only once revoked, and withholding its status until revealed.
+    /// only once revoked, withholding its status until revealed, reporting its outstanding counts to a waiting test, and
+    /// leaving dream items out of the worker's admission while they are held back.
     /// </summary>
-    private sealed class ControlledQueue(IWorkQueue inner) : IWorkQueue
+    private sealed class ControlledQueue(IWorkQueue inner, bool dreamsHeld) : IWorkQueue
     {
         private readonly TaskCompletionSource _statusRevealed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly ConcurrentDictionary<(string WorkUnitKey, long FencingToken), bool> _committed = new();
         private volatile WorkLease? _revoked;
+        private volatile bool _dreamsHeld = dreamsHeld;
+        private TaskCompletionSource<int>? _nextCount;
 
         /// <summary>The queue itself, its status never withheld.</summary>
         public IWorkQueue Inner => inner;
@@ -135,11 +163,24 @@ internal sealed class CommitPausingStore : IMemoryStore
 
         public void RevealStatus() => _statusRevealed.TrySetResult();
 
+        public void AdmitDreams() => _dreamsHeld = false;
+
+        /// <summary>Completes with the result of the first <see cref="CountOutstandingAsync"/> call that begins after this one.</summary>
+        public Task<int> NextCount()
+        {
+            var next = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _nextCount, next);
+            return next.Task;
+        }
+
         public Task<WorkLease?> TryAcquireAsync(
             string owner, IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> taskTypes, TimeSpan leaseDuration, CancellationToken ct)
         {
             WorkerStopping = ct;
-            return inner.TryAcquireAsync(owner, taskTypes, leaseDuration, ct);
+            var admitted = _dreamsHeld
+                ? taskTypes.Where(type => type.Key != WorkTaskType.Dream).ToDictionary()
+                : taskTypes;
+            return inner.TryAcquireAsync(owner, admitted, leaseDuration, ct);
         }
 
         public Task<WorkLease?> TryLeaseAsync(string workUnitKey, string owner, TimeSpan leaseDuration, CancellationToken ct) =>
@@ -179,7 +220,14 @@ internal sealed class CommitPausingStore : IMemoryStore
         public Task<QueueBacklog> GetBacklogAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> taskTypes, CancellationToken ct) =>
             inner.GetBacklogAsync(taskTypes, ct);
 
-        public Task<int> CountOutstandingAsync(string workspaceName, CancellationToken ct) => inner.CountOutstandingAsync(workspaceName, ct);
+        public async Task<int> CountOutstandingAsync(string workspaceName, CancellationToken ct)
+        {
+            // Read before the count, so only a call that began after NextCount was asked for answers it.
+            var waiting = Volatile.Read(ref _nextCount);
+            var count = await inner.CountOutstandingAsync(workspaceName, ct).ConfigureAwait(false);
+            waiting?.TrySetResult(count);
+            return count;
+        }
 
         public Task<int> PruneSucceededAsync(TimeSpan retention, CancellationToken ct) => inner.PruneSucceededAsync(retention, ct);
 
@@ -190,6 +238,8 @@ internal sealed class CommitPausingStore : IMemoryStore
     private sealed class PausingConclusionStore(IConclusionStore inner, ControlledQueue queue) : IConclusionStore
     {
         private int _paused;
+        private int _commits;
+        private int _gated;
         private int _ended;
         private int _releasedByWorkerStop;
         private int _releasedByWatchdog;
@@ -200,6 +250,9 @@ internal sealed class CommitPausingStore : IMemoryStore
 
         public int Paused => Volatile.Read(ref _paused);
 
+        /// <summary>Whether every commit that began has decided to hold or to let go, so <see cref="Paused"/> counts it.</summary>
+        public bool GatesSettled => Volatile.Read(ref _gated) == Volatile.Read(ref _commits);
+
         public int Ended => Volatile.Read(ref _ended);
 
         public int ReleasedByWorkerStop => Volatile.Read(ref _releasedByWorkerStop);
@@ -208,15 +261,22 @@ internal sealed class CommitPausingStore : IMemoryStore
 
         public async Task CommitDerivationAsync(WorkLease lease, DerivationChanges changes, CancellationToken ct)
         {
+            Interlocked.Increment(ref _commits);
             queue.Committing(lease);
             await inner.CommitDerivationAsync(lease, changes, ct).ConfigureAwait(false);
             // The drain's own measure (D40), not the queue's status: a dream delayed to a later time is pending, but not outstanding.
-            if (await queue.Inner.CountOutstandingAsync(lease.Items[0].WorkspaceName!, CancellationToken.None).ConfigureAwait(false) != 0)
+            var drained = await queue.Inner.CountOutstandingAsync(lease.Items[0].WorkspaceName!, CancellationToken.None).ConfigureAwait(false) == 0;
+            if (drained)
+            {
+                Interlocked.Increment(ref _paused);
+            }
+
+            Interlocked.Increment(ref _gated);
+            if (!drained)
             {
                 return;
             }
 
-            Interlocked.Increment(ref _paused);
             // The lease-loss observer, registered before anything the hold waits on: a token runs its callbacks synchronously,
             // last-registered first, so a wait that ends on this token has completed when this reads it. It is never
             // unregistered nor the wait cleared, since a wait ending in an earlier callback may resume this commit inline,
