@@ -103,6 +103,35 @@ public sealed class RepresentationBuilderTests
     }
 
     [Fact]
+    public async Task PreEmbeddedQueryIsNotEmbeddedAgain()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        f.Embeddings.Vectors["near"] = FlakyEmbeddingGenerator.Axis(0);
+        f.Embeddings.Vectors["far"] = FlakyEmbeddingGenerator.Axis(2);
+        await f.AddAsync("far");
+        await f.AddAsync("near");
+        await f.AddAsync("recent filler");
+        var calls = f.Embeddings.Calls;
+
+        // The text names nothing the generator knows; only the given vector can find "near", the sole room MaxConclusions 1 leaves.
+        var text = await Build(f, new(MaxConclusions: 1, SearchQuery: "text the vector stands for", SearchTopK: 1)
+        {
+            SearchVector = FlakyEmbeddingGenerator.Axis(0, tilt: 0.1f),
+        });
+
+        f.Embeddings.Calls.ShouldBe(calls, "a query with a vector is not embedded");
+        text.ShouldBe("## Explicit\n\n- near\n");
+
+        // The vector is for the search only: without a search query it is ignored, and no generator is needed.
+        var withoutAi = new RepresentationBuilder(f.Store);
+        (await withoutAi.BuildAsync(MemoryFixture.W, "bob", "alice", VisibilityPolicy.Unrestricted,
+            new(MaxConclusions: 1) { SearchVector = FlakyEmbeddingGenerator.Axis(2) }, default)).ShouldBe("## Explicit\n\n- recent filler\n");
+        (await withoutAi.BuildAsync(MemoryFixture.W, "bob", "alice", VisibilityPolicy.Unrestricted,
+            new(MaxConclusions: 1, SearchQuery: "no generator") { SearchVector = FlakyEmbeddingGenerator.Axis(2) }, default))
+            .ShouldBe("## Explicit\n\n- far\n");
+    }
+
+    [Fact]
     public async Task NoQuery_SkipsSemantic()
     {
         using var f = await new MemoryFixture().SeedAsync();
