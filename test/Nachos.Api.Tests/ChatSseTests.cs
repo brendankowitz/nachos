@@ -152,20 +152,24 @@ public sealed class ChatSseTests : ChatApiTest
             Content = new StringContent(Minimal, Encoding.UTF8, "application/json"),
         };
 
-        using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         response.StatusCode.ShouldBe(HttpStatusCode.OK);
         response.Content.Headers.ContentType?.MediaType.ShouldBe("text/event-stream");
-        var received = new MemoryStream();
-        var failure = await Record.ExceptionAsync(async () =>
-        {
-            await using var stream = await response.Content.ReadAsStreamAsync();
-            await stream.CopyToAsync(received);
-        });
+        await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
+        const string expectedFirstFrame = "data: {\"delta\":{\"content\":\"partial\"},\"done\":false}\n\n";
+        var firstFrame = new byte[Encoding.UTF8.GetByteCount(expectedFirstFrame)];
+        await stream.ReadExactlyAsync(firstFrame, deadline.Token);
+        Encoding.UTF8.GetString(firstFrame).ShouldBe(expectedFirstFrame);
+
+        // TestServer can discard flushed but unread bytes when the endpoint aborts.
+        model.BreakStream();
+        using var received = new MemoryStream();
+        var failure = await Record.ExceptionAsync(() => stream.CopyToAsync(received, deadline.Token));
 
         failure.ShouldNotBeNull("the aborted stream ended as if it were complete");
-        var text = Encoding.UTF8.GetString(received.ToArray());
-        text.ShouldStartWith("data: {\"delta\":{\"content\":\"partial\"},\"done\":false}\n\n");
-        text.ShouldNotContain("\"done\":true");
+        deadline.IsCancellationRequested.ShouldBeFalse("reading timed out instead of observing the abort");
+        Encoding.UTF8.GetString(received.ToArray()).ShouldNotContain("\"done\":true");
     }
 
     [Fact]
@@ -256,9 +260,13 @@ public sealed class ChatSseTests : ChatApiTest
         }
     }
 
-    /// <summary>Delegates to a script, but its streamed answer breaks after one update.</summary>
+    /// <summary>Delegates to a script, then yields one streamed update and waits for <see cref="BreakStream"/>.</summary>
     private sealed class BreaksMidStream(ScriptedChatClient script) : IChatClient
     {
+        private readonly TaskCompletionSource _break = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void BreakStream() => _break.SetResult();
+
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
             CancellationToken cancellationToken = default) => script.GetResponseAsync(messages, options, cancellationToken);
 
@@ -266,7 +274,7 @@ public sealed class ChatSseTests : ChatApiTest
             ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             yield return new ChatResponseUpdate(ChatRole.Assistant, "partial");
-            await Task.Yield();
+            await _break.Task.WaitAsync(cancellationToken);
             throw new InvalidOperationException("The model stream broke.");
         }
 
