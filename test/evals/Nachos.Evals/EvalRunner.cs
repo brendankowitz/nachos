@@ -47,6 +47,8 @@ internal static class EvalRunner
         Action<IServiceCollection>? addServices = null)
     {
         var started = DateTimeOffset.UtcNow;
+        // First, before any host, ingestion, call or metric: a live run never reaches a comparison-only corpus.
+        var corpora = EvalCorpus.ForMode(settings.Corpora, settings.Mode);
         var runId = NewRunId(started);
         Dictionary<string, string>? deployments = settings.Live is { } live
             ? new()
@@ -65,13 +67,16 @@ internal static class EvalRunner
         // Before the memory is built, and kept attached while ingestion stops the worker, so the Deriver's calls, the
         // embeddings and every batch's dedup ratio, the last included, are recorded.
         using var recorder = new UsageRecorder(host.Llm, host.WorkerMetrics, host.Embeddings);
-        await host.IngestAsync(settings.Corpora, QueueTimeout(settings.Mode), ct).ConfigureAwait(false);
+        // Only corpora with an ordinary question are built, asked and judged here, so the ordinary metrics do not depend on
+        // whether a comparison corpus is selected. The comparisons run apart, after every ordinary number is taken.
+        var asked = corpora.Where(corpus => corpus.OrdinaryQuestions.Count > 0).ToList();
+        await host.IngestAsync(asked, QueueTimeout(settings.Mode), ct).ConfigureAwait(false);
         var judge = deployments is null ? null : new LlmJudge(host.ChatClients.ForAgent(LlmJudge.AgentName));
 
         var questions = new List<QuestionResult>();
-        foreach (var corpus in settings.Corpora)
+        foreach (var corpus in asked)
         {
-            foreach (var question in corpus.Questions)
+            foreach (var question in corpus.OrdinaryQuestions)
             {
                 foreach (var level in settings.Levels)
                 {
@@ -82,24 +87,46 @@ internal static class EvalRunner
 
         var precision = judge is null
             ? null
-            : AnswerScorer.Precision(await JudgeConclusionsAsync(host, judge, settings.Corpora, ct).ConfigureAwait(false));
-        var workspaces = settings.Corpora.Select(host.Workspace).ToHashSet(StringComparer.Ordinal);
+            : AnswerScorer.Precision(await JudgeConclusionsAsync(host, judge, asked, ct).ConfigureAwait(false));
+        var workspaces = asked.Select(host.Workspace).ToHashSet(StringComparer.Ordinal);
         // Embedding calls carry no workspace; the recorder kept only this host's, so all of them are this run's spend.
         var usage = UsageTotals.Of(recorder.Calls.Where(call => call.Operation == UsageOperation.Embeddings
                 || (call.Workspace is { } workspace && workspaces.Contains(workspace))))
             .Rows(settings.Pricing);
+        var metrics = new EvalMetrics(AnswerScorer.Accuracy(questions), precision, recorder.DedupRatioMean);
+        var comparisons = settings.Mode == EvalMode.Offline ? await CompareAsync(corpora, ct).ConfigureAwait(false) : null;
         return new EvalResults(
             runId,
             settings.Mode,
             settings.GitSha,
             started,
             DateTimeOffset.UtcNow,
-            [.. settings.Corpora.Select(corpus => new CorpusVersion(corpus.Id, corpus.Version))],
+            [.. corpora.Select(corpus => new CorpusVersion(corpus.Id, corpus.Version))],
             settings.Levels,
             deployments,
-            new EvalMetrics(AnswerScorer.Accuracy(questions), precision, recorder.DedupRatioMean),
+            metrics,
             usage,
-            questions);
+            questions,
+            comparisons);
+    }
+
+    /// <summary>
+    /// Compares every question that scripts a dream, before and after it, each with its own memory and its own scripted models
+    /// (<see cref="ScriptedModels.For"/>); null when no question does, so the results omit the section.
+    /// </summary>
+    private static async Task<IReadOnlyList<DreamComparison>?> CompareAsync(IReadOnlyList<EvalCorpus> corpora, CancellationToken ct)
+    {
+        var comparisons = new List<DreamComparison>();
+        foreach (var corpus in corpora)
+        {
+            foreach (var question in corpus.Questions.Where(question => question.Offline.Dream is not null))
+            {
+                comparisons.Add(await DreamComparison.RunAsync(
+                    EvalMode.Offline, corpus, question, ScriptedModels.For(question), ct).ConfigureAwait(false));
+            }
+        }
+
+        return comparisons.Count == 0 ? null : comparisons;
     }
 
     private static async Task<QuestionResult> AskAsync(

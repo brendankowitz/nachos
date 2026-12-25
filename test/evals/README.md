@@ -21,7 +21,7 @@ and no text comes from a third-party dataset; each file says so in its `authorsh
 | `household-preferences` | 3 | 3 | 7 | Stated preferences, a peer's allergy, a dated conversation, a fact spread over two sessions, a structured answer with a retry, a peer the observer never met. |
 | `team-project` | 4 | 3 | 7 | Ownership, a deadline that moves, a decision spread over two sessions, a structured roster, a session-scoped fact, another peer's working preference, a peer never met. |
 | `travel-timeline` | 3 | 4 | 7 | Dates read from a time window, a date that changes, details spread over sessions, a peer's diet, a structured answer with a retry, a peer never met. |
-| `cross-session-dreaming` | 2 | 4 | 1 | A routine that no single message states: it is spread over two sessions, and the question carries an offline `dream` script. |
+| `cross-session-dreaming` | 2 | 4 | 1 | Early-morning exercise before work, which no single message states: it is spread over separate sessions, and the question carries an offline `dream` script. Compared, not scored: see below. |
 
 A corpus is `{ id, version, description, authorship, peers, sessions, facts, questions }` (checked by `EvalCorpus.Parse`):
 
@@ -69,7 +69,7 @@ Nachos.Evals --mode offline|live --corpora-dir <dir> [--corpus <id>[,<id>...]] -
 Nachos.Evals report --results <run-id>.json --pricing <path>
 ```
 
-- Without `--corpus` every corpus in the directory runs. `--levels` takes any of `minimal`, `low`, `medium`, `high`, `max`;
+- Without `--corpus` every corpus in the directory runs, except that a live run skips a corpus whose every question is an offline `dream` comparison (`cross-session-dreaming`), and `--corpus` naming one in a live run is refused (exit `2`), alone or with others. `--levels` takes any of `minimal`, `low`, `medium`, `high`, `max`;
   every question is asked at every level given.
 - Exit codes: `0` succeeded, `1` the run or report failed (message on standard error; in a live run this includes a model
   provider error or timeout or an Azure authentication failure), `2` invalid arguments, `3` live mode refused.
@@ -91,12 +91,24 @@ question at every level through `NachosService.ChatAsync` with `include_evidence
 
 ### Offline dream comparison
 
-`DreamComparison.RunAsync` asks one `offline.dream` question twice over the same memory, offline only: a without-dream arm,
-then, after a manual dream (`EvalHost.DreamAsync`) with scripted models, a with-dream arm. It records what the actual
-dialectic prefetch held and the evidence of the answer, and `ToMarkdown` renders it. It is **offline wiring evidence**: it
-shows that a dream conclusion, with its two explicit premises, reaches the prefetch within the combined ranked/derived cap
-(10 at `minimal`, 25 otherwise). It does not measure model quality and makes no comparison with M4. It refuses any mode other
-than offline. It is exercised by `DreamComparisonTests`; there is no command-line hook.
+An offline run compares every question that carries `offline.dream` (`DreamComparison.RunAsync`), apart from ordinary scoring:
+the question is neither asked at the run's levels nor counted in `metrics`, and a corpus with no other question is not
+built for the ordinary run at all, so the ordinary metrics, questions and usage of an offline run are the same whether or
+not such a corpus is selected. The corpus still appears in `corpora`. The comparison asks the question twice over the same
+memory: a without-dream arm, then, after a manual dream (`EvalHost.DreamAsync`) with scripted models, a with-dream arm. The
+models are replayed by a small eval-local client (`ReplayChatClient`) because `Nachos.Testing`, which the tests use, pulls API
+and test packages into this console app. The result is the optional `dream_comparisons` of the results JSON, absent when
+nothing was compared (so a live run, and results written before comparisons existed, are unchanged), and the section
+"Dream comparisons (offline wiring evidence)" of the Markdown. Each comparison lists the premises the scripted dream cites and,
+per arm, the conclusions the actual dialectic prefetch held and the evidence of the answer, with the answer's verdict from
+`AnswerScorer`.
+
+It is **offline wiring evidence**: it shows that a dream conclusion, with its explicit premises, reaches the prefetch within
+the combined ranked/derived cap (10 at `minimal`, 25 otherwise) and is cited in the evidence. It does not measure model
+quality, makes no comparison with M4, and says nothing about how often the pattern holds: the corpus's three separated
+mornings show that Ravi exercises before work, not how often. `DreamComparison.RunAsync` refuses any mode other than offline,
+and a live run neither takes up such a corpus nor accepts it by name. It is exercised by `DreamComparisonTests` and
+`DreamComparisonRunTests`.
 
 ## Running live (owner only)
 

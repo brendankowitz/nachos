@@ -1,6 +1,3 @@
-using System.Text.Json.Nodes;
-using Microsoft.Extensions.AI;
-using Nachos.Core.Dreaming;
 using Nachos.Testing;
 using Shouldly;
 
@@ -93,6 +90,85 @@ public sealed class DreamComparisonTests(DreamComparisonFixture fixture) : IClas
     }
 
     [Fact]
+    public void BothArmsScoreCorrectWithTheRealScorer()
+    {
+        var corpus = CrossSessionCorpusTests.Load();
+        var question = CrossSessionCorpusTests.DreamQuestion(corpus);
+        var comparison = fixture.Comparison;
+
+        // The scripted answer is the same in both arms, so the verdict does not show the dream: the prefetch and evidence do.
+        comparison.Without.Verdict.ShouldBe(AnswerVerdict.Correct);
+        comparison.With.Verdict.ShouldBe(AnswerVerdict.Correct);
+        AnswerScorer.Score(question, question.Offline.Steps[^1].Answer).ShouldBe(AnswerVerdict.Correct);
+        comparison.Premises.ShouldBe(fixture.Dream.Premises);
+    }
+
+    [Fact]
+    public void ReportListsThePremisesAndBothArmsPrefetchAndEvidence()
+    {
+        var report = fixture.Comparison.ToMarkdown();
+
+        report.ShouldContain("The scripted dream cites these conclusions of the memory as its premises:");
+        foreach (var premise in fixture.Dream.Premises)
+        {
+            report.ShouldContain($"\n- {premise}\n");
+        }
+
+        foreach (var heading in new[] { "## Without the dream", "## With the dream" })
+        {
+            report.ShouldContain(heading);
+        }
+
+        report.ShouldContain($"- [inductive] {fixture.Dream.Pattern} (from: ");
+        report.Split("Prefetch (").Length.ShouldBe(3, "one Prefetch list per arm");
+        report.Split("Evidence (").Length.ShouldBe(3, "one Evidence list per arm");
+        report.ShouldNotContain("\r", customMessage: "the report uses \\n on every platform");
+    }
+
+    [Fact]
+    public void ReportHeadingsNestUnderTheGivenLevel()
+    {
+        var report = fixture.Comparison.ToMarkdown(headingLevel: 3);
+
+        report.ShouldStartWith("### Dream comparison: ");
+        report.ShouldContain("\n#### Without the dream\n");
+        report.ShouldContain("\n#### With the dream\n");
+    }
+
+    [Fact]
+    public void ACitedConclusionTheMemoryDoesNotNameIsRefusedNotPrinted()
+    {
+        const string leaked = "0198e5a0-7c2b-7f3a-9d41-5b6c7d8e9f01";
+        var texts = new Dictionary<string, string> { ["known"] = "Ravi swims at 5 am." };
+
+        DreamComparison.Resolve(["known"], texts).ShouldBe(["Ravi swims at 5 am."]);
+        var error = Should.Throw<InvalidOperationException>(() => DreamComparison.Resolve(["known", leaked], texts));
+
+        error.Message.ShouldNotContain(leaked);
+    }
+
+    [Fact]
+    public void ReportCarriesNoGeneratedIdAndNoTimestamp()
+    {
+        var report = fixture.Comparison.ToMarkdown();
+
+        System.Text.RegularExpressions.Regex.IsMatch(
+            report, "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\\b[0-9a-f]{32}\\b|\\d{8}T\\d{6}Z").ShouldBeFalse();
+    }
+
+    [Fact]
+    public void ComparisonSurvivesAJsonRoundTrip()
+    {
+        var comparison = fixture.Comparison;
+
+        var json = System.Text.Json.JsonSerializer.Serialize(comparison, EvalJson.Options);
+        var again = System.Text.Json.JsonSerializer.Deserialize<DreamComparison>(json, EvalJson.Options)!;
+
+        again.ToMarkdown().ShouldBe(comparison.ToMarkdown());
+        json.ShouldContain("\"verdict\": \"correct\"");
+    }
+
+    [Fact]
     public void ReportLabelsResultsAsOfflineWiringEvidence()
     {
         var comparison = fixture.Comparison;
@@ -132,45 +208,6 @@ public sealed class DreamComparisonFixture : IAsyncLifetime
     {
         var corpus = CrossSessionCorpusTests.Load();
         var question = CrossSessionCorpusTests.DreamQuestion(corpus);
-        var dream = question.Offline.Dream!;
-        var models = new ScriptedModels(
-            Dialectic: () => DialecticScript(question.Offline),
-            Dream: premiseIds => DreamModel(dream, premiseIds));
-        return DreamComparison.RunAsync(EvalMode.Offline, corpus, question, models, ct);
+        return DreamComparison.RunAsync(EvalMode.Offline, corpus, question, ScriptedModels.For(question), ct);
     }
-
-    private static ScriptedChatClient DialecticScript(OfflineScript offline)
-    {
-        var client = new ScriptedChatClient("eval-scripted-model");
-        foreach (var step in offline.Steps)
-        {
-            if (step.Calls is { } calls)
-            {
-                var call = calls.ShouldHaveSingleItem("a scripted round of several calls cannot be queued here");
-                client.EnqueueToolCall(call.Tool, call.Arguments.DeepClone().AsObject());
-            }
-            else
-            {
-                client.EnqueueText(step.Answer!);
-            }
-        }
-
-        return client;
-    }
-
-    /// <summary>The omni dream: deduction finds nothing, induction records the pattern from the premises.</summary>
-    private static ScriptedChatClient DreamModel(DreamScript dream, IReadOnlyList<string> premiseIds) =>
-        new ScriptedChatClient("eval-scripted-dream-model")
-            .EnqueueText("nothing to deduce")
-            .EnqueueToolCall(DreamToolNames.CreateInductiveConclusions, new JsonObject
-            {
-                ["items"] = new JsonArray(new JsonObject
-                {
-                    ["content"] = dream.Pattern,
-                    ["source_ids"] = new JsonArray([.. premiseIds.Select(id => JsonValue.Create(id))]),
-                    ["pattern_type"] = "behavior",
-                    ["confidence"] = "high",
-                }),
-            })
-            .EnqueueText("recorded one pattern");
 }

@@ -34,6 +34,25 @@ public sealed class CrossSessionCorpusTests
     }
 
     [Fact]
+    public void PatternClaimsNoFrequencyTheMessagesDoNotSupport()
+    {
+        // Three separated mornings show that Ravi exercises before work, not how often he does.
+        var corpus = Load();
+        var question = DreamQuestion(corpus);
+        var dream = question.Offline.Dream!;
+
+        foreach (var text in new[] { dream.Pattern, question.Answer })
+        {
+            foreach (var claim in new[] { "most mornings", "every morning", "each morning", "daily", "usually", "always", "habitually" })
+            {
+                text.ShouldNotContain(claim, Case.Insensitive);
+            }
+        }
+
+        dream.Pattern.ShouldContain("exercises early before work");
+    }
+
+    [Fact]
     public void CorpusIsSyntheticAndCarriesAuthorship()
     {
         var authorship = Load().Authorship;

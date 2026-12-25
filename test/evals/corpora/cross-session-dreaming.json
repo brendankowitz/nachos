@@ -72,7 +72,7 @@
         ],
         "expected": { "answer_contains": "exercises early", "tool_calls": ["search_messages", "search_messages"] },
         "dream": {
-          "pattern": "Ravi exercises early most mornings before work, swimming, running or cycling.",
+          "pattern": "Ravi exercises early before work, swimming, running or cycling.",
           "premises": [
             "I swam laps at the community pool at 5 am today, then went straight to the office.",
             "I ran along the river at 5:30 this morning and was at my desk before the first meeting."

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using Nachos.Abstractions;
 using Nachos.Core.Configuration;
 using Nachos.Core.Dialectic;
@@ -21,6 +22,42 @@ internal sealed record EvalCorpus(
     IReadOnlyList<EvalFact> Facts,
     IReadOnlyList<EvalQuestion> Questions)
 {
+    /// <summary>
+    /// The questions ordinary scoring asks: every one that scripts no dream. A question whose <c>offline.dream</c> is set is
+    /// compared before and after its dream instead (<see cref="DreamComparison"/>), which only an offline run does.
+    /// </summary>
+    [JsonIgnore]
+    public IReadOnlyList<EvalQuestion> OrdinaryQuestions => [.. Questions.Where(question => question.Offline.Dream is null)];
+
+    /// <summary>
+    /// Whether every question is a dream comparison, so the corpus has nothing to ask live: a live run neither ingests it nor
+    /// accepts it by name (<see cref="ForMode"/>).
+    /// </summary>
+    [JsonIgnore]
+    public bool ComparisonOnly => Questions.Count > 0 && OrdinaryQuestions.Count == 0;
+
+    /// <summary>
+    /// The corpora a run of <paramref name="mode"/> takes up: every one offline, and live all but the comparison-only ones,
+    /// which have no live question. Pure, so it applies before any host is built or model called.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// A live run is left with nothing to ask because every corpus given is comparison-only: refused here, before any provider
+    /// is created, rather than run as an empty live run.
+    /// </exception>
+    public static IReadOnlyList<EvalCorpus> ForMode(IReadOnlyList<EvalCorpus> corpora, EvalMode mode)
+    {
+        if (mode != EvalMode.Live)
+        {
+            return corpora;
+        }
+
+        var live = corpora.Where(corpus => !corpus.ComparisonOnly).ToList();
+        return live.Count == 0 && corpora.Count > 0
+            ? throw new InvalidOperationException(
+                "A live run needs at least one corpus with an ordinary question; every selected corpus is offline-only "
+                + $"({string.Join(", ", corpora.Select(corpus => corpus.Id))} hold only dream-comparison questions).")
+            : live;
+    }
     /// <exception cref="InvalidDataException">The JSON is malformed, or the corpus breaks a rule; the message lists every problem.</exception>
     public static EvalCorpus Parse(string json)
     {

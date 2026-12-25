@@ -195,6 +195,15 @@ internal static class Program
             }
 
             corpora = [.. corpora.Where(corpus => ids.Contains(corpus.Id))];
+
+            // A corpus of only dream comparisons has no live question: refused by name, alone or among ordinary ones, rather
+            // than silently dropped. (A run that names no corpus skips it instead: EvalCorpus.ForMode.)
+            if (live is not null && corpora.FirstOrDefault(corpus => corpus.ComparisonOnly) is { } comparisonOnly)
+            {
+                return await UsageErrorAsync(error,
+                    $"--corpus: corpus '{comparisonOnly.Id}' is offline-only (it holds only dream-comparison questions) and cannot be run live.")
+                    .ConfigureAwait(false);
+            }
         }
 
         var pricing = options.TryGetValue("--pricing", out var pricingPath) ? PricingFile.Load(pricingPath) : null;
