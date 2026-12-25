@@ -8,5 +8,11 @@ namespace Nachos.Core.Deriver;
 /// </summary>
 public sealed record DeduplicationResult(
     IReadOnlyList<DerivedFact> Inserts,
-    IReadOnlyList<string> Corroborations,
+    IReadOnlyList<Corroboration> Corroborations,
     IReadOnlyList<ConclusionReplacement> Replacements);
+
+/// <summary>
+/// An existing conclusion the batch derived again, and the batch's message ids that state it, in batch order and
+/// de-duplicated.
+/// </summary>
+public sealed record Corroboration(string ConclusionId, IReadOnlyList<string> SourceMessageIds);

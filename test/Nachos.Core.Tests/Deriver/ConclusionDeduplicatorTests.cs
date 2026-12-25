@@ -62,7 +62,7 @@ public sealed class ConclusionDeduplicatorTests
 
         var result = await DeduplicateAsync(Fact("Alice lives in Paris.", Vector(2)));
 
-        result.Corroborations.ShouldBe([existing.PublicId]);
+        result.Corroborations.Select(c => c.ConclusionId).ShouldBe([existing.PublicId]);
         result.Inserts.ShouldBeEmpty();
         result.Replacements.ShouldBeEmpty();
     }
@@ -75,7 +75,7 @@ public sealed class ConclusionDeduplicatorTests
 
         var result = await DeduplicateAsync(Fact("Alice likes green tea.", Vector(0, tilt: 0.1f)));
 
-        result.Corroborations.ShouldBe([existing.PublicId]);
+        result.Corroborations.Select(c => c.ConclusionId).ShouldBe([existing.PublicId]);
         result.Inserts.ShouldBeEmpty();
         result.Replacements.ShouldBeEmpty();
     }
@@ -146,7 +146,7 @@ public sealed class ConclusionDeduplicatorTests
 
         var result = await DeduplicateAsync(Fact("Alice likes green tea very much.", Vector(0, tilt: 0.1f)));
 
-        result.Corroborations.ShouldBe([existing.PublicId]);
+        result.Corroborations.Select(c => c.ConclusionId).ShouldBe([existing.PublicId]);
         result.Replacements.ShouldBeEmpty();
     }
 
@@ -166,6 +166,26 @@ public sealed class ConclusionDeduplicatorTests
             r => r.ConclusionId.ShouldBe(existing.PublicId),
             r => r.Content.ShouldBe("Alice likes green tea."));
         result.Inserts.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CorroborationsCarrySourceMessageIds()
+    {
+        // Guard (M5 Task 9): mutation — replacing Union with Concat repeats "m2"; putting a later fact's sources first reorders them.
+        await SeedAsync();
+        var existing = await ExistingAsync("Alice likes tea.", Vector(0));
+        var other = await ExistingAsync("Alice lives in Paris.", Vector(5));
+
+        var result = await DeduplicateAsync(
+            Fact("Alice likes tea.", Vector(0), "m1", "m2"),
+            Fact("Alice lives in Paris.", Vector(5), "m4"),
+            Fact("Alice enjoys tea.", Vector(0, tilt: 0.1f), "m2", "m3"));
+
+        result.Corroborations.Select(c => c.ConclusionId).ShouldBe([existing.PublicId, other.PublicId]);
+        result.Corroborations[0].SourceMessageIds.ShouldBe(["m1", "m2", "m3"]);
+        result.Corroborations[1].SourceMessageIds.ShouldBe(["m4"]);
+        result.Inserts.ShouldBeEmpty();
+        result.Replacements.ShouldBeEmpty();
     }
 
     [Fact]
