@@ -215,8 +215,10 @@ internal sealed class EvalHost : IAsyncDisposable
 
     /// <summary>
     /// Queues a manual omni dream of (<paramref name="observer"/>, <paramref name="observed"/>) in <paramref name="corpus"/>'s
-    /// workspace, which is due at once, then runs the worker as <see cref="IngestAsync"/> does until the dream is done and
-    /// the conclusions it stored are embedded. For a host over the memory of an earlier host, whose model is the dream's.
+    /// workspace, which is due at once, then runs the worker as <see cref="IngestAsync"/> does until the workspace has no
+    /// outstanding work and nothing is left to embed. A dream that failed and waits in retry backoff is not outstanding, so this
+    /// can return before the dream completed: the caller checks the queue's status. For a host over the memory of an earlier
+    /// host, whose model is the dream's.
     /// </summary>
     /// <exception cref="TimeoutException">See <see cref="IngestAsync"/>.</exception>
     /// <exception cref="InvalidOperationException">See <see cref="IngestAsync"/>; or dreaming is disabled.</exception>

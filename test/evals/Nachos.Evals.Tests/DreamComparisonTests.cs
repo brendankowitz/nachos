@@ -1,3 +1,6 @@
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.AI;
+using Nachos.Core.Dreaming;
 using Nachos.Testing;
 using Shouldly;
 
@@ -75,18 +78,176 @@ public sealed class DreamComparisonTests(DreamComparisonFixture fixture) : IClas
             () =>
             {
                 modelsUsed = true;
-                return new ScriptedChatClient();
+                return new ReplayChatClient("unused");
             },
             _ =>
             {
                 modelsUsed = true;
-                return new ScriptedChatClient();
+                return new ReplayChatClient("unused");
             });
 
         await Should.ThrowAsync<InvalidOperationException>(
             () => DreamComparison.RunAsync(EvalMode.Live, corpus, question, models, CancellationToken.None));
 
         modelsUsed.ShouldBeFalse("a refused comparison built a model");
+    }
+
+    [Fact]
+    public async Task DreamThatExhaustsItsScript_AndWaitsInRetryBackoff_IsRejected()
+    {
+        // The induction phase has no answer left: the handler fails, the queue keeps the dream pending in backoff, and the
+        // worker drain (which does not wait for a delayed dream) returns without the dream ever having completed.
+        var models = Models(ids => new ReplayChatClient("test-dream").EnqueueText("nothing to deduce"));
+
+        var error = await RejectedAsync(models);
+
+        error.Message.ShouldContain("1 pending");
+        error.Message.ShouldContain("0 in progress");
+    }
+
+    [Fact]
+    public async Task DreamWhoseInductionToolCallIsAnError_IsRejected()
+    {
+        // One source: the tool answers with an error result and stages nothing, and the dream still ends normally.
+        var models = Models(ids => Dream(InductiveItem(Pattern, [ids[0]])));
+
+        var error = await RejectedAsync(models);
+
+        error.Message.ShouldContain("With the dream");
+        error.Message.ShouldContain("inductive");
+    }
+
+    [Fact]
+    public async Task DreamThatWritesNoInductiveConclusion_IsRejected()
+    {
+        var models = Models(ids => new ReplayChatClient("test-dream").EnqueueText("nothing to deduce").EnqueueText("nothing to induce"));
+
+        var error = await RejectedAsync(models);
+
+        error.Message.ShouldContain("With the dream");
+        error.Message.ShouldContain("inductive");
+    }
+
+    [Fact]
+    public async Task DreamThatWritesADifferentPattern_IsRejected()
+    {
+        var models = Models(ids => Dream(InductiveItem("Ravi does something else entirely.", ids)));
+
+        var error = await RejectedAsync(models);
+
+        error.Message.ShouldContain("With the dream");
+        error.Message.ShouldContain(Pattern);
+    }
+
+    [Fact]
+    public async Task DreamThatWritesTwoInductiveConclusions_IsRejected()
+    {
+        var models = Models(ids => Dream(InductiveItem(Pattern, ids), InductiveItem("Ravi also does a second thing.", ids)));
+
+        var error = await RejectedAsync(models);
+
+        error.Message.ShouldContain("With the dream");
+        error.Message.ShouldContain("inductive");
+    }
+
+    [Fact]
+    public async Task DreamModelWithAnUnusedAnswer_IsRejectedNamingTheDream()
+    {
+        var good = GoodModels();
+        var models = new ScriptedModels(good.Dialectic, ids =>
+        {
+            var dream = good.Dream(ids);
+            dream.GetService<ReplayChatClient>()!.EnqueueText("never asked for");
+            return dream;
+        });
+
+        var error = await RejectedAsync(models);
+
+        error.Message.ShouldContain("dream model");
+        error.Message.ShouldContain("1 unused");
+    }
+
+    [Theory]
+    [InlineData(1, "Without the dream")]
+    [InlineData(2, "With the dream")]
+    public async Task DialecticModelWithAnUnusedAnswer_IsRejectedNamingItsArm(int arm, string phase)
+    {
+        var good = GoodModels();
+        var asked = 0;
+        var models = new ScriptedModels(
+            () =>
+            {
+                var dialectic = good.Dialectic();
+                if (++asked == arm)
+                {
+                    dialectic.GetService<ReplayChatClient>()!.EnqueueText("never asked for");
+                }
+
+                return dialectic;
+            },
+            good.Dream);
+
+        var error = await RejectedAsync(models);
+
+        error.Message.ShouldContain(phase);
+        error.Message.ShouldContain("1 unused");
+    }
+
+    private static string Pattern => CrossSessionCorpusTests.DreamQuestion(CrossSessionCorpusTests.Load()).Offline.Dream!.Pattern;
+
+    private static ScriptedModels GoodModels() => ScriptedModels.For(CrossSessionCorpusTests.DreamQuestion(CrossSessionCorpusTests.Load()));
+
+    /// <summary>The real dialectic script, with the given dream model.</summary>
+    private static ScriptedModels Models(Func<IReadOnlyList<string>, ReplayChatClient> dream) => new(GoodModels().Dialectic, dream);
+
+    private static ReplayChatClient Dream(params JsonObject[] inductive) =>
+        new ReplayChatClient("test-dream")
+            .EnqueueText("nothing to deduce")
+            .EnqueueToolCalls([(DreamToolNames.CreateInductiveConclusions, new JsonObject { ["items"] = new JsonArray([.. inductive]) })])
+            .EnqueueText("recorded");
+
+    private static JsonObject InductiveItem(string content, IReadOnlyList<string> sourceIds) => new()
+    {
+        ["content"] = content,
+        ["source_ids"] = new JsonArray([.. sourceIds.Select(id => JsonValue.Create(id))]),
+        ["pattern_type"] = "behavior",
+        ["confidence"] = "high",
+    };
+
+    private static async Task<InvalidOperationException> RejectedAsync(ScriptedModels models)
+    {
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var corpus = CrossSessionCorpusTests.Load();
+        var question = CrossSessionCorpusTests.DreamQuestion(corpus);
+        return await Should.ThrowAsync<InvalidOperationException>(
+            () => DreamComparison.RunAsync(EvalMode.Offline, corpus, question, models, test.Token));
+    }
+
+    [Fact]
+    public void InductivePrefetchRowMustCiteExactlyThePremises()
+    {
+        string[] premises = ["first premise", "second premise"];
+        ConclusionView Row(params string[] sources) => new(Inductive, "pattern", sources);
+
+        // Order is not significant: the report sorts the sources.
+        DreamComparison.RequireInductiveRow([Row("second premise", "first premise")], "pattern", premises);
+        Should.Throw<InvalidOperationException>(() => DreamComparison.RequireInductiveRow([Row("first premise")], "pattern", premises))
+            .Message.ShouldContain("not the dream's premises");
+        Should.Throw<InvalidOperationException>(
+            () => DreamComparison.RequireInductiveRow([Row("first premise", "second premise", "third premise")], "pattern", premises));
+        Should.Throw<InvalidOperationException>(
+            () => DreamComparison.RequireInductiveRow([Row("first premise", "other premise")], "pattern", premises));
+    }
+
+    [Fact]
+    public async Task ReplayClientReportsAnUnusedAnswerNamingItsPhase()
+    {
+        var client = new ReplayChatClient("model").EnqueueText("one").EnqueueText("two");
+
+        Should.Throw<InvalidOperationException>(() => client.RequireConsumed("Phase A")).Message.ShouldContain("Phase A: 2 unused");
+        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "q")]);
+        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "q")]);
+        client.RequireConsumed("Phase A");
     }
 
     [Fact]

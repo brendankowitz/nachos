@@ -39,6 +39,27 @@ internal sealed class ReplayChatClient(string modelId) : IChatClient
             return Complete(new ChatResponse(new ChatMessage(ChatRole.Assistant, contents)), request, outputCharacters);
         });
 
+    /// <summary>
+    /// Fails when a queued answer was never asked for: the run stopped following its script, so what it measured is not what the
+    /// script describes.
+    /// </summary>
+    /// <param name="phase">Names the run's step that used the model, for the message.</param>
+    /// <exception cref="InvalidOperationException">An answer is left in the script.</exception>
+    public void RequireConsumed(string phase)
+    {
+        int left;
+        lock (_gate)
+        {
+            left = _script.Count;
+        }
+
+        if (left > 0)
+        {
+            throw new InvalidOperationException(
+                $"{phase}: {left} unused scripted answers were left in the replay chat client '{modelId}', so the run did not follow its script.");
+        }
+    }
+
     public Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {

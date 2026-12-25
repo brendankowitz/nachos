@@ -11,7 +11,7 @@ namespace Nachos.Evals;
 /// <summary>The scripted models of a <see cref="DreamComparison"/>.</summary>
 /// <param name="Dialectic">The model that answers the question: one script per call, since each arm asks once.</param>
 /// <param name="Dream">The model that dreams, given the ids of the explicit conclusions the dream cites.</param>
-internal sealed record ScriptedModels(Func<IChatClient> Dialectic, Func<IReadOnlyList<string>, IChatClient> Dream)
+internal sealed record ScriptedModels(Func<ReplayChatClient> Dialectic, Func<IReadOnlyList<string>, ReplayChatClient> Dream)
 {
     /// <summary>
     /// The scripts <paramref name="question"/>'s <c>offline</c> block describes: the dialectic replays its steps, and the omni
@@ -73,6 +73,7 @@ internal sealed record DreamArm(
 internal sealed record DreamComparison(string CorpusId, string QuestionId, IReadOnlyList<string> Premises, DreamArm Without, DreamArm With)
 {
     private static readonly string[] DocumentKeys = ["explicit_conclusions", "higher_level_conclusions"];
+    private const string InductiveLevel = "inductive";
 
     /// <summary>
     /// Builds the memory of <paramref name="corpus"/> with the fake AI, asks <paramref name="question"/> of it, has
@@ -81,7 +82,9 @@ internal sealed record DreamComparison(string CorpusId, string QuestionId, IRead
     /// <exception cref="InvalidOperationException">
     /// <paramref name="mode"/> is not <see cref="EvalMode.Offline"/> (checked before any host or model is built), the
     /// question scripts no dream, one of its premises is not a conclusion of the memory, or a conclusion cites one the
-    /// comparison cannot name (<see cref="Resolve"/>).
+    /// comparison cannot name (<see cref="Resolve"/>); or the run did not follow its scripts: the dream left work pending or in
+    /// progress in the queue, a model's script was not fully consumed (<see cref="ReplayChatClient.RequireConsumed"/>), or the
+    /// prefetch after the dream lacks exactly the dream's one inductive conclusion (<see cref="RequireInductiveRow"/>).
     /// </exception>
     public static async Task<DreamComparison> RunAsync(
         EvalMode mode, EvalCorpus corpus, EvalQuestion question, ScriptedModels models, CancellationToken ct)
@@ -108,14 +111,58 @@ internal sealed record DreamComparison(string CorpusId, string QuestionId, IRead
 
         var without = await AskAsync("Without the dream", memory, configuration, runId, corpus, question, models, texts, ct).ConfigureAwait(false);
 
+        // One model, made once: what the dream leaves unasked of it is checked below.
+        var dreamModel = models.Dream(premiseIds);
         await using (var dreamer = EvalHost.Create(
-            configuration, runId, nachos => nachos.UseFakeAI().UseChatClient((_, _) => models.Dream(premiseIds)), memory.Store))
+            configuration, runId, nachos => nachos.UseFakeAI().UseChatClient((_, _) => dreamModel), memory.Store))
         {
             await dreamer.DreamAsync(corpus, question.Observer, question.Observed, timeout, ct).ConfigureAwait(false);
+
+            // The drain does not wait for a dream that failed and is waiting to retry, so a dream that did not complete would
+            // otherwise be compared as if it had.
+            var queue = (await memory.Store.WorkQueue
+                .GetStatusAsync(dreamer.Workspace(corpus), null, null, null, ct).ConfigureAwait(false)).Totals;
+            if (queue.Pending != 0 || queue.InProgress != 0)
+            {
+                throw new InvalidOperationException(
+                    $"The dream of corpus '{corpus.Id}' did not complete: its workspace's queue holds {queue.Pending} pending and "
+                    + $"{queue.InProgress} in progress work items (a dream that failed waits pending, to retry).");
+            }
         }
 
+        dreamModel.RequireConsumed("The dream model");
         var with = await AskAsync("With the dream", memory, configuration, runId, corpus, question, models, texts, ct).ConfigureAwait(false);
+        RequireInductiveRow(with.Prefetch, dream.Pattern, dream.Premises);
         return new DreamComparison(corpus.Id, question.Id, dream.Premises, without, with);
+    }
+
+    /// <summary>
+    /// The dream must reach the dialectic: its prefetch holds exactly one inductive conclusion, the dream's pattern, citing exactly
+    /// the dream's premises. Anything else means the dream wrote nothing, or something other than the script says.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The prefetch holds no such conclusion, or others besides it.</exception>
+    internal static void RequireInductiveRow(IReadOnlyList<ConclusionView> prefetch, string pattern, IReadOnlyList<string> premises)
+    {
+        var inductive = prefetch.Where(row => row.Level == InductiveLevel).ToList();
+        if (inductive.Count != 1)
+        {
+            throw new InvalidOperationException(
+                $"With the dream: the dialectic prefetch holds {inductive.Count} inductive conclusions, not the one the dream records ('{pattern}').");
+        }
+
+        var row = inductive[0];
+        if (row.Content != pattern)
+        {
+            throw new InvalidOperationException(
+                $"With the dream: the prefetch's inductive conclusion is '{row.Content}', not the dream's pattern '{pattern}'.");
+        }
+
+        if (!row.Sources.Order(StringComparer.Ordinal).SequenceEqual(premises.Order(StringComparer.Ordinal), StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"With the dream: the prefetch's inductive conclusion '{pattern}' cites [{string.Join("; ", row.Sources)}], "
+                + $"not the dream's premises [{string.Join("; ", premises)}].");
+        }
     }
 
     /// <summary>
@@ -184,6 +231,7 @@ internal sealed record DreamComparison(string CorpusId, string QuestionId, IRead
         await using var host = EvalHost.Create(configuration, runId, nachos => nachos.UseFakeAI().UseChatClient((_, _) => model), memory.Store);
 
         var response = await host.AskAsync(corpus, question, OfflineScript.Level, ct).ConfigureAwait(false);
+        model.Script.RequireConsumed($"{name} (dialectic model)");
 
         var evidence = response.Evidence ?? throw new InvalidOperationException("The answer carries no evidence.");
         return new DreamArm(
@@ -223,9 +271,11 @@ internal sealed record DreamComparison(string CorpusId, string QuestionId, IRead
         [.. rows.OrderBy(row => row.Level, StringComparer.Ordinal).ThenBy(row => row.Content, StringComparer.Ordinal)];
 
     /// <summary>Keeps the messages of the first request, which carry the dialectic's prefetched document.</summary>
-    private sealed class RequestRecordingClient(IChatClient inner) : DelegatingChatClient(inner)
+    private sealed class RequestRecordingClient(ReplayChatClient inner) : DelegatingChatClient(inner)
     {
         private IReadOnlyList<ChatMessage>? _first;
+
+        public ReplayChatClient Script => inner;
 
         public IReadOnlyList<ChatMessage> FirstRequest => _first ?? throw new InvalidOperationException("The model was never called.");
 
