@@ -170,14 +170,15 @@ for the required rollout.
 ## Peer cards
 
 A peer card is a short list of stable facts that one peer keeps about another (or about itself):
-names, roles, standing instructions. Today **you** maintain cards with `PUT .../peers/{id}/card`,
-optionally with `target`. Nachos stores the entries as given. The Deriver does not write cards.
+names, roles, standing instructions. You can maintain cards with `PUT .../peers/{id}/card`,
+optionally with `target`, and Nachos stores the entries as given. The Deriver does not write
+cards, but a [dream](/nachos/concepts/dreaming/) may refresh one (a replacement of the whole
+card).
 
 ```mermaid
 flowchart LR
-  classDef planned stroke-dasharray: 5 5,color:#6b7280
   you["Your app: PUT card"] --> card[("Peer card: observer and observed")]
-  dream["Dreaming: card refresh (planned, M5)"]:::planned -.-> card
+  dream["Dreaming: card refresh"] --> card
   card --> reads["Card, peer context, session context"]
 ```
 

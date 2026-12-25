@@ -54,14 +54,12 @@ the route's authentication (`401`), then the body's size and shape (`413`, `422`
 
 ## How a question is answered
 
-**Diagram key.** All boxes and arrows are built today. The dashed box marks the part that arrives
-later, and the label names the milestone.
+**Diagram key.** All boxes and arrows are built today.
 
 ```mermaid
 flowchart TD
-  classDef planned stroke-dasharray: 5 5,color:#6b7280
   req["query, level, options"] --> policy["Visibility policy: the sessions this chat may read"]
-  policy --> prefetch["Prefetch: explicit and higher-level conclusions, the peer card, session history"]
+  policy --> prefetch["Prefetch: explicit and derived conclusions within one cap, the peer card, session history"]
   prefetch --> loop["Tool loop: up to the level's rounds of tool calls"]
   loop --> read{"Was anything read?"}
   read -- "no" --> null["content: null, no synthesis call"]
@@ -72,14 +70,21 @@ flowchart TD
   early -- "no" --> synth["Tool-free synthesis"]
   structured --> answer
   synth --> answer
-  chain["Reasoning chains that include dreamed conclusions (planned, M5)"]:::planned -.-> loop
+  dream["Dreamed conclusions"] --> prefetch
 ```
 
 1. **Visibility policy.** The chat's policy is its session allowlist, or the one session
    `session_id` names. Every read below goes through it.
-2. **Prefetch.** Before the model is called, Nachos reads the peer's explicit conclusions and its
-   higher-level (derived) conclusions, 10 of each at `minimal` and 25 of each at every other level,
-   and the peer card when the policy allows it. When the chat names a session (`session_id`), it also
+2. **Prefetch.** Before the model is called, Nachos reads the peer's explicit conclusions, up to
+   10 at `minimal` and 25 at every other level, and its higher-level conclusions. The higher-level
+   section holds two kinds of row inside **one shared cap** of the same size, not that many of
+   each: the ranked deductions, inductions and contradictions, and the **derived** rows, the
+   conclusions that [dreaming](/nachos/concepts/dreaming/) drew from the explicit rows just read,
+   which the ranking may have left out. Derived rows are guaranteed half of the cap, and take
+   more when the ranked rows leave slots unused (a backfill), so a full ranking never crowds the
+   derived rows out. Nothing is derived when the policy has an allowlist or no explicit row was
+   found. The peer card is
+   read when the policy allows it. When the chat names a session (`session_id`), it also
    reads whole messages newest first within `SessionHistoryTokens` and the remaining input
    budget. It presents them in ascending sequence (`Seq`) order and removes the oldest first
    if the rendered input is too large. The history carries no summary.
@@ -102,7 +107,7 @@ do not change if a later milestone adopts an agent framework.
 Each level is a **profile**: how many tool rounds it may spend, which tools it offers, how many
 tokens a call may write, and which model it runs on.
 
-| Level | Tool rounds | Tools offered by default | Prefetch |
+| Level | Tool rounds | Tools offered by default | Prefetch (explicit + higher-level cap) |
 | --- | --- | --- | --- |
 | `minimal` | 1 | `search_conclusions`, `search_messages` | 10 + 10 |
 | `low` (default) | 5 | all seven | 25 + 25 |
@@ -144,11 +149,12 @@ of the window. An allowlist narrows every message read, including the observer's
 | `grep_messages` | Messages containing a literal text, ignoring case, newest first. |
 | `get_messages_by_date_range` | Messages created in a time window. |
 | `search_messages_temporal` | The best-matching messages created in a time window. |
-| `get_reasoning_chain` | The requested conclusion only in M4. |
+| `get_reasoning_chain` | A conclusion and the conclusions it was drawn from (`premises`, the default), the ones drawn from it (`derived`), or both, to a `depth` of 1 to 5. |
 
 Registering a tool is not the only filter. `search_conclusions` is dropped when no embedding model
-is configured, and `get_reasoning_chain` is dropped under a session allowlist. The tool can walk
-premises, but every M4 conclusion is explicit and has no premise conclusions.
+is configured, and `get_reasoning_chain` is dropped under a session allowlist. A conclusion a
+[dream](/nachos/concepts/dreaming/) wrote has premises, so the chain can have levels; an explicit
+conclusion has none, so its chain is the conclusion alone.
 Set a level's `Tools` to a list of names to offer fewer, or to an empty list to
 offer none. At `minimal`, the list may name only `search_conclusions` and `search_messages`.
 
@@ -175,7 +181,8 @@ data: {"done":true}
   sending it as one delta.
 - Every error **before the first frame** is an ordinary JSON error with its status. A failure
   **after** the first frame aborts the connection with no terminal frame, so a client treats a
-  stream that ends before `done: true` as a failure.
+  stream that ends before `done: true` as a failure. The stream is truncated, not completed: no
+  frame says why, and a client cannot rely on any partial answer having arrived.
 - If nothing was read, the stream has no deltas and sends only the terminal frame
   (`{"done":true}` when evidence was not requested).
 - Only when `include_evidence` is `true` does the terminal frame include `evidence`

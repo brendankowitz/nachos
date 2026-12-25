@@ -131,8 +131,8 @@ Route status is one of `declared-implemented` (2xx without 501),
 `declared-other`, or `missing`. Scope is independently `wire`, `extension`, or
 `unmatched`. Counts cover all actual operations; extension counts overlap status
 counts. Missing means absent from OpenAPI, not proof of an unmapped endpoint.
-For current source: 55 wire operations, 56 actual operations, 21
-declared-implemented, 1 partial, 34 staged, 1 missing (`GET /health`), 2 extensions.
+For current source: 58 wire operations, 59 actual operations, 41
+declared-implemented, 1 partial, 17 staged, 1 missing (`GET /health`), 2 extensions.
 Session create is partial because a supported success response coexists with a
 staged variant; do not label the entire operation implemented or entirely 501.
 Key issuance and admin grants now have implemented declarations. The API implements

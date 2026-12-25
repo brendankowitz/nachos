@@ -19,6 +19,10 @@ unresolved license gates. Source availability is not production-release approval
 - Dialectic chat: `POST .../peers/{id}/chat` answers a question about a peer at one of five
   reasoning levels, as JSON or server-sent events, with optional structured output and evidence
   (see [Dialectic chat](/nachos/concepts/dialectic-chat/)).
+- Dreaming (experimental): a background scheduler and specialists that write deductions,
+  inductions and peer-card updates from a peer's conclusions, and `POST .../schedule_dream` to
+  run one on demand (see [Dreaming](/nachos/concepts/dreaming/)). Its live benefit over plain
+  chat has not been measured yet.
 - NachosKey and Microsoft Entra authentication with scoped authorization and grants.
 - In-memory and SQL storage, a schema/bootstrap CLI, Aspire orchestration,
   offline-validated Azure infrastructure and a .NET HTTP client.
@@ -28,8 +32,9 @@ unresolved license gates. Source availability is not production-release approval
 
 ## What is not implemented
 
-Workspace chat, dreaming, webhooks, scopes and native MCP remain future milestones.
-Their staged routes return **501**. Conclusions, peer cards, representations, summaries
+Workspace chat, webhooks, scopes and native MCP remain future milestones.
+Their staged routes return **501**, as do the dream run history routes
+(`POST .../dreams/list` and `GET .../dreams/{run_id}`). Conclusions, peer cards, representations, summaries
 and the queue status route work, formed by a background worker; with the offline fake AI
 they are copies of messages, not memory quality (see
 [Memory formation](/nachos/concepts/memory-formation/)). Peer chat needs a chat model on the API

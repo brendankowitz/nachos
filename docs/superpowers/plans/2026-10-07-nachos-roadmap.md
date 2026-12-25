@@ -49,7 +49,7 @@ Each milestone's Done criteria = the spec §20 exit criteria **plus**:
 | M2 Memory formation | written at M2 kickoff | Queue/leases (RCSI-safe claim), worker host, transactional enqueue, embeddings + reconciler, LLM layer, Deriver, dedup/corroboration, conclusions, representation, peer card, peer context, queue status, `VisibilityPolicy`; KEDA R7 verification (owner-gated) | Cedar |
 | M3 Recall | written at M3 kickoff | Summarizer, hybrid search (exact vector + FTS + RRF), session context (hard budget), summaries, deletion lifecycle + jobs + `W/jobs`, FTS image in CI, 1M-message exact-search benchmark (R1) | Cortado |
 | M4 Dialectic | written at M4 kickoff | Peer chat (levels, tools, prefetch, SSE, structured output, evidence), first eval baseline (owner-gated live run) | Cedar |
-| M5 Dreaming | written at M5 kickoff | Dream scheduler, omni (deduction → induction), card_refresh, reasoning chain, `schedule_dream` | Cortado |
+| M5 Dreaming | [`2026-12-17-nachos-m5-dreaming.md`](2026-12-17-nachos-m5-dreaming.md) | Dream scheduler, omni (deduction → induction), card_refresh, reasoning chain, `schedule_dream`. Offline wiring evidence is merged; the live M4-versus-M5 comparison is **OUTSTANDING** (a release prerequisite, spec §20) | Cortado |
 | M6 Parity completion | written at M6 kickoff | Scopes (+ backfill/removal), workspace chat, durable webhooks, upload, clone; full curated conformance suite | Cedar |
 | M7 Ecosystem & hardening | written at M7 kickoff | Native MCP, CLI `inspect`/`mcp` + tool packaging, rate limiting, optional distributed cache, ANN optimization, surprisal prioritizer, docs polish + "Deploy to Azure" button, NuGet packaging, release | Cortado |
 

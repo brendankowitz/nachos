@@ -3,7 +3,7 @@ title: Memory for stateful agents
 description: Build the Nachos source MVP, inspect its references, and understand what remains staged.
 template: splash
 hero:
-  tagline: A .NET source MVP for agent memory. CRUD, background memory formation, search, session context and peer chat today; dreaming is still ahead.
+  tagline: A .NET source MVP for agent memory. CRUD, background memory formation, search, session context, peer chat and experimental dreaming today; the live evidence that dreaming helps is still outstanding.
   image:
     file: ../../../../assets/nachos-logo.svg
   actions:
@@ -23,8 +23,9 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 Nachos is an early, clean-room reference implementation for agent memory.
 The source MVP includes workspace, peer, session, membership and message operations,
 NachosKey/Entra authentication, a .NET client, in-memory and SQL providers, background memory
-formation, hybrid search, session context, and [dialectic chat](/nachos/concepts/dialectic-chat/),
-which answers a question about a peer from what Nachos knows.
+formation, hybrid search, session context, [dialectic chat](/nachos/concepts/dialectic-chat/),
+which answers a question about a peer from what Nachos knows, and experimental
+[dreaming](/nachos/concepts/dreaming/), a background pass that deduces and induces new conclusions.
 This documentation covers the current source and references generated from the
 actual API, CLI and option types before each site build.
 It is **not** a released memory service, SDK, or deployment package.

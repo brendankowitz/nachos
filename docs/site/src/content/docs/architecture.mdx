@@ -30,7 +30,7 @@ flowchart TB
     auth["Auth: NachosKey or Entra token"] --> gate["Validation, idempotency, write admission"]
   end
   core["Nachos.Core: messages, memory reads, search, context, dialectic chat, deletion"]
-  worker["Worker host: queue consumer (Deriver, Summarizer, deletion jobs) and reconciler"]
+  worker["Worker host: queue consumer (Deriver, Summarizer, deletion jobs, dreams), dream scheduler and reconciler"]
   store["Storage contracts: IMemoryStore"]
   ai["AI providers: chat and embeddings"]
   sql[("SQL Server or Azure SQL")]
@@ -66,7 +66,8 @@ flowchart TB
 
 ## Who calls a model
 
-Three kinds of work call a chat model. The Deriver and the Summarizer run in the worker;
+Four kinds of work call a chat model. The Deriver, the Summarizer and
+[dreaming](/nachos/concepts/dreaming/) run in the worker;
 [dialectic chat](/nachos/concepts/dialectic-chat/) answers a request, so it runs on the API host.
 Embeddings are needed in more places, including on the request path to embed a search query.
 
@@ -76,7 +77,7 @@ flowchart LR
   deriver["Deriver: facts about a peer"]
   summarizer["Summarizer: short and long summaries"]
   dialectic["Dialectic chat: peer questions, on the API host"]
-  dream["Dreaming (planned, M5)"]:::planned
+  dream["Dreaming: deduction, induction, card refresh (worker)"]
   reconciler["Reconciler: chunks and conclusions"]
   reads["Search and semantic reads: the query"]
   chat["Chat model: IChatClient"]
@@ -86,7 +87,7 @@ flowchart LR
   deriver --> chat
   summarizer --> chat
   dialectic --> chat
-  dream -.-> chat
+  dream --> chat
   deriver --> embed
   reconciler --> embed
   reads --> embed
@@ -139,7 +140,7 @@ flowchart LR
 ## Deployment
 
 Both deployments run the same two programs against one database: `Nachos.Api`, which serves
-HTTP, and `Nachos.Worker`, which runs the queue consumer and the reconciler. With the in-memory
+HTTP, and `Nachos.Worker`, which runs the queue consumer, the dream scheduler and the reconciler. With the in-memory
 provider there is only the API, which then runs the worker loops itself, because another process
 cannot see its memory.
 
@@ -198,26 +199,27 @@ takes an existing endpoint.
 | Project | Responsibility |
 | --- | --- |
 | `Nachos.Abstractions` | Wire contracts, domain records, `INachosClient`, and the storage contracts (stores, work queue, search). Depends only on the .NET base library. |
-| `Nachos.Core` | Memory operations, the Deriver, Summarizer and deletion handlers, the dialectic (peer chat and its tools), the queue consumer and reconciler, hybrid search, session context, and the visibility policy. Never references SQL types. |
+| `Nachos.Core` | Memory operations, the Deriver, Summarizer, deletion and dream handlers, the dream scheduler and specialists, the dialectic (peer chat and its tools), the queue consumer and reconciler, hybrid search, session context, and the visibility policy. Never references SQL types. |
 | `Nachos.Hosting` | `AddNachos()` and `AddNachosWorker()`: composition, AI provider selection and startup checks. |
 | `Nachos.DataLayer.SqlServer` | The SQL Server provider: EF Core for query mapping, SqlClient for vectors, full-text, the queue and leases, and the schema deployer. |
 | `Nachos.DataLayer.SqlServer.Database` (and `.Sql2025`) | The database project that owns all DDL, built as two dacpacs, for Azure SQL and SQL Server 2025. |
 | `Nachos.DataLayer.InMemory` | The in-memory provider, with the same lease and fencing semantics. |
 | `Nachos.Api` | HTTP hosting, authentication and authorization, idempotency and error shapes. Runs the worker loops itself with the in-memory provider. |
-| `Nachos.Worker` | The worker host for SQL Server: queue consumer and reconciler. |
+| `Nachos.Worker` | The worker host for SQL Server: queue consumer, dream scheduler and reconciler. |
 | `Nachos.Client` | The .NET HTTP client. |
 | `Nachos.Cli` | The `nachos` tool: schema, keys, grants, embeddings and model downloads. |
 | `Nachos.AppHost`, `Nachos.ServiceDefaults` | Local orchestration with Aspire; OpenTelemetry, health checks and resilience defaults. |
 
 ## What's built today
 
-| Built (M1 to M4) | Planned |
+| Built (M1 to M5) | Planned |
 | --- | --- |
-| Workspaces, peers, sessions, memberships, messages | Dreaming: deduction, induction, card refresh (M5) |
-| Transactional queue, fenced leases, worker host, reconciler | Scopes, workspace chat, webhooks, upload (M6) |
-| Deriver, deduplication, conclusions, representation, peer cards set by you | MCP endpoint, approximate vector search, packaging (M7) |
+| Workspaces, peers, sessions, memberships, messages | Scopes, workspace chat, webhooks, upload (M6) |
+| Transactional queue, fenced leases, worker host, reconciler | MCP endpoint, approximate vector search, packaging (M7) |
+| Deriver, deduplication, conclusions, representation, peer cards set by you | |
 | Summaries, hybrid search, session context, deletion jobs and `W/jobs` | |
 | [Dialectic chat](/nachos/concepts/dialectic-chat/), `P/chat`: reasoning levels, tools, streaming, structured output, evidence | |
+| [Dreaming](/nachos/concepts/dreaming/) (experimental): scheduler, deduction, induction, card refresh, `schedule_dream` | |
 
 ## Design sources
 

@@ -1,0 +1,300 @@
+---
+title: Dreaming
+description: How Nachos reflects on a peer's conclusions in the background - the three gates, manual dreams, the specialists, schedule_dream and what deletion does to it. Experimental.
+sidebar:
+  order: 8
+---
+
+Memory formation writes **explicit** conclusions: facts that a message states. **Dreaming** is
+the background pass that reads those conclusions again, long after the messages, and writes
+what no single message states: deductions, inductions and an updated
+[peer card](/nachos/concepts/observation-model/). It runs in the worker, never inside a request.
+
+:::caution[Experimental]
+Dreaming is built and tested offline, but nobody has measured yet whether it improves answers
+with a real model. The live comparison against the M4 dialectic is **outstanding** and is a
+release prerequisite; see [Evidence](#evidence). Treat the output as experimental.
+:::
+
+**Diagram key.** Solid boxes and arrows are built today. In sequence diagrams, dotted frames
+(`loop`, `par`) only group steps.
+
+## What a dream is
+
+A dream is queued work for one **(observer, observed) pair**, held as an ordinary item in the
+same [queue](/nachos/concepts/memory-formation/) that the Deriver uses, so it survives a restart
+and is claimed under a fenced lease. There are two types:
+
+| Type | Triggers | What it does |
+| --- | --- | --- |
+| `omni` | `manual`, or when the pair is idle and due (below) | Runs the deduction specialist, then the induction specialist. |
+| `card_refresh` | `manual`, or a deletion that removed conclusions | Re-reads the conclusions and updates the peer card only. |
+
+```mermaid
+flowchart LR
+  derive["Deriver commit"] -->|"new explicit count, last activity"| coll[("Collection")]
+  coll --> sched["Dream scheduler"]
+  sched -->|"idle and due"| queue[("Queue: dream item")]
+  api["POST schedule_dream"] -->|"manual: no gates"| queue
+  del["Deletion of a conclusion"] -->|"card_refresh, delayed 5 min"| queue
+  queue --> handler["Dream handler (worker)"]
+  handler --> ded["Deduction specialist"]
+  ded --> ind["Induction specialist"]
+  ded -->|"deductions, deletions, card"| concl[("Conclusions")]
+  ind -->|"inductions, card"| concl
+  handler --> card[("Peer cards")]
+  concl --> chat["Dialectic chat prefetch"]
+```
+
+The scheduler is a hosted service of the worker. It scans the pairs in pages (so a large
+installation never starves a due pair), enqueues what is due, and logs and backs off if a whole
+scan fails.
+
+## When a dream starts
+
+An idle dream is due only when **all three gates** hold; every bound is inclusive. Dreams that
+the model wrote never count toward them, and neither do conclusions created through the API.
+
+| Gate | Default | Setting |
+| --- | --- | --- |
+| Idle: no new derivation succeeded for the pair for at least this long | 60 minutes | `Dream:IdleMinutes` |
+| Count: new explicit conclusions the Deriver wrote since the last dream | 50 | `Dream:MinNewExplicit` |
+| Interval: time since the pair's last dream | 8 hours | `Dream:MinIntervalHours` |
+
+Before the gates, the scheduler checks that no derivation is **pending** for the pair. The idle
+gate reads when a derivation last *succeeded*, so a message that is still queued, leased or
+retrying would be invisible to it. For the pair `(A, B)`, a representation item for a message
+sent by B and observed by A blocks the dream; it does not block `(A, A)`, `(B, B)` or
+`(B, A)`. Dead-lettered items do not block. A pending derivation makes the pair not due and
+cancels an idle dream that has not started yet.
+
+The gates are checked again when the item is claimed. If one stopped holding, or the pair had new
+activity since the item was enqueued, the dream is **cancelled** before any model call and
+nothing is consumed. A dream that has started is never cancelled; it is retried to the end.
+
+A completed `omni` dream subtracts the count it saw when it first started (never below zero)
+and records the time; it does not reset the count, so conclusions that arrived during the dream
+still count. A dream that dead-letters leaves both unchanged, so it would be due again at once;
+the scheduler therefore treats the dead-letter time as the last dream for the interval gate.
+
+Dreaming is on unless switched off: the resolved configuration keys `dream.enabled` and
+`reasoning.enabled` both default to enabled, and either being `false` for the workspace stops
+dreams, including manual ones.
+
+## Manual dreams
+
+`POST /v3/workspaces/{id}/schedule_dream` (see the [compatibility status](/nachos/reference/compatibility/)) queues a dream now.
+A manual dream **bypasses the three gates and the pending-derivation check** and is never
+cancelled for idleness; the on/off switches and the duplicate rules still apply.
+
+```bash
+curl -s -X POST http://127.0.0.1:5080/v3/workspaces/demo/schedule_dream \
+  -H "Content-Type: application/json" \
+  -d '{"observer": "ravi", "observed": "ravi", "dream_type": "omni"}' \
+  -w "%{http_code}\n"
+```
+
+```json
+{
+  "observer": "ravi",
+  "observed": "ravi",
+  "dream_type": "card_refresh",
+  "rebuild": true,
+  "session_id": "s1"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `observer` | Required. The peer whose view is dreamed about. |
+| `observed` | Optional, defaults to `observer`. |
+| `dream_type` | Required: `omni` or `card_refresh`. |
+| `rebuild` | Optional, default `false`; `card_refresh` only. Starts from an empty card. |
+| `session_id` | Optional. Narrows two of the dream's reads to one session (below). |
+
+The answer is `204`, and it is `204` whether the request was queued, merged into one that was
+already waiting, or covered by a dream that has already started. The caller cannot tell these
+apart, by design.
+
+- **No duplicates.** An open `idle` dream makes a second `idle` request a no-op. A manual request
+  onto a dream that has **not started** *promotes* it in place: it becomes manual, runs now, and
+  keeps `rebuild` if either asked for it. A manual request onto a dream that **has started** is a
+  no-op, because a started run cannot take on a second request.
+- **Scoped refresh.** A `session_id` narrows exactly two reads, `search_messages` and
+  `get_recent_conclusions`, to that session; everything else the dream reads stays workspace
+  wide, and the visibility rules always apply. An unscoped request clears an item's scope; a
+  scoped request onto an unscoped item changes nothing; a different session clears the scope. In
+  particular, a scoped `card_refresh` with `rebuild: true` onto an unscoped refresh that was queued
+  by a deletion answers `204` and does **not** apply the rebuild. Repeat the request without
+  `session_id`.
+
+### Statuses and their order
+
+The checks run in a fixed order, so the same bad request always gets the same answer:
+
+1. `422`: a missing or invalid field, or `rebuild: true` with `omni`.
+2. `404`: the workspace does not exist.
+3. `422`: dreaming is switched off for the workspace.
+4. `409`: the workspace, or the named session, is being deleted. This is checked **before** the
+   peers and the session are looked up, so a workspace that is being deleted answers `409` even
+   when a name in the body is unknown.
+5. `404`: an unknown observer, observed peer or session.
+
+Under heavy contention on the same pair, the enqueue can lose its lock race three times in a row.
+That is **not** a `409`: the caller sees a generic `500`, which means "try again", and the client
+library does not retry it. The `409` always means the resource is going away.
+
+Honcho's public page lists only `204` and `422` for this route. The `404` and `409` follow
+Nachos's conventions for every other workspace route, so they are deliberate additions.
+
+:::note
+There is no dream history. `POST /v3/workspaces/{id}/dreams/list` and
+`GET /v3/workspaces/{id}/dreams/{run_id}` answer `501`, and
+`GET /v3/workspaces/{id}/jobs` lists **deletion jobs only**: a dream never appears there.
+The outcome of a dream is visible in telemetry and in the worker's logs, and a delayed or running
+dream shows in the [queue status](/nachos/guides/run-the-worker/) counts. Workspace chat
+(`POST /v3/workspaces/{id}/chat`) is also still `501`.
+:::
+
+## The specialists
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as Worker: dream handler
+  participant S as SQL Server
+  participant D as Deduction specialist
+  participant I as Induction specialist
+  W->>S: Begin: fenced check of the gates, mark started
+  W->>D: Run with read tools and mutation tools
+  D->>S: One fenced commit: deductions, deletions, card
+  W->>I: Run, starting from the card deduction left
+  I->>S: One fenced commit: inductions, card
+  W->>S: Complete: subtract the counted conclusions, set the last dream
+```
+
+Each specialist is a model agent with its own tools. It reads, then *stages* its changes; the
+phase's one commit applies them, so a failure never leaves half a phase behind.
+
+| Agent | Tools |
+| --- | --- |
+| `dream-deduction` | `get_recent_conclusions`, `search_conclusions`, `search_messages`, `create_deductive_conclusions`, `delete_conclusions`, `update_peer_card` |
+| `dream-induction` | `get_recent_conclusions`, `search_conclusions`, `search_messages`, `create_inductive_conclusions`, `update_peer_card` |
+| `dream-card-refresh` | `search_conclusions`, `search_messages`, `update_peer_card` |
+
+- **Deduction** finds updates, logical implications and contradictions. A deductive conclusion
+  needs at least one live source; it may delete only conclusions that are outdated or superseded,
+  at most `Dream:MaxDeletionsPerSpecialist` (25) per run.
+- **Induction** finds patterns across conclusions. It needs at least two distinct sources, a
+  `pattern_type` (`preference`, `behavior`, `personality`, `tendency`, `correlation`) and a
+  `confidence` (`high`, `medium`, `low`).
+- **The peer card** holds at most 40 entries, each prefixed `IDENTITY:`, `ATTRIBUTE:`,
+  `RELATIONSHIP:` or `INSTRUCTION:`. The tool takes the whole proposed list, and a card write is
+  a compare-and-set, so a `PUT .../card` of your own that lands during a dream is detected, never
+  overwritten.
+- Every source id is validated against the dream's own collection and the observer's visibility
+  as the tool runs, and again at commit.
+
+A model call is bounded by `Dream:MaxToolRounds` (12) rounds and `Dream:MaxInputTokens` (32,000)
+tokens. With the fake AI, the three agents answer "no changes" without calling a tool, so a
+local run completes a dream and changes nothing.
+
+### Outcomes
+
+A finished dream is stored as an ordinary succeeded queue item; what actually happened is in its
+canonical text and in telemetry.
+
+| Outcome | Meaning |
+| --- | --- |
+| `succeeded` | Both specialists finished. |
+| `partially_succeeded` | One specialist failed, or a commit dropped a row. The reasons are `card_conflict`, `deduction_failed`, `induction_failed`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
+| `cancelled` | A gate stopped holding (`cancelled_not_due`, `cancelled_new_activity`) or dreaming was switched off (`cancelled_disabled`). Nothing was consumed. |
+| `deleted` | The resource was deleted first (`resource_deleted`, `superseded_by_workspace_deletion`). |
+| `failed` | Dead-lettered after repeated failures. |
+
+If both specialists of an `omni` dream fail, the item is retried like any other work and
+eventually dead-lettered. A phase that already committed is not run again after a retry.
+Contention in the store releases the item without using an attempt.
+
+## What chat sees
+
+The dialectic's [prefetch](/nachos/concepts/dialectic-chat/) reads the peer's explicit conclusions
+(10 at `minimal`, 25 at the other levels) and a higher-level section that holds two kinds of row
+inside **one shared cap** of the same size: the ranked deductions, inductions and contradictions,
+and the conclusions **derived from** the explicit rows just read, which the ranking may have left
+out. The derived rows are guaranteed half of the cap, and take more when the ranked rows leave
+slots unused (a backfill), so a full ranking can never crowd them out. A question under a session
+allowlist, or one with no explicit match, reads no derived rows. The `get_reasoning_chain` tool
+takes a `direction` of `premises`, `derived` or `both`, to walk
+from a conclusion to what it was built from or to what was built on it.
+
+Dreamed conclusions are real conclusions. They show up in list, query and representation reads and
+in the peer card, and chat can cite them. A replacement that a dream writes carries no message
+sources, so it adds no message citation to an answer; only the corroboration of an existing
+conclusion extends across batches.
+
+## Deleting data
+
+Deletion keeps dreamed conclusions honest.
+
+- A conclusion whose every source is gone is **tombstoned** too, and so is whatever was built on
+  it, round after round until nothing unsupported is left. There is no round limit. A group of
+  conclusions that only support one another, with no tombstoned root, stays live; that is a known
+  limit.
+- After conclusions were tombstoned, one `card_refresh` per affected pair is queued, **delayed by
+  five minutes** so that a burst of deletions makes one refresh. A delayed refresh is counted as
+  `Pending` in the [queue status](/nachos/guides/run-the-worker/), which is why that count can be
+  non-zero for five minutes after a delete.
+- The affected pairs include the pair that owned a conclusion that was removed. A **session
+  purge** refreshes the pairs whose own conclusions it removed, even when nothing depended on
+  them. A direct `DELETE .../conclusions/{id}` refreshes its own pair too.
+- A purge never fails because its workspace is being deleted: it skips the refresh.
+- A dream that has **started** is fenced out of its commit when its session or workspace is
+  deleted, so it cannot write conclusions for data that is gone. A pending scoped dream is
+  removed with its session.
+
+See [Delete sessions and workspaces](/nachos/guides/delete-data/).
+
+## Evidence
+
+The scheduler, the specialists and `schedule_dream` are covered by unit, contract and
+integration tests on both providers. The [evaluation harness](/nachos/guides/run-evals/) adds an
+**offline comparison**: for the `cross-session-dreaming` corpus it answers a question without a
+dream, runs one manual dream with scripted models, and answers again. It shows that a dream
+conclusion and its premises reach the prefetch inside the shared cap and are cited.
+
+That is **wiring evidence only**. It measures no model quality, compares nothing with M4 and
+says nothing about how often a pattern holds. The live M4-versus-M5 comparison, run by the owner
+against a real model, is **outstanding**. Until it is recorded, this documentation makes no claim
+that dreaming improves answers.
+
+## Streaming chat and truncation
+
+Dreamed conclusions do not change the streaming contract of dialectic chat. A stream that fails
+after it began is **truncated**: the connection ends without a `done` frame, and nothing promises
+that a partial answer arrived first. Treat a stream without `done` as failed.
+
+## Settings
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `Dream:MinNewExplicit` | 50 | The count gate. |
+| `Dream:IdleMinutes` | 60 | The idle gate. |
+| `Dream:MinIntervalHours` | 8 | The interval gate. |
+| `Dream:ScanIntervalSeconds` | 60 | How often the scheduler scans. |
+| `Dream:CandidateBatchSize` | 200 | Pairs per page, at most 1,000. |
+| `Dream:MaxToolRounds` | 12 | Tool rounds per specialist, at most 50. |
+| `Dream:MaxInputTokens` | 32,000 | Model input budget per specialist. |
+| `Dream:MaxDeletionsPerSpecialist` | 25 | Conclusions one run may delete. |
+
+Every value must be positive. The five-minute delay of a deletion refresh is a fixed constant,
+not a setting. Models come from the profiles `Llm:Agents:dream-deduction`,
+`Llm:Agents:dream-induction` and `Llm:Agents:dream-card-refresh`; see
+[Run the worker](/nachos/guides/run-the-worker/) and the
+[options reference](/nachos/reference/options/).
+
+## Where to go next
+
+- [Memory formation](/nachos/concepts/memory-formation/): how the explicit conclusions arise.
+- [Dialectic chat](/nachos/concepts/dialectic-chat/): how a question reads them.
+- [Observation model](/nachos/concepts/observation-model/): whose view a collection holds.

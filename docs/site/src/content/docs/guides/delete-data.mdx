@@ -39,7 +39,16 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1 -w "%{htt
 - Deleting it again while the job runs is another `202` for the same job.
 - The job removes the session's message chunks, summaries, its conclusions, its pending work,
   its memberships and its messages. A conclusion from elsewhere whose every source conclusion is
-  removed is tombstoned (hidden from reads), not deleted.
+  removed is tombstoned (hidden from reads), not deleted, and so is whatever was built on it,
+  round after round with no limit. A set of conclusions that support only one another, with no
+  removed root, stays live; that is a known limit.
+- The pairs whose conclusions were removed or tombstoned get a
+  [card refresh](/nachos/concepts/dreaming/#deleting-data), queued five minutes later so that a
+  burst of deletions makes one. That includes a pair whose own conclusions the purge removed, even
+  when nothing depended on them.
+- A [dream](/nachos/concepts/dreaming/) that has started cannot commit for the session once the
+  purge has fenced it out, and a pending dream scoped to the session is removed with the
+  session's other work.
 - The session's job stays in the workspace's job list after the session is gone.
 
 ## Delete a workspace
@@ -58,7 +67,10 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo -w "%{http_code}\n"
   the workspace and its jobs.
 
 `DELETE /v3/workspaces/{id}/conclusions/{id}` is different: it tombstones one conclusion at once
-and answers `204`.
+and answers `204`, then queues a delayed card refresh for its pair like the session job does. It
+answers `409` while the workspace is being deleted, and `404` when the conclusion or workspace is
+unknown. The refresh a delayed item waits for is counted as `Pending` in the worker's queue
+status until it is due.
 
 ## What the job does
 
@@ -89,7 +101,8 @@ result for it. Its own deletion unit is left alone.
 ## Watch the job
 
 `GET /v3/workspaces/{id}/jobs` is a Nachos extension, so Honcho's SDKs have no method for it. It
-takes the usual `page`, `size` and `reverse` parameters (oldest first by default; `cursor` is a
+lists **deletion jobs only**: a dream, including a card refresh a deletion queued, never appears
+in it. It takes the usual `page`, `size` and `reverse` parameters (oldest first by default; `cursor` is a
 `422`) and needs a workspace key. Each job is:
 
 ```json

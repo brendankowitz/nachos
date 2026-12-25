@@ -3,7 +3,8 @@ title: Run the worker
 ---
 
 The worker is the host that turns queued messages into conclusions and session summaries,
-embeds message chunks for search, and runs deletion jobs. With SQL Server it is
+embeds message chunks for search, runs deletion jobs, and runs [dreams](/nachos/concepts/dreaming/)
+(the background pass that reasons over stored conclusions). With SQL Server it is
 `src/Nachos.Worker`, a separate process from the API. With the in-memory provider you do
 not run it: the API runs the same loops itself. Read [Memory formation](/nachos/concepts/memory-formation/)
 first for what the loops do.
@@ -29,6 +30,11 @@ With SQL Server, give the API the same Azure OpenAI settings as the worker (see 
   changes that aren't auto-safe, follow the reviewed path in
   [Schema upgrades](/nachos/guides/schema-upgrades/). The schema version stays `1`
   before the first release, so a version stamp alone does not establish M4 readiness.
+- **The M5 index.** Dreaming adds one index to the same schema, `IX_Collections_DreamDue` on
+  `dbo.Collections`, which the scheduler's candidate scan uses. It is additive and auto-safe, so
+  `nachos schema report` lists it and `nachos schema upgrade` creates it. It is not a filtered
+  index. Run the upgrade before starting the M5 worker, which scans without the index but more
+  slowly. There is no new column or table.
 - The same connection string the API uses: `Nachos:SqlServer:ConnectionString`, or
   Aspire's `ConnectionStrings:nachos`. The canonical key wins.
 
@@ -101,7 +107,16 @@ which is written but commented out until a run proves it works with the managed 
 - `Worker:MaxConcurrency` bounds the units one process handles at once. Replicas are safe:
   a unit is claimed with a lease, and an expired lease is retried by another replica.
 - `GET /v3/workspaces/{id}/queue/status` shows pending, in-progress and completed work.
-  Work that fails repeatedly is dead-lettered and counts as completed.
+  Work that fails repeatedly is dead-lettered and counts as completed. A dream that is waiting
+  for its time, such as the card refresh queued five minutes after a deletion, counts as
+  `Pending` until it runs.
+- Dreams run in the worker's scheduler and handler. They are on unless `dream.enabled` or
+  `reasoning.enabled` resolves to false for the workspace, and they are tuned with the `Dream:*`
+  options (how many new explicit
+  conclusions make a pair due, the idle time, the minimum interval, the scan interval and the
+  model budgets); see [Options](/nachos/reference/options/). The model profiles are
+  `Llm:Agents:dream-deduction`, `dream-induction` and `dream-card-refresh`. Dreams are never
+  listed by `W/jobs`.
 - A model or database outage does not dead-letter work. Throttling (429), timeouts (408), server
   errors (5xx) and connection failures from the model, authorization failures from the model
   (401, 403, a token that cannot be acquired, as while a new role assignment propagates), and
@@ -115,8 +130,10 @@ which is written but commented out until a run proves it works with the managed 
   only as those errors.
 - When embedding fails with nothing embedded for `Reconciler:FailedEmbeddingTicksBeforeError`
   (20) reconciler ticks in a row, each further such tick is logged as an error.
-- Telemetry: the worker exports traces from the `Nachos.Llm` source and metrics from the
-  `Nachos.Worker` and `Nachos.Llm` meters, through the same OpenTelemetry settings as the API.
+- Telemetry: the worker exports traces from the `Nachos.Llm` and `Nachos.Dream` sources and metrics
+  from the `Nachos.Worker`, `Nachos.Llm` and `Nachos.Dream` meters, through the same OpenTelemetry
+  settings as the API. A dream is one `nachos.dream` span (tags `type` and `trigger`) and
+  one count of `nachos.dream.outcome` (tags `type` and `outcome`).
   The backlog gauges `nachos.queue.eligible_units`, `nachos.queue.oldest_age` (seconds),
   `nachos.conclusions.embedding_pending` and `nachos.messages.embedding_pending` (message chunks
   waiting for a vector) are refreshed once per reconciler tick and reported

@@ -37,6 +37,25 @@ list of `minimal`, `low`, `medium`, `high` and `max`; each question runs at ever
 level. The console exits with `0` on success, `1` on run or report failure, `2` for
 invalid arguments and `3` if live mode is refused.
 
+### Offline dream comparison
+
+The `cross-session-dreaming` corpus carries questions that need a [dream](/nachos/concepts/dreaming/).
+An offline run asks each of them twice over the same memory, apart from ordinary scoring: once
+without a dream, then, after one manual dream with scripted models, again with it. The result is
+the optional `dream_comparisons` field of the results JSON (absent when nothing was compared, so
+a live run and older results are unchanged) and a Markdown section, "Dream comparisons (offline
+wiring evidence)". For each arm it lists the conclusions the actual prefetch held and the
+evidence of the answer.
+
+This is **offline wiring evidence only**. It shows that a dream conclusion, with its explicit
+premises, reaches the prefetch within the shared cap (10 at `minimal`, 25 otherwise) and is cited
+in the evidence. It measures no model quality, makes no comparison with M4, and says nothing about
+how often a pattern holds. The run fails on a pending queue item, a wrong prefetch or an unused
+script.
+
+A live run skips this corpus, and naming it with `--corpus` in a live run is refused with exit
+code `2`.
+
 ## Run live (owner only)
 
 **Agents never run live mode.** They do not dispatch the workflow, set
@@ -100,6 +119,7 @@ uses `snake_case` and includes:
 | --- | --- |
 | Run metadata | ID, mode, Git SHA, timestamps, corpus IDs and versions, reasoning levels and prompt versions. `model_deployments` is null offline; live it records the guarded chat default and embedding deployment, not necessarily every model used. |
 | `metrics` | Accuracy by level and question kind, conclusion precision (live only), and mean worker dedup ratio (null if nothing was committed). Offline accuracy uses deterministic checks, not a model judge. |
+| `dream_comparisons` | Optional, offline only: the without-dream and with-dream arms of the dream corpus, as wiring evidence. |
 | `usage` | Calls, input and output tokens, incomplete-call count and optional cost, grouped by operation, prompt and model. Embeddings have no prompt and count input tokens only. |
 | `questions` | One row per question and level, with verdict, content, evidence counts and dialectic token totals. Missing usage makes those totals unknown. A structured answer that ends with an API `422` is incorrect with no content. |
 
@@ -139,3 +159,8 @@ merges to `main`, the owner runs the workflow and the baseline is recorded in
 `research/m4-eval-baseline.md` from the downloaded artifact. Record tokens per prompt
 version and model, and say “not priced” if the owner did not supply pricing. The
 comparison against a pinned Honcho baseline is deferred.
+
+The M5 exit criterion has a second live part that is **outstanding**: an owner-run comparison of
+the cross-session questions with and without dreaming, against a real model. Its first result is a
+release prerequisite, like the M4 baseline, and not a merge prerequisite. Until it is recorded,
+nothing in this documentation claims that dreaming improves answers.
