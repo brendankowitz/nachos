@@ -59,11 +59,11 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         run["levels"]!.AsArray().Select(level => level!.GetValue<string>()).ShouldBe(["minimal", "high"]);
         var questions = run["questions"]!.AsArray();
         var corpora = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory);
-        questions.Count.ShouldBe(2 * corpora.Sum(c => c.Questions.Count));
+        questions.Count.ShouldBe(2 * corpora.Sum(c => c.OrdinaryQuestions.Count));
         questions.Select(q => q!["level"]!.GetValue<string>()).Distinct().ShouldBe(["minimal", "high"], ignoreOrder: true);
         foreach (var corpus in corpora)
         {
-            foreach (var question in corpus.Questions)
+            foreach (var question in corpus.OrdinaryQuestions)
             {
                 questions.Where(q => q!["corpus"]!.GetValue<string>() == corpus.Id && q["question"]!.GetValue<string>() == question.Id)
                     .Select(q => q!["level"]!.GetValue<string>()).ShouldBe(["minimal", "high"]);
@@ -79,7 +79,7 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         var all = await RunAsync("all", "--levels", "low");
         var subset = await RunAsync("subset", "--levels", "low", "--corpus", "team-project,travel-timeline");
 
-        CorpusIds(all).ShouldBe(["household-preferences", "team-project", "travel-timeline"]);
+        CorpusIds(all).ShouldBe(["cross-session-dreaming", "household-preferences", "team-project", "travel-timeline"]);
         CorpusIds(subset).ShouldBe(["team-project", "travel-timeline"]);
         subset["questions"]!.AsArray().Select(q => q!["corpus"]!.GetValue<string>()).Distinct()
             .ShouldBe(["team-project", "travel-timeline"]);

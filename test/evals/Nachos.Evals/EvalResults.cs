@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace Nachos.Evals;
 
@@ -20,6 +21,11 @@ internal enum EvalMode
 /// The live run's approved deployments by role (<c>chat</c>, <c>embedding</c>); null offline. <c>chat</c> is the default a
 /// profile without its own model uses, not every deployment the run called (<see cref="UsageRow.Model"/> shows those).
 /// </param>
+/// <param name="DreamComparisons">
+/// The offline dream comparisons (<see cref="DreamComparison"/>): wiring evidence from scripted models, not quality. Null,
+/// and then omitted from the JSON and the Markdown, when the run compared none: every live run, and an offline run of corpora
+/// without a dream question, which is also what a results file written before comparisons existed reads as.
+/// </param>
 internal sealed record EvalResults(
     string RunId,
     EvalMode Mode,
@@ -31,7 +37,9 @@ internal sealed record EvalResults(
     IReadOnlyDictionary<string, string>? ModelDeployments,
     EvalMetrics Metrics,
     IReadOnlyList<UsageRow> Usage,
-    IReadOnlyList<QuestionResult> Questions)
+    IReadOnlyList<QuestionResult> Questions,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<DreamComparison>? DreamComparisons = null)
 {
     /// <summary>The prompt ids and versions the run's chat calls carried, from <see cref="Usage"/>.</summary>
     public IReadOnlyList<string> Prompts => [.. Usage.Select(row => row.Prompt).OfType<string>().Distinct().Order(StringComparer.Ordinal)];
@@ -120,6 +128,17 @@ internal sealed record EvalResults(
             md.Row(Cell(row.Corpus), Cell(row.Question), EvalJson.Name(row.Kind), Cell(row.Level), EvalJson.Name(row.Verdict),
                 Number(row.Evidence.Conclusions), Number(row.Evidence.Messages), Number(row.Evidence.ToolCalls),
                 Tokens(row.InputTokens), Tokens(row.OutputTokens));
+        }
+
+        if (DreamComparisons is { } comparisons)
+        {
+            md.Line().Line("## Dream comparisons (offline wiring evidence)").Line();
+            md.Line("Scripted models, so these show what the dialectic received and cited before and after a dream, not model "
+                + "quality. They are not part of the ordinary metrics above.");
+            foreach (var comparison in comparisons)
+            {
+                md.Line().Line(comparison.ToMarkdown(headingLevel: 3).TrimEnd('\n'));
+            }
         }
 
         return md.ToString();

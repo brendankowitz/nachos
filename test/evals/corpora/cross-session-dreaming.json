@@ -1,0 +1,84 @@
+{
+  "id": "cross-session-dreaming",
+  "version": 1,
+  "description": "Two colleagues talk over four weeks. Ravi mentions an early-morning workout in three different sessions (a swim, a run, a bike ride) but never says he works out every morning, so the answer to what he does before work is a pattern across sessions that no single message states. Used by the offline dream comparison, which runs a scripted omni dream that records that pattern as an inductive conclusion before the question is asked.",
+  "authorship": "Written for Nachos's eval harness (M5 Task 12). Synthetic: every person, place and conversation is invented for this corpus, and no text is taken from any third-party dataset or source.",
+  "peers": ["ravi", "selma"],
+  "sessions": [
+    {
+      "id": "pool-morning",
+      "messages": [
+        { "peer": "ravi", "content": "I swam laps at the community pool at 5 am today, then went straight to the office.", "created_at": "2026-04-07T08:05:00Z" },
+        { "peer": "selma", "content": "Good for you. I'm drafting the quarterly budget this week.", "created_at": "2026-04-07T08:07:00Z" },
+        { "peer": "ravi", "content": "Please send me the draft when it's ready.", "created_at": "2026-04-07T08:08:00Z" },
+        { "peer": "selma", "content": "I'll send it on Friday.", "created_at": "2026-04-07T08:09:00Z" }
+      ]
+    },
+    {
+      "id": "river-run",
+      "messages": [
+        { "peer": "ravi", "content": "I ran along the river at 5:30 this morning and was at my desk before the first meeting.", "created_at": "2026-04-14T08:12:00Z" },
+        { "peer": "selma", "content": "I'm learning to bake sourdough bread at weekends.", "created_at": "2026-04-14T08:14:00Z" },
+        { "peer": "ravi", "content": "Which flour do you use?", "created_at": "2026-04-14T08:15:00Z" }
+      ]
+    },
+    {
+      "id": "bike-ride",
+      "messages": [
+        { "peer": "ravi", "content": "I cycled around the park at 5:45 this morning, and I was showered before the office opened.", "created_at": "2026-04-21T08:20:00Z" },
+        { "peer": "selma", "content": "I finished the budget draft and sent it to the team.", "created_at": "2026-04-21T08:22:00Z" }
+      ]
+    },
+    {
+      "id": "lunch-plans",
+      "messages": [
+        { "peer": "ravi", "content": "Let's have lunch on Friday. I don't eat meat, so somewhere with vegetarian options please.", "created_at": "2026-04-23T09:30:00Z" },
+        { "peer": "selma", "content": "Sure, I know a place that serves vegetarian food.", "created_at": "2026-04-23T09:32:00Z" }
+      ]
+    }
+  ],
+  "facts": [
+    { "observer": "ravi", "observed": "ravi", "text": "Ravi swam laps at the community pool at 5 am on 7 April 2026, then went to the office." },
+    { "observer": "ravi", "observed": "ravi", "text": "Ravi ran along the river at 5:30 am on 14 April 2026 and was at his desk before the first meeting." },
+    { "observer": "ravi", "observed": "ravi", "text": "Ravi cycled around the park at 5:45 am on 21 April 2026 and was showered before the office opened." },
+    { "observer": "ravi", "observed": "ravi", "text": "Ravi does not eat meat." },
+    { "observer": "selma", "observed": "ravi", "text": "Ravi swam laps at the community pool at 5 am on 7 April 2026, then went to the office." },
+    { "observer": "selma", "observed": "ravi", "text": "Ravi ran along the river at 5:30 am on 14 April 2026 and was at his desk before the first meeting." },
+    { "observer": "selma", "observed": "ravi", "text": "Ravi cycled around the park at 5:45 am on 21 April 2026 and was showered before the office opened." },
+    { "observer": "selma", "observed": "ravi", "text": "Ravi does not eat meat." },
+    { "observer": "selma", "observed": "selma", "text": "Selma is drafting the quarterly budget." },
+    { "observer": "selma", "observed": "selma", "text": "Selma will send Ravi the budget draft on Friday 10 April 2026." },
+    { "observer": "selma", "observed": "selma", "text": "Selma is learning to bake sourdough bread at weekends." },
+    { "observer": "selma", "observed": "selma", "text": "Selma finished the budget draft and sent it to the team." },
+    { "observer": "selma", "observed": "selma", "text": "Selma knows a place that serves vegetarian food." },
+    { "observer": "ravi", "observed": "selma", "text": "Selma is drafting the quarterly budget." },
+    { "observer": "ravi", "observed": "selma", "text": "Selma will send Ravi the budget draft on Friday 10 April 2026." },
+    { "observer": "ravi", "observed": "selma", "text": "Selma is learning to bake sourdough bread at weekends." },
+    { "observer": "ravi", "observed": "selma", "text": "Selma finished the budget draft and sent it to the team." },
+    { "observer": "ravi", "observed": "selma", "text": "Selma knows a place that serves vegetarian food." }
+  ],
+  "questions": [
+    {
+      "id": "cs-morning-routine",
+      "observer": "ravi",
+      "question": "What does Ravi do in the early mornings before work?",
+      "answer": "Ravi exercises early before work: he swims, runs or cycles, starting between 5 and 6 am.",
+      "kind": "cross-session",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "Ravi early morning before work", "limit": 10 } }] },
+          { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "Ravi swam ran cycled at 5 am", "limit": 10 } }] },
+          { "role": "loop", "answer": "Ravi exercises early before work: a swim at 5 am, a river run at 5:30 and a bike ride at 5:45, in three different weeks." }
+        ],
+        "expected": { "answer_contains": "exercises early", "tool_calls": ["search_messages", "search_messages"] },
+        "dream": {
+          "pattern": "Ravi exercises early before work, swimming, running or cycling.",
+          "premises": [
+            "I swam laps at the community pool at 5 am today, then went straight to the office.",
+            "I ran along the river at 5:30 this morning and was at my desk before the first meeting."
+          ]
+        }
+      }
+    }
+  ]
+}
