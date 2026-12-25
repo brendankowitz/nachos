@@ -522,7 +522,7 @@ public sealed class EvalHostTests
     }
 
     /// <summary>A service whose work faults soon after it starts, before it is asked to stop, as a worker's bad wait would.</summary>
-    private sealed class FaultingService : BackgroundService
+    private sealed class FaultingService : StartedBackgroundService
     {
         private volatile bool _disposed;
 
@@ -534,7 +534,7 @@ public sealed class EvalHostTests
             base.Dispose();
         }
 
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        protected override async Task RunAsync(CancellationToken stoppingToken)
         {
             // Past the start, so the fault is the work's rather than the start's; then a wait longer than Task.Delay allows,
             // as a reconciler configured with a 50-day interval makes.
@@ -544,12 +544,9 @@ public sealed class EvalHostTests
     }
 
     /// <summary>A service whose work waits for its stopping token and lets the cancellation escape, as most do.</summary>
-    private sealed class CancelledOnStopService : BackgroundService
+    private sealed class CancelledOnStopService : StartedBackgroundService
     {
-        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private volatile bool _disposed;
-
-        public Task Started => _started.Task;
 
         public bool Disposed => _disposed;
 
@@ -559,15 +556,12 @@ public sealed class EvalHostTests
             base.Dispose();
         }
 
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-        {
-            _started.TrySetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(false);
-        }
+        protected override Task RunAsync(CancellationToken stoppingToken) =>
+            Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
     }
 
     /// <summary>A service whose work ignores its stopping token and runs until <see cref="Finish"/>.</summary>
-    private sealed class StuckService : BackgroundService
+    private sealed class StuckService : StartedBackgroundService
     {
         private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private volatile bool _disposed;
@@ -582,14 +576,14 @@ public sealed class EvalHostTests
             base.Dispose();
         }
 
-        protected override Task ExecuteAsync(CancellationToken stoppingToken) => _finished.Task;
+        protected override Task RunAsync(CancellationToken stoppingToken) => _finished.Task;
     }
 
     /// <summary>
     /// A service that calls <paramref name="onStopping"/> once asked to stop, then takes a while to finish, as a worker
     /// handler finishing its unit does; it records being disposed before it finished.
     /// </summary>
-    private sealed class SlowToStopService(Action onStopping) : BackgroundService
+    private sealed class SlowToStopService(Action onStopping) : StartedBackgroundService
     {
         private volatile bool _stopped;
         private volatile bool _disposedWhileRunning;
@@ -604,7 +598,7 @@ public sealed class EvalHostTests
             base.Dispose();
         }
 
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        protected override async Task RunAsync(CancellationToken stoppingToken)
         {
             await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             _stopped = true;

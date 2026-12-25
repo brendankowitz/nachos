@@ -1,5 +1,3 @@
-using Microsoft.Extensions.Hosting;
-
 namespace Nachos.Evals.Tests;
 
 /// <summary>
@@ -8,7 +6,7 @@ namespace Nachos.Evals.Tests;
 /// work does; its stop, once the base stop has waited for the work, throws if <paramref name="stopFails"/>. Both throw a
 /// <see cref="ShutdownFaultException"/>, which <see cref="Program"/> does not map to a failed run by itself.
 /// </summary>
-internal sealed class ShutdownFaultingService(bool workFaults, bool stopFails) : BackgroundService
+internal sealed class ShutdownFaultingService(bool workFaults, bool stopFails) : StartedBackgroundService
 {
     public const string WorkFault = "the work failed once it was asked to stop";
     public const string StopFault = "the stop failed";
@@ -32,7 +30,7 @@ internal sealed class ShutdownFaultingService(bool workFaults, bool stopFails) :
         base.Dispose();
     }
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override async Task RunAsync(CancellationToken stoppingToken)
     {
         await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         if (workFaults)
