@@ -321,6 +321,25 @@ public abstract class DeletionContractTests : M3ContractTestBase
     }
 
     /// <summary>
+    /// D11: the purge refreshes the pair of each conclusion it removes, even one that nothing derives from, once per pair
+    /// however many batches remove from it; a pair it removed nothing from gets none.
+    /// </summary>
+    [Fact]
+    public async Task PurgeOfFactsWithoutDependentsRefreshesTheirOwnPair()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await PeopleSessionAsync(store);
+        await AddAsync(store, workspace, Told("bob likes tea", session));
+        await AddAsync(store, workspace, Told("bob likes rain", session));
+        await AddAsync(store, workspace, Told("bob likes boots", session: null, "carol", "bob"));
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        await RunSessionJobAsync(store, workspace, session, batchSize: 1);
+
+        (await DreamItemsAsync(store, workspace)).ShouldBe([DeletionRefresh(workspace, "alice", "bob")]);
+    }
+
+    /// <summary>
     /// D28: the purge reads its workspace's lifecycle under the admission it holds and enqueues nothing once the workspace
     /// is being deleted (its own job removes the workspace's work anyway). Guard.
     /// </summary>
@@ -496,6 +515,20 @@ public abstract class DeletionContractTests : M3ContractTestBase
         (await store.Conclusions.GetAsync(workspace, untouched.PublicId, Ct)).ShouldNotBeNull();
         (await DreamItemsAsync(store, workspace)).ShouldBe(
             [DeletionRefresh(workspace, "alice", "bob"), DeletionRefresh(workspace, "carol", "bob")], ignoreOrder: true);
+    }
+
+    /// <summary>D37: a direct tombstone refreshes its own pair even when nothing derives from it, and no other. Guard.</summary>
+    [Fact]
+    public async Task DirectTombstoneWithoutDependentsRefreshesItsOwnPair()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, _) = await PeopleSessionAsync(store);
+        var stated = await AddAsync(store, workspace, Told("bob likes tea", session: null));
+        await AddAsync(store, workspace, Told("bob likes boots", session: null, "carol", "bob"));
+
+        await store.Conclusions.TombstoneAsync(workspace, stated.PublicId, Ct);
+
+        (await DreamItemsAsync(store, workspace)).ShouldBe([DeletionRefresh(workspace, "alice", "bob")]);
     }
 
     /// <summary>

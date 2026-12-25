@@ -358,4 +358,24 @@ public interface INachosClient
     /// includes a valid <c>Retry-After</c>, the delay is stored in the exception's data under <c>NachosExceptionData.RetryAfter</c>.</exception>
     IAsyncEnumerable<DialecticStreamFrame> StreamChatAsync(string workspaceId, string peerId, DialecticOptions options,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Schedules one manual dream of the collection (<paramref name="observer"/>, <paramref name="observed"/>)
+    /// (<c>POST W/schedule_dream</c>). Completing means the request was accepted: it was queued, promoted an unstarted
+    /// item to a manual one, or was absorbed by an item that already covers it. Manual dreams ignore the idle gates and
+    /// are not cancelled for idleness. Never retried.
+    /// </summary>
+    /// <param name="workspaceId">The workspace of the collection.</param>
+    /// <param name="dreamType">What the dream does.</param>
+    /// <param name="observer">The observing peer.</param>
+    /// <param name="observed">The observed peer; <paramref name="observer"/> itself when null.</param>
+    /// <param name="rebuild">Rebuild the card from the current conclusions instead of updating it; <see cref="DreamType.CardRefresh"/> only.</param>
+    /// <param name="sessionId">Scopes the dream to this session, or null for the whole collection.</param>
+    /// <param name="ct">Cancels the request.</param>
+    /// <exception cref="RequestValidationException">Over HTTP: a field is missing or invalid.</exception>
+    /// <exception cref="NachosValidationException">An id is invalid, <paramref name="rebuild"/> is set for an <see cref="DreamType.Omni"/> dream, or the resolved configuration has <c>dream.enabled</c> or <c>reasoning.enabled</c> false.</exception>
+    /// <exception cref="NotFoundException">The workspace, a peer or the named session does not exist.</exception>
+    /// <exception cref="ConflictException">The workspace or the named session is being deleted.</exception>
+    Task ScheduleDreamAsync(string workspaceId, DreamType dreamType, string observer, string? observed = null,
+        bool rebuild = false, string? sessionId = null, CancellationToken ct = default);
 }

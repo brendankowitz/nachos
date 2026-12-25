@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.OpenApi;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Api.Endpoints;
 using Nachos.Core.Dialectic;
 
 namespace Nachos.Api.Json;
@@ -66,6 +67,10 @@ internal static class NachosOpenApi
                     schema.Description = "Until M6, omit this field or send null. A non-null value returns HTTP 422.";
                     break;
             }
+        }
+        else if (declaringType == typeof(ScheduleDreamRequest) && property!.Name == "dream_type")
+        {
+            schema.Enum = [.. DreamTypeNames.All.Select(name => (JsonNode)name)];
         }
         else if (declaringType == typeof(ConclusionQuery) || declaringType == typeof(PeerRepresentationGet))
         {
@@ -166,6 +171,18 @@ internal static class NachosOpenApi
         }
         var validation = await context.GetOrCreateSchemaAsync(typeof(ValidationErrorResponse), null, cancellationToken);
         var domain = await context.GetOrCreateSchemaAsync(typeof(ErrorResponse), null, cancellationToken);
+        if (context.Description.HttpMethod == "DELETE" && relativePath.EndsWith("/conclusions/{conclusion_id}", StringComparison.Ordinal))
+        {
+            // The workspace is being deleted (D37); the response is the same ErrorResponse every other 409 uses.
+            operation.Responses["409"] = new OpenApiResponse
+            {
+                Description = "The workspace is being deleted.",
+                Content = new Dictionary<string, OpenApiMediaType>
+                {
+                    ["application/json"] = new() { Schema = new OpenApiSchemaReference(nameof(ErrorResponse), context.Document) },
+                },
+            };
+        }
         operation.Responses["422"] = new OpenApiResponse
         {
             Description = "Request schema or domain validation failed.",

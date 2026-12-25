@@ -369,6 +369,18 @@ public sealed class ErrorMappingTests
         loc.ShouldBe(Enumerable.Range(0, ErrorMapper.MaxLocComponents).Cast<object>().ToArray());
     }
 
+    [Fact]
+    public async Task ScheduleDream_LocatedValidationError_MapsLocMsgType()
+    {
+        var stub = new StubHandler((_, _) => StubHandler.Json(HttpStatusCode.UnprocessableEntity,
+            """{"detail":[{"loc":["body","dream_type"],"msg":"Input should be 'omni' or 'card_refresh'","type":"enum"}],"status":422}"""));
+
+        var ex = await Should.ThrowAsync<RequestValidationException>(
+            () => Client(stub).ScheduleDreamAsync("w1", Nachos.Abstractions.Domain.DreamType.Omni, "alice"));
+
+        ex.Errors.Single().Loc.ShouldBe(["body", "dream_type"]);
+    }
+
     private static NachosHttpClient Client(StubHandler stub, string apiKey = ApiKey) =>
         new NachosHttpClient(new HttpClient(stub), new NachosClientOptions { BaseAddress = new Uri("https://nachos.test/"), ApiKey = apiKey });
 
