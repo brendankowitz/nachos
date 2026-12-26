@@ -1,3 +1,4 @@
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dreaming.Tools;
@@ -7,7 +8,8 @@ namespace Nachos.Core.Dreaming;
 
 /// <summary>
 /// The Induction phase of an omni dream (spec §11.10, D8): the <c>dream-induction</c> agent, offered the read tools,
-/// <c>create_inductive_conclusions</c> and <c>update_peer_card</c>. It stages; the run commits.
+/// <c>create_inductive_conclusions</c> and, when <see cref="DreamAgentContext.MayWriteCard"/>, <c>update_peer_card</c>. It
+/// stages; the run commits.
 /// </summary>
 /// <remarks>Scoped, like the toolset and the conclusion reads it binds.</remarks>
 public sealed class InductionSpecialist
@@ -39,8 +41,12 @@ public sealed class InductionSpecialist
         ArgumentNullException.ThrowIfNull(context);
         var staged = new DreamStagedChanges();
         var budget = new InputBudget(_options.MaxInputTokens);
-        var tools = _toolset.For(Agent, context, budget,
-            [new CreateInductiveConclusionsTool(_conclusions, context, staged), new UpdatePeerCardTool(staged)]);
+        AIFunction[] mutations =
+        [
+            new CreateInductiveConclusionsTool(_conclusions, context, staged),
+            .. context.MayWriteCard ? [new UpdatePeerCardTool(staged)] : Array.Empty<AIFunction>(),
+        ];
+        var tools = _toolset.For(Agent, context, budget, mutations);
         await _loop.RunAsync(Agent, DreamAgentLoop.Prompt(Agent), context, tools, budget, ct).ConfigureAwait(false);
         return staged;
     }

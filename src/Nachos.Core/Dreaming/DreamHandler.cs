@@ -21,7 +21,10 @@ namespace Nachos.Core.Dreaming;
 /// item itself when it must not run (its resource is being deleted, or an unstarted idle dream is no longer due; D7, D33).
 /// Then <c>dream.enabled</c> and <c>reasoning.enabled</c> are resolved for the workspace, for every trigger, as the scheduler
 /// resolves them (D33): when either is false the store cancels the item (<c>cancelled_disabled</c>), and no model is called and
-/// no count consumed. Otherwise the run keyed by the begun request's type runs it. The trigger, the rebuild flag and the
+/// no count consumed. <c>peer_card.create</c> is resolved with them, from the same read, unset meaning true (spec §11.2): when
+/// it is false a card refresh, of any trigger, is cancelled the same way, since writing the card is all it does, and an omni
+/// dream runs with <see cref="DreamRunContext.MayWriteCard"/> false, so neither specialist is offered <c>update_peer_card</c>.
+/// Otherwise the run keyed by the begun request's type runs it. The trigger, the rebuild flag and the
 /// session scope come from that request, never from the leased payload, which a promotion may have changed since (D5, D29).
 /// </para>
 /// <para>
@@ -138,6 +141,13 @@ public sealed partial class DreamHandler : IWorkHandler
                 $"A {begin.Request.Type} dream ended {outcome}; only a completion is reported, and failing is the queue's.");
     }
 
+    /// <summary>
+    /// Ends the begun dream: Begin's outcome when the store already ended it; otherwise, from one read of the workspace's
+    /// resolved configuration, a <see cref="DreamCancelReason.Disabled"/> cancellation when dreaming is disabled or when a
+    /// card refresh may not write the card (<c>peer_card.create</c> false), or else the keyed run's outcome, the run told
+    /// whether it may write the card.
+    /// </summary>
+    /// <exception cref="NotFoundException">The workspace no longer exists.</exception>
     private async Task<DreamOutcome> EndAsync(WorkLease lease, DreamBegin begin, CancellationToken ct)
     {
         if (begin.Ended is { } ended)
@@ -147,24 +157,28 @@ public sealed partial class DreamHandler : IWorkHandler
 
         var snapshot = begin.Snapshot ?? throw new InvalidOperationException("The dream store began a dream without a snapshot.");
         var request = begin.Request;
-        if (!await IsEnabledAsync(request.WorkspaceName, ct).ConfigureAwait(false))
+        var configuration = await ResolveAsync(request.WorkspaceName, ct).ConfigureAwait(false);
+        var enabled = (configuration.Dream.Enabled.Value ?? true) && (configuration.Reasoning.Enabled.Value ?? true);
+        var mayWriteCard = configuration.PeerCard.Create.Value ?? true;
+        // A card refresh does nothing but write the card, so one that may not is ended like a disabled dream.
+        if (!enabled || (request.Type == DreamType.CardRefresh && !mayWriteCard))
         {
             return await _store.Dreams.CancelAsync(lease, DreamCancelReason.Disabled, ct).ConfigureAwait(false);
         }
 
         var run = _services.GetKeyedService<IDreamRun>(request.Type)
             ?? throw new InvalidOperationException($"No dream run is registered for {request.Type} dreams.");
-        return await run.RunAsync(new DreamRunContext(lease, request, snapshot), ct).ConfigureAwait(false);
+        return await run.RunAsync(new DreamRunContext(lease, request, snapshot) { MayWriteCard = mayWriteCard }, ct)
+            .ConfigureAwait(false);
     }
 
-    /// <summary>Whether the workspace's resolved configuration allows dreaming: both <c>dream</c> and <c>reasoning</c> enabled.</summary>
+    /// <summary>The workspace's resolved configuration, as it is when the dream runs.</summary>
     /// <exception cref="NotFoundException">The workspace no longer exists.</exception>
-    private async Task<bool> IsEnabledAsync(string workspaceName, CancellationToken ct)
+    private async Task<ResolvedConfiguration> ResolveAsync(string workspaceName, CancellationToken ct)
     {
         var workspace = await _store.Workspaces.GetAsync(workspaceName, ct).ConfigureAwait(false)
             ?? throw new NotFoundException($"Workspace '{workspaceName}' not found.");
-        var configuration = _configurationResolver.Resolve(workspace.Configuration);
-        return (configuration.Dream.Enabled.Value ?? true) && (configuration.Reasoning.Enabled.Value ?? true);
+        return _configurationResolver.Resolve(workspace.Configuration);
     }
 
     private void Report(DreamRequest request, DreamOutcome outcome)
