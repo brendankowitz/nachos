@@ -15,7 +15,9 @@ namespace Nachos.Core.Dreaming;
 /// A phase already in <see cref="DreamSnapshot.PhasesDone"/> is skipped, so a retry after a transient failure or a lost
 /// lease never reruns a committed phase. Each specialist reads the live card: Deduction the one Begin returned, Induction
 /// the one the Deduction commit returned, and each commit expects the <c>UpdatedAt</c> of the card its specialist read, so a
-/// card written in between is reported as <c>card_conflict</c> instead of being overwritten.
+/// card written in between is reported as <c>card_conflict</c> instead of being overwritten. Each specialist is offered
+/// <c>update_peer_card</c> only when <see cref="DreamRunContext.MayWriteCard"/>; without it the phases run and commit as
+/// otherwise, and the card is left as it is.
 /// </para>
 /// <para>
 /// A specialist that throws <see cref="DreamSpecialistException"/> fails its phase: nothing it staged is committed, the phase
@@ -65,8 +67,10 @@ public sealed partial class OmniDream : IDreamRun
             try
             {
                 // The agents read as the observer (M4 D8): the observer's own memory, unrestricted by any caller's policy.
-                staged = await RunSpecialistAsync(phase, new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted), ct)
-                    .ConfigureAwait(false);
+                staged = await RunSpecialistAsync(
+                    phase,
+                    new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted) { MayWriteCard = context.MayWriteCard },
+                    ct).ConfigureAwait(false);
             }
             catch (DreamSpecialistException ex)
             {
