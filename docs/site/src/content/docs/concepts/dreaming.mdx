@@ -83,7 +83,9 @@ the scheduler therefore treats the dead-letter time as the last dream for the in
 
 Dreaming is on unless switched off: the resolved configuration keys `dream.enabled` and
 `reasoning.enabled` both default to enabled, and either being `false` for the workspace stops
-dreams, including manual ones.
+dreams, including manual ones. Only the workspace's values (over the deployment default) are read:
+a session's `dream` configuration is accepted and stored but does not currently affect dreams, and
+neither does `dream.custom_instructions` at any level; no dream prompt uses it.
 
 ## Manual dreams
 

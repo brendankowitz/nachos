@@ -14,6 +14,7 @@ namespace Nachos.AppHost.Tests;
 /// The M5 manual dream end to end through the real hosts and SQL Server, under the AppHost's default fake AI. Needs Docker, like
 /// <see cref="AppHostSmokeTests"/>, and is excluded from the lanes that have none in the same way.
 /// </summary>
+[Collection("AppHost containers")]
 public sealed class AppHostDreamSmokeTests
 {
     // The work-item values of dbo.WorkItems: TaskType 3 is a dream; Status 2 is succeeded and 3 is dead-lettered.
