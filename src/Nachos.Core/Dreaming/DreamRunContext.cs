@@ -12,7 +12,8 @@ public sealed record DreamRunContext(WorkLease Lease, DreamRequest Request, Drea
 {
     /// <summary>
     /// Whether the workspace's resolved <c>peer_card.create</c> lets this dream write the card (spec §11.2): read when the
-    /// dream runs, not when it was enqueued. When false, no specialist is offered <c>update_peer_card</c>.
+    /// dream runs, not when it was enqueued. When false, <see cref="DreamHandler"/> cancels a card refresh before it runs,
+    /// and an omni dream's specialists are not offered <c>update_peer_card</c>.
     /// </summary>
     public bool MayWriteCard { get; init; } = true;
 }

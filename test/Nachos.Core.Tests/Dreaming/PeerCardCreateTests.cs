@@ -51,7 +51,9 @@ public sealed class PeerCardCreateTests
         ToolsOf(host.Chat.Requests[0]).ShouldBe(DeductionTools);
         ToolsOf(host.Chat.Requests[2]).ShouldBe(InductionTools);
         ResultOf(host.Chat.Requests[1]).ShouldContain("\"error\"", customMessage: "deduction was not offered update_peer_card");
+        ResultOf(host.Chat.Requests[1]).ShouldContain("unknown tool", customMessage: "deduction returned the canonical unknown-tool answer");
         ResultOf(host.Chat.Requests[3]).ShouldContain("\"error\"", customMessage: "induction was not offered update_peer_card");
+        ResultOf(host.Chat.Requests[3]).ShouldContain("unknown tool", customMessage: "induction returned the canonical unknown-tool answer");
         await ShouldBeUnchangedAsync(host, before);
         var item = host.Item();
         item.State.ShouldBe(DreamItemState.Succeeded);
