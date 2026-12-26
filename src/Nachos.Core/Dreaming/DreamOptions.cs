@@ -66,7 +66,10 @@ public sealed class DreamOptions
     /// <summary>The most model rounds with tool calls one dream specialist may take; from 1 to 50 (<see cref="ToolRoundsLimit"/>); default 12.</summary>
     public int MaxToolRounds { get; set; } = 12;
 
-    /// <summary>The most input tokens one dream specialist's model call may send; default 32,000.</summary>
+    /// <summary>
+    /// The input-token budget of one dream specialist run, not of each model call: the prompt, context, tool declarations
+    /// and every round's calls and results are charged against it as they are added to the transcript; default 32,000.
+    /// </summary>
     public int MaxInputTokens { get; set; } = 32000;
 
     /// <summary>The most conclusions one dream specialist may delete in one run; default 25.</summary>

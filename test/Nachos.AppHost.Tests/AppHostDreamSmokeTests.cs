@@ -37,7 +37,7 @@ public sealed class AppHostDreamSmokeTests
     [Fact]
     public async Task ManualDreamCompletesWithFakeAi()
     {
-        using var cts = new CancellationTokenSource(StartupTimeout + 3 * StepTimeout);
+        using var cts = new CancellationTokenSource(StartupTimeout + ApiTimeout + 3 * StepTimeout);
         await using var app = await StartAsync(cts.Token);
         using var client = app.CreateHttpClient("api");
         var connectionString = await app.GetConnectionStringAsync("nachos", cts.Token)

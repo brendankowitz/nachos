@@ -10,7 +10,7 @@ public sealed class DreamOptionsReferenceTests
         var options = OptionsReference.Render(Inputs.Parse(
             ["--configuration", RealProducerTests.Configuration, "--root", RealProducerTests.Root]));
 
-        // `Dream` is the deployment section of the dreamer (DreamOptions); `Nachos:Dream` is the per-workspace configuration.
+        // `Dream` is the deployment section of the dreamer (DreamOptions); `Nachos:Dream` is the deployment default of the per-resource dream configuration.
         var rows = options.Split('\n')
             .Where(line => line.StartsWith("| `Dream:", StringComparison.Ordinal))
             .Select(line => line.Split('|').Select(cell => cell.Trim()).ToArray())

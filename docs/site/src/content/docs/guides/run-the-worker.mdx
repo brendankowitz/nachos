@@ -130,7 +130,8 @@ which is written but commented out until a run proves it works with the managed 
   only as those errors.
 - When embedding fails with nothing embedded for `Reconciler:FailedEmbeddingTicksBeforeError`
   (20) reconciler ticks in a row, each further such tick is logged as an error.
-- Telemetry: the worker exports traces from the `Nachos.Llm` and `Nachos.Dream` sources and metrics
+- Telemetry: the worker exports traces from the `Nachos.Llm`, `Nachos.Dialectic` and `Nachos.Dream`
+  sources (the dream read tools emit `nachos.dialectic.tool` spans) and metrics
   from the `Nachos.Worker`, `Nachos.Llm` and `Nachos.Dream` meters, through the same OpenTelemetry
   settings as the API. A dream is one `nachos.dream` span (tags `type` and `trigger`) and
   one count of `nachos.dream.outcome` (tags `type` and `outcome`).

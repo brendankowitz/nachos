@@ -11,8 +11,8 @@ what no single message states: deductions, inductions and an updated
 [peer card](/nachos/concepts/observation-model/). It runs in the worker, never inside a request.
 
 :::caution[Experimental]
-Dreaming is built and tested offline, but nobody has measured yet whether it improves answers
-with a real model. The live comparison against the M4 dialectic is **outstanding** and is a
+Dreaming is built and tested offline; whether it improves answers has not been measured with a
+real model. The live comparison against the M4 dialectic is **outstanding** and is a
 release prerequisite; see [Evidence](#evidence). Treat the output as experimental.
 :::
 
@@ -36,13 +36,16 @@ flowchart LR
   coll --> sched["Dream scheduler"]
   sched -->|"idle and due"| queue[("Queue: dream item")]
   api["POST schedule_dream"] -->|"manual: no gates"| queue
-  del["Deletion of a conclusion"] -->|"card_refresh, delayed 5 min"| queue
+  del["Deletion of a conclusion or a session purge"] -->|"card_refresh, delayed 5 min"| queue
   queue --> handler["Dream handler (worker)"]
-  handler --> ded["Deduction specialist"]
+  handler -->|"omni"| ded["Deduction specialist"]
+  handler -->|"card_refresh"| refresh["Card refresh specialist"]
   ded --> ind["Induction specialist"]
-  ded -->|"deductions, deletions, card"| concl[("Conclusions")]
-  ind -->|"inductions, card"| concl
-  handler --> card[("Peer cards")]
+  ded -->|"deductions, deletions"| concl[("Conclusions")]
+  ind -->|"inductions"| concl
+  ded -->|"card"| card[("Peer cards")]
+  ind -->|"card"| card
+  refresh -->|"card"| card
   concl --> chat["Dialectic chat prefetch"]
 ```
 
@@ -125,7 +128,9 @@ apart, by design.
 - **No duplicates.** An open `idle` dream makes a second `idle` request a no-op. A manual request
   onto a dream that has **not started** *promotes* it in place: it becomes manual, runs now, and
   keeps `rebuild` if either asked for it. A manual request onto a dream that **has started** is a
-  no-op, because a started run cannot take on a second request.
+  no-op, because a started run cannot take on a second request. The one exception is a delayed
+  deletion refresh queued *behind* a started `card_refresh`: an unscoped manual request promotes that
+  refresh to run now.
 - **Scoped refresh.** A `session_id` narrows exactly two reads, `search_messages` and
   `get_recent_conclusions`, to that session; everything else the dream reads stays workspace
   wide, and the visibility rules always apply. An unscoped request clears an item's scope; a
@@ -175,8 +180,7 @@ sequenceDiagram
   W->>D: Run with read tools and mutation tools
   D->>S: One fenced commit: deductions, deletions, card
   W->>I: Run, starting from the card deduction left
-  I->>S: One fenced commit: inductions, card
-  W->>S: Complete: subtract the counted conclusions, set the last dream
+  I->>S: One fenced commit: inductions, card, and the completion (subtract the counted conclusions, set the last dream)
 ```
 
 Each specialist is a model agent with its own tools. It reads, then *stages* its changes; the
@@ -196,14 +200,15 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   `confidence` (`high`, `medium`, `low`).
 - **The peer card** holds at most 40 entries, each prefixed `IDENTITY:`, `ATTRIBUTE:`,
   `RELATIONSHIP:` or `INSTRUCTION:`. The tool takes the whole proposed list, and a card write is
-  a compare-and-set, so a `PUT .../card` of your own that lands during a dream is detected, never
-  overwritten.
+  a compare-and-set on the card's last-update time, so a `PUT .../card` of your own that lands
+  during a dream is normally detected and not overwritten (a write in the very same clock tick
+  cannot be told apart).
 - Every source id is validated against the dream's own collection and the observer's visibility
   as the tool runs, and again at commit.
 
-A model call is bounded by `Dream:MaxToolRounds` (12) rounds and `Dream:MaxInputTokens` (32,000)
-tokens. With the fake AI, the three agents answer "no changes" without calling a tool, so a
-local run completes a dream and changes nothing.
+A specialist run is bounded by `Dream:MaxToolRounds` (12) rounds of tool calls and by one budget of
+`Dream:MaxInputTokens` (32,000) tokens for everything it sends. With the fake AI, the three agents
+answer "no changes" without calling a tool, so a local run completes a dream and changes nothing.
 
 ### Outcomes
 
@@ -212,7 +217,7 @@ canonical text and in telemetry.
 
 | Outcome | Meaning |
 | --- | --- |
-| `succeeded` | Both specialists finished. |
+| `succeeded` | The dream finished without a partial reason (two specialists for `omni`, one for `card_refresh`). |
 | `partially_succeeded` | One specialist failed, or a commit dropped a row. The reasons are `card_conflict`, `deduction_failed`, `induction_failed`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
 | `cancelled` | A gate stopped holding (`cancelled_not_due`, `cancelled_new_activity`) or dreaming was switched off (`cancelled_disabled`). Nothing was consumed. |
 | `deleted` | The resource was deleted first (`resource_deleted`, `superseded_by_workspace_deletion`). |
@@ -237,7 +242,7 @@ from a conclusion to what it was built from or to what was built on it.
 Dreamed conclusions are real conclusions. They show up in list, query and representation reads and
 in the peer card, and chat can cite them. Message citations of a conclusion grow only through the
 Deriver: when it corroborates an existing conclusion in a later batch, the new message ids are
-added to its sources. When the Deriver replaces a conclusion's content with a fuller fact, the
+added to its cited message ids. When the Deriver replaces a conclusion's content with a fuller fact, the
 replacement adds no message citation (a conclusion keeps only the citations it already had), and
 a dream's own conclusions cite other conclusions, not messages.
 
@@ -281,12 +286,6 @@ settings. The current harness and the default live workflow and settings do not 
 default live run does not schedule a dream), so it needs a scenario set and procedure the owner
 decides outside M5. Until a result is recorded, this documentation makes no claim that dreaming
 improves answers.
-
-## Streaming chat and truncation
-
-Dreamed conclusions do not change the streaming contract of dialectic chat. A stream that fails
-after it began is **truncated**: the connection ends without a `done` frame, and nothing promises
-that a partial answer arrived first. Treat a stream without `done` as failed.
 
 ## Settings
 
