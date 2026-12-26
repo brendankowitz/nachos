@@ -165,12 +165,14 @@ comparison of M4 and M5 on matched scenarios (the same corpora and questions, th
 settings), not the same build with and without a dream. Its first result is a release
 prerequisite, like the M4 baseline, and not a merge prerequisite.
 
-The harness and the `evals-live.yml` workflow as merged **cannot produce that comparison**. A
-live run never schedules a dream: the only call to `EvalHost.DreamAsync` is in the offline dream
+The harness and the `evals-live.yml` workflow as merged, with their default settings, **do not
+produce that comparison**. A default live run does not schedule a dream: the only call to
+`EvalHost.DreamAsync` is in the offline dream
 comparison, which refuses any other mode. A live run skips the `cross-session-dreaming` corpus,
-and the ordinary corpora do not reach an automatic dream. The idle gate needs 60 minutes without
+and with the default `Dream:*` settings the ordinary corpora do not reach an automatic dream. The idle gate needs 60 minutes without
 a new derivation, while a live run ingests into a fresh in-process memory and stops the worker
-as soon as the queue is empty, within a 30-minute limit. A live with-dream arm over scenarios
+as soon as the queue is empty, within a 30-minute limit. Even with custom settings that lowered
+the gates, this would still not be a controlled live arm. A live with-dream arm over scenarios
 shared with the M4 run needs a scenario set and a procedure the owner decides in a follow-up
 outside M5; none is provided or approved here. Until a comparison is recorded, nothing in this
 documentation claims that dreaming improves answers.
