@@ -748,7 +748,7 @@ Reuse decisions, with reasons:
 
 **Release tag** (owner-run; **OUTSTANDING**, never claimed by an agent):
 
-- [ ] The §20 M5 exit criterion "Eval shows an improvement over M4 on cross-session questions" is measured by a **controlled live comparison**, run by the owner, on **identical scenarios** for M4 and M5 (same corpora, same models and settings, same question set), with results and cost recorded. Until then the milestone is documented as merged on offline evidence with this criterion outstanding. This is the explicit release prerequisite from the owner proxy decision of 2026-12-17.
+- [ ] The §20 M5 exit criterion "Eval shows an improvement over M4 on cross-session questions" is measured by a **controlled live comparison**, run by the owner, on **identical scenarios** for M4 and M5 (same corpora, same models and settings, same question set), with results and cost recorded. Until then the milestone is documented as merged on offline evidence with this criterion outstanding. This is the explicit release prerequisite from the owner proxy decision of 2026-12-17. Δ The merged harness cannot produce this comparison (Owner action 1).
 - [ ] The owner has answered the questions marked "blocks release" below, or accepted their defaults.
 
 ---
@@ -756,6 +756,7 @@ Reuse decisions, with reasons:
 ## Owner actions requested (not performed by agents)
 
 1. **Run the live cross-session comparison** (release prerequisite). From a machine with approved model credentials, run the owner-gated live evals for the M4 tag and the M5 branch on identical corpora (including `cross-session-dreaming.json`) and the same models, using the process in the "Run evals" guide, then record the scores and cost. Only the owner sets `NACHOS_EVALS_LIVE_APPROVED` or dispatches `evals-live.yml`.
+   Δ (Task 13 docs review, D-40) **This action is not runnable as written; the gate stays OUTSTANDING.** The harness refuses a live comparison-only corpus (`EvalCorpus.ForMode` drops `cross-session-dreaming.json` from a live run, and `Program.cs` exits 2 if `--corpus` names it), `EvalHost.DreamAsync` has a single caller, the offline `DreamComparison` (which throws in any other mode), and `evals-live.yml` runs the ordinary live command. The ordinary live corpora cannot reach the default gates: the 60-minute idle gate (`Dream:IdleMinutes`) is measured on the wall clock, while a live run ingests into a fresh in-process memory and stops the worker once the queue drains, within 30 minutes (`EvalRunner.QueueTimeout`); the 50-conclusion count gate depends on LLM-derived output from corpora of 11 to 13 messages and is not relied on. A live with-dream arm on scenarios shared with M4 therefore needs a scenario set and procedure the owner decides in a follow-up **outside M5** (no harness change is made here, and none is proposed in this plan). Do not record a result, or treat this item as met, until that follow-up exists and has run.
 2. Decide Q1 to Q14, or accept the defaults.
 3. Open (or approve opening) a follow-up issue for `dreams/list` and `dreams/{run_id}` run history (Q2).
 4. When #38 and #44 merge, retarget the M5 pull request to `main` and merge the updated base into it (the parent does this; agents do not rewrite history).
@@ -771,7 +772,7 @@ Reuse decisions, with reasons:
 | Q3 | Is `PartiallySucceeded` as "Succeeded + canonical reason text" acceptable, or should the status CHECK widen (a non-AutoSafe change needing a reviewed migration)? | Succeeded + canonical text (D2, D23). | Task 1 |
 | Q4 | Keep the §11.10 defaults of 50 new explicit conclusions, 60 minutes idle, 8 hours between dreams, and count only deriver-inserted conclusions? | Yes; API-created conclusions do not count (D20). | Task 3 |
 | Q5 | Agent names `dream-deduction`, `dream-induction`, `dream-card-refresh` and their model profile (the dialectic's `medium` profile)? | Yes; one profile per agent, pinned by `FallbackPin`. | Task 4 |
-| Q6 | Which models and settings does the owner want for the live comparison? | The M4 live settings, unchanged, for both arms. | Release tag |
+| Q6 | Which models and settings does the owner want for the live comparison? | The M4 live settings, unchanged, for both arms. Δ The comparison itself needs an owner-decided follow-up outside M5 (Owner action 1). | Release tag |
 | Q7 | Open a follow-up for `StrictJsonData.ToCanonical` only if a future measurement shows cost? | Yes: out of scope for M5, no change now (D17). | Nothing |
 | Q8 | Should direct conclusion deletion (not only session deletion) cascade and enqueue a `card_refresh`, and is a fixed 5-minute coalescing delay (not configurable) right? | Yes to both. | Task 2 |
 | Q9 | On a stale card (the card changed while a dream ran), drop the dream's card write? | Yes: drop it and report `PartiallySucceeded` with `card_conflict`; the next refresh reconciles. | Task 1 |

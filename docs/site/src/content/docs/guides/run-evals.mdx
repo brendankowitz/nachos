@@ -160,7 +160,17 @@ merges to `main`, the owner runs the workflow and the baseline is recorded in
 version and model, and say “not priced” if the owner did not supply pricing. The
 comparison against a pinned Honcho baseline is deferred.
 
-The M5 exit criterion has a second live part that is **outstanding**: an owner-run comparison of
-the cross-session questions with and without dreaming, against a real model. Its first result is a
-release prerequisite, like the M4 baseline, and not a merge prerequisite. Until it is recorded,
-nothing in this documentation claims that dreaming improves answers.
+The M5 exit criterion has a second live part that is **outstanding**: an owner-run, controlled
+comparison of M4 and M5 on matched scenarios (the same corpora and questions, the same models and
+settings), not the same build with and without a dream. Its first result is a release
+prerequisite, like the M4 baseline, and not a merge prerequisite.
+
+The harness and the `evals-live.yml` workflow as merged **cannot produce that comparison**. A
+live run never schedules a dream: the only call to `EvalHost.DreamAsync` is in the offline dream
+comparison, which refuses any other mode. A live run skips the `cross-session-dreaming` corpus,
+and the ordinary corpora do not reach an automatic dream. The idle gate needs 60 minutes without
+a new derivation, while a live run ingests into a fresh in-process memory and stops the worker
+as soon as the queue is empty, within a 30-minute limit. A live with-dream arm over scenarios
+shared with the M4 run needs a scenario set and a procedure the owner decides in a follow-up
+outside M5; none is provided or approved here. Until a comparison is recorded, nothing in this
+documentation claims that dreaming improves answers.

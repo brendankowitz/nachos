@@ -70,7 +70,11 @@ cancels an idle dream that has not started yet.
 
 The gates are checked again when the item is claimed. If one stopped holding, or the pair had new
 activity since the item was enqueued, the dream is **cancelled** before any model call and
-nothing is consumed. A dream that has started is never cancelled; it is retried to the end.
+nothing is consumed. No gate cancels a dream that has started; it is retried to the end. Only
+switching `dream.enabled` or `reasoning.enabled` off can end it: those are read each time the
+worker starts the dream, so a retry after a failed attempt finds them and cancels the dream as
+`cancelled_disabled`, keeping what its earlier phases committed. A run that is already under way is
+not interrupted.
 
 A completed `omni` dream subtracts the count it saw when it first started (never below zero)
 and records the time; it does not reset the count, so conclusions that arrived during the dream
@@ -229,9 +233,11 @@ takes a `direction` of `premises`, `derived` or `both`, to walk
 from a conclusion to what it was built from or to what was built on it.
 
 Dreamed conclusions are real conclusions. They show up in list, query and representation reads and
-in the peer card, and chat can cite them. A replacement that a dream writes carries no message
-sources, so it adds no message citation to an answer; only the corroboration of an existing
-conclusion extends across batches.
+in the peer card, and chat can cite them. Message citations of a conclusion grow only through the
+Deriver: when it corroborates an existing conclusion in a later batch, the new message ids are
+added to its sources. When the Deriver replaces a conclusion's content with a fuller fact, the
+replacement adds no message citation (a conclusion keeps only the citations it already had), and
+a dream's own conclusions cite other conclusions, not messages.
 
 ## Deleting data
 
@@ -249,9 +255,12 @@ Deletion keeps dreamed conclusions honest.
   purge** refreshes the pairs whose own conclusions it removed, even when nothing depended on
   them. A direct `DELETE .../conclusions/{id}` refreshes its own pair too.
 - A purge never fails because its workspace is being deleted: it skips the refresh.
-- A dream that has **started** is fenced out of its commit when its session or workspace is
-  deleted, so it cannot write conclusions for data that is gone. A pending scoped dream is
-  removed with its session.
+- A **session-scoped** dream that has started is fenced out of its commit when its session or
+  workspace is deleted, so it cannot write conclusions for data that is gone. A pending scoped
+  dream is removed with its session. An unscoped dream is not fenced by a session deletion; it
+  can still commit, but its commit checks again that the conclusions it cites are live and drops
+  the ones that are not (reported as `invalid_reference`). A workspace deletion fences every
+  started dream of the workspace.
 
 See [Delete sessions and workspaces](/nachos/guides/delete-data/).
 
@@ -264,9 +273,11 @@ dream, runs one manual dream with scripted models, and answers again. It shows t
 conclusion and its premises reach the prefetch inside the shared cap and are cited.
 
 That is **wiring evidence only**. It measures no model quality, compares nothing with M4 and
-says nothing about how often a pattern holds. The live M4-versus-M5 comparison, run by the owner
-against a real model, is **outstanding**. Until it is recorded, this documentation makes no claim
-that dreaming improves answers.
+says nothing about how often a pattern holds. The live M4-versus-M5 comparison is **outstanding**:
+a controlled comparison, run by the owner, on matched scenarios with the same models and
+settings. The current harness and live workflow cannot produce it (a live run never schedules a
+dream), so it needs a scenario set and procedure the owner decides outside M5. Until a result is
+recorded, this documentation makes no claim that dreaming improves answers.
 
 ## Streaming chat and truncation
 

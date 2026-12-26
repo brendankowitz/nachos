@@ -46,9 +46,12 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1 -w "%{htt
   [card refresh](/nachos/concepts/dreaming/#deleting-data), queued five minutes later so that a
   burst of deletions makes one. That includes a pair whose own conclusions the purge removed, even
   when nothing depended on them.
-- A [dream](/nachos/concepts/dreaming/) that has started cannot commit for the session once the
+- A session-scoped [dream](/nachos/concepts/dreaming/) that has started cannot commit once the
   purge has fenced it out, and a pending dream scoped to the session is removed with the
-  session's other work.
+  session's other work. Only dreams scoped to the session are fenced: an unscoped dream of one of
+  the workspace's pairs is not, so it can still commit while the purge runs. Its commit checks
+  again that every source it cites is live, and drops a conclusion whose source has gone (the run
+  is then reported as partial, with the reason `invalid_reference`).
 - The session's job stays in the workspace's job list after the session is gone.
 
 ## Delete a workspace
@@ -68,9 +71,10 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo -w "%{http_code}\n"
 
 `DELETE /v3/workspaces/{id}/conclusions/{id}` is different: it tombstones one conclusion at once
 and answers `204`, then queues a delayed card refresh for its pair like the session job does. It
-answers `409` while the workspace is being deleted, and `404` when the conclusion or workspace is
-unknown. The refresh a delayed item waits for is counted as `Pending` in the worker's queue
-status until it is due.
+answers `404` for an unknown workspace and `409` while the workspace is being deleted. A
+conclusion that does not exist, or that is already tombstoned, is not an error: the answer is
+`204` and nothing changes, so no refresh is queued. The refresh a delayed item waits for is
+counted as `Pending` in the worker's queue status until it is due.
 
 ## What the job does
 
