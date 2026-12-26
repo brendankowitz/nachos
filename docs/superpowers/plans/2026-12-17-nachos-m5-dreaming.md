@@ -113,6 +113,7 @@ Tasks 5, 6, 8 ── Task 12 (C: offline evals, drain fix) ── Task 13 (C: do
 - **E11: `EvalResults` comparison section (Task 12).** `EvalResults.cs` gains an optional offline-comparison field and a Markdown section; output of a run without a comparison is unchanged.
 - **E12: comparison-only corpus in a live run (Task 12).** The existing `--corpus` validation in `Program.cs` refuses a comparison-only corpus named explicitly in a live run, as a usage error (exit 2) before any provider or ingestion; `EvalRunSettings` gains no flag. It is tested through the injected `liveAI` seam with a throwing double. The accepted new C files that this plan does not list are `ReplayChatClient.cs` and `DreamComparisonRunTests.cs`.
 - **E13: observation-model documentation (Task 13).** The existing Peer cards paragraph and diagram in `docs/site/src/content/docs/concepts/observation-model.mdx` may be updated to show that M5 card refresh shipped; no other sections are in scope.
+- **E14: Docker-only dream smoke selection (Task 13).** The Portable AppHost filter in `eng/ci/Invoke-CheckedTests.ps1` also excludes `AppHostDreamSmokeTests`. The Sql slice still runs the whole AppHost test project.
 
 **Parallel-start rules**
 

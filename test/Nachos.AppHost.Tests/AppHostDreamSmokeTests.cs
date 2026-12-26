@@ -63,7 +63,7 @@ public sealed class AppHostDreamSmokeTests
             $"/v3/workspaces/{workspace}/schedule_dream", new { dream_type = "omni", observer = "alice" }, cts.Token);
         scheduled.StatusCode.ShouldBe(HttpStatusCode.NoContent);
 
-        // Wait for the dream to end either way, so a failed dream fails the assertions below instead of timing out.
+        // A failing dream can still be in retry backoff when this wait times out.
         await WaitUntilAsync(
             async () => await ScalarAsync(connectionString, workspace, EndedDreams, cts.Token) > 0,
             "ended dream", cts.Token);
