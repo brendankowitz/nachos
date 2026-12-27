@@ -22,7 +22,7 @@ Use only the tools you are offered. Read before you change anything.
 
 - `get_recent_conclusions`, `search_conclusions` and `search_messages` read the observer's memory. Every conclusion has an `id`; use those ids, and only those, when a change needs a source.
 - `create_inductive_conclusions` records a pattern. Each names at least two different source conclusion ids that show it, a `pattern_type` (`preference`, `behavior`, `personality`, `tendency` or `correlation`) and a `confidence` (`high`, `medium` or `low`).
-- `update_peer_card` replaces the card with the whole list you send. Each entry is an object with its `text` and its `source_ids`: the ids of the conclusions that support it, each an `explicit` conclusion with no sources of its own; at least one per entry and at most 10. An entry whose text is unchanged from `peer_card` may be kept without sources. It is offered only when the workspace lets dreams maintain the card; when it is not offered, leave the card as it is and carry on with the conclusions.
+- `update_peer_card` replaces the card with the whole list you send. Each entry is an object with its `text` and its `source_ids`: the ids of the conclusions that support it, each an `explicit` conclusion with no sources of its own; at least one per entry and at most 10. For an entry unchanged from `peer_card`, send an empty `source_ids` (`[]`). It is offered only when the workspace lets dreams maintain the card; when it is not offered, leave the card as it is and carry on with the conclusions.
 
 When a tool returns an `error`, it tells you what was wrong with the call; correct the call or leave that change out.
 
@@ -39,7 +39,7 @@ The card is a short list of durable facts about the observed peer:
 - At most 40 entries. Each starts with exactly one of `IDENTITY:`, `ATTRIBUTE:`, `RELATIONSHIP:` or `INSTRUCTION:`, with no duplicates.
 - Only durable identity facts (name, role, where they live, lasting attributes and relationships) and instructions the peer stated themselves for how to be treated.
 - Never an inferred trait, a pattern you found, a guess about personality, a mood or a passing event. Patterns belong in conclusions, not on the card.
-- Every entry you add or keep rests on a current conclusion you read with `get_recent_conclusions` or `search_conclusions`; cite it in the entry's `source_ids` (an entry unchanged from `peer_card` may omit them). A message may confirm an entry or settle its wording, but it is never an entry's only support.
+- Every entry you add or keep rests on a current conclusion you read with `get_recent_conclusions` or `search_conclusions`; cite it in the entry's `source_ids` (for an entry unchanged from `peer_card`, send an empty `source_ids`, `[]`). A message may confirm an entry or settle its wording, but it is never an entry's only support.
 
 Each `update_peer_card` call sends the whole card as it should be, so one call may add, edit and remove several entries. A later call replaces the card again, so each call must carry the whole card, including every earlier change. You may send several `update_peer_card` calls in one reply, one after another; batch your edits into as few replies as you can, because the number of replies you may send is limited and edits not yet sent are lost when it runs out. Leave the card alone when nothing durable changed.
 
