@@ -12,6 +12,7 @@ using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
+using Nachos.Core.Configuration;
 using Nachos.Core.Dreaming;
 using Nachos.Core.Llm;
 using Nachos.Core.Tests.Deriver;
@@ -571,15 +572,21 @@ internal sealed class DreamHost : IAsyncDisposable
     /// <param name="omni">Replaces the omni run when set.</param>
     /// <param name="cardRefresh">Registers a card refresh run when set.</param>
     /// <param name="services">Changes the registrations last, after the dreamer and the runs above.</param>
+    /// <param name="nachos">Changes the deployment options, whose configuration is every workspace's default.</param>
     public DreamHost(
         IDreamRun? omni = null,
         IDreamRun? cardRefresh = null,
         Action<DreamOptions>? dream = null,
         int maxAttempts = 3,
-        Action<IServiceCollection>? services = null)
+        Action<IServiceCollection>? services = null,
+        Action<NachosOptions>? nachos = null)
     {
         Model = new HookedChat(Chat);
-        Fixture = new WorkerFixture(handlerType: null, configureNachos: options => options.Deriver.MaxAttempts = maxAttempts, configure: builder =>
+        Fixture = new WorkerFixture(handlerType: null, configureNachos: options =>
+        {
+            options.Deriver.MaxAttempts = maxAttempts;
+            nachos?.Invoke(options);
+        }, configure: builder =>
         {
             builder.UseChatClient((_, _) => Model);
             builder.Services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(new FlakyEmbeddingGenerator());

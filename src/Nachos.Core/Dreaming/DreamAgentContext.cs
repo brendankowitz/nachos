@@ -54,6 +54,12 @@ public sealed class DreamAgentContext
     public VisibilityPolicy Policy { get; }
 
     /// <summary>
+    /// Whether the specialist may be offered <c>update_peer_card</c>: the run's <see cref="DreamRunContext.MayWriteCard"/>,
+    /// the workspace's resolved <c>peer_card.create</c>. It does not change <see cref="ToUserMessage"/>.
+    /// </summary>
+    public bool MayWriteCard { get; init; } = true;
+
+    /// <summary>
     /// The card entries the agent starts from, or null when it starts from no card: there is none, the request rebuilds it,
     /// or the policy hides cards.
     /// </summary>
