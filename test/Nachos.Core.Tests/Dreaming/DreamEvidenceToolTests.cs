@@ -36,7 +36,7 @@ public sealed class DreamEvidenceToolTests
             ("hidden by policy", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.InS2.PublicId)),
                 VisibilityPolicy.Create(["S1"], null), ["items[0].replaced_by", $"'{m.InS2.PublicId}'"]),
             ("self", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Target.PublicId)), null,
-                ["items[0].replaced_by", $"'{m.Target.PublicId}'"]),
+                ["items[0].replaced_by", $"'{m.Target.PublicId}'", "is the conclusion being deleted"]),
             ("tied", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Tied.PublicId)), null,
                 ["items[0].replaced_by", $"'{m.Tied.PublicId}'"]),
             ("older", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Older.PublicId)), null,
