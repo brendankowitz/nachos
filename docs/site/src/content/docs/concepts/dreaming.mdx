@@ -208,8 +208,8 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
 - **Deduction** finds updates, logical implications and contradictions. A deductive conclusion
   needs at least one live source. To delete an outdated or superseded conclusion, the tool takes
   `{id, reason, replaced_by}`. The replacement must be a different conclusion from the same
-  observer/observed pair, created strictly later than the one being deleted. The limit is
-  `Dream:MaxDeletionsPerSpecialist` (25) per specialist run.
+  observer/observed pair, created strictly later than the one being deleted, and it must meet
+  the evidence rules below. The limit is `Dream:MaxDeletionsPerSpecialist` (25) per specialist run.
 - **Induction** finds patterns across conclusions. It needs at least two distinct sources, a
   `pattern_type` (`preference`, `behavior`, `personality`, `tendency`, `correlation`) and a
   `confidence` (`high`, `medium`, `low`).
@@ -228,7 +228,7 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   the dream's own collection and be live and visible to the observer. The commit checks again
   that every cited source is still live.
 - **Evidence for deletes and card updates.** Each conclusion cited as evidence must be live
-  and visible to the observer, belong to the same pair, be at level `explicit`, and have no
+  (not deleted) and visible to the observer, belong to the same pair, be at level `explicit`, and have no
   source conclusions of its own. Within a specialist run, a conclusion cited as a replacement
   or card source cannot be deleted, and a conclusion
   being deleted cannot be cited in either role. Each call is checked in full; an error stages
