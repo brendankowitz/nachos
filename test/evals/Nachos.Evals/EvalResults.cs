@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using static Nachos.Evals.MarkdownText;
 
 namespace Nachos.Evals;
 
@@ -86,18 +87,18 @@ internal sealed record EvalResults(
     public string ToMarkdown()
     {
         var md = new MarkdownBuilder();
-        md.Line($"# Nachos eval run {Cell(RunId)}").Line();
+        md.Line($"# Nachos eval run {Literal(RunId)}").Line();
         md.Header("Field", "Value");
         md.Row("Mode", EvalJson.Name(Mode));
-        md.Row("Git SHA", Cell(GitSha));
+        md.Row("Git SHA", Literal(GitSha));
         md.Row("Started", StartedAt.ToString("O", CultureInfo.InvariantCulture));
         md.Row("Completed", CompletedAt.ToString("O", CultureInfo.InvariantCulture));
-        md.Row("Corpora", string.Join(", ", Corpora.Select(corpus => $"{Cell(corpus.Id)} v{Number(corpus.Version)}")));
-        md.Row("Levels", string.Join(", ", Levels.Select(Cell)));
-        md.Row("Prompts", string.Join(", ", Prompts.Select(Cell)));
+        md.Row("Corpora", string.Join(", ", Corpora.Select(corpus => $"{Literal(corpus.Id)} v{Number(corpus.Version)}")));
+        md.Row("Levels", string.Join(", ", Levels.Select(Literal)));
+        md.Row("Prompts", string.Join(", ", Prompts.Select(Literal)));
         md.Row("Model deployments", ModelDeployments is null
             ? "none (offline)"
-            : string.Join(", ", ModelDeployments.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => $"{Cell(pair.Key)}: {Cell(pair.Value)}")));
+            : string.Join(", ", ModelDeployments.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => $"{Literal(pair.Key)}: {Literal(pair.Value)}")));
 
         md.Line().Line("## Metrics").Line();
         md.Header("Metric", "Value");
@@ -114,7 +115,7 @@ internal sealed record EvalResults(
         md.Header("Operation", "Prompt", "Model", "Calls", "Input tokens", "Output tokens", "Cost");
         foreach (var row in Usage)
         {
-            md.Row(EvalJson.Name(row.Operation), row.Prompt is { } prompt ? Cell(prompt) : "none", Cell(row.Model), Number(row.Calls),
+            md.Row(EvalJson.Name(row.Operation), row.Prompt is { } prompt ? Literal(prompt) : "none", Literal(row.Model), Number(row.Calls),
                 Number(row.InputTokens), Number(row.OutputTokens), RowCost(row));
         }
 
@@ -125,7 +126,7 @@ internal sealed record EvalResults(
         md.Header("Corpus", "Question", "Kind", "Level", "Verdict", "Conclusions", "Messages", "Tool calls", "Input tokens", "Output tokens");
         foreach (var row in Questions)
         {
-            md.Row(Cell(row.Corpus), Cell(row.Question), EvalJson.Name(row.Kind), Cell(row.Level), EvalJson.Name(row.Verdict),
+            md.Row(Literal(row.Corpus), Literal(row.Question), EvalJson.Name(row.Kind), Literal(row.Level), EvalJson.Name(row.Verdict),
                 Number(row.Evidence.Conclusions), Number(row.Evidence.Messages), Number(row.Evidence.ToolCalls),
                 Tokens(row.InputTokens), Tokens(row.OutputTokens));
         }
@@ -285,7 +286,7 @@ internal sealed record EvalResults(
         md.Header(keyHeader, "Correct", "Total", "Accuracy");
         foreach (var row in rows)
         {
-            md.Row(Cell(row.Key), Number(row.Correct), Number(row.Total), Percent(row.Accuracy));
+            md.Row(Literal(row.Key), Number(row.Correct), Number(row.Total), Percent(row.Accuracy));
         }
     }
 
@@ -306,9 +307,6 @@ internal sealed record EvalResults(
     private static string Percent(double share) => (share * 100).ToString("0.0", CultureInfo.InvariantCulture) + "%";
 
     private static string Number(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
-
-    /// <summary>Text from the run (ids, model names) made safe for one table cell.</summary>
-    private static string Cell(string text) => text.Replace("|", "\\|", StringComparison.Ordinal).ReplaceLineEndings(" ");
 
     /// <summary>Builds Markdown with <c>\n</c> line endings, so a summary is byte-identical on every platform.</summary>
     private sealed class MarkdownBuilder
