@@ -54,7 +54,7 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1 -w "%{htt
   purge has fenced it out, and a pending dream scoped to the session is removed with the
   session's other work. Only dreams scoped to the session are fenced: an unscoped dream of one of
   the workspace's pairs is not, so it can still commit while the purge runs. Its commit checks
-  again that every source it cites is live, and drops a conclusion whose source has gone (the run
+  again that the sources of each new conclusion are live, and drops a conclusion whose source has gone (the run
   is then reported as partial, with the reason `invalid_reference`).
 - The session's job stays in the workspace's job list after the session is gone.
 

@@ -114,8 +114,8 @@ not pass a pricing file.
 Each successful console run writes `<out>/<run-id>.json` and `<out>/<run-id>.md`. The
 Markdown summary is rendered from the same record. Both a fresh run and `report` render
 corpus and result text literally, not as Markdown formatting. This does not alter the
-structured values in JSON. Neither output file is overwritten. The JSON uses `snake_case`
-and includes:
+structured values in JSON. Some Markdown renderers may still turn a bare email address
+into a link. Neither output file is overwritten. The JSON uses `snake_case` and includes:
 
 | Field | What it records |
 | --- | --- |

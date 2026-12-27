@@ -206,8 +206,10 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
 | `dream-card-refresh` | `search_conclusions`, `search_messages`, `update_peer_card` |
 
 - **Deduction** finds updates, logical implications and contradictions. A deductive conclusion
-  needs at least one live source; it may delete only conclusions that are outdated or superseded,
-  at most `Dream:MaxDeletionsPerSpecialist` (25) per run.
+  needs at least one live source. To delete an outdated or superseded conclusion, the tool takes
+  `{id, reason, replaced_by}`. The replacement must be a different conclusion from the same
+  observer/observed pair, created strictly later than the one being deleted. The limit is
+  `Dream:MaxDeletionsPerSpecialist` (25) per specialist run.
 - **Induction** finds patterns across conclusions. It needs at least two distinct sources, a
   `pattern_type` (`preference`, `behavior`, `personality`, `tendency`, `correlation`) and a
   `confidence` (`high`, `medium`, `low`).
@@ -215,12 +217,19 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   `false`, the deduction and induction specialists are not offered `update_peer_card`, and their
   prompts say to leave the card as it is. Their other tools are unchanged.
 - **The peer card** holds at most 40 entries, each prefixed `IDENTITY:`, `ATTRIBUTE:`,
-  `RELATIONSHIP:` or `INSTRUCTION:`. The tool takes the whole proposed list, and a card write is
-  a compare-and-set on the card's last-update time, so a `PUT .../card` of your own that lands
-  during a dream is normally detected and not overwritten (a write in the very same clock tick
-  cannot be told apart).
-- Every source id is validated against the dream's own collection and the observer's visibility
-  as the tool runs, and again at commit.
+  `RELATIONSHIP:` or `INSTRUCTION:`. The tool takes the whole proposed list as `{text, source_ids}`
+  entries, with 1 to 10 conclusion IDs per entry. An `omni` specialist can send `source_ids: []`
+  for text unchanged from its starting card; induction starts from the card returned by
+  deduction's commit. A `card_refresh` needs sources for every entry it includes, even unchanged
+  ones. The stored card is still a list of strings, and `PUT .../card` is unchanged. A dream
+  writes the card only if its last-update time still matches, so a concurrent write is normally
+  detected (a write in the very same clock tick cannot be told apart).
+- **Evidence for deletes and card updates** must be live and visible to the observer, from the
+  same pair, at level `explicit`, and have no source conclusions of its own. Within a specialist
+  run, a conclusion cited as a replacement or card source cannot be deleted, and a conclusion
+  being deleted cannot be cited in either role. Each call is checked in full; an error stages
+  nothing. These checks establish that the evidence exists and is eligible when the change is
+  staged, not that the proposed deletion or card text follows from it.
 
 A specialist run is bounded by `Dream:MaxToolRounds` (12) rounds of tool calls and by one budget of
 `Dream:MaxInputTokens` (32,000) tokens for the transcript it builds, counting each part once.
@@ -286,8 +295,8 @@ Deletion keeps dreamed conclusions honest.
 - A **session-scoped** dream that has started is fenced out of its commit when its session or
   workspace is deleted, so it cannot write conclusions for data that is gone. A pending scoped
   dream is removed with its session. An unscoped dream is not fenced by a session deletion; it
-  can still commit, but its commit checks again that the conclusions it cites are live and drops
-  the ones that are not (reported as `invalid_reference`). A workspace deletion fences every
+  can still commit, but its commit drops a new conclusion if any of its sources is no longer
+  live (reported as `invalid_reference`). A workspace deletion fences every
   started dream of the workspace.
 
 See [Delete sessions and workspaces](/nachos/guides/delete-data/).

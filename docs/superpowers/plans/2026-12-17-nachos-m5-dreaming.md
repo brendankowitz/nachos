@@ -705,6 +705,14 @@ A corrective task added after Task 13, not one of the numbered Tasks 1 to 13. It
 - **Docs (this follow-up, M5-13b).** `concepts/dreaming.mdx`, `guides/delete-data.mdx`, `README.md`, `getting-started/introduction.mdx`, the `## Dreaming` prose in `eng/DocsGen/OptionsReference.cs` (regenerates `reference/options.mdx`), and spec §8, §9.3, §10.4, §10.5, §11.2 Q8, §11.10 and §13 state this as above. Review facts to verify: the claims match `DreamHandler.EndAsync`, `DeductionSpecialist`, `InductionSpecialist` and `NachosService.ScheduleDreamAsync`.
 - **CI (E17).** The `sql-integration` timeout rises from 90 to 120 minutes.
 
+## Task M5-15: Evidence for dream deletions and card updates (corrective; completed)
+
+`dream-evidence@2` supersedes the original tool shapes in Tasks 4 to 6: deletion items require a newer `replaced_by` conclusion, and card entries carry `source_ids`. Both cite live, visible, explicit conclusions of the same pair with no source conclusions of their own. Only unchanged `omni` card entries may omit evidence by sending an empty array. Tools check each call in full before staging changes; a conclusion cannot be both evidence and a deletion in the same specialist run. Stored cards and `PUT P/card` are unchanged. M5-18A documents the staging contract in the spec and the Dreaming concept page.
+
+## Task M5-17: Literal Markdown in eval reports (corrective; completed)
+
+Fresh and saved-results reports render corpus and result text literally at the shared Markdown output boundary. The structured JSON stays unchanged. Regression tests cover both report paths.
+
 ## Requirement-to-task mapping
 
 | Requirement (m5-scope@1) | Task(s) | Pinned by |

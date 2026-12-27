@@ -3,6 +3,7 @@ using System.Text;
 
 namespace Nachos.Evals;
 
+/// <summary>Encodes report text for literal rendering in Markdown.</summary>
 internal static class MarkdownText
 {
     // Character references keep delimiters, bare autolinks, and line breaks
