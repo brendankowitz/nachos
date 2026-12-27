@@ -47,6 +47,7 @@ public sealed class DreamEvidenceToolTests
                     DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId), DreamArgs.Deletion(m.Older.PublicId, m.Derived.PublicId)),
                 null, ["items[1].replaced_by", $"'{m.Derived.PublicId}'"]),
         };
+        var lookupErrors = new Dictionary<string, string>();
 
         foreach (var (name, arguments, policy, expected) in cases)
         {
@@ -54,6 +55,10 @@ public sealed class DreamEvidenceToolTests
             var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(policy: policy), staged, maxDeletions: 25);
 
             var error = Error(await CallAsync(tool, arguments), name);
+            if (name is "unknown" or "foreign pair" or "hidden by policy")
+            {
+                lookupErrors.Add(name, error);
+            }
 
             foreach (var fragment in expected)
             {
@@ -62,6 +67,11 @@ public sealed class DreamEvidenceToolTests
 
             ShouldStageNothing(staged, name);
         }
+
+        ShouldHaveUniformNotFoundErrors(
+            (lookupErrors["unknown"], "no-such-id"),
+            (lookupErrors["foreign pair"], m.Foreign.PublicId),
+            (lookupErrors["hidden by policy"], m.InS2.PublicId));
 
         // (control) The same target with a valid replacement is staged, and so is its replacement's citation.
         var accepted = new DreamStagedChanges();
@@ -194,11 +204,16 @@ public sealed class DreamEvidenceToolTests
                 ["entries[0].source_ids", $"'{m.Derived.PublicId}'"]),
             ("too many", DreamArgs.Card(DreamArgs.Entry(unchanged, elevenSources)), context, ["entries[0].source_ids", "10"]),
         };
+        var lookupErrors = new Dictionary<string, string>();
 
         foreach (var (name, arguments, caseContext, expected) in cases)
         {
             var staged = new DreamStagedChanges();
             var error = Error(await CallAsync(new UpdatePeerCardTool(f.Conclusions, caseContext, staged), arguments), name);
+            if (name is "unknown" or "foreign" or "hidden")
+            {
+                lookupErrors.Add(name, error);
+            }
 
             foreach (var fragment in expected)
             {
@@ -207,6 +222,11 @@ public sealed class DreamEvidenceToolTests
 
             ShouldStageNothing(staged, name);
         }
+
+        ShouldHaveUniformNotFoundErrors(
+            (lookupErrors["unknown"], "no-such-id"),
+            (lookupErrors["foreign"], m.Foreign.PublicId),
+            (lookupErrors["hidden"], m.InS2.PublicId));
 
         // (control) The unchanged entry may go without sources, missing or empty, beside a new entry that cites one.
         foreach (var keep in new[] { DreamArgs.Unsourced(unchanged), DreamArgs.Entry(unchanged) })
@@ -316,6 +336,12 @@ public sealed class DreamEvidenceToolTests
 
     private static Task<JsonObject> CallAsync(AIFunction tool, JsonObject arguments) =>
         DreamToolKit.CallAsync([tool], tool.Name, arguments);
+
+    private static void ShouldHaveUniformNotFoundErrors(params (string Error, string Id)[] errors) =>
+        errors.Select(x => x.Error.Replace($"'{x.Id}'", "'<id>'", StringComparison.Ordinal))
+            .Distinct()
+            .Count()
+            .ShouldBe(1);
 
     private static string Error(JsonObject result, string? because = null) =>
         result["error"].ShouldNotBeNull($"{because}: an error result, not {result.ToJsonString()}").GetValue<string>();
