@@ -15,16 +15,14 @@ namespace Nachos.Core.Dreaming.Tools;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The whole call is checked before anything is staged: every id must be a live conclusion of the dream's collection that
-/// the dream's policy shows, and not one this run cited as evidence (a replacement or a card source); the run's cap must
-/// hold; and every <c>replaced_by</c> must be another live conclusion of the collection that the policy shows, of level
-/// <see cref="ConclusionLevel.Explicit"/> and with no source conclusions, created strictly after its target, and not staged
-/// for deletion in this run (before, or as a target of
-/// the same call). A replacement that is explicit and has no sources is never taken by the commit's support cascade, so the
-/// deletion cannot
-/// remove the evidence it rests on. A violation is answered with <see cref="BoundDialecticTool.ErrorResult"/> naming the
-/// offending argument or id, and nothing of the call is staged. The reason is checked, not stored: the tombstone is the
-/// change.
+/// The whole call is checked before anything is staged: every id must be a live conclusion of the dream's collection
+/// that the dream's policy shows, and not one this run cited as evidence (a replacement or a card source); the run's
+/// cap must hold; and every <c>replaced_by</c> must be another live conclusion of the collection that the policy
+/// shows, of level <see cref="ConclusionLevel.Explicit"/> and with no source conclusions, created strictly after
+/// its target, and not staged for deletion in this run (before, or as a target of the same call). A replacement that
+/// is explicit and has no sources is never taken by the commit's support cascade, so the deletion cannot remove the
+/// evidence it rests on. A violation is answered with <see cref="BoundDialecticTool.ErrorResult"/> naming the offending
+/// argument or id, and nothing of the call is staged. The reason is checked, not stored: the tombstone is the change.
 /// </para>
 /// <para>
 /// The check proves that the replacement exists, as described, when the deletion is staged; it does not prove that the
@@ -64,7 +62,7 @@ public sealed class DeleteConclusionsTool : AIFunction
 
     public override string Description =>
         "Deletes conclusions that are outdated (a newer conclusion replaces them) or superseded (a newer one says the same, "
-        + "better), each with its reason and replaced_by:         the id of the newer conclusion that replaces it, an explicit conclusion "
+        + "better), each with its reason and replaced_by: the id of the newer conclusion that replaces it, an explicit conclusion "
         + "(with no source conclusions of its own) and not deleted in this task. A conclusion you cite as a replacement or as "
         + $"a card source cannot be deleted in this task. At most {_maxDeletions} conclusions in this task. The deletions are "
         + "saved when you finish.";

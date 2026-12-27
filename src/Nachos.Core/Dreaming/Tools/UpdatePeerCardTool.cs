@@ -15,15 +15,16 @@ namespace Nachos.Core.Dreaming.Tools;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Every entry cites 1 to <see cref="MaxSourcesPerEntry"/> conclusions (the cap bounds the reads of one call); each must be
-/// a live conclusion of the dream's collection that the dream's policy shows, of level <see cref="ConclusionLevel.Explicit"/>
-/// with no source conclusions, and not staged for
-/// deletion in this run. A conclusion that is explicit and has no sources is never taken by the commit's support cascade. The one exception is
-/// an omni dream: an entry whose text is ordinally identical to an entry of the card the specialist started from
-/// (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin returned, for Induction the card the Deduction
-/// commit returned) may cite nothing; sources it does cite are checked like any other. A card refresh has no exception, not
-/// even for an entry kept from the current card. An empty card cites nothing and is valid. Only the texts are staged as the
-/// card; the sources are recorded as cited in the run's <see cref="DreamStagedChanges"/>, which then refuses to delete them.
+/// Every entry cites 1 to <see cref="MaxSourcesPerEntry"/> conclusions (the cap bounds the reads of one
+/// call); each must be a live conclusion of the dream's collection that the dream's policy shows, of level
+/// <see cref="ConclusionLevel.Explicit"/> with no source conclusions, and not staged for deletion in this
+/// run. A conclusion that is explicit and has no sources is never taken by the commit's support cascade.
+/// The one exception is an omni dream: an entry whose text is ordinally identical to an entry of the card
+/// the specialist started from (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin
+/// returned, for Induction the Deduction commit returned) may cite nothing; sources it does cite are
+/// checked like any other. A card refresh has no exception, not even for an entry kept from the current
+/// card. An empty card cites nothing and is valid. Only the texts are staged as the card; the sources are
+/// recorded as cited in the run's <see cref="DreamStagedChanges"/>, which then refuses to delete them.
 /// </para>
 /// <para>
 /// The check proves that the cited conclusions exist, as described, when the card is staged; it does not prove that an
@@ -60,8 +61,8 @@ public sealed class UpdatePeerCardTool : AIFunction
     public override string Description =>
         "Replaces the peer card with the entries given: send the whole card as it should be; one call may add, edit and remove "
         + "several entries. At most 40 entries, with no duplicates. Each entry has its text, starting with IDENTITY:, "
-        + "ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:, and its source_ids:         1 to 10 ids of explicit conclusions with no "
-                + "source conclusions of their own that support it and are not deleted in this task. "
+        + "ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:, and its source_ids: 1 to 10 ids of explicit conclusions with no "
+        + "source conclusions of their own that support it and are not deleted in this task. "
         + (_context.Request.Type == DreamType.Omni
             ? "An entry whose text is unchanged from the card you started from may have empty source_ids. "
             : "Every entry needs source_ids, including one kept unchanged from the current card. ")
