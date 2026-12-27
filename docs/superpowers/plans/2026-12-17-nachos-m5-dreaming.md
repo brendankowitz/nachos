@@ -116,6 +116,7 @@ Tasks 5, 6, 8 ── Task 12 (C: offline evals, drain fix) ── Task 13 (C: do
 - **E14: Docker-only dream smoke selection (Task 13).** The Portable AppHost filter in `eng/ci/Invoke-CheckedTests.ps1` also excludes `AppHostDreamSmokeTests`. The Sql slice still runs the whole AppHost test project.
 - **E15: shared AppHost container collection (Task 13, parent D-42).** The existing `test/Nachos.AppHost.Tests/AppHostSmokeTests.cs` takes one added line, `[Collection("AppHost containers")]`, and `AppHostDreamSmokeTests` carries the same attribute, so the two Docker-backed smoke classes never run at the same time (each starts the whole AppHost and its SQL Server container). No fixture, collection definition or assembly-wide parallelism change; `AppHostModelTests` stays parallel.
 - **E16: `MaxInputTokens` documentation comment (Task 13 review, parent D-45).** `src/Nachos.Core/Dreaming/DreamOptions.cs` gets a corrected XML doc on `MaxInputTokens` and nothing else: the budget is one `InputBudget` per specialist run (created in each specialist's `RunAsync`, charged by `DreamAgentLoop` as the transcript grows), not a limit on each model call. It feeds the generated options reference. No behaviour change.
+- **E17: `sql-integration` CI timeout (parent D-49, parent D-50).** `.github/workflows/ci.yml` raises `timeout-minutes` of the `sql-integration` job (Complete SQL, CLI, and AppHost suites (Docker)) from 90 to 120. Tamal asked for it; parent D-49 decided it using a gpt-6.3-astra proxy, not the owner. Evidence (parent D-50): no AppHost Docker smoke had finished before the 90-minute timeout, and one Docker startup had begun. This is a runner budget, not a claim that the smoke passes. Merged as `82df383`.
 
 **Parallel-start rules**
 
@@ -693,6 +694,15 @@ Reuse decisions, with reasons:
 - [ ] **Step 5:** Spec edit: yes (this is the owner of every row in the amendments table). Commit: `docs(dream): document dreaming and amend the spec for M5`.
 
 ---
+
+## Task M5-14: Dreams honour `peer_card.create` (corrective; completed)
+
+A corrective task added after Task 13, not one of the numbered Tasks 1 to 13. Its decisions are **parent D-43 and parent D-44** (the coordinator's decision log). They are not rows of this plan's D-table, whose own D43 is the outcome typing; the plan has no D-row for them.
+
+- **Behaviour (parent D-43).** `DreamHandler` resolves the workspace `peer_card.create` over the deployment default (unset means `true`) from the same read as `dream.enabled` and `reasoning.enabled`. When it is `false`, an `omni` dream's specialists are not offered `update_peer_card` (`DreamRunContext.MayWriteCard`, `DreamAgentContext.MayWriteCard`; the phases, commits and conclusions are otherwise unchanged), and a `card_refresh` ends as `cancelled_disabled` with no model call, leaving the card unchanged. Scheduling is unchanged: every trigger still enqueues, and `POST schedule_dream` still answers `204` when otherwise valid. Deletion still queues its refresh and never erases card entries by itself; `PUT P/card` is unchanged. `peer_card.use`, custom instructions and session-level configuration are not read by dreams. The run switches stay distinct from the card-write gate.
+- **Prompts (parent D-44).** One line in each of `dream-deduction.v1.md` and `dream-induction.v1.md` was updated **in place** (no version bump): `update_peer_card` is offered only when the workspace lets dreams maintain the card.
+- **Docs (this follow-up, M5-13b).** `concepts/dreaming.mdx`, `guides/delete-data.mdx`, `README.md`, `getting-started/introduction.mdx`, the `## Dreaming` prose in `eng/DocsGen/OptionsReference.cs` (regenerates `reference/options.mdx`), and spec §8, §9.3, §10.4, §10.5, §11.2 Q8, §11.10 and §13 state this as above. Review facts to verify: the claims match `DreamHandler.EndAsync`, `DeductionSpecialist`, `InductionSpecialist` and `NachosService.ScheduleDreamAsync`.
+- **CI (E17).** The `sql-integration` timeout rises from 90 to 120 minutes.
 
 ## Requirement-to-task mapping
 

@@ -7,7 +7,7 @@ sidebar:
 
 Memory formation writes **explicit** conclusions: facts that a message states. **Dreaming** is
 the background pass that reads those conclusions again, long after the messages, and writes
-what no single message states: deductions, inductions and an updated
+what no single message states: deductions, inductions and, where the workspace allows it, an updated
 [peer card](/nachos/concepts/observation-model/). It runs in the worker, never inside a request.
 
 :::caution[Experimental]
@@ -28,7 +28,7 @@ and is claimed under a fenced lease. There are two types:
 | Type | Triggers | What it does |
 | --- | --- | --- |
 | `omni` | `manual`, or when the pair is idle and due (below) | Runs the deduction specialist, then the induction specialist. |
-| `card_refresh` | `manual`, or a deletion that removed conclusions | Re-reads the conclusions and updates the peer card only. |
+| `card_refresh` | `manual`, or a deletion that removed conclusions | Re-reads the conclusions and updates the peer card only. When the workspace does not let dreams write cards (below), it ends before any model call and the card is left as it is. |
 
 ```mermaid
 flowchart LR
@@ -89,6 +89,20 @@ Dreaming is on unless switched off: the resolved configuration keys `dream.enabl
 dreams, including manual ones. Only the workspace's values (over the deployment default) are read:
 a session's `dream` configuration is accepted and stored but does not currently affect dreams, and
 neither does `dream.custom_instructions` at any level; no dream prompt uses it.
+
+Whether a dream may **write the peer card** is a separate switch from whether it runs. The
+workspace's `peer_card.create` (over the deployment default; unset means `true`) is read at the same
+time as the two run switches, each time the worker starts the dream. When it is `false`:
+
+- an `omni` dream still runs both specialists and commits their conclusions as usual, but neither
+  specialist is offered `update_peer_card`, so the card is left as it is;
+- a `card_refresh` dream, which does nothing but write the card, runs no model and ends as
+  `cancelled_disabled`, leaving the current card unchanged.
+
+Requests are accepted either way: a manual `schedule_dream` still answers `204` when it is otherwise
+valid, and a deletion still queues its refresh; the switch takes effect when the worker starts the
+dream. `peer_card.use` and the session's `peer_card` configuration are not read by dreams, and your
+own `PUT .../card` is not affected by any of this.
 
 ## Manual dreams
 
@@ -198,6 +212,9 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
 - **Induction** finds patterns across conclusions. It needs at least two distinct sources, a
   `pattern_type` (`preference`, `behavior`, `personality`, `tendency`, `correlation`) and a
   `confidence` (`high`, `medium`, `low`).
+- **Which tools are offered** depends on the workspace's `peer_card.create` (above): when it is
+  `false`, the deduction and induction specialists are not offered `update_peer_card`, and their
+  prompts say to leave the card as it is. Their other tools are unchanged.
 - **The peer card** holds at most 40 entries, each prefixed `IDENTITY:`, `ATTRIBUTE:`,
   `RELATIONSHIP:` or `INSTRUCTION:`. The tool takes the whole proposed list, and a card write is
   a compare-and-set on the card's last-update time, so a `PUT .../card` of your own that lands
@@ -219,7 +236,7 @@ canonical text and in telemetry.
 | --- | --- |
 | `succeeded` | The dream finished without a partial reason (two specialists for `omni`, one for `card_refresh`). |
 | `partially_succeeded` | One specialist failed, or a commit dropped a row. The reasons are `card_conflict`, `deduction_failed`, `induction_failed`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
-| `cancelled` | A gate stopped holding (`cancelled_not_due`, `cancelled_new_activity`) or dreaming was switched off (`cancelled_disabled`). Nothing was consumed. |
+| `cancelled` | A gate stopped holding (`cancelled_not_due`, `cancelled_new_activity`), or dreaming was switched off, or a `card_refresh` may not write the card because `peer_card.create` is `false` (both `cancelled_disabled`). Nothing was consumed. |
 | `deleted` | The resource was deleted first (`resource_deleted`, `superseded_by_workspace_deletion`). |
 | `failed` | Dead-lettered after repeated failures. |
 
@@ -239,8 +256,8 @@ allowlist, or one with no explicit match, reads no derived rows. The `get_reason
 takes a `direction` of `premises`, `derived` or `both`, to walk
 from a conclusion to what it was built from or to what was built on it.
 
-Dreamed conclusions are real conclusions. They show up in list, query and representation reads and
-in the peer card, and chat can cite them. Message citations of a conclusion grow only through the
+Dreamed conclusions are real conclusions. They show up in list, query and representation reads, and
+chat can cite them; a dream may also update the peer card from them, when the workspace allows it. Message citations of a conclusion grow only through the
 Deriver: when it corroborates an existing conclusion in a later batch, the new message ids are
 added to its cited message ids. When the Deriver replaces a conclusion's content with a fuller fact, the
 replacement adds no message citation (a conclusion keeps only the citations it already had), and
@@ -261,6 +278,10 @@ Deletion keeps dreamed conclusions honest.
 - The affected pairs include the pair that owned a conclusion that was removed. A **session
   purge** refreshes the pairs whose own conclusions it removed, even when nothing depended on
   them. A direct `DELETE .../conclusions/{id}` refreshes its own pair too.
+- Deletion never erases peer card entries by itself; only a refresh that may write the card can
+  change them. When the workspace's `peer_card.create` is `false`, the queued refresh ends as
+  `cancelled_disabled`, so an entry learned from deleted content stays until you edit the card with
+  `PUT .../card`, or card creation is enabled again and a later dream updates it.
 - A purge never fails because its workspace is being deleted: it skips the refresh.
 - A **session-scoped** dream that has started is fenced out of its commit when its session or
   workspace is deleted, so it cannot write conclusions for data that is gone. A pending scoped
