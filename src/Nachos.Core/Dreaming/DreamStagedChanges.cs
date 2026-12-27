@@ -6,11 +6,17 @@ namespace Nachos.Core.Dreaming;
 /// What one specialist run's mutation tools staged: validated changes held in memory until the run's one fenced commit
 /// (<see cref="ToCommit"/>). A model's call reaches storage only through it.
 /// </summary>
-/// <remarks>Not thread-safe: the agent loop invokes one tool at a time.</remarks>
+/// <remarks>
+/// It never holds a conclusion both staged for deletion and cited as evidence (a deletion's replacement or a card source)
+/// in this run: the commit's support cascade would otherwise take the evidence with the deletion (dream-evidence@1). Not
+/// thread-safe: the agent loop invokes one tool at a time.
+/// </remarks>
 public sealed class DreamStagedChanges
 {
     private readonly List<NewConclusion> _created = [];
     private readonly List<string> _tombstoned = [];
+    // Every conclusion cited in this run, including by a card a later call replaced: what it supported may still be staged.
+    private readonly HashSet<string> _cited = new(StringComparer.Ordinal);
 
     /// <summary>The conclusions to create, in the order they were staged.</summary>
     public IReadOnlyList<NewConclusion> Created => _created;
@@ -48,10 +54,27 @@ public sealed class DreamStagedChanges
         _created.AddRange(conclusions);
     }
 
-    /// <summary>Stages the conclusions <paramref name="ids"/> for tombstoning; an id staged before is not staged twice.</summary>
-    public void Tombstone(IReadOnlyList<string> ids)
+    /// <summary>The public ids of every conclusion this run cited as a replacement or a card source, in any call.</summary>
+    public IReadOnlySet<string> CitedConclusionIds => _cited;
+
+    /// <summary>
+    /// Stages the conclusions <paramref name="ids"/> for tombstoning, and cites <paramref name="replacements"/>, the
+    /// conclusions that replace them; an id staged before is not staged twice.
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// An id is cited in this run, or among <paramref name="replacements"/>; or a replacement is staged for deletion. Nothing
+    /// is staged.
+    /// </exception>
+    public void Tombstone(IReadOnlyList<string> ids, IReadOnlyCollection<string> replacements)
     {
         ArgumentNullException.ThrowIfNull(ids);
+        ArgumentNullException.ThrowIfNull(replacements);
+        if (ids.FirstOrDefault(id => _cited.Contains(id) || replacements.Contains(id, StringComparer.Ordinal)) is { } cited)
+        {
+            throw new ArgumentException($"Conclusion '{cited}' is cited in this run and cannot be deleted.", nameof(ids));
+        }
+
+        RequireNotTombstoned(replacements, nameof(replacements));
         foreach (var id in ids)
         {
             if (!_tombstoned.Contains(id, StringComparer.Ordinal))
@@ -59,6 +82,8 @@ public sealed class DreamStagedChanges
                 _tombstoned.Add(id);
             }
         }
+
+        _cited.UnionWith(replacements);
     }
 
     /// <summary>
@@ -73,16 +98,33 @@ public sealed class DreamStagedChanges
             [.. _created], [.. _tombstoned], CardEntries, expectedCardUpdatedAt, phase, [.. partialReasons], complete);
     }
 
-    /// <summary>Replaces the staged card with <paramref name="entries"/>; a later call replaces it again.</summary>
-    /// <exception cref="ArgumentException"><paramref name="entries"/> breaks <see cref="PeerCardPolicy"/>.</exception>
-    public void SetCard(IReadOnlyList<string> entries)
+    /// <summary>
+    /// Replaces the staged card with <paramref name="entries"/>, and cites <paramref name="sourceIds"/>, the conclusions its
+    /// entries rest on; a later call replaces the card again.
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="entries"/> breaks <see cref="PeerCardPolicy"/>, or a source is staged for deletion. Nothing is staged.
+    /// </exception>
+    public void SetCard(IReadOnlyList<string> entries, IReadOnlyCollection<string> sourceIds)
     {
         ArgumentNullException.ThrowIfNull(entries);
+        ArgumentNullException.ThrowIfNull(sourceIds);
         if (PeerCardPolicy.Validate(entries) is { } reason)
         {
             throw new ArgumentException($"The card breaks the peer card policy: {reason}", nameof(entries));
         }
 
+        RequireNotTombstoned(sourceIds, nameof(sourceIds));
         CardEntries = [.. entries];
+        _cited.UnionWith(sourceIds);
+    }
+
+    /// <exception cref="ArgumentException">One of <paramref name="evidence"/> is staged for deletion.</exception>
+    private void RequireNotTombstoned(IReadOnlyCollection<string> evidence, string parameterName)
+    {
+        if (evidence.FirstOrDefault(id => _tombstoned.Contains(id, StringComparer.Ordinal)) is { } staged)
+        {
+            throw new ArgumentException($"Conclusion '{staged}' is staged for deletion and cannot be cited.", parameterName);
+        }
     }
 }

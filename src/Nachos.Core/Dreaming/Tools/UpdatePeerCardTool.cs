@@ -1,68 +1,112 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
+using Nachos.Abstractions.Domain;
 using Nachos.Core.Dialectic.Tools;
+using Nachos.Core.Memory;
 
 namespace Nachos.Core.Dreaming.Tools;
 
 /// <summary>
-/// <c>update_peer_card</c>: proposes the whole card as it should be after one change (D19). A card that breaks
-/// <see cref="PeerCardPolicy"/> is answered with <see cref="BoundDialecticTool.ErrorResult"/> naming the reason, so the
-/// model can correct it, and nothing is staged; a valid one replaces what the run staged before.
+/// <c>update_peer_card</c>: proposes the whole card (D19), each entry with the conclusions it rests on (dream-evidence@1).
+/// A call that breaks <see cref="PeerCardPolicy"/> or cites no valid evidence is answered with
+/// <see cref="BoundDialecticTool.ErrorResult"/> naming the reason, so the model can correct it, and nothing is staged; a
+/// valid one replaces what the run staged before.
 /// </summary>
 /// <remarks>
-/// Bound to one run's <see cref="DreamStagedChanges"/>. Nothing is written here: the run's fenced commit writes the staged
-/// card. Only argument and policy errors become results; every other exception propagates.
+/// <para>
+/// Every entry cites 1 to <see cref="MaxSourcesPerEntry"/> conclusions (the cap bounds the reads of one call); each must be
+/// a live conclusion of the dream's collection that the dream's policy shows, with no source conclusions, and not staged for
+/// deletion in this run. A conclusion without sources is never taken by the commit's support cascade. The one exception is
+/// an omni dream: an entry whose text is ordinally identical to an entry of the card the specialist started from
+/// (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin returned, for Induction the card the Deduction
+/// commit returned) may cite nothing; sources it does cite are checked like any other. A card refresh has no exception, not
+/// even for an entry kept from the current card. An empty card cites nothing and is valid. Only the texts are staged as the
+/// card; the sources are recorded as cited in the run's <see cref="DreamStagedChanges"/>, which then refuses to delete them.
+/// </para>
+/// <para>
+/// The check proves that the cited conclusions exist, as described, when the card is staged; it does not prove that an
+/// entry follows from them. It is not repeated inside the fenced commit. Nothing is written here: the run's fenced commit
+/// writes the staged card. Only argument, policy and evidence errors become results; every other exception propagates.
+/// </para>
 /// </remarks>
 public sealed class UpdatePeerCardTool : AIFunction
 {
+    /// <summary>The most conclusions one entry may cite.</summary>
+    public const int MaxSourcesPerEntry = 10;
+
     private static readonly JsonElement Schema = JsonElement.Parse(
         """
-        {"type":"object","properties":{"entries":{"type":"array","maxItems":40,"items":{"type":"string","minLength":1},"description":"The whole card after the change, one entry per item, each starting with IDENTITY:, ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:."}},"required":["entries"],"additionalProperties":false}
+        {"type":"object","properties":{"entries":{"type":"array","maxItems":40,"items":{"type":"object","properties":{"text":{"type":"string","minLength":1,"description":"The entry, starting with IDENTITY:, ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:."},"source_ids":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"The ids of the conclusions that support the entry, each stated directly (with no source conclusions of its own); at most 10."}},"required":["text","source_ids"],"additionalProperties":false},"description":"The whole card, one entry per item."}},"required":["entries"],"additionalProperties":false}
         """);
 
+    private readonly ConclusionService _conclusions;
+    private readonly DreamAgentContext _context;
     private readonly DreamStagedChanges _staged;
 
-    public UpdatePeerCardTool(DreamStagedChanges staged)
+    public UpdatePeerCardTool(ConclusionService conclusions, DreamAgentContext context, DreamStagedChanges staged)
     {
+        ArgumentNullException.ThrowIfNull(conclusions);
+        ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(staged);
+        _conclusions = conclusions;
+        _context = context;
         _staged = staged;
     }
 
     public override string Name => DreamToolNames.UpdatePeerCard;
 
     public override string Description =>
-        "Replaces the peer card with the entries given: send the whole card as it should be after one change (one entry added, "
-        + "edited or removed). At most 40 entries, each starting with IDENTITY:, ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:, "
-        + "with no duplicates. The card is saved when you finish.";
+        "Replaces the peer card with the entries given: send the whole card as it should be; one call may add, edit and remove "
+        + "several entries. At most 40 entries, with no duplicates. Each entry has its text, starting with IDENTITY:, "
+        + "ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:, and its source_ids: 1 to 10 ids of conclusions stated directly (with no "
+        + "source conclusions of its own) that support it and are not deleted in this task. "
+        + (_context.Request.Type == DreamType.Omni
+            ? "An entry whose text is unchanged from the card you started from may have empty source_ids. "
+            : "Every entry needs source_ids, including one kept unchanged from the current card. ")
+        + "An empty list clears the card. The card is saved when you finish.";
 
     public override JsonElement JsonSchema => Schema;
 
-    protected override ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
+    protected override async ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(arguments);
         cancellationToken.ThrowIfCancellationRequested();
-        List<string> entries;
+        List<Entry> entries;
         try
         {
             entries = ReadEntries(arguments);
         }
         catch (ToolArgumentException ex)
         {
-            return ValueTask.FromResult<object?>(BoundDialecticTool.ErrorResult(ex.Message));
+            return BoundDialecticTool.ErrorResult(ex.Message);
         }
 
-        if (PeerCardPolicy.Validate(entries) is { } reason)
+        List<string> texts = [.. entries.Select(entry => entry.Text)];
+        if (PeerCardPolicy.Validate(texts) is { } reason)
         {
-            return ValueTask.FromResult<object?>(BoundDialecticTool.ErrorResult(reason));
+            return BoundDialecticTool.ErrorResult(reason);
         }
 
-        _staged.SetCard(entries);
-        return ValueTask.FromResult<object?>(new JsonObject { ["staged"] = true, ["entries"] = entries.Count }.ToJsonString());
+        HashSet<string> sources;
+        try
+        {
+            sources = await RequireEvidenceAsync(entries, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ToolArgumentException ex)
+        {
+            return BoundDialecticTool.ErrorResult(ex.Message);
+        }
+
+        _staged.SetCard(texts, sources);
+        return new JsonObject { ["staged"] = true, ["entries"] = texts.Count }.ToJsonString();
     }
 
-    /// <exception cref="ToolArgumentException">The arguments are not exactly one array of strings named <c>entries</c>.</exception>
-    private static List<string> ReadEntries(AIFunctionArguments arguments)
+    /// <exception cref="ToolArgumentException">
+    /// The arguments are not exactly one array named <c>entries</c> of objects with a string <c>text</c> and, when present,
+    /// <c>source_ids</c> of at most <see cref="MaxSourcesPerEntry"/> ids.
+    /// </exception>
+    private static List<Entry> ReadEntries(AIFunctionArguments arguments)
     {
         var input = new JsonObject();
         foreach (var (name, value) in arguments)
@@ -73,17 +117,103 @@ public sealed class UpdatePeerCardTool : AIFunction
         }
 
         ToolArguments.RejectUnknown(input, "entries");
-        const string problem = "entries must be an array of strings.";
-        if (input["entries"] is not JsonArray array)
+        if (input["entries"] is not JsonArray array || !array.All(entry => entry is JsonObject))
         {
-            throw new ToolArgumentException(problem);
+            throw new ToolArgumentException("entries must be an array of objects, each with text and source_ids.");
         }
 
-        return
-        [
-            .. array.Select(entry => entry is JsonValue value && value.GetValueKind() == JsonValueKind.String
-                ? value.GetValue<string>()
-                : throw new ToolArgumentException(problem)),
-        ];
+        return [.. array.Select((entry, index) => ReadEntry(entry!.AsObject(), index))];
     }
+
+    /// <exception cref="ToolArgumentException">The entry's text or source_ids is malformed.</exception>
+    private static Entry ReadEntry(JsonObject entry, int index)
+    {
+        ToolArguments.RejectUnknown(entry, "text", "source_ids");
+        if (entry["text"] is not JsonValue text || text.GetValueKind() != JsonValueKind.String)
+        {
+            throw new ToolArgumentException($"entries[{index}].text must be a string.");
+        }
+
+        // Absent and null read as no sources: only an omni dream's unchanged entry may have none.
+        var problem = $"entries[{index}].source_ids must be an array of at most {MaxSourcesPerEntry} conclusion ids.";
+        string[] sources = entry["source_ids"] switch
+        {
+            null => [],
+            JsonArray ids when ids.Count <= MaxSourcesPerEntry => [.. ids.Select(id =>
+                id is JsonValue value && value.GetValueKind() == JsonValueKind.String && value.GetValue<string>().Length > 0
+                    ? value.GetValue<string>()
+                    : throw new ToolArgumentException(problem))],
+            _ => throw new ToolArgumentException(problem),
+        };
+        return new Entry(text.GetValue<string>(), sources);
+    }
+
+    /// <returns>The distinct conclusions the entries cite.</returns>
+    /// <exception cref="ToolArgumentException">An entry breaks a rule; the message names the entry and the id.</exception>
+    private async Task<HashSet<string>> RequireEvidenceAsync(List<Entry> entries, CancellationToken ct)
+    {
+        var mayKeep = _context.Request.Type == DreamType.Omni ? _context.CardEntries : null;
+        var cited = new HashSet<string>(StringComparer.Ordinal);
+        // One read per distinct id: entries often share a source.
+        var read = new Dictionary<string, ConclusionRecord?>(StringComparer.Ordinal);
+        for (var index = 0; index < entries.Count; index++)
+        {
+            var (text, sources) = entries[index];
+            if (sources.Length == 0)
+            {
+                if (mayKeep is not null && mayKeep.Contains(text, StringComparer.Ordinal))
+                {
+                    continue;
+                }
+
+                throw new ToolArgumentException(
+                    $"entries[{index}].source_ids: cite at least one conclusion, stated directly, that supports this entry.");
+            }
+
+            foreach (var id in sources)
+            {
+                if (_staged.TombstonedConclusionIds.Contains(id, StringComparer.Ordinal))
+                {
+                    throw new ToolArgumentException(
+                        $"entries[{index}].source_ids: '{id}' is being deleted in this task, so it cannot support an entry.");
+                }
+
+                var conclusion = await FindAsync(id, read, ct).ConfigureAwait(false)
+                    ?? throw new ToolArgumentException($"entries[{index}].source_ids: '{id}' is not a live conclusion of this memory.");
+                if (conclusion.SourceIds.Count > 0)
+                {
+                    throw new ToolArgumentException(
+                        $"entries[{index}].source_ids: '{id}' is derived from other conclusions; cite a conclusion stated "
+                        + "directly, with no sources.");
+                }
+
+                cited.Add(id);
+            }
+        }
+
+        return cited;
+    }
+
+    /// <returns>
+    /// The live conclusion <paramref name="id"/> of the dream's collection, or null when it is missing, deleted, hidden by
+    /// the policy or of another collection.
+    /// </returns>
+    private async Task<ConclusionRecord?> FindAsync(string id, Dictionary<string, ConclusionRecord?> read, CancellationToken ct)
+    {
+        if (!read.TryGetValue(id, out var conclusion))
+        {
+            conclusion = await _conclusions.GetAsync(_context.WorkspaceName, _context.Policy, id, ct).ConfigureAwait(false);
+            if (conclusion is not null
+                && (conclusion.ObserverName != _context.ObserverName || conclusion.ObservedName != _context.ObservedName))
+            {
+                conclusion = null;
+            }
+
+            read[id] = conclusion;
+        }
+
+        return conclusion;
+    }
+
+    private readonly record struct Entry(string Text, string[] Sources);
 }

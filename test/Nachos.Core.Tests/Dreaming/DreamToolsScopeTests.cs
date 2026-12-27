@@ -70,7 +70,8 @@ public sealed class DreamToolsScopeTests
         Should.Throw<ArgumentException>(() => toolset.For(DreamAgentLoop.DeductionAgent, scoped, budget,
             [DreamToolKit.Stub(DreamToolNames.UpdatePeerCard), DreamToolKit.Stub(DreamToolNames.UpdatePeerCard)]));
         Should.Throw<ArgumentException>(() => toolset.For("dream", scoped, budget, []));
-        toolset.For(DreamAgentLoop.CardRefreshAgent, scoped, budget, [new UpdatePeerCardTool(new DreamStagedChanges())])
+        toolset.For(DreamAgentLoop.CardRefreshAgent, scoped, budget,
+                [new UpdatePeerCardTool(f.Conclusions, scoped, new DreamStagedChanges())])
             .Select(tool => tool.Name)
             .ShouldBe([DreamToolNames.SearchConclusions, DreamToolNames.SearchMessages, DreamToolNames.UpdatePeerCard]);
     }

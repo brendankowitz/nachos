@@ -44,7 +44,7 @@ public sealed class InductionSpecialist
         AIFunction[] mutations =
         [
             new CreateInductiveConclusionsTool(_conclusions, context, staged),
-            .. context.MayWriteCard ? [new UpdatePeerCardTool(staged)] : Array.Empty<AIFunction>(),
+            .. context.MayWriteCard ? [new UpdatePeerCardTool(_conclusions, context, staged)] : Array.Empty<AIFunction>(),
         ];
         var tools = _toolset.For(Agent, context, budget, mutations);
         await _loop.RunAsync(Agent, DreamAgentLoop.Prompt(Agent), context, tools, budget, ct).ConfigureAwait(false);

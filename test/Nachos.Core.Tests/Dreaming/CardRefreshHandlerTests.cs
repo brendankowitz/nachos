@@ -27,12 +27,17 @@ public sealed class CardRefreshHandlerTests
     public async Task OnlyCardAndSearchToolsAreOffered()
     {
         await using var host = new DreamHost();
-        var (tea, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual));
+        var (tea, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual));
         // A model that tries to delete or create a conclusion is told the tool is not offered.
         host.Chat
             .EnqueueToolCall(DreamToolNames.DeleteConclusions, new JsonObject
             {
-                ["items"] = new JsonArray(new JsonObject { ["id"] = tea.PublicId, ["reason"] = "outdated" }),
+                ["items"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = tea.PublicId,
+                    ["reason"] = "outdated",
+                    ["replaced_by"] = name.PublicId,
+                }),
             })
             .EnqueueToolCall(DreamToolNames.CreateDeductiveConclusions, new JsonObject
             {
@@ -61,9 +66,9 @@ public sealed class CardRefreshHandlerTests
     public async Task RebuildStartsFromAnEmptyCard()
     {
         await using var host = new DreamHost();
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual, rebuild: true), "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
+        var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual, rebuild: true), "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("rebuilt the card from one conclusion");
         using var probe = TelemetryProbe.Start();
 
@@ -86,9 +91,9 @@ public sealed class CardRefreshHandlerTests
     public async Task NonRebuildInjectsTheExistingCard()
     {
         await using var host = new DreamHost();
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Deletion), "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
+        var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Deletion), "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Al"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("removed an entry no conclusion supports");
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -105,11 +110,16 @@ public sealed class CardRefreshHandlerTests
     public async Task CommitsThroughPolicyValidatedCardOnly()
     {
         await using var host = new DreamHost();
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
+        var (tea, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Al", "likes tea"))
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice", "ATTRIBUTE: Likes tea"))
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice", "ATTRIBUTE: Likes tea", "ATTRIBUTE: Likes tea"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard,
+                DreamArgs.Card(DreamArgs.Entry("IDENTITY: Al", name.PublicId), DreamArgs.Entry("likes tea", tea.PublicId)))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard,
+                DreamArgs.Card(DreamArgs.Entry("IDENTITY: Alice", name.PublicId), DreamArgs.Entry("ATTRIBUTE: Likes tea", tea.PublicId)))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.Card(
+                DreamArgs.Entry("IDENTITY: Alice", name.PublicId),
+                DreamArgs.Entry("ATTRIBUTE: Likes tea", tea.PublicId),
+                DreamArgs.Entry("ATTRIBUTE: Likes tea", tea.PublicId)))
             .EnqueueText("renamed her and added an attribute");
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -129,7 +139,7 @@ public sealed class CardRefreshHandlerTests
     public async Task StaleCardIsReportedAsCardConflict()
     {
         await using var host = new DreamHost();
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
+        var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         // The card changes through the API after Begin read it.
         host.Model.BeforeCall = async call =>
         {
@@ -140,7 +150,7 @@ public sealed class CardRefreshHandlerTests
             }
         };
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
@@ -160,12 +170,12 @@ public sealed class CardRefreshHandlerTests
     {
         // D20: a card refresh, even one that writes the card, moves no scheduler gate.
         await using var host = new DreamHost();
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
+        var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         var before = await host.CollectionAsync();
         before.NewExplicitCount.ShouldBe(2, "the premise: two explicit conclusions to count");
         host.Clock.Advance(TimeSpan.FromMinutes(5));
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("renamed her");
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -220,7 +230,7 @@ public sealed class CardRefreshHandlerTests
     public async Task ManualRebuildPromotedOntoDeletionItemRunsAsRebuild()
     {
         await using var host = new DreamHost();
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Deletion), "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
+        var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Deletion), "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
         var lease = await host.LeaseAsync();
         (await host.ScheduleAsync(DreamHost.Refresh(DreamTrigger.Manual, rebuild: true))).ShouldBe(DreamScheduleResult.Promoted);
         // Once the refresh has started, another manual rebuild is a no-op (D5): it is neither joined nor queued behind it.
@@ -233,7 +243,7 @@ public sealed class CardRefreshHandlerTests
             }
         };
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("rebuilt the card from one conclusion");
         using var probe = TelemetryProbe.Start();
 
@@ -275,10 +285,10 @@ public sealed class CardRefreshHandlerTests
     public async Task SpecialistFailureFailsTheItem()
     {
         await using var host = new DreamHost();
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
+        var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         // The agent stages a card, then gives a blank final answer: a single specialist cannot be partial.
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText(" ");
         var lease = await host.LeaseAsync();
         using var probe = TelemetryProbe.Start();
@@ -316,7 +326,7 @@ public sealed class CardRefreshHandlerTests
         var arranged = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         host.Clock.Advance(TimeSpan.FromMinutes(1));
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(arranged.Name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("I cannot read conclusions, so the card stays as it is");
         using var probe = TelemetryProbe.Start();
 
@@ -338,11 +348,11 @@ public sealed class CardRefreshHandlerTests
         // (guard) D-21: contention the store reports from the card refresh's commit reaches the consumer unchanged and is
         // released; one attempt allowed, so a charged failure would dead-letter the dream.
         await using var host = new DreamHost(maxAttempts: 1, services: ContendedStore.Register);
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
+        var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("renamed her")
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
         var store = host.Services.GetRequiredService<ContendedStore>();
@@ -382,13 +392,13 @@ public sealed class CardRefreshHandlerTests
     /// Two explicit conclusions of bob about alice, the card <paramref name="entries"/> when there are any, then
     /// <paramref name="request"/> scheduled.
     /// </summary>
-    /// <returns>The conclusions, and the card as written (null without entries).</returns>
-    private static async Task<(ConclusionRecord Tea, PeerCardRecord? Card)> ArrangeAsync(
+    /// <returns>The conclusions (alice likes tea; alice is called Alice), and the card as written (null without entries).</returns>
+    private static async Task<(ConclusionRecord Tea, ConclusionRecord Name, PeerCardRecord? Card)> ArrangeAsync(
         DreamHost host, DreamRequest request, params string[] entries)
     {
         await host.SeedAsync();
         var tea = await host.DeriveAsync("alice likes tea");
-        await host.DeriveAsync("alice is called Alice");
+        var name = await host.DeriveAsync("alice is called Alice");
         PeerCardRecord? card = null;
         if (entries.Length > 0)
         {
@@ -397,7 +407,7 @@ public sealed class CardRefreshHandlerTests
         }
 
         (await host.ScheduleAsync(request)).ShouldBe(DreamScheduleResult.Scheduled);
-        return (tea, card);
+        return (tea, name, card);
     }
 
     private static DreamItemSnapshot Item(DreamHost host) => host.Item(DreamType.CardRefresh);
@@ -413,9 +423,6 @@ public sealed class CardRefreshHandlerTests
     private static async Task WriteCardAsync(DreamHost host, params string[] entries) =>
         await host.Store.PeerCards.SetAsync(
             DreamHost.W, DreamHost.Observer, DreamHost.Observed, entries, PeerCardAuthor.Api, CancellationToken.None);
-
-    private static JsonObject Card(params string[] entries) =>
-        new() { ["entries"] = new JsonArray([.. entries.Select(entry => JsonValue.Create(entry))]) };
 
     /// <summary>The first user message of a specialist run: the peers, the session scope, the rebuild flag and the card.</summary>
     private static JsonObject InputOf(ChatRequest request) => JsonNode.Parse(request.Messages[1].Text)!.AsObject();

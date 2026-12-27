@@ -1,0 +1,332 @@
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.AI;
+using Nachos.Abstractions.Domain;
+using Nachos.Core.Dreaming;
+using Nachos.Core.Dreaming.Tools;
+using Nachos.Core.Memory;
+using Nachos.Core.Tests.Memory;
+using Shouldly;
+
+namespace Nachos.Core.Tests.Dreaming;
+
+/// <summary>
+/// dream-evidence@1 at the tools (parent D-52): <c>delete_conclusions</c> stages a deletion only with a replacement that is a
+/// live, visible conclusion of the pair, stated directly (no sources) and strictly newer than its target; <c>update_peer_card</c>
+/// stages a card only when every entry cites such conclusions, except an omni dream's unchanged entry; and a conclusion this
+/// run cited is never staged for deletion, nor a staged one cited. A call with any violation stages nothing.
+/// </summary>
+public sealed class DreamEvidenceToolTests
+{
+    private static CancellationToken Ct => CancellationToken.None;
+
+    [Fact]
+    public async Task DeletionWithoutValidReplacementIsRejected()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+        var missing = DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId);
+        missing.Remove("replaced_by");
+        var cases = new (string Name, JsonObject Arguments, VisibilityPolicy? Policy, string[] Expected)[]
+        {
+            ("missing", DreamArgs.Deletions(missing), null, ["items[0].replaced_by"]),
+            ("unknown", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, "no-such-id")), null,
+                ["items[0].replaced_by", "'no-such-id'"]),
+            ("foreign pair", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Foreign.PublicId)), null,
+                ["items[0].replaced_by", $"'{m.Foreign.PublicId}'"]),
+            ("hidden by policy", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.InS2.PublicId)),
+                VisibilityPolicy.Create(["S1"], null), ["items[0].replaced_by", $"'{m.InS2.PublicId}'"]),
+            ("self", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Target.PublicId)), null,
+                ["items[0].replaced_by", $"'{m.Target.PublicId}'"]),
+            ("tied", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Tied.PublicId)), null,
+                ["items[0].replaced_by", $"'{m.Tied.PublicId}'"]),
+            ("older", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Older.PublicId)), null,
+                ["items[0].replaced_by", $"'{m.Older.PublicId}'"]),
+            ("derived", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Derived.PublicId)), null,
+                ["items[0].replaced_by", $"'{m.Derived.PublicId}'"]),
+            ("second item bad", DreamArgs.Deletions(
+                    DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId), DreamArgs.Deletion(m.Older.PublicId, m.Derived.PublicId)),
+                null, ["items[1].replaced_by", $"'{m.Derived.PublicId}'"]),
+        };
+
+        foreach (var (name, arguments, policy, expected) in cases)
+        {
+            var staged = new DreamStagedChanges();
+            var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(policy: policy), staged, maxDeletions: 25);
+
+            var error = Error(await CallAsync(tool, arguments), name);
+
+            foreach (var fragment in expected)
+            {
+                error.ShouldContain(fragment, Case.Sensitive, name);
+            }
+
+            ShouldStageNothing(staged, name);
+        }
+
+        // (control) The same target with a valid replacement is staged, and so is its replacement's citation.
+        var accepted = new DreamStagedChanges();
+        var valid = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), accepted, maxDeletions: 25);
+        (await CallAsync(valid, DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId))))
+            .ContainsKey("error").ShouldBeFalse();
+        accepted.TombstonedConclusionIds.ShouldBe([m.Target.PublicId]);
+        accepted.CitedConclusionIds.ShouldBe([m.Replacement.PublicId], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task ReplacementStagedForDeletionIsRejected()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+
+        // In an earlier call: Target is staged, then cited as the replacement of Older.
+        var staged = new DreamStagedChanges();
+        var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 25);
+        (await CallAsync(tool, DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Other.PublicId))))
+            .ContainsKey("error").ShouldBeFalse();
+        var error = Error(await CallAsync(tool, DreamArgs.Deletions(DreamArgs.Deletion(m.Older.PublicId, m.Target.PublicId))));
+        error.ShouldContain("items[0].replaced_by");
+        error.ShouldContain($"'{m.Target.PublicId}'");
+        staged.TombstonedConclusionIds.ShouldBe([m.Target.PublicId], "nothing of the second call is staged");
+        staged.CitedConclusionIds.ShouldBe([m.Other.PublicId], ignoreOrder: true);
+
+        // In the same call, whichever item comes first.
+        foreach (var (arguments, index) in new[]
+        {
+            (DreamArgs.Deletions(
+                DreamArgs.Deletion(m.Target.PublicId, m.Other.PublicId), DreamArgs.Deletion(m.Older.PublicId, m.Target.PublicId)), 1),
+            (DreamArgs.Deletions(
+                DreamArgs.Deletion(m.Older.PublicId, m.Target.PublicId), DreamArgs.Deletion(m.Target.PublicId, m.Other.PublicId)), 0),
+        })
+        {
+            var fresh = new DreamStagedChanges();
+            var sameCall = Error(await CallAsync(
+                new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), fresh, maxDeletions: 25), arguments));
+            sameCall.ShouldContain($"items[{index}].replaced_by");
+            sameCall.ShouldContain($"'{m.Target.PublicId}'");
+            ShouldStageNothing(fresh);
+        }
+    }
+
+    [Fact]
+    public async Task CitedReplacementCannotBeDeletedLater()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+        var staged = new DreamStagedChanges();
+        var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 25);
+        (await CallAsync(tool, DreamArgs.Deletions(DreamArgs.Deletion(m.Older.PublicId, m.Target.PublicId))))
+            .ContainsKey("error").ShouldBeFalse();
+
+        var error = Error(await CallAsync(tool, DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Other.PublicId))));
+
+        error.ShouldContain("items[0].id");
+        error.ShouldContain($"'{m.Target.PublicId}'");
+        staged.TombstonedConclusionIds.ShouldBe([m.Older.PublicId], "nothing of the second call is staged");
+        staged.CitedConclusionIds.ShouldBe([m.Target.PublicId], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task CardSourceStagedForDeletionIsRejected()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+        var staged = new DreamStagedChanges();
+        var context = DreamToolKit.Context();
+        var delete = new DeleteConclusionsTool(f.Conclusions, context, staged, maxDeletions: 25);
+        var card = new UpdatePeerCardTool(f.Conclusions, context, staged);
+        (await CallAsync(delete, DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId))))
+            .ContainsKey("error").ShouldBeFalse();
+
+        var error = Error(await CallAsync(card, DreamArgs.Card(
+            DreamArgs.Entry("ATTRIBUTE: Lives in Lisbon", m.Replacement.PublicId),
+            DreamArgs.Entry("ATTRIBUTE: Lives in Porto", m.Target.PublicId))));
+
+        error.ShouldContain("entries[1].source_ids");
+        error.ShouldContain($"'{m.Target.PublicId}'");
+        staged.CardEntries.ShouldBeNull("nothing of the second call is staged");
+        staged.CitedConclusionIds.ShouldBe([m.Replacement.PublicId], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task CardSourceCannotBeDeletedLater()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+        var staged = new DreamStagedChanges();
+        var context = DreamToolKit.Context();
+        var delete = new DeleteConclusionsTool(f.Conclusions, context, staged, maxDeletions: 25);
+        var card = new UpdatePeerCardTool(f.Conclusions, context, staged);
+        (await CallAsync(card, DreamArgs.CardCiting(m.Target.PublicId, "ATTRIBUTE: Lives in Porto"))).ContainsKey("error").ShouldBeFalse();
+        // A later card no longer cites Target: what this run cited stays cited.
+        (await CallAsync(card, DreamArgs.CardCiting(m.Replacement.PublicId, "ATTRIBUTE: Lives in Lisbon"))).ContainsKey("error").ShouldBeFalse();
+
+        var error = Error(await CallAsync(delete, DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Other.PublicId))));
+
+        error.ShouldContain("items[0].id");
+        error.ShouldContain($"'{m.Target.PublicId}'");
+        staged.TombstonedConclusionIds.ShouldBeEmpty("nothing of the second call is staged");
+        staged.CitedConclusionIds.ShouldBe([m.Target.PublicId, m.Replacement.PublicId], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task OmniCardEntryNeedsValidSourcesUnlessUnchanged()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+        var start = await CardAsync(f, "IDENTITY: Al");
+        var context = DreamToolKit.Context(card: start);
+        var hiding = DreamToolKit.Context(policy: VisibilityPolicy.Create(["S1"], null), card: start);
+        var unchanged = "IDENTITY: Al";
+        var elevenSources = Enumerable.Repeat(m.Replacement.PublicId, 11).ToArray();
+        var cases = new (string Name, JsonObject Arguments, DreamAgentContext Context, string[] Expected)[]
+        {
+            ("new entry, no property", DreamArgs.Card(DreamArgs.Unsourced(unchanged), DreamArgs.Unsourced("ATTRIBUTE: Lives in Lisbon")),
+                context, ["entries[1].source_ids"]),
+            ("new entry, empty", DreamArgs.Card(DreamArgs.Unsourced(unchanged), DreamArgs.Entry("ATTRIBUTE: Lives in Lisbon")),
+                context, ["entries[1].source_ids"]),
+            ("changed entry", DreamArgs.Card(DreamArgs.Unsourced("IDENTITY: Ally")), context, ["entries[0].source_ids"]),
+            ("unknown", DreamArgs.Card(DreamArgs.Entry(unchanged, "no-such-id")), context, ["entries[0].source_ids", "'no-such-id'"]),
+            ("foreign", DreamArgs.Card(DreamArgs.Entry(unchanged, m.Foreign.PublicId)), context,
+                ["entries[0].source_ids", $"'{m.Foreign.PublicId}'"]),
+            ("hidden", DreamArgs.Card(DreamArgs.Entry(unchanged, m.InS2.PublicId)), hiding,
+                ["entries[0].source_ids", $"'{m.InS2.PublicId}'"]),
+            ("derived", DreamArgs.Card(DreamArgs.Entry(unchanged, m.Derived.PublicId)), context,
+                ["entries[0].source_ids", $"'{m.Derived.PublicId}'"]),
+            ("too many", DreamArgs.Card(DreamArgs.Entry(unchanged, elevenSources)), context, ["entries[0].source_ids", "10"]),
+        };
+
+        foreach (var (name, arguments, caseContext, expected) in cases)
+        {
+            var staged = new DreamStagedChanges();
+            var error = Error(await CallAsync(new UpdatePeerCardTool(f.Conclusions, caseContext, staged), arguments), name);
+
+            foreach (var fragment in expected)
+            {
+                error.ShouldContain(fragment, Case.Sensitive, name);
+            }
+
+            ShouldStageNothing(staged, name);
+        }
+
+        // (control) The unchanged entry may go without sources, missing or empty, beside a new entry that cites one.
+        foreach (var keep in new[] { DreamArgs.Unsourced(unchanged), DreamArgs.Entry(unchanged) })
+        {
+            var staged = new DreamStagedChanges();
+            (await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged),
+                    DreamArgs.Card(keep, DreamArgs.Entry("ATTRIBUTE: Lives in Lisbon", m.Replacement.PublicId))))
+                .ContainsKey("error").ShouldBeFalse();
+            staged.CardEntries.ShouldBe([unchanged, "ATTRIBUTE: Lives in Lisbon"]);
+            staged.CitedConclusionIds.ShouldBe([m.Replacement.PublicId], ignoreOrder: true);
+        }
+    }
+
+    [Fact]
+    public async Task CardRefreshEntryAlwaysNeedsSources()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+        var start = await CardAsync(f, "IDENTITY: Al");
+        var deletion = new DreamAgentContext(
+            new DreamRequest(MemoryFixture.W, DreamType.CardRefresh, "bob", "alice", false, null, DreamTrigger.Deletion),
+            start, VisibilityPolicy.Unrestricted);
+        var rebuild = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh, rebuild: true), start, VisibilityPolicy.Unrestricted);
+
+        foreach (var (name, context, entry) in new[]
+        {
+            ("deletion refresh, kept entry", deletion, DreamArgs.Unsourced("IDENTITY: Al")),
+            ("deletion refresh, kept entry, empty", deletion, DreamArgs.Entry("IDENTITY: Al")),
+            ("rebuild", rebuild, DreamArgs.Unsourced("IDENTITY: Al")),
+            ("deletion refresh, derived source", deletion, DreamArgs.Entry("IDENTITY: Al", m.Derived.PublicId)),
+        })
+        {
+            var staged = new DreamStagedChanges();
+            Error(await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged), DreamArgs.Card(entry)), name)
+                .ShouldContain("entries[0].source_ids", Case.Sensitive, name);
+            ShouldStageNothing(staged, name);
+        }
+
+        // (control) A cited entry, and an empty card, which needs no sources.
+        foreach (var context in new[] { deletion, rebuild })
+        {
+            var staged = new DreamStagedChanges();
+            var tool = new UpdatePeerCardTool(f.Conclusions, context, staged);
+            (await CallAsync(tool, DreamArgs.CardCiting(m.Replacement.PublicId, "IDENTITY: Al"))).ContainsKey("error").ShouldBeFalse();
+            staged.CardEntries.ShouldBe(["IDENTITY: Al"]);
+            (await CallAsync(tool, DreamArgs.Card())).ContainsKey("error").ShouldBeFalse();
+            staged.CardEntries.ShouldNotBeNull().ShouldBeEmpty();
+        }
+    }
+
+    [Fact]
+    public void StagedChangesNeverDeleteWhatTheyCite()
+    {
+        // The staging area holds the rule itself, whichever tool stages through it.
+        var staged = new DreamStagedChanges();
+        staged.Tombstone(["a"], ["b"]);
+        staged.SetCard(["IDENTITY: Al"], ["c"]);
+
+        Should.Throw<ArgumentException>(() => staged.Tombstone(["b"], ["d"]), "b is cited as a replacement");
+        Should.Throw<ArgumentException>(() => staged.Tombstone(["c"], ["d"]), "c is cited as a card source");
+        Should.Throw<ArgumentException>(() => staged.Tombstone(["d"], ["a"]), "a is staged for deletion");
+        Should.Throw<ArgumentException>(() => staged.Tombstone(["d", "e"], ["e"]), "e is deleted in the same call");
+        Should.Throw<ArgumentException>(() => staged.SetCard(["IDENTITY: Al"], ["a"]), "a is staged for deletion");
+
+        staged.TombstonedConclusionIds.ShouldBe(["a"]);
+        staged.CitedConclusionIds.ShouldBe(["b", "c"], ignoreOrder: true);
+        staged.CardEntries.ShouldBe(["IDENTITY: Al"]);
+    }
+
+    /// <summary>
+    /// bob's memory of alice, a minute apart unless stated: Older; Target and Tied at the same instant; Derived, deduced from
+    /// Target; Replacement; Other; InS2, stated in session S2; and Foreign, alice's memory of bob.
+    /// </summary>
+    private static async Task<Memory> SeedAsync(MemoryFixture f)
+    {
+        var older = await f.AddAsync("alice lived in Faro");
+        var same = await f.Store.Conclusions.InsertAsync(MemoryFixture.W,
+        [
+            new NewConclusion("bob", "alice", "S1", ConclusionLevel.Explicit, "alice lives in Porto", null, [], null),
+            new NewConclusion("bob", "alice", "S1", ConclusionLevel.Explicit, "alice works in Porto", null, [], null),
+        ], Ct);
+        f.Clock.Advance(TimeSpan.FromMinutes(1));
+        var derived = (await f.Store.Conclusions.InsertAsync(MemoryFixture.W,
+            [new NewConclusion("bob", "alice", "S1", ConclusionLevel.Deductive, "alice lives in Portugal", null, [same[0].PublicId], null)],
+            Ct)).Single();
+        f.Clock.Advance(TimeSpan.FromMinutes(1));
+        var replacement = await f.AddAsync("alice lives in Lisbon");
+        var other = await f.AddAsync("alice works in Lisbon");
+        var inS2 = await f.AddAsync("alice moved to Lisbon", session: "S2");
+        var foreign = await f.AddAsync("bob lives in Lisbon", observer: "alice", observed: "bob");
+        (same[0].CreatedAt, derived.CreatedAt > same[0].CreatedAt).ShouldBe((same[1].CreatedAt, true), "the premise: a tie, then later");
+        return new Memory(older, same[0], same[1], derived, replacement, other, inS2, foreign);
+    }
+
+    private static async Task<PeerCardRecord> CardAsync(MemoryFixture f, params string[] entries)
+    {
+        await f.Store.PeerCards.SetAsync(MemoryFixture.W, "bob", "alice", entries, PeerCardAuthor.Api, Ct);
+        return (await f.Store.PeerCards.GetAsync(MemoryFixture.W, "bob", "alice", Ct)).ShouldNotBeNull();
+    }
+
+    private static void ShouldStageNothing(DreamStagedChanges staged, string? because = null)
+    {
+        staged.TombstonedConclusionIds.ShouldBeEmpty(because);
+        staged.CardEntries.ShouldBeNull(because);
+        staged.CitedConclusionIds.ShouldBeEmpty(because);
+    }
+
+    private static Task<JsonObject> CallAsync(AIFunction tool, JsonObject arguments) =>
+        DreamToolKit.CallAsync([tool], tool.Name, arguments);
+
+    private static string Error(JsonObject result, string? because = null) =>
+        result["error"].ShouldNotBeNull($"{because}: an error result, not {result.ToJsonString()}").GetValue<string>();
+
+    private sealed record Memory(
+        ConclusionRecord Older,
+        ConclusionRecord Target,
+        ConclusionRecord Tied,
+        ConclusionRecord Derived,
+        ConclusionRecord Replacement,
+        ConclusionRecord Other,
+        ConclusionRecord InS2,
+        ConclusionRecord Foreign);
+}

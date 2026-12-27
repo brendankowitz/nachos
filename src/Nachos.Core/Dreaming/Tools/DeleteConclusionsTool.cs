@@ -1,22 +1,35 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
+using Nachos.Abstractions.Domain;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Memory;
 
 namespace Nachos.Core.Dreaming.Tools;
 
 /// <summary>
-/// <c>delete_conclusions</c> (D8, spec §11.10): stages conclusions for tombstoning, each with its <c>reason</c>:
-/// <c>outdated</c> (a newer conclusion replaces it) or <c>superseded</c> (a newer one says the same, better). One specialist
-/// run stages at most <see cref="DreamOptions.MaxDeletionsPerSpecialist"/> distinct conclusions.
+/// <c>delete_conclusions</c> (D8, spec §11.10): stages conclusions for tombstoning, each with its <c>reason</c>
+/// (<c>outdated</c>: a newer conclusion replaces it; <c>superseded</c>: a newer one says the same, better) and its
+/// <c>replaced_by</c>, the conclusion that replaces it (dream-evidence@1). One specialist run stages at most
+/// <see cref="DreamOptions.MaxDeletionsPerSpecialist"/> distinct conclusions.
 /// </summary>
 /// <remarks>
+/// <para>
 /// The whole call is checked before anything is staged: every id must be a live conclusion of the dream's collection that
-/// the dream's policy shows, and the run's cap must hold. A violation is answered with
-/// <see cref="BoundDialecticTool.ErrorResult"/> naming the offending argument or id, and nothing of the call is staged. The
-/// reason is checked, not stored: the tombstone is the change. Nothing is written here: the run's fenced commit tombstones
-/// what is still in the collection, with the support cascade (D27). Bound to one run's <see cref="DreamStagedChanges"/>.
+/// the dream's policy shows, and not one this run cited as evidence (a replacement or a card source); the run's cap must
+/// hold; and every <c>replaced_by</c> must be another live conclusion of the collection that the policy shows, with no
+/// source conclusions, created strictly after its target, and not staged for deletion in this run (before, or as a target of
+/// the same call). A replacement without sources is never taken by the commit's support cascade, so the deletion cannot
+/// remove the evidence it rests on. A violation is answered with <see cref="BoundDialecticTool.ErrorResult"/> naming the
+/// offending argument or id, and nothing of the call is staged. The reason is checked, not stored: the tombstone is the
+/// change.
+/// </para>
+/// <para>
+/// The check proves that the replacement exists, as described, when the deletion is staged; it does not prove that the
+/// replacement makes the target outdated. It is not repeated inside the fenced commit. Nothing is written here: the run's
+/// fenced commit tombstones what is still in the collection, with the support cascade (D27). Bound to one run's
+/// <see cref="DreamStagedChanges"/>.
+/// </para>
 /// </remarks>
 public sealed class DeleteConclusionsTool : AIFunction
 {
@@ -24,7 +37,7 @@ public sealed class DeleteConclusionsTool : AIFunction
 
     private static readonly JsonElement Schema = JsonElement.Parse(
         """
-        {"type":"object","properties":{"items":{"type":"array","minItems":1,"items":{"type":"object","properties":{"id":{"type":"string","description":"The id of the conclusion to delete."},"reason":{"type":"string","enum":["outdated","superseded"],"description":"outdated when a newer conclusion replaces it; superseded when a newer one says the same, better."}},"required":["id","reason"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false}
+        {"type":"object","properties":{"items":{"type":"array","minItems":1,"items":{"type":"object","properties":{"id":{"type":"string","description":"The id of the conclusion to delete."},"reason":{"type":"string","enum":["outdated","superseded"],"description":"outdated when a newer conclusion replaces it; superseded when a newer one says the same, better."},"replaced_by":{"type":"string","description":"The id of the newer conclusion that replaces it: one stated directly, with no source conclusions of its own, and not deleted in this task."}},"required":["id","reason","replaced_by"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false}
         """);
 
     private readonly ConclusionService _conclusions;
@@ -48,18 +61,23 @@ public sealed class DeleteConclusionsTool : AIFunction
     public override string Name => DreamToolNames.DeleteConclusions;
 
     public override string Description =>
-        $"Deletes conclusions that are outdated (a newer conclusion replaces them) or superseded (a newer one says the same, "
-        + $"better), each with its reason. At most {_maxDeletions} conclusions in this task. The deletions are saved when you finish.";
+        "Deletes conclusions that are outdated (a newer conclusion replaces them) or superseded (a newer one says the same, "
+        + "better), each with its reason and replaced_by: the id of the newer conclusion that replaces it, one stated directly "
+        + "(with no source conclusions of its own) and not deleted in this task. A conclusion you cite as a replacement or as "
+        + $"a card source cannot be deleted in this task. At most {_maxDeletions} conclusions in this task. The deletions are "
+        + "saved when you finish.";
 
     public override JsonElement JsonSchema => Schema;
 
     protected override async ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(arguments);
+        Deletion[] items;
         string[] ids;
         try
         {
-            ids = [.. Items(arguments).Select(Read).Distinct(StringComparer.Ordinal)];
+            items = [.. Items(arguments).Select(Read)];
+            ids = [.. items.Select(item => item.Id).Distinct(StringComparer.Ordinal)];
             var staged = _staged.TombstonedConclusionIds;
             if (staged.Count + ids.Count(id => !staged.Contains(id, StringComparer.Ordinal)) > _maxDeletions)
             {
@@ -67,14 +85,14 @@ public sealed class DeleteConclusionsTool : AIFunction
                     $"At most {_maxDeletions} conclusions can be deleted in this task, and {staged.Count} already are.");
             }
 
-            await RequireLiveAsync(ids, cancellationToken).ConfigureAwait(false);
+            await RequireEvidenceAsync(items, ids, cancellationToken).ConfigureAwait(false);
         }
         catch (ToolArgumentException ex)
         {
             return BoundDialecticTool.ErrorResult(ex.Message);
         }
 
-        _staged.Tombstone(ids);
+        _staged.Tombstone(ids, [.. items.Select(item => item.ReplacedBy).Distinct(StringComparer.Ordinal)]);
         return new JsonObject { ["staged"] = ids.Length }.ToJsonString();
     }
 
@@ -95,32 +113,95 @@ public sealed class DeleteConclusionsTool : AIFunction
             : throw new ToolArgumentException("items must be a non-empty array of objects.");
     }
 
-    /// <returns>The id of a valid item.</returns>
-    /// <exception cref="ToolArgumentException">The item has no id, or its reason is not one of <see cref="Reasons"/>.</exception>
-    private static string Read(JsonObject item)
+    /// <returns>The deletion item <paramref name="index"/> asks for.</returns>
+    /// <exception cref="ToolArgumentException">
+    /// The item has no id or no replaced_by, or its reason is not one of <see cref="Reasons"/>.
+    /// </exception>
+    private static Deletion Read(JsonObject item, int index)
     {
-        ToolArguments.RejectUnknown(item, "id", "reason");
-        if (item["id"] is not JsonValue id || id.GetValueKind() != JsonValueKind.String || id.GetValue<string>().Length == 0)
+        ToolArguments.RejectUnknown(item, "id", "reason", "replaced_by");
+        var id = RequiredId(item, "id", index);
+        if (item["reason"] is not JsonValue reason || reason.GetValueKind() != JsonValueKind.String
+            || !Reasons.Contains(reason.GetValue<string>(), StringComparer.Ordinal))
         {
-            throw new ToolArgumentException("id must be a conclusion id.");
+            throw new ToolArgumentException($"items[{index}].reason must be one of {string.Join(", ", Reasons)}.");
         }
 
-        return item["reason"] is JsonValue reason && reason.GetValueKind() == JsonValueKind.String
-            && Reasons.Contains(reason.GetValue<string>(), StringComparer.Ordinal)
-            ? id.GetValue<string>()
-            : throw new ToolArgumentException($"reason must be one of {string.Join(", ", Reasons)}.");
+        return new Deletion(id, RequiredId(item, "replaced_by", index));
     }
 
-    /// <exception cref="ToolArgumentException">An id is not a live conclusion of the collection that the policy shows.</exception>
-    private async Task RequireLiveAsync(IEnumerable<string> ids, CancellationToken ct)
+    /// <exception cref="ToolArgumentException">The item's <paramref name="name"/> is not a non-empty string.</exception>
+    private static string RequiredId(JsonObject item, string name, int index) =>
+        item[name] is JsonValue value && value.GetValueKind() == JsonValueKind.String && value.GetValue<string>().Length > 0
+            ? value.GetValue<string>()
+            : throw new ToolArgumentException($"items[{index}].{name} must be a conclusion id.");
+
+    /// <summary>Checks every item's target and replacement (<see cref="DeleteConclusionsTool"/>); <paramref name="ids"/> are the call's targets.</summary>
+    /// <exception cref="ToolArgumentException">An item breaks a rule; the message names the item, the argument and the id.</exception>
+    private async Task RequireEvidenceAsync(Deletion[] items, string[] ids, CancellationToken ct)
     {
-        foreach (var id in ids)
+        // One read per distinct id: a target can be another item's replacement, and ids repeat.
+        var read = new Dictionary<string, ConclusionRecord?>(StringComparer.Ordinal);
+        for (var index = 0; index < items.Length; index++)
         {
-            var conclusion = await _conclusions.GetAsync(_context.WorkspaceName, _context.Policy, id, ct).ConfigureAwait(false);
-            if (conclusion is null || conclusion.ObserverName != _context.ObserverName || conclusion.ObservedName != _context.ObservedName)
+            var (id, replacedBy) = items[index];
+            if (_staged.CitedConclusionIds.Contains(id))
             {
-                throw new ToolArgumentException($"id: '{id}' is not a live conclusion of this memory.");
+                throw new ToolArgumentException(
+                    $"items[{index}].id: '{id}' is cited in this task as a replacement or a card source, so it cannot be deleted.");
+            }
+
+            var target = await FindAsync(id, read, ct).ConfigureAwait(false)
+                ?? throw new ToolArgumentException($"items[{index}].id: '{id}' is not a live conclusion of this memory.");
+            if (replacedBy == id)
+            {
+                throw new ToolArgumentException($"items[{index}].replaced_by: '{replacedBy}' is the conclusion being deleted.");
+            }
+
+            if (ids.Contains(replacedBy, StringComparer.Ordinal)
+                || _staged.TombstonedConclusionIds.Contains(replacedBy, StringComparer.Ordinal))
+            {
+                throw new ToolArgumentException(
+                    $"items[{index}].replaced_by: '{replacedBy}' is being deleted in this task, so it cannot replace another.");
+            }
+
+            var replacement = await FindAsync(replacedBy, read, ct).ConfigureAwait(false)
+                ?? throw new ToolArgumentException(
+                    $"items[{index}].replaced_by: '{replacedBy}' is not a live conclusion of this memory.");
+            if (replacement.SourceIds.Count > 0)
+            {
+                throw new ToolArgumentException(
+                    $"items[{index}].replaced_by: '{replacedBy}' is derived from other conclusions; a replacement must be a "
+                    + "conclusion stated directly, with no sources.");
+            }
+
+            if (replacement.CreatedAt <= target.CreatedAt)
+            {
+                throw new ToolArgumentException($"items[{index}].replaced_by: '{replacedBy}' is not newer than '{id}'.");
             }
         }
     }
+
+    /// <returns>
+    /// The live conclusion <paramref name="id"/> of the dream's collection, or null when it is missing, deleted, hidden by
+    /// the policy or of another collection.
+    /// </returns>
+    private async Task<ConclusionRecord?> FindAsync(string id, Dictionary<string, ConclusionRecord?> read, CancellationToken ct)
+    {
+        if (!read.TryGetValue(id, out var conclusion))
+        {
+            conclusion = await _conclusions.GetAsync(_context.WorkspaceName, _context.Policy, id, ct).ConfigureAwait(false);
+            if (conclusion is not null
+                && (conclusion.ObserverName != _context.ObserverName || conclusion.ObservedName != _context.ObservedName))
+            {
+                conclusion = null;
+            }
+
+            read[id] = conclusion;
+        }
+
+        return conclusion;
+    }
+
+    private readonly record struct Deletion(string Id, string ReplacedBy);
 }

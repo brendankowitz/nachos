@@ -50,11 +50,14 @@ public sealed class OmniHandlerTests
     public async Task BothPhasesUpdateCardWithoutConflict()
     {
         await using var host = new DreamHost();
-        await ArrangeAsync(host);
+        var (tea, _) = await ArrangeAsync(host);
+        var name = await host.DeriveAsync("alice is called Alice");
+        // Induction keeps the entry deduction committed without citing it again: it is unchanged from its starting card.
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("added her name")
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice", "ATTRIBUTE: Drinks tea"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard,
+                DreamArgs.Card(DreamArgs.Unsourced("IDENTITY: Alice"), DreamArgs.Entry("ATTRIBUTE: Drinks tea", tea.PublicId)))
             .EnqueueText("added an attribute");
         using var probe = TelemetryProbe.Start();
 
@@ -130,10 +133,10 @@ public sealed class OmniHandlerTests
     public async Task CardConflictIsPartiallySucceeded()
     {
         await using var host = new DreamHost();
-        await ArrangeAsync(host);
+        var (tea, _) = await ArrangeAsync(host);
         host.Model.BeforeCall = call => call == 1 ? WriteCardAsync(host, "IDENTITY: Al") : Task.CompletedTask;
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(tea.PublicId, "ATTRIBUTE: Likes tea"))
             .EnqueueText("added her name")
             .EnqueueText("no pattern yet");
         using var probe = TelemetryProbe.Start();
@@ -240,10 +243,10 @@ public sealed class OmniHandlerTests
     public async Task DeductionConflictSurvivesRetryIntoTheFinalError()
     {
         await using var host = new DreamHost();
-        await ArrangeAsync(host);
+        var (tea, _) = await ArrangeAsync(host);
         host.Model.BeforeCall = call => call == 1 ? WriteCardAsync(host, "IDENTITY: Al") : Task.CompletedTask;
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(tea.PublicId, "ATTRIBUTE: Likes tea"))
             .EnqueueText("added her name")
             .EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.ServiceUnavailable))
             .EnqueueText("nothing to induce");
@@ -441,9 +444,6 @@ public sealed class OmniHandlerTests
             ["kind"] = "deductive",
         }),
     };
-
-    private static JsonObject Card(params string[] entries) =>
-        new() { ["entries"] = new JsonArray([.. entries.Select(entry => JsonValue.Create(entry))]) };
 
     /// <summary>The <c>peer_card</c> a specialist was given in its first user message.</summary>
     private static string[]? PeerCardOf(ChatRequest request) =>

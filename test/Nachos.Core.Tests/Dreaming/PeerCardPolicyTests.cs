@@ -4,6 +4,7 @@ using Microsoft.Extensions.AI;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Dreaming;
 using Nachos.Core.Dreaming.Tools;
+using Nachos.Core.Tests.Memory;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Dreaming;
@@ -13,12 +14,17 @@ public sealed class PeerCardPolicyTests
 {
     private static string[] Entries(int count) => [.. Enumerable.Range(1, count).Select(i => $"ATTRIBUTE: fact {i}")];
 
-    /// <summary>Calls <c>update_peer_card</c> as the model would, with <paramref name="entries"/> as a JSON array.</summary>
-    private static async Task<string> UpdateAsync(DreamStagedChanges staged, IReadOnlyList<string> entries)
+    /// <summary>
+    /// Calls <c>update_peer_card</c> as the model would, with <paramref name="entries"/> as a JSON array, each entry citing a
+    /// conclusion stated directly in <paramref name="f"/>, so only the card policy can reject it.
+    /// </summary>
+    private static async Task<string> UpdateAsync(MemoryFixture f, DreamStagedChanges staged, IReadOnlyList<string> entries)
     {
+        var source = await f.AddAsync("alice goes by Ally and is vegetarian");
         var arguments = JsonSerializer.Deserialize<Dictionary<string, object?>>(
-            new JsonObject { ["entries"] = new JsonArray([.. entries.Select(e => JsonValue.Create(e))]) }.ToJsonString())!;
-        return (await new UpdatePeerCardTool(staged).InvokeAsync(new AIFunctionArguments(arguments))).ShouldBeOfType<string>();
+            DreamArgs.CardCiting(source.PublicId, [.. entries]).ToJsonString())!;
+        var tool = new UpdatePeerCardTool(f.Conclusions, DreamToolKit.Context(), staged);
+        return (await tool.InvokeAsync(new AIFunctionArguments(arguments))).ShouldBeOfType<string>();
     }
 
     [Fact]
@@ -54,16 +60,17 @@ public sealed class PeerCardPolicyTests
         }
 
         // The tool answers a violation with the reason, as an error the model can act on, and stages nothing.
+        using var f = await new MemoryFixture().SeedAsync();
         var staged = new DreamStagedChanges();
-        var result = await UpdateAsync(staged, ["ATTRIBUTE: vegetarian", "goes by Ally"]);
+        var result = await UpdateAsync(f, staged, ["ATTRIBUTE: vegetarian", "goes by Ally"]);
         result.ShouldBe(BoundDialecticTool.ErrorResult(PeerCardPolicy.Validate(["ATTRIBUTE: vegetarian", "goes by Ally"])!));
         staged.CardEntries.ShouldBeNull();
-        Should.Throw<ArgumentException>(() => staged.SetCard(["goes by Ally"]));
+        Should.Throw<ArgumentException>(() => staged.SetCard(["goes by Ally"], []));
         staged.CardEntries.ShouldBeNull();
 
         // A valid card is staged whole, replacing an earlier one.
-        await UpdateAsync(staged, ["IDENTITY: goes by Ally"]);
-        JsonNode.Parse(await UpdateAsync(staged, ["IDENTITY: goes by Ally", "ATTRIBUTE: vegetarian"]))!["error"].ShouldBeNull();
+        await UpdateAsync(f, staged, ["IDENTITY: goes by Ally"]);
+        JsonNode.Parse(await UpdateAsync(f, staged, ["IDENTITY: goes by Ally", "ATTRIBUTE: vegetarian"]))!["error"].ShouldBeNull();
         staged.CardEntries.ShouldBe(["IDENTITY: goes by Ally", "ATTRIBUTE: vegetarian"]);
     }
 
@@ -81,8 +88,9 @@ public sealed class PeerCardPolicyTests
     {
         PeerCardPolicy.Validate([]).ShouldBeNull();
 
+        using var f = await new MemoryFixture().SeedAsync();
         var staged = new DreamStagedChanges();
-        JsonNode.Parse(await UpdateAsync(staged, []))!["error"].ShouldBeNull();
+        JsonNode.Parse(await UpdateAsync(f, staged, []))!["error"].ShouldBeNull();
         staged.CardEntries.ShouldNotBeNull().ShouldBeEmpty();
     }
 }

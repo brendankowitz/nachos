@@ -96,6 +96,7 @@ public sealed class DreamMutationToolTests
         using var f = await new MemoryFixture().SeedAsync();
         var tea = await f.AddAsync("alice likes tea");
         var foreign = await f.AddAsync("bob likes coffee", observer: "alice", observed: "bob");
+        var newer = await f.AddAsync("alice likes green tea");
         var staged = new DreamStagedChanges();
         var context = DreamToolKit.Context();
 
@@ -106,7 +107,7 @@ public sealed class DreamMutationToolTests
         Error(await CallAsync(inductive, Items(Induction("alice drinks", "behavior", "low", tea.PublicId, foreign.PublicId))))
             .ShouldContain($"'{foreign.PublicId}'");
         var delete = new DeleteConclusionsTool(f.Conclusions, context, staged, maxDeletions: 25);
-        Error(await CallAsync(delete, Items(Deletion(foreign.PublicId, "outdated")))).ShouldContain($"'{foreign.PublicId}'");
+        Error(await CallAsync(delete, Items(Deletion(foreign.PublicId, "outdated", newer.PublicId)))).ShouldContain($"'{foreign.PublicId}'");
 
         staged.Created.ShouldBeEmpty();
         staged.TombstonedConclusionIds.ShouldBeEmpty();
@@ -118,6 +119,7 @@ public sealed class DreamMutationToolTests
         using var f = await new MemoryFixture().SeedAsync();
         var tea = await f.AddAsync("alice likes tea");
         var coffee = await f.AddAsync("alice likes coffee");
+        var newer = await f.AddAsync("alice likes green tea");
         await f.Store.Conclusions.TombstoneAsync(MemoryFixture.W, coffee.PublicId, Ct);
         var staged = new DreamStagedChanges();
         var context = DreamToolKit.Context();
@@ -125,7 +127,7 @@ public sealed class DreamMutationToolTests
         Error(await CallAsync(new CreateDeductiveConclusionsTool(f.Conclusions, context, staged),
             Items(Deduction("alice drinks", tea.PublicId, coffee.PublicId)))).ShouldContain($"'{coffee.PublicId}'");
         Error(await CallAsync(new DeleteConclusionsTool(f.Conclusions, context, staged, maxDeletions: 25),
-            Items(Deletion(coffee.PublicId, "outdated")))).ShouldContain($"'{coffee.PublicId}'");
+            Items(Deletion(coffee.PublicId, "outdated", newer.PublicId)))).ShouldContain($"'{coffee.PublicId}'");
 
         staged.Created.ShouldBeEmpty();
         staged.TombstonedConclusionIds.ShouldBeEmpty();
@@ -179,16 +181,18 @@ public sealed class DreamMutationToolTests
         using var f = await new MemoryFixture().SeedAsync();
         var old = await f.AddAsync("alice lives in Porto");
         var same = await f.AddAsync("alice likes tea");
+        var newer = await f.AddAsync("alice lives in Lisbon and likes green tea");
         var staged = new DreamStagedChanges();
         var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 25);
 
-        Error(await CallAsync(tool, Items(Deletion(old.PublicId, "wrong")))).ShouldContain("reason");
-        var missing = Items(Deletion(old.PublicId, "outdated"));
+        Error(await CallAsync(tool, Items(Deletion(old.PublicId, "wrong", newer.PublicId)))).ShouldContain("reason");
+        var missing = Items(Deletion(old.PublicId, "outdated", newer.PublicId));
         missing["items"]![0]!.AsObject().Remove("reason");
         Error(await CallAsync(tool, missing)).ShouldContain("reason");
         staged.TombstonedConclusionIds.ShouldBeEmpty();
 
-        await CallAsync(tool, Items(Deletion(old.PublicId, "outdated"), Deletion(same.PublicId, "superseded")));
+        await CallAsync(tool, Items(
+            Deletion(old.PublicId, "outdated", newer.PublicId), Deletion(same.PublicId, "superseded", newer.PublicId)));
 
         staged.TombstonedConclusionIds.ShouldBe([old.PublicId, same.PublicId]);
     }
@@ -200,19 +204,22 @@ public sealed class DreamMutationToolTests
         var first = await f.AddAsync("alice lives in Porto");
         var second = await f.AddAsync("alice works at a bakery");
         var third = await f.AddAsync("alice has a cat");
+        var newer = await f.AddAsync("alice lives in Lisbon, works from home and has a dog");
         var staged = new DreamStagedChanges();
         var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 2);
 
-        Error(await CallAsync(tool, Items(Deletion(first.PublicId, "outdated"), Deletion(second.PublicId, "outdated"),
-            Deletion(third.PublicId, "outdated")))).ShouldContain("2");
+        Error(await CallAsync(tool, Items(Deletion(first.PublicId, "outdated", newer.PublicId),
+            Deletion(second.PublicId, "outdated", newer.PublicId), Deletion(third.PublicId, "outdated", newer.PublicId))))
+            .ShouldContain("2");
         staged.TombstonedConclusionIds.ShouldBeEmpty("an over-cap call stages nothing");
 
-        await CallAsync(tool, Items(Deletion(first.PublicId, "outdated"), Deletion(second.PublicId, "superseded")));
+        await CallAsync(tool, Items(
+            Deletion(first.PublicId, "outdated", newer.PublicId), Deletion(second.PublicId, "superseded", newer.PublicId)));
         staged.TombstonedConclusionIds.ShouldBe([first.PublicId, second.PublicId]);
 
         // The cap is per specialist run: a later call may not exceed it either, though restaging an id costs nothing.
-        Error(await CallAsync(tool, Items(Deletion(third.PublicId, "outdated")))).ShouldContain("2");
-        (await CallAsync(tool, Items(Deletion(first.PublicId, "outdated")))).ContainsKey("error").ShouldBeFalse();
+        Error(await CallAsync(tool, Items(Deletion(third.PublicId, "outdated", newer.PublicId)))).ShouldContain("2");
+        (await CallAsync(tool, Items(Deletion(first.PublicId, "outdated", newer.PublicId)))).ContainsKey("error").ShouldBeFalse();
         staged.TombstonedConclusionIds.ShouldBe([first.PublicId, second.PublicId]);
     }
 
@@ -299,7 +306,8 @@ public sealed class DreamMutationToolTests
         ["confidence"] = confidence,
     };
 
-    private static JsonObject Deletion(string id, string reason) => new() { ["id"] = id, ["reason"] = reason };
+    private static JsonObject Deletion(string id, string reason, string replacedBy) =>
+        new() { ["id"] = id, ["reason"] = reason, ["replaced_by"] = replacedBy };
 
     private static JsonArray Ids(string[] ids) => new([.. ids.Select(id => JsonValue.Create(id))]);
 

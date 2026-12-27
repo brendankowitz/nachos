@@ -2,6 +2,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dreaming.Tools;
+using Nachos.Core.Memory;
 
 namespace Nachos.Core.Dreaming;
 
@@ -22,15 +23,19 @@ public sealed class CardRefreshSpecialist
 
     private readonly DreamAgentLoop _loop;
     private readonly DreamToolset _toolset;
+    private readonly ConclusionService _conclusions;
     private readonly DreamOptions _options;
 
-    public CardRefreshSpecialist(DreamAgentLoop loop, DreamToolset toolset, IOptions<DreamOptions> options)
+    public CardRefreshSpecialist(
+        DreamAgentLoop loop, DreamToolset toolset, ConclusionService conclusions, IOptions<DreamOptions> options)
     {
         ArgumentNullException.ThrowIfNull(loop);
         ArgumentNullException.ThrowIfNull(toolset);
+        ArgumentNullException.ThrowIfNull(conclusions);
         ArgumentNullException.ThrowIfNull(options);
         _loop = loop;
         _toolset = toolset;
+        _conclusions = conclusions;
         _options = options.Value;
     }
 
@@ -42,7 +47,8 @@ public sealed class CardRefreshSpecialist
         ArgumentNullException.ThrowIfNull(context);
         var staged = new DreamStagedChanges();
         var budget = new InputBudget(_options.MaxInputTokens);
-        IReadOnlyList<AIFunction> tools = _toolset.For(Agent, context, budget, [new UpdatePeerCardTool(staged)]);
+        IReadOnlyList<AIFunction> tools =
+            _toolset.For(Agent, context, budget, [new UpdatePeerCardTool(_conclusions, context, staged)]);
         if (!tools.Any(tool => tool.Name == DreamToolNames.SearchConclusions))
         {
             tools = [.. tools.Where(tool => tool.Name != DreamToolNames.UpdatePeerCard)];

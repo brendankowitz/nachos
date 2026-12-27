@@ -45,7 +45,7 @@ public sealed class DeductionSpecialist
         [
             new CreateDeductiveConclusionsTool(_conclusions, context, staged),
             new DeleteConclusionsTool(_conclusions, context, staged, _options.MaxDeletionsPerSpecialist),
-            .. context.MayWriteCard ? [new UpdatePeerCardTool(staged)] : Array.Empty<AIFunction>(),
+            .. context.MayWriteCard ? [new UpdatePeerCardTool(_conclusions, context, staged)] : Array.Empty<AIFunction>(),
         ];
         var tools = _toolset.For(Agent, context, budget, mutations);
         await _loop.RunAsync(Agent, DreamAgentLoop.Prompt(Agent), context, tools, budget, ct).ConfigureAwait(false);

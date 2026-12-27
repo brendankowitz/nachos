@@ -35,12 +35,12 @@ public sealed class PeerCardCreateTests
     public async Task OmniWithoutCreateOffersNoCardToolAndSucceeds()
     {
         await using var host = new DreamHost();
-        var before = await ArrangeAsync(host, DreamHost.Omni(), workspaceCreate: false);
+        var (before, name) = await ArrangeAsync(host, DreamHost.Omni(), workspaceCreate: false);
         // Each specialist tries to write the card anyway: it is told the tool is not offered, then answers.
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("nothing to deduce")
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice", "ATTRIBUTE: Drinks tea"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice", "ATTRIBUTE: Drinks tea"))
             .EnqueueText("nothing to induce");
         using var probe = TelemetryProbe.Start();
 
@@ -70,9 +70,9 @@ public sealed class PeerCardCreateTests
     public async Task CardRefreshWithoutCreateIsCancelledDisabled(DreamTrigger trigger, bool rebuild)
     {
         await using var host = new DreamHost();
-        var before = await ArrangeAsync(host, DreamHost.Refresh(trigger, rebuild), workspaceCreate: false);
+        var (before, name) = await ArrangeAsync(host, DreamHost.Refresh(trigger, rebuild), workspaceCreate: false);
         // What a model would do if one were called.
-        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice")).EnqueueText("renamed her");
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice")).EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -85,8 +85,8 @@ public sealed class PeerCardCreateTests
     public async Task CardRefreshFollowsTheDeploymentDefault()
     {
         await using var host = new DreamHost(nachos: options => options.PeerCard = new(Create: false));
-        var before = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), workspaceCreate: null);
-        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice")).EnqueueText("renamed her");
+        var (before, name) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), workspaceCreate: null);
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice")).EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -100,8 +100,8 @@ public sealed class PeerCardCreateTests
     {
         // (guard) The workspace's create=true wins over a deployment default of false.
         await using var host = new DreamHost(nachos: options => options.PeerCard = new(Create: false));
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), workspaceCreate: true);
-        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice")).EnqueueText("renamed her");
+        var (_, name) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), workspaceCreate: true);
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice")).EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -114,8 +114,8 @@ public sealed class PeerCardCreateTests
     {
         // (guard) No workspace value and no deployment value: create defaults to true.
         await using var host = new DreamHost();
-        await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), workspaceCreate: null);
-        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice")).EnqueueText("renamed her");
+        var (_, name) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), workspaceCreate: null);
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice")).EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -128,9 +128,9 @@ public sealed class PeerCardCreateTests
     {
         // (guard) No workspace value and no deployment value: both specialists are offered update_peer_card.
         await using var host = new DreamHost();
-        await ArrangeAsync(host, DreamHost.Omni(), workspaceCreate: null);
+        var (_, name) = await ArrangeAsync(host, DreamHost.Omni(), workspaceCreate: null);
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Card("IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("added her name")
             .EnqueueText("nothing to induce");
 
@@ -149,12 +149,13 @@ public sealed class PeerCardCreateTests
     /// <c>peer_card.create</c> when <paramref name="workspaceCreate"/> is set, then <paramref name="request"/> scheduled; the
     /// clock then moves on, so a later card write is visible in <see cref="PeerCardRecord.UpdatedAt"/>.
     /// </summary>
-    /// <returns>The card as written.</returns>
-    private static async Task<PeerCardRecord> ArrangeAsync(DreamHost host, DreamRequest request, bool? workspaceCreate)
+    /// <returns>The card as written, and the conclusion that alice is called Alice.</returns>
+    private static async Task<(PeerCardRecord Card, ConclusionRecord Name)> ArrangeAsync(
+        DreamHost host, DreamRequest request, bool? workspaceCreate)
     {
         await host.SeedAsync();
         await host.DeriveAsync("alice likes tea");
-        await host.DeriveAsync("alice is called Alice");
+        var name = await host.DeriveAsync("alice is called Alice");
         await host.Store.PeerCards.SetAsync(
             DreamHost.W, DreamHost.Observer, DreamHost.Observed, ["IDENTITY: Al"], PeerCardAuthor.Api, CancellationToken.None);
         if (workspaceCreate is { } create)
@@ -166,7 +167,7 @@ public sealed class PeerCardCreateTests
         (await host.ScheduleAsync(request)).ShouldBe(DreamScheduleResult.Scheduled);
         var card = (await host.CardAsync()).ShouldNotBeNull();
         host.Clock.Advance(TimeSpan.FromMinutes(1));
-        return card;
+        return (card, name);
     }
 
     private static void AssertCancelledDisabled(DreamHost host, TelemetryProbe probe)
@@ -194,9 +195,6 @@ public sealed class PeerCardCreateTests
         card.Entries.ShouldBe(before.Entries);
         (card.UpdatedAt, card.UpdatedBy).ShouldBe((before.UpdatedAt, before.UpdatedBy), "the card was not written");
     }
-
-    private static JsonObject Card(params string[] entries) =>
-        new() { ["entries"] = new JsonArray([.. entries.Select(entry => JsonValue.Create(entry))]) };
 
     private static IReadOnlyList<string> ToolsOf(ChatRequest request) => [.. request.Options!.Tools!.Select(tool => tool.Name)];
 
