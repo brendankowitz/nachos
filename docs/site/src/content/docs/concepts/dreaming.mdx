@@ -224,9 +224,13 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   ones. The stored card is still a list of strings, and `PUT .../card` is unchanged. A dream
   writes the card only if its last-update time still matches, so a concurrent write is normally
   detected (a write in the very same clock tick cannot be told apart).
-- **Evidence for deletes and card updates** must be live and visible to the observer, from the
-  same pair, at level `explicit`, and have no source conclusions of its own. Within a specialist
-  run, a conclusion cited as a replacement or card source cannot be deleted, and a conclusion
+- **Sources for new conclusions** are checked when the tool runs: each source must belong to
+  the dream's own collection and be live and visible to the observer. The commit checks again
+  that every cited source is still live.
+- **Evidence for deletes and card updates.** Each conclusion cited as evidence must be live
+  and visible to the observer, belong to the same pair, be at level `explicit`, and have no
+  source conclusions of its own. Within a specialist run, a conclusion cited as a replacement
+  or card source cannot be deleted, and a conclusion
   being deleted cannot be cited in either role. Each call is checked in full; an error stages
   nothing. These checks establish that the evidence exists and is eligible when the change is
   staged, not that the proposed deletion or card text follows from it.
@@ -295,8 +299,8 @@ Deletion keeps dreamed conclusions honest.
 - A **session-scoped** dream that has started is fenced out of its commit when its session or
   workspace is deleted, so it cannot write conclusions for data that is gone. A pending scoped
   dream is removed with its session. An unscoped dream is not fenced by a session deletion; it
-  can still commit, but its commit drops a new conclusion if too few of its sources are still
-  live (reported as `invalid_reference`). A workspace deletion fences every
+  can still commit, but its commit drops a new conclusion if any of its cited sources is no
+  longer live (reported as `invalid_reference`). A workspace deletion fences every
   started dream of the workspace.
 
 See [Delete sessions and workspaces](/nachos/guides/delete-data/).
