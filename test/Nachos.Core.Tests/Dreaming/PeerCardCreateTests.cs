@@ -8,7 +8,7 @@ using Shouldly;
 namespace Nachos.Core.Tests.Dreaming;
 
 /// <summary>
-/// <c>peer_card.create</c> in dreams (spec §11.2 Q8, D43): resolved for the workspace over the deployment default when the
+/// <c>peer_card.create</c> in dreams (spec §11.2 Q8, parent D-43): resolved for the workspace over the deployment default when the
 /// dream runs, unset meaning true. When false, the omni specialists are not offered <c>update_peer_card</c> and the omni dream
 /// otherwise runs as it would; a card refresh runs no model and is cancelled as disabled. Either way the card is unchanged.
 /// </summary>

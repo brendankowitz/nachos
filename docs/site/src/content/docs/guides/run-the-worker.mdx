@@ -110,8 +110,10 @@ which is written but commented out until a run proves it works with the managed 
   Work that fails repeatedly is dead-lettered and counts as completed. A dream that is waiting
   for its time, such as the card refresh queued five minutes after a deletion, counts as
   `Pending` until it runs.
-- Dreams run in the worker's scheduler and handler. They are on unless `dream.enabled` or
-  `reasoning.enabled` resolves to false for the workspace, and they are tuned with the `Dream:*`
+- The worker schedules and runs dreams. If `dream.enabled` or `reasoning.enabled` resolves to
+  `false` for the workspace, both dream types are disabled. If `peer_card.create` resolves to
+  `false`, omni dreams still run without writing the card, but card-only refreshes are cancelled.
+  Dreams are tuned with the `Dream:*`
   options (how many new explicit
   conclusions make a pair due, the idle time, the minimum interval, the scan interval and the
   model budgets); see [Options](/nachos/reference/options/). The model profiles are

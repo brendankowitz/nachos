@@ -78,7 +78,7 @@ and answers `204`, then queues a delayed card refresh for its pair like the sess
 answers `404` for an unknown workspace and `409` while the workspace is being deleted. A
 conclusion that does not exist, or that is already tombstoned, is not an error: the answer is
 `204` and nothing changes, so no refresh is queued. A delayed refresh counts as `Pending` in the
-worker's queue status from the moment it is queued until a worker leases it, even after its due
+worker's queue status from the moment it is queued until a worker leases its unit, even after its due
 time has passed.
 
 ## What the job does

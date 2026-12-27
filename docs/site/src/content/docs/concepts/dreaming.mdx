@@ -73,11 +73,10 @@ cancels an idle dream that has not started yet.
 
 The gates are checked again when the item is claimed. If one stopped holding, or the pair had new
 activity since the item was enqueued, the dream is **cancelled** before any model call and
-nothing is consumed. No gate cancels a dream that has started; it is retried to the end. Only
-switching `dream.enabled` or `reasoning.enabled` off can end it: those are read each time the
-worker starts the dream, so a retry after a failed attempt finds them and cancels the dream as
-`cancelled_disabled`, keeping what its earlier phases committed. A run that is already under way is
-not interrupted.
+nothing is consumed. The scheduling gates do not cancel a dream that has already started.
+At every handler start, including a retry, `dream.enabled` or `reasoning.enabled` set to `false`
+cancels either dream type as `cancelled_disabled`. For a `card_refresh`, `peer_card.create` set
+to `false` has the same effect. Earlier commits stay, and a run already under way is not interrupted.
 
 A completed `omni` dream subtracts the count it saw when it first started (never below zero)
 and records the time; it does not reset the count, so conclusions that arrived during the dream
@@ -90,9 +89,9 @@ dreams, including manual ones. Only the workspace's values (over the deployment 
 a session's `dream` configuration is accepted and stored but does not currently affect dreams, and
 neither does `dream.custom_instructions` at any level; no dream prompt uses it.
 
-Whether a dream may **write the peer card** is a separate switch from whether it runs. The
-workspace's `peer_card.create` (over the deployment default; unset means `true`) is read at the same
-time as the two run switches, each time the worker starts the dream. When it is `false`:
+The **peer-card switch** is read alongside the two enablement switches each time the worker starts
+the dream. The workspace's `peer_card.create` overrides the deployment default; unset means
+`true`. When it is `false`:
 
 - an `omni` dream still runs both specialists and commits their conclusions as usual, but neither
   specialist is offered `update_peer_card`, so the card is left as it is;
@@ -224,8 +223,9 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   as the tool runs, and again at commit.
 
 A specialist run is bounded by `Dream:MaxToolRounds` (12) rounds of tool calls and by one budget of
-`Dream:MaxInputTokens` (32,000) tokens for everything it sends. With the fake AI, the three agents
-answer "no changes" without calling a tool, so a local run completes a dream and changes nothing.
+`Dream:MaxInputTokens` (32,000) tokens for the transcript it builds, counting each part once.
+With the fake AI, the three agents answer "no changes" without calling a tool, so a local run
+completes a dream and changes nothing.
 
 ### Outcomes
 
@@ -274,7 +274,7 @@ Deletion keeps dreamed conclusions honest.
 - After conclusions were tombstoned, one `card_refresh` per affected pair is queued, **delayed by
   five minutes** so that a burst of deletions makes one refresh. A delayed refresh is counted as
   `Pending` in the [queue status](/nachos/guides/run-the-worker/), which is why that count can be
-  non-zero for five minutes after a delete.
+  non-zero for at least five minutes after a delete.
 - The affected pairs include the pair that owned a conclusion that was removed. A **session
   purge** refreshes the pairs whose own conclusions it removed, even when nothing depended on
   them. A direct `DELETE .../conclusions/{id}` refreshes its own pair too.
