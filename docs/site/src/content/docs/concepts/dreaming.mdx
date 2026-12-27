@@ -295,7 +295,7 @@ Deletion keeps dreamed conclusions honest.
 - A **session-scoped** dream that has started is fenced out of its commit when its session or
   workspace is deleted, so it cannot write conclusions for data that is gone. A pending scoped
   dream is removed with its session. An unscoped dream is not fenced by a session deletion; it
-  can still commit, but its commit drops a new conclusion if any of its sources is no longer
+  can still commit, but its commit drops a new conclusion if too few of its sources are still
   live (reported as `invalid_reference`). A workspace deletion fences every
   started dream of the workspace.
 
