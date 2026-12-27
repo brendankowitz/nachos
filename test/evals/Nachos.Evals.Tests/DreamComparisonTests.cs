@@ -280,7 +280,7 @@ public sealed class DreamComparisonTests(DreamComparisonFixture fixture) : IClas
             report.ShouldContain(heading);
         }
 
-        report.ShouldContain($"- [inductive] {fixture.Dream.Pattern} (from: ");
+        report.ShouldContain($"- &#91;inductive&#93; {fixture.Dream.Pattern} (from: ");
         report.Split("Prefetch (").Length.ShouldBe(3, "one Prefetch list per arm");
         report.Split("Evidence (").Length.ShouldBe(3, "one Evidence list per arm");
         report.ShouldNotContain("\r", customMessage: "the report uses \\n on every platform");

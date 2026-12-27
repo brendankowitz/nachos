@@ -173,14 +173,14 @@ internal sealed record DreamComparison(string CorpusId, string QuestionId, IRead
     {
         var title = new string('#', headingLevel);
         var report = new StringBuilder()
-            .Append(CultureInfo.InvariantCulture, $"{title} Dream comparison: {OneLine(CorpusId)} / {OneLine(QuestionId)}\n\n")
+            .Append(CultureInfo.InvariantCulture, $"{title} Dream comparison: {MarkdownText.Literal(CorpusId)} / {MarkdownText.Literal(QuestionId)}\n\n")
             .Append("> **Offline wiring evidence.** Memory is built by the fake AI and the dream and the dialectic are scripts, so this "
                 + "does not measure model quality, and it makes no comparison with M4. It shows what the dialectic received and cited "
                 + "before and after a dream.\n\n")
             .Append("The scripted dream cites these conclusions of the memory as its premises:\n\n");
         foreach (var premise in Premises)
         {
-            report.Append(CultureInfo.InvariantCulture, $"- {OneLine(premise)}\n");
+            report.Append(CultureInfo.InvariantCulture, $"- {MarkdownText.Literal(premise)}\n");
         }
 
         report.Append('\n');
@@ -191,7 +191,7 @@ internal sealed record DreamComparison(string CorpusId, string QuestionId, IRead
 
     private static void Append(StringBuilder report, int headingLevel, DreamArm arm)
     {
-        report.Append(CultureInfo.InvariantCulture, $"{new string('#', headingLevel)} {arm.Name}\n\n")
+        report.Append(CultureInfo.InvariantCulture, $"{new string('#', headingLevel)} {MarkdownText.Literal(arm.Name)}\n\n")
             .Append(CultureInfo.InvariantCulture, $"Scripted answer scored: {arm.Verdict}\n\n");
         AppendRows(report, "Prefetch", arm.Prefetch);
         AppendRows(report, "Evidence", arm.Evidence);
@@ -202,10 +202,10 @@ internal sealed record DreamComparison(string CorpusId, string QuestionId, IRead
         report.Append(CultureInfo.InvariantCulture, $"{title} ({rows.Count} conclusions):\n\n");
         foreach (var row in rows)
         {
-            report.Append(CultureInfo.InvariantCulture, $"- [{row.Level}] {OneLine(row.Content)}");
+            report.Append(CultureInfo.InvariantCulture, $"- &#91;{MarkdownText.Literal(row.Level)}&#93; {MarkdownText.Literal(row.Content)}");
             if (row.Sources.Count > 0)
             {
-                report.Append(" (from: ").AppendJoin("; ", row.Sources.Select(OneLine)).Append(')');
+                report.Append(" (from: ").AppendJoin("; ", row.Sources.Select(MarkdownText.Literal)).Append(')');
             }
 
             report.Append('\n');
@@ -213,8 +213,6 @@ internal sealed record DreamComparison(string CorpusId, string QuestionId, IRead
 
         report.Append('\n');
     }
-
-    private static string OneLine(string text) => text.ReplaceLineEndings(" ");
 
     private static async Task<DreamArm> AskAsync(
         string name,
