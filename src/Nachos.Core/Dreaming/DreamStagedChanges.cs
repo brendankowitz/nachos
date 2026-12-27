@@ -8,7 +8,7 @@ namespace Nachos.Core.Dreaming;
 /// </summary>
 /// <remarks>
 /// It never holds a conclusion both staged for deletion and cited as evidence (a deletion's replacement or a card source)
-/// in this run: the commit's support cascade would otherwise take the evidence with the deletion (dream-evidence@1). Not
+/// in this run: the commit's support cascade would otherwise take the evidence with the deletion (dream-evidence@2). Not
 /// thread-safe: the agent loop invokes one tool at a time.
 /// </remarks>
 public sealed class DreamStagedChanges

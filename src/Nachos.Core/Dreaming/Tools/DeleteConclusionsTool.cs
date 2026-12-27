@@ -10,16 +10,18 @@ namespace Nachos.Core.Dreaming.Tools;
 /// <summary>
 /// <c>delete_conclusions</c> (D8, spec §11.10): stages conclusions for tombstoning, each with its <c>reason</c>
 /// (<c>outdated</c>: a newer conclusion replaces it; <c>superseded</c>: a newer one says the same, better) and its
-/// <c>replaced_by</c>, the conclusion that replaces it (dream-evidence@1). One specialist run stages at most
+/// <c>replaced_by</c>, the conclusion that replaces it (dream-evidence@2). One specialist run stages at most
 /// <see cref="DreamOptions.MaxDeletionsPerSpecialist"/> distinct conclusions.
 /// </summary>
 /// <remarks>
 /// <para>
 /// The whole call is checked before anything is staged: every id must be a live conclusion of the dream's collection that
 /// the dream's policy shows, and not one this run cited as evidence (a replacement or a card source); the run's cap must
-/// hold; and every <c>replaced_by</c> must be another live conclusion of the collection that the policy shows, with no
-/// source conclusions, created strictly after its target, and not staged for deletion in this run (before, or as a target of
-/// the same call). A replacement without sources is never taken by the commit's support cascade, so the deletion cannot
+/// hold; and every <c>replaced_by</c> must be another live conclusion of the collection that the policy shows, of level
+/// <see cref="ConclusionLevel.Explicit"/> and with no source conclusions, created strictly after its target, and not staged
+/// for deletion in this run (before, or as a target of
+/// the same call). A replacement that is explicit and has no sources is never taken by the commit's support cascade, so the
+/// deletion cannot
 /// remove the evidence it rests on. A violation is answered with <see cref="BoundDialecticTool.ErrorResult"/> naming the
 /// offending argument or id, and nothing of the call is staged. The reason is checked, not stored: the tombstone is the
 /// change.
@@ -37,7 +39,7 @@ public sealed class DeleteConclusionsTool : AIFunction
 
     private static readonly JsonElement Schema = JsonElement.Parse(
         """
-        {"type":"object","properties":{"items":{"type":"array","minItems":1,"items":{"type":"object","properties":{"id":{"type":"string","description":"The id of the conclusion to delete."},"reason":{"type":"string","enum":["outdated","superseded"],"description":"outdated when a newer conclusion replaces it; superseded when a newer one says the same, better."},"replaced_by":{"type":"string","description":"The id of the newer conclusion that replaces it: one stated directly, with no source conclusions of its own, and not deleted in this task."}},"required":["id","reason","replaced_by"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false}
+        {"type":"object","properties":{"items":{"type":"array","minItems":1,"items":{"type":"object","properties":{"id":{"type":"string","description":"The id of the conclusion to delete."},"reason":{"type":"string","enum":["outdated","superseded"],"description":"outdated when a newer conclusion replaces it; superseded when a newer one says the same, better."},"replaced_by":{"type":"string","description":"The id of the newer conclusion that replaces it: an explicit conclusion with no source conclusions of its own, and not deleted in this task."}},"required":["id","reason","replaced_by"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false}
         """);
 
     private readonly ConclusionService _conclusions;
@@ -62,7 +64,7 @@ public sealed class DeleteConclusionsTool : AIFunction
 
     public override string Description =>
         "Deletes conclusions that are outdated (a newer conclusion replaces them) or superseded (a newer one says the same, "
-        + "better), each with its reason and replaced_by: the id of the newer conclusion that replaces it, one stated directly "
+        + "better), each with its reason and replaced_by:         the id of the newer conclusion that replaces it, an explicit conclusion "
         + "(with no source conclusions of its own) and not deleted in this task. A conclusion you cite as a replacement or as "
         + $"a card source cannot be deleted in this task. At most {_maxDeletions} conclusions in this task. The deletions are "
         + "saved when you finish.";
@@ -168,11 +170,13 @@ public sealed class DeleteConclusionsTool : AIFunction
             var replacement = await FindAsync(replacedBy, read, ct).ConfigureAwait(false)
                 ?? throw new ToolArgumentException(
                     $"items[{index}].replaced_by: '{replacedBy}' is not a live conclusion of this memory.");
-            if (replacement.SourceIds.Count > 0)
+            // The level counts as well as the sources: a conclusion and its source links are read in separate statements, so
+            // a derived conclusion can momentarily read as source-free, but its level comes with the row.
+            if (replacement.Level != ConclusionLevel.Explicit || replacement.SourceIds.Count > 0)
             {
                 throw new ToolArgumentException(
-                    $"items[{index}].replaced_by: '{replacedBy}' is derived from other conclusions; a replacement must be a "
-                    + "conclusion stated directly, with no sources.");
+                    $"items[{index}].replaced_by: '{replacedBy}' is not a conclusion stated directly; a replacement must be "
+                    + "an explicit conclusion with no sources.");
             }
 
             if (replacement.CreatedAt <= target.CreatedAt)

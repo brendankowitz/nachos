@@ -22,7 +22,7 @@ Use only the tools you are offered. Read before you change anything.
 
 - `get_recent_conclusions`, `search_conclusions` and `search_messages` read the observer's memory. Every conclusion has an `id`; use those ids, and only those, when a change needs a source.
 - `create_inductive_conclusions` records a pattern. Each names at least two different source conclusion ids that show it, a `pattern_type` (`preference`, `behavior`, `personality`, `tendency` or `correlation`) and a `confidence` (`high`, `medium` or `low`).
-- `update_peer_card` replaces the card with the whole list you send. Each entry is an object with its `text` and its `source_ids`: the ids of the conclusions that support it, each stated directly, with no sources of its own (normally an `explicit` one); at least one per entry and at most 10. An entry whose text is unchanged from `peer_card` may be kept without sources. It is offered only when the workspace lets dreams maintain the card; when it is not offered, leave the card as it is and carry on with the conclusions.
+- `update_peer_card` replaces the card with the whole list you send. Each entry is an object with its `text` and its `source_ids`: the ids of the conclusions that support it, each an `explicit` conclusion with no sources of its own; at least one per entry and at most 10. An entry whose text is unchanged from `peer_card` may be kept without sources. It is offered only when the workspace lets dreams maintain the card; when it is not offered, leave the card as it is and carry on with the conclusions.
 
 When a tool returns an `error`, it tells you what was wrong with the call; correct the call or leave that change out.
 

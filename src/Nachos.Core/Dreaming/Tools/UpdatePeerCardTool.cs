@@ -8,7 +8,7 @@ using Nachos.Core.Memory;
 namespace Nachos.Core.Dreaming.Tools;
 
 /// <summary>
-/// <c>update_peer_card</c>: proposes the whole card (D19), each entry with the conclusions it rests on (dream-evidence@1).
+/// <c>update_peer_card</c>: proposes the whole card (D19), each entry with the conclusions it rests on (dream-evidence@2).
 /// A call that breaks <see cref="PeerCardPolicy"/> or cites no valid evidence is answered with
 /// <see cref="BoundDialecticTool.ErrorResult"/> naming the reason, so the model can correct it, and nothing is staged; a
 /// valid one replaces what the run staged before.
@@ -16,8 +16,9 @@ namespace Nachos.Core.Dreaming.Tools;
 /// <remarks>
 /// <para>
 /// Every entry cites 1 to <see cref="MaxSourcesPerEntry"/> conclusions (the cap bounds the reads of one call); each must be
-/// a live conclusion of the dream's collection that the dream's policy shows, with no source conclusions, and not staged for
-/// deletion in this run. A conclusion without sources is never taken by the commit's support cascade. The one exception is
+/// a live conclusion of the dream's collection that the dream's policy shows, of level <see cref="ConclusionLevel.Explicit"/>
+/// with no source conclusions, and not staged for
+/// deletion in this run. A conclusion that is explicit and has no sources is never taken by the commit's support cascade. The one exception is
 /// an omni dream: an entry whose text is ordinally identical to an entry of the card the specialist started from
 /// (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin returned, for Induction the card the Deduction
 /// commit returned) may cite nothing; sources it does cite are checked like any other. A card refresh has no exception, not
@@ -37,7 +38,7 @@ public sealed class UpdatePeerCardTool : AIFunction
 
     private static readonly JsonElement Schema = JsonElement.Parse(
         """
-        {"type":"object","properties":{"entries":{"type":"array","maxItems":40,"items":{"type":"object","properties":{"text":{"type":"string","minLength":1,"description":"The entry, starting with IDENTITY:, ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:."},"source_ids":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"The ids of the conclusions that support the entry, each stated directly (with no source conclusions of its own); at most 10."}},"required":["text","source_ids"],"additionalProperties":false},"description":"The whole card, one entry per item."}},"required":["entries"],"additionalProperties":false}
+        {"type":"object","properties":{"entries":{"type":"array","maxItems":40,"items":{"type":"object","properties":{"text":{"type":"string","minLength":1,"description":"The entry, starting with IDENTITY:, ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:."},"source_ids":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"The ids of the conclusions that support the entry, each an explicit conclusion with no source conclusions of its own; at most 10."}},"required":["text","source_ids"],"additionalProperties":false},"description":"The whole card, one entry per item."}},"required":["entries"],"additionalProperties":false}
         """);
 
     private readonly ConclusionService _conclusions;
@@ -59,8 +60,8 @@ public sealed class UpdatePeerCardTool : AIFunction
     public override string Description =>
         "Replaces the peer card with the entries given: send the whole card as it should be; one call may add, edit and remove "
         + "several entries. At most 40 entries, with no duplicates. Each entry has its text, starting with IDENTITY:, "
-        + "ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:, and its source_ids: 1 to 10 ids of conclusions stated directly (with no "
-        + "source conclusions of its own) that support it and are not deleted in this task. "
+        + "ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:, and its source_ids:         1 to 10 ids of explicit conclusions with no "
+                + "source conclusions of their own that support it and are not deleted in this task. "
         + (_context.Request.Type == DreamType.Omni
             ? "An entry whose text is unchanged from the card you started from may have empty source_ids. "
             : "Every entry needs source_ids, including one kept unchanged from the current card. ")
@@ -167,7 +168,7 @@ public sealed class UpdatePeerCardTool : AIFunction
                 }
 
                 throw new ToolArgumentException(
-                    $"entries[{index}].source_ids: cite at least one conclusion, stated directly, that supports this entry.");
+                    $"entries[{index}].source_ids: cite at least one explicit conclusion with no sources that supports this entry.");
             }
 
             foreach (var id in sources)
@@ -180,11 +181,13 @@ public sealed class UpdatePeerCardTool : AIFunction
 
                 var conclusion = await FindAsync(id, read, ct).ConfigureAwait(false)
                     ?? throw new ToolArgumentException($"entries[{index}].source_ids: '{id}' is not a live conclusion of this memory.");
-                if (conclusion.SourceIds.Count > 0)
+                // The level counts as well as the sources: a conclusion and its source links are read in separate statements,
+                // so a derived conclusion can momentarily read as source-free, but its level comes with the row.
+                if (conclusion.Level != ConclusionLevel.Explicit || conclusion.SourceIds.Count > 0)
                 {
                     throw new ToolArgumentException(
-                        $"entries[{index}].source_ids: '{id}' is derived from other conclusions; cite a conclusion stated "
-                        + "directly, with no sources.");
+                        $"entries[{index}].source_ids: '{id}' is not a conclusion stated directly; cite an explicit "
+                        + "conclusion with no sources.");
                 }
 
                 cited.Add(id);

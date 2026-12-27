@@ -10,8 +10,8 @@ using Shouldly;
 namespace Nachos.Core.Tests.Dreaming;
 
 /// <summary>
-/// dream-evidence@1 at the tools (parent D-52): <c>delete_conclusions</c> stages a deletion only with a replacement that is a
-/// live, visible conclusion of the pair, stated directly (no sources) and strictly newer than its target; <c>update_peer_card</c>
+/// dream-evidence@2 at the tools (parent D-52): <c>delete_conclusions</c> stages a deletion only with a replacement that is a
+/// live, visible conclusion of the pair, explicit with no sources and strictly newer than its target; <c>update_peer_card</c>
 /// stages a card only when every entry cites such conclusions, except an omni dream's unchanged entry; and a conclusion this
 /// run cited is never staged for deletion, nor a staged one cited. A call with any violation stages nothing.
 /// </summary>
@@ -238,6 +238,52 @@ public sealed class DreamEvidenceToolTests
             staged.CardEntries.ShouldBe([unchanged, "ATTRIBUTE: Lives in Lisbon"]);
             staged.CitedConclusionIds.ShouldBe([m.Replacement.PublicId], ignoreOrder: true);
         }
+    }
+
+    [Theory]
+    [InlineData(ConclusionLevel.Deductive)]
+    [InlineData(ConclusionLevel.Inductive)]
+    [InlineData(ConclusionLevel.Contradiction)]
+    public async Task DerivedConclusionWhoseSourcesReadEmptyIsNotEvidence(ConclusionLevel level)
+    {
+        // dream-evidence@2: the conclusion and its source links are read apart, so a derived conclusion can momentarily read
+        // with no sources; its level comes with the row. The generic store insert supplies one directly.
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+        f.Clock.Advance(TimeSpan.FromMinutes(1));
+        var derived = (await f.Store.Conclusions.InsertAsync(MemoryFixture.W,
+            [new NewConclusion("bob", "alice", "S1", level, "alice lives in Lisbon, in sum", null, [], null)], Ct)).Single();
+        derived.SourceIds.ShouldBeEmpty("the premise: a derived conclusion that reads with no sources");
+        derived.CreatedAt.ShouldBeGreaterThan(m.Target.CreatedAt);
+
+        var deletion = new DreamStagedChanges();
+        var deleteError = Error(await CallAsync(
+            new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), deletion, maxDeletions: 25),
+            DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, derived.PublicId))));
+        deleteError.ShouldContain("items[0].replaced_by");
+        deleteError.ShouldContain($"'{derived.PublicId}'");
+        ShouldStageNothing(deletion);
+
+        var card = new DreamStagedChanges();
+        var cardError = Error(await CallAsync(
+            new UpdatePeerCardTool(f.Conclusions, DreamToolKit.Context(), card),
+            DreamArgs.Card(
+                DreamArgs.Entry("ATTRIBUTE: Lives in Lisbon", m.Replacement.PublicId),
+                DreamArgs.Entry("ATTRIBUTE: Works in Lisbon", derived.PublicId))));
+        cardError.ShouldContain("entries[1].source_ids");
+        cardError.ShouldContain($"'{derived.PublicId}'");
+        ShouldStageNothing(card);
+
+        // (control) An explicit conclusion with no sources is accepted for both.
+        var accepted = new DreamStagedChanges();
+        var context = DreamToolKit.Context();
+        (await CallAsync(new DeleteConclusionsTool(f.Conclusions, context, accepted, maxDeletions: 25),
+                DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId))))
+            .ContainsKey("error").ShouldBeFalse();
+        (await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, accepted),
+                DreamArgs.CardCiting(m.Other.PublicId, "ATTRIBUTE: Works in Lisbon")))
+            .ContainsKey("error").ShouldBeFalse();
+        accepted.CitedConclusionIds.ShouldBe([m.Replacement.PublicId, m.Other.PublicId], ignoreOrder: true);
     }
 
     [Fact]

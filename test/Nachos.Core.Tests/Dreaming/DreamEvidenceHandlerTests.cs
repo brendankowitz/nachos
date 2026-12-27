@@ -8,7 +8,7 @@ using Shouldly;
 namespace Nachos.Core.Tests.Dreaming;
 
 /// <summary>
-/// dream-evidence@1 end to end (parent D-52): dreams on the in-memory store through <see cref="DreamHandler"/>, where a
+/// dream-evidence@2 end to end (parent D-52): dreams on the in-memory store through <see cref="DreamHandler"/>, where a
 /// rejected deletion or card leaves memory as it was after the run's fenced commit, and a supported one still lands.
 /// </summary>
 public sealed class DreamEvidenceHandlerTests
