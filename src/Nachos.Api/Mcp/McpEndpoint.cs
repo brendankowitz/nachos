@@ -23,8 +23,8 @@ internal static class McpEndpoint
         services.AddNachosMcp().WithHttpTransport(options =>
         {
             // GHSA-x863-g495-4cjc concerns servers that keep sessions, and it is inconsistent about which version fixes it, so
-            // the package version is not relied on. The protection is this setting: /mcp neither issues nor accepts a session
-            // id, which McpTransportTests enforces. Do not change it without reviewing the advisory.
+            // the package version is not relied on. The protection is this setting: /mcp never issues or uses a session id,
+            // which McpTransportTests enforces. Do not change it without reviewing the advisory.
             options.SessionMode = HttpServerSessionMode.Stateless;
             // Stateless servers are built per request, so this offers each caller its own tools. A tool left out is unknown
             // to that server, for listing and calling alike.

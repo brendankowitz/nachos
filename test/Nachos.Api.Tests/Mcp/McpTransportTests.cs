@@ -23,7 +23,7 @@ public sealed class McpTransportTests
     };
 
     [Fact]
-    public async Task Http_IsStateless_NoSessionIdIsIssuedOrHonoured()
+    public async Task Http_IsStateless_NoSessionIdIsIssuedOrUsed()
     {
         using var host = McpHost.Create();
         await host.SeedAll();
@@ -45,6 +45,21 @@ public sealed class McpTransportTests
             configure: request => request.Headers.Add("Mcp-Session-Id", "made-up"));
         status.ShouldBe(HttpStatusCode.BadRequest, body);
         headers.Contains("Mcp-Session-Id").ShouldBeFalse();
+
+        // The newest protocol has no sessions, so there an id is ignored: the answer is the same with and without one.
+        var context = JsonSerializer.Serialize(new { name = "session_get_context", arguments = new { workspace_id = "A", session_id = "s1" } });
+        var answers = new List<string>();
+        foreach (var id in new[] { null, "made-up" })
+        {
+            (status, headers, body) = await PostLatest(host, "admin", "tools/call", "session_get_context",
+                JsonNode.Parse(context)!.AsObject(), id);
+            status.ShouldBe(HttpStatusCode.OK, body);
+            body.ShouldContain("hello from p1");
+            headers.Contains("Mcp-Session-Id").ShouldBeFalse();
+            answers.Add(body);
+        }
+
+        answers[1].ShouldBe(answers[0]);
 
         foreach (var method in new[] { HttpMethod.Get, HttpMethod.Delete })
         {
@@ -106,6 +121,27 @@ public sealed class McpTransportTests
 
         ((int)status).ShouldBe(expected, body);
         headers.Contains("Access-Control-Allow-Origin").ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task APreflight_IsNotAnswered(bool authEnabled)
+    {
+        using var host = McpHost.Create();
+        host.ConfigurationOverride = configuration => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Nachos:Mcp:AllowedOrigins:0"] = "https://allowed.example",
+            ["Nachos:Auth:Enabled"] = authEnabled ? "true" : "false",
+        });
+        using var request = new HttpRequestMessage(HttpMethod.Options, McpHost.Url);
+        request.Headers.Add("Origin", "https://allowed.example");
+        request.Headers.Add("Access-Control-Request-Method", "POST");
+
+        using var response = await host.Http.SendAsync(request);
+
+        response.StatusCode.ShouldBe(authEnabled ? HttpStatusCode.Unauthorized : HttpStatusCode.MethodNotAllowed);
+        response.Headers.ShouldNotContain(header => header.Key.StartsWith("Access-Control-", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
