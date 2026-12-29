@@ -2,6 +2,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nachos.Abstractions.Domain;
+using Nachos.Core.Dialectic;
 using Nachos.Core.Memory;
 
 namespace Nachos.Core.Dreaming;
@@ -67,6 +68,9 @@ public sealed class DreamAgentContext
     /// or the policy hides cards.
     /// </summary>
     public IReadOnlyList<string>? CardEntries { get; }
+
+    /// <summary>What this run's read tools have shown the model (<see cref="DreamToolset"/> records it).</summary>
+    internal EvidenceCollector Reads { get; } = new(traceId: null);
 
     /// <summary>
     /// The first user message of the run: one JSON document of the peers, the session scope, the rebuild flag and the card.

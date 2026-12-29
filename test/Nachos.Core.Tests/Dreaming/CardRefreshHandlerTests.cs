@@ -256,6 +256,44 @@ public sealed class CardRefreshHandlerTests
     }
 
     [Fact]
+    public async Task AConclusionChangedSinceTheModelReadItCannotBeDeleted()
+    {
+        await using var host = new DreamHost();
+        await host.SeedAsync();
+        var old = await host.DeriveAsync("alice lives in Porto");
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var current = await host.DeriveAsync("alice lives in Lisbon");
+        await host.ScheduleAsync(DreamHost.Omni());
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject())
+            .EnqueueToolCall(DreamToolNames.DeleteConclusions, DreamArgs.Deletions(DreamArgs.Deletion(old.PublicId, current.PublicId)))
+            .EnqueueText("done")
+            .EnqueueText("no pattern");
+        // A derivation enriches the conclusion after the model has read it.
+        host.Model.BeforeCall = async call =>
+        {
+            if (call != 2)
+            {
+                return;
+            }
+
+            await host.Fixture.SayAsync("near the river");
+            var policy = new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Representation] = WorkBatchPolicy.Immediate };
+            var lease = (await host.Store.WorkQueue.TryAcquireAsync("deriver", policy, WorkerFixture.Lease, CancellationToken.None))
+                .ShouldNotBeNull();
+            await host.Store.Conclusions.CommitDerivationAsync(lease, new DerivationChanges(
+                DreamHost.W, [], [], [new ConclusionReplacement(old.PublicId, "alice lives in Porto, near the river", null)]),
+                CancellationToken.None);
+        };
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        var result = host.Chat.Requests[2].Messages[^1].Contents.OfType<FunctionResultContent>().Single().Result!.ToString()!;
+        result.ShouldContain("changed since you read it");
+        (await host.ConclusionsAsync()).Select(c => c.Content).ShouldContain("alice lives in Porto, near the river");
+    }
+
+    [Fact]
     public async Task NoCardChangeStillCompletes()
     {
         await using var host = new DreamHost();

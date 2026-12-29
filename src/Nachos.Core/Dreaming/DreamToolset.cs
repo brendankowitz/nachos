@@ -69,9 +69,9 @@ public sealed class DreamToolset
             }
         }
 
-        // BoundDialecticTool records what it renders; a dream reports no evidence, so the collector is the run's and dropped.
+        // BoundDialecticTool records what it renders: a dream reports no evidence, but delete_conclusions reads it back.
         var reads = new DialecticToolContext(
-            context.WorkspaceName, context.ObserverName, context.ObservedName, context.Policy, new EvidenceCollector(null), budget);
+            context.WorkspaceName, context.ObserverName, context.ObservedName, context.Policy, context.Reads, budget);
         return [.. allowed.Select(name => bound.GetValueOrDefault(name) ?? Read(name, reads, context.SessionName)).OfType<AIFunction>()];
     }
 
