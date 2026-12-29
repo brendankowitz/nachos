@@ -54,4 +54,18 @@ public sealed partial class SchemaDeployerTests
         (await ColumnCountAsync(connectionString, "dbo.SessionPeers", "LeftAt")).ShouldBe(1);
         (await ScalarAsync<int>(connectionString, FullTextIndexCount)).ShouldBe(1);
     }
+
+    [Theory]
+    [InlineData("CREATE UNIQUE INDEX UX_Added ON dbo.Peers (CreatedAt)", true)]
+    [InlineData("CREATE INDEX IX_Added ON dbo.Peers (CreatedAt)", false)]
+    public async Task AddedIndex_IsReportedOnlyWhenUnique(string sql, bool reported)
+    {
+        var database = await SqlTestDatabase.CreateAsync(fixture);
+        await ExecuteAsync(database.ConnectionString, sql);
+
+        var report = await Deployer(database.ConnectionString).ReportAsync(default);
+
+        report.HasPendingChanges.ShouldBe(reported);
+        report.Reasons.Any(reason => reason.Contains("Peers.UX_Added", StringComparison.Ordinal)).ShouldBe(reported);
+    }
 }

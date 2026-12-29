@@ -237,6 +237,20 @@ public sealed class SchemaDeployer(SqlServerOptions options) : ISchemaManager
             Escalate(DeployClassification.Unsafe);
         }
 
+        var unexpected = bootstrap || observed.UniqueIndexes.Count == 0
+            ? []
+            : observed.UniqueIndexes
+                .Select(index => $"{index.Table}.{index.Index}")
+                .Except(DacpacModel.UniqueIndexes(observed.Target), StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        if (unexpected.Count > 0)
+        {
+            reasons.Add(
+                $"Unique index(es) not in the schema exist and can make writes fail: {string.Join(", ", unexpected)}. " +
+                "A deploy does not drop them; drop them with your own reviewed script, then re-run 'nachos schema report'.");
+            Escalate(DeployClassification.Unsafe);
+        }
+
         return new SchemaReport(classification, xml, Applied: false, hasPendingChanges, reasons);
     }
 
@@ -257,8 +271,14 @@ public sealed class SchemaDeployer(SqlServerOptions options) : ISchemaManager
         }
     }
 
+    // One set of options for the report and the deploy, so they cannot disagree.
+    //
+    // DropIndexesNotInSource is off because the runtime creates the full-text index on dbo.Messages itself
+    // (FullTextIndexMaintenance): the schema does not define it, so a deploy would otherwise drop it. The same holds for any
+    // index an operator adds. The cost: an upgrade that must remove an old index needs an explicit script.
     private static DacDeployOptions DeployOptions(bool allowDataLoss, bool scriptDatabaseOptions) => new()
     {
+        DropIndexesNotInSource = false,
         BlockOnPossibleDataLoss = !allowDataLoss,
         ScriptDatabaseOptions = scriptDatabaseOptions,
     };
