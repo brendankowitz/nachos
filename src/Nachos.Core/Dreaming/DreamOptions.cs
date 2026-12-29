@@ -78,7 +78,10 @@ public sealed class DreamOptions
     /// <summary>The default <see cref="MaxTargetsPerReplacement"/>.</summary>
     public const int DefaultMaxTargetsPerReplacement = 3;
 
-    /// <summary>The most conclusions one replacement may supersede in one dream run; default 3.</summary>
+    /// <summary>
+    /// The most conclusions one replacement may supersede, and the most card entries one conclusion may justify removing,
+    /// in one dream run; default 3.
+    /// </summary>
     public int MaxTargetsPerReplacement { get; set; } = DefaultMaxTargetsPerReplacement;
 
     /// <summary>

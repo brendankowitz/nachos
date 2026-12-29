@@ -496,6 +496,35 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task OneConclusionJustifiesAtMostTheConfiguredCardRemovals()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var source = await f.AddAsync("alice moved");
+        string[] entries = [.. Enumerable.Range(0, 40).Select(i => $"ATTRIBUTE: fact {i}")];
+        var card = await CardAsync(f, entries);
+        var staged = new DreamStagedChanges();
+        var tool = new UpdatePeerCardTool(f.Conclusions, DreamToolKit.Context(card: card), staged, maxRemovalsPerConclusion: 3);
+        JsonObject Removing(params int[] gone)
+        {
+            var arguments = DreamArgs.Card([.. entries.Where((_, i) => !gone.Contains(i)).Select(DreamArgs.Unsourced)]);
+            arguments["removed"] = new JsonArray([.. gone.Select(i => DreamArgs.Entry(entries[i], source.PublicId))]);
+            return arguments;
+        }
+
+        var replaced = Removing([.. Enumerable.Range(0, 40)]);
+        replaced["entries"]!.AsArray().Add((JsonNode)DreamArgs.Entry("INSTRUCTION: the only entry left", source.PublicId));
+        Error(await CallAsync(tool, replaced)).ShouldContain(source.PublicId);
+        Error(await CallAsync(tool, Removing(0, 1, 2, 3))).ShouldContain("3");
+        ShouldStageNothing(staged, "over the cap");
+
+        (await CallAsync(tool, Removing(0, 1, 2))).ContainsKey("error").ShouldBeFalse();
+        // The same removals sent again count once; a fourth entry, in a later call, does not fit.
+        (await CallAsync(tool, Removing(0, 1, 2))).ContainsKey("error").ShouldBeFalse();
+        Error(await CallAsync(tool, Removing(3))).ShouldContain(source.PublicId);
+        staged.CardEntries.ShouldNotBeNull().Count.ShouldBe(37);
+    }
+
+    [Fact]
     public void StagedChangesNeverDeleteWhatTheyCite()
     {
         // The staging area holds the rule itself, whichever tool stages through it.

@@ -236,6 +236,32 @@ public sealed class DreamEvidenceHandlerTests
         host.Item(DreamType.CardRefresh).Error.ShouldBeNull();
     }
 
+    [Fact]
+    public async Task TheRemovalCapCoversBothOmniSpecialists()
+    {
+        await using var host = new DreamHost();
+        string[] entries = [.. Enumerable.Range(0, 5).Select(i => $"ATTRIBUTE: fact {i}")];
+        await ArrangeCardAsync(host, DreamHost.Omni(), entries);
+        var source = (await host.ConclusionsAsync()).Single().PublicId;
+        JsonObject Removing(string[] kept, params string[] gone)
+        {
+            var arguments = DreamArgs.Card([.. kept.Select(DreamArgs.Unsourced)]);
+            arguments["removed"] = new JsonArray([.. gone.Select(text => DreamArgs.Entry(text, source))]);
+            return arguments;
+        }
+
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Removing(entries[3..], entries[..3]))
+            .EnqueueText("removed three")
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Removing(entries[4..], entries[3]))
+            .EnqueueText("nothing else");
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        ErrorOf(host.Chat.Requests[3]).ShouldContain(source);
+        (await host.CardAsync()).ShouldNotBeNull().Entries.ShouldBe(entries[3..]);
+    }
+
     /// <summary>A deductive conclusion of bob about alice whose only source is <paramref name="source"/>, stored now.</summary>
     private static async Task<ConclusionRecord> DeduceAsync(DreamHost host, string content, ConclusionRecord source) =>
         (await host.Store.Conclusions.InsertAsync(DreamHost.W,

@@ -61,6 +61,8 @@ public sealed partial class OmniDream : IDreamRun
         // Reasons of this run that no commit has carried to the store yet.
         var reasons = new List<DreamPartialReason>();
         var failures = new List<DreamSpecialistException>();
+        // Shared by both specialists: the cap on what one conclusion may remove from the card is per run.
+        var cardRemovals = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var phase in pending)
         {
             DreamStagedChanges staged;
@@ -69,7 +71,11 @@ public sealed partial class OmniDream : IDreamRun
                 // The agents read as the observer (M4 D8): the observer's own memory, unrestricted by any caller's policy.
                 staged = await RunSpecialistAsync(
                     phase,
-                    new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted) { MayWriteCard = context.MayWriteCard },
+                    new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted) 
+                    {
+                        MayWriteCard = context.MayWriteCard,
+                        CardRemovals = cardRemovals,
+                    },
                     ct).ConfigureAwait(false);
             }
             catch (DreamSpecialistException ex)

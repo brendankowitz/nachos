@@ -49,12 +49,18 @@ public sealed class UpdatePeerCardTool : AIFunction
     private readonly ConclusionService _conclusions;
     private readonly DreamAgentContext _context;
     private readonly DreamStagedChanges _staged;
+    private readonly int _maxRemovalsPerConclusion;
 
-    public UpdatePeerCardTool(ConclusionService conclusions, DreamAgentContext context, DreamStagedChanges staged)
+    /// <exception cref="ArgumentOutOfRangeException">The cap is less than 1.</exception>
+    public UpdatePeerCardTool(
+        ConclusionService conclusions, DreamAgentContext context, DreamStagedChanges staged,
+        int maxRemovalsPerConclusion = DreamOptions.DefaultMaxTargetsPerReplacement)
     {
         ArgumentNullException.ThrowIfNull(conclusions);
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(staged);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxRemovalsPerConclusion, 1);
+        _maxRemovalsPerConclusion = maxRemovalsPerConclusion;
         _conclusions = conclusions;
         _context = context;
         _staged = staged;
@@ -73,7 +79,8 @@ public sealed class UpdatePeerCardTool : AIFunction
         + (_context.CoversDeletion && _context.Request.Type == DreamType.CardRefresh
             ? "Leave out any entry no current conclusion supports. "
             : "Each entry of the current card that you leave out or change must be listed in removed, with its text and the "
-                + "source_ids of the conclusions that contradict or supersede it. ")
+                + "source_ids of the conclusions that contradict or supersede it; one conclusion may justify at most "
+                + $"{_maxRemovalsPerConclusion} removals in this task. ")
         + (_context.Request.Type == DreamType.Omni
             ? "A card that has entries cannot be emptied. "
             : "An empty list clears the card. ")
@@ -94,6 +101,12 @@ public sealed class UpdatePeerCardTool : AIFunction
         catch (ToolArgumentException ex)
         {
             return BoundDialecticTool.ErrorResult(ex.Message);
+        }
+
+        // A covering refresh checks no removals, so it records none.
+        if (_context.CoversDeletion && _context.Request.Type == DreamType.CardRefresh)
+        {
+            removed = [];
         }
 
         List<string> texts = [.. entries.Select(entry => entry.Text)];
@@ -118,6 +131,14 @@ public sealed class UpdatePeerCardTool : AIFunction
         }
 
         _staged.SetCard(texts, sources, _context.CardEntries);
+        foreach (var (text, ids) in removed.Select(entry => (entry.Text, entry.Sources)))
+        {
+            foreach (var id in ids)
+            {
+                RemovalsOf(id).Add(text);
+            }
+        }
+
         return new JsonObject { ["staged"] = true, ["entries"] = texts.Count }.ToJsonString();
     }
 
@@ -212,6 +233,7 @@ public sealed class UpdatePeerCardTool : AIFunction
             await RequireSourcesAsync($"removed[{index}]", sources, read, cited, ct).ConfigureAwait(false);
         }
 
+        RequireWithinRemovalCap(removed);
         var listed = removed.Select(entry => entry.Text).ToHashSet(StringComparer.Ordinal);
         for (var index = 0; index < current.Count; index++)
         {
@@ -225,6 +247,27 @@ public sealed class UpdatePeerCardTool : AIFunction
 
         return cited;
     }
+
+    /// <summary>Counts each removed entry once per conclusion that justifies it, over the run's earlier calls and this one.</summary>
+    /// <exception cref="ToolArgumentException">A conclusion would justify more removals than the cap.</exception>
+    private void RequireWithinRemovalCap(List<Entry> removed)
+    {
+        foreach (var group in removed.SelectMany(entry => entry.Sources.Select(id => (Id: id, entry.Text))).GroupBy(pair => pair.Id))
+        {
+            var texts = group.Select(pair => pair.Text).Concat(RemovalsOf(group.Key)).Distinct(StringComparer.Ordinal).Count();
+            if (texts > _maxRemovalsPerConclusion)
+            {
+                throw new ToolArgumentException(
+                    $"removed.source_ids: '{group.Key}' would justify removing {texts} entries in this task; one conclusion may "
+                    + $"justify at most {_maxRemovalsPerConclusion}.");
+            }
+        }
+    }
+
+    private HashSet<string> RemovalsOf(string id) =>
+        _context.CardRemovals.TryGetValue(id, out var texts)
+            ? texts
+            : _context.CardRemovals[id] = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>Checks that every id may be cited, and adds it to <paramref name="cited"/>.</summary>
     /// <exception cref="ToolArgumentException">An id may not; the message names <paramref name="path"/> and the id.</exception>
