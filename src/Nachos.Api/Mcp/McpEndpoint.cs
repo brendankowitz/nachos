@@ -20,8 +20,9 @@ internal static class McpEndpoint
             new NachosClientOptions { BaseAddress = new Uri("http://localhost/") })));
         services.AddNachosMcp().WithHttpTransport(options =>
         {
-            // Explicit although it is the SDK's default: with sessions, a session id would be state that outlives the
-            // request whose credential created it (GHSA-x863-g495-4cjc). Every request stands on its own credential here.
+            // GHSA-x863-g495-4cjc concerns servers that keep sessions, and it is inconsistent about which version fixes it, so
+            // the package version is not relied on. The protection is this setting: /mcp neither issues nor accepts a session
+            // id, which McpTransportTests enforces. Do not change it without reviewing the advisory.
             options.SessionMode = HttpServerSessionMode.Stateless;
             // Stateless servers are built per request, so this offers each caller its own tools. A tool left out is unknown
             // to that server, for listing and calling alike.

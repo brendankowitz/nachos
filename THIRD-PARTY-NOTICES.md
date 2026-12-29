@@ -193,3 +193,9 @@ The API's MCP endpoint and `Nachos.Mcp` use `ModelContextProtocol`,
 [modelcontextprotocol/csharp-sdk](https://github.com/modelcontextprotocol/csharp-sdk).
 They are used unmodified. The packages carry no license file of their own, so
 release producers must supply the Apache-2.0 text with a redistributed build.
+
+The advisory GHSA-x863-g495-4cjc concerns servers that keep sessions. It is
+inconsistent about which version fixes it, so Nachos does not rely on the
+package version: `/mcp` runs stateless and neither issues nor accepts a session
+id, which a test enforces. Do not change that setting without reviewing the
+advisory.
