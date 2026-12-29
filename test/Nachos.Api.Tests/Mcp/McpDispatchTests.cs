@@ -9,8 +9,6 @@ using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
-using Nachos.Client;
-using Nachos.Mcp;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
@@ -324,13 +322,8 @@ public sealed class McpDispatchTests
         const string Secret = "text-of-an-exception";
         var logs = new LogCapture();
         using var host = McpHost.Create(logs: logs);
-        var services = host.ServicesOverride!;
-        host.ServicesOverride = collection =>
-        {
-            services(collection);
-            collection.AddScoped(_ => new ToolClient(new NachosHttpClient(new HttpClient(new Broken(Secret)),
-                new NachosClientOptions { BaseAddress = new Uri("http://localhost/") })));
-        };
+        // Directly from the client the tools see: the real one replaces the text of a failure itself.
+        host.AnswerToolsWith(() => throw new NotSupportedException(Secret));
         await host.SeedAll();
         logs.Entries.Clear();
 
@@ -340,11 +333,5 @@ public sealed class McpDispatchTests
         body.ShouldNotContain(Secret);
         var entry = logs.Entries.Where(entry => entry.Level >= LogLevel.Error).ShouldHaveSingleItem();
         entry.Text.ShouldContain("session_get_context");
-    }
-
-    private sealed class Broken(string text) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            throw new NotSupportedException(text);
     }
 }
