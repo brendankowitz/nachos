@@ -233,6 +233,29 @@ public sealed class CardRefreshHandlerTests
     }
 
     [Fact]
+    public async Task EachCommitLogsItsCountsAndItsDeletionsByIdOnly()
+    {
+        await using var host = new DreamHost();
+        await host.SeedAsync();
+        var old = await host.DeriveAsync("alice lives in Porto");
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var current = await host.DeriveAsync("alice lives in Lisbon");
+        await host.ScheduleAsync(DreamHost.Omni());
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.DeleteConclusions, DreamArgs.Deletions(DreamArgs.Deletion(old.PublicId, current.PublicId)))
+            .EnqueueText("removed the old address")
+            .EnqueueText("no pattern");
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        var logged = host.Logs.At(LogLevel.Information).ToList();
+        logged.ShouldContain(m => m.Contains("0 created, 1 tombstoned, 0 dropped", StringComparison.Ordinal));
+        logged.ShouldContain(m => m.Contains(old.PublicId, StringComparison.Ordinal) && m.Contains(current.PublicId, StringComparison.Ordinal));
+        host.Logs.Entries.ShouldNotContain(e => e.Message.Contains("Porto", StringComparison.Ordinal)
+            || e.Message.Contains("Lisbon", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task NoCardChangeStillCompletes()
     {
         await using var host = new DreamHost();

@@ -1044,6 +1044,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Step(DreamPhase.Induction, tombstoned: [new(ids["a"], ids["b"], "a")]), Ct);
 
         result.Tombstoned.ShouldBe(2);
+        result.Applied.ShouldBe([new DreamAppliedTombstone(ids["a"], ids["b"])], "the cascade has no replacement to report");
         (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["b", "a and b"], ignoreOrder: true);
     }
 

@@ -217,7 +217,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
 
         var evidence = await LockEvidenceAsync(db, workspaceId, collectionId, owned, ct);
-        var (tombstoned, droppedTombstones) = await TombstoneAsync(db, workspaceId, collectionId, owned.Tombstones, evidence, now, ct);
+        var (tombstoned, droppedTombstones, applied) = await TombstoneAsync(db, workspaceId, collectionId, owned.Tombstones, evidence, now, ct);
         var (created, droppedRows) = await CreateAsync(db, workspaceId, collectionId, request, owned.Created, now, ct);
         var dropped = droppedTombstones + droppedRows;
 
@@ -258,7 +258,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             await transaction.CommitAsync(ct);
         }
 
-        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, card, terminal);
+        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, card, terminal) { Applied = applied };
     }
 
     public async Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct)
@@ -507,7 +507,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     /// a target that names no conclusion of the collection or whose content changed since it was staged, or a replacement that is gone or is itself being deleted, so a
     /// target and its replacement are never both lost. A target already tombstoned is neither.
     /// </summary>
-    private static async Task<(int Tombstoned, int Dropped)> TombstoneAsync(
+    private static async Task<(int Tombstoned, int Dropped, DreamAppliedTombstone[] Applied)> TombstoneAsync(
         NachosDbContext db,
         long workspaceId,
         long collectionId,
@@ -518,7 +518,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     {
         if (tombstones.Length == 0)
         {
-            return (0, 0);
+            return (0, 0, []);
         }
 
         var live = await LockLiveSourcesAsync(
@@ -526,6 +526,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         var deleting = tombstones.Select(t => t.ConclusionId).ToHashSet(StringComparer.Ordinal);
         var dropped = 0;
         var targets = new List<TargetContent>();
+        var requested = new Dictionary<long, DreamAppliedTombstone>();
         foreach (var (id, replacedBy, expected) in tombstones)
         {
             if (!evidence.TryGetValue(id, out var target) || target.CollectionId != collectionId)
@@ -544,12 +545,13 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             else
             {
                 targets.Add(new TargetContent(target.Id, Convert.ToHexString(ContentHash.Of(expected))));
+                requested.TryAdd(target.Id, new DreamAppliedTombstone(id, replacedBy));
             }
         }
 
         if (targets.Count == 0)
         {
-            return (0, dropped);
+            return (0, dropped, []);
         }
 
         targets.Sort((left, right) => left.Id.CompareTo(right.Id));
@@ -570,7 +572,8 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             .ToListAsync(ct);
         // Every target was live and locked above, so one the update passed over has changed text.
         dropped += targets.Count - tombstoned.Count;
-        return (tombstoned.Count + await ConclusionSupportCascade.RunAsync(db, workspaceId, tombstoned, now, ct), dropped);
+        var applied = tombstoned.Select(row => requested[row]).ToArray();
+        return (tombstoned.Count + await ConclusionSupportCascade.RunAsync(db, workspaceId, tombstoned, now, ct), dropped, applied);
     }
 
     /// <summary>

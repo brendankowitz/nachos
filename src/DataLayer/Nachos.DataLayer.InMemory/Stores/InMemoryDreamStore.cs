@@ -323,7 +323,12 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             terminal = persisted.Count == 0 ? DreamOutcome.Succeeded : DreamOutcome.PartiallySucceeded;
         }
 
-        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, CardOf(workspace, request), terminal);
+        var applied = tombstonedIds.ToHashSet(StringComparer.Ordinal);
+        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, CardOf(workspace, request), terminal)
+        {
+            Applied = [.. commit.Tombstones.Where(t => applied.Remove(t.ConclusionId))
+                .Select(t => new DreamAppliedTombstone(t.ConclusionId, t.ReplacedById))],
+        };
     }
 
     /// <summary>
