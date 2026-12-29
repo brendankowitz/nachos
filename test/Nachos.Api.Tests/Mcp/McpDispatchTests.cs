@@ -4,10 +4,13 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
+using Nachos.Client;
+using Nachos.Mcp;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
@@ -310,5 +313,35 @@ public sealed class McpDispatchTests
         body.ShouldNotContain("Exception");
         body.ShouldNotContain("System.");
         reached.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task AnUnexpectedFailure_IsInternal_AndLoggedOnce()
+    {
+        const string Secret = "text-of-an-exception";
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        var services = host.ServicesOverride!;
+        host.ServicesOverride = collection =>
+        {
+            services(collection);
+            collection.AddScoped(_ => new ToolClient(new NachosHttpClient(new HttpClient(new Broken(Secret)),
+                new NachosClientOptions { BaseAddress = new Uri("http://localhost/") })));
+        };
+        await host.SeedAll();
+        logs.Entries.Clear();
+
+        var (_, _, body) = await host.Post(AuthHost.Key("admin"), McpHost.CallContext());
+
+        body.ShouldContain("\"code\":\"internal\"");
+        body.ShouldNotContain(Secret);
+        var entry = logs.Entries.Where(entry => entry.Level >= LogLevel.Error).ShouldHaveSingleItem();
+        entry.Text.ShouldContain("session_get_context");
+    }
+
+    private sealed class Broken(string text) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            throw new NotSupportedException(text);
     }
 }
