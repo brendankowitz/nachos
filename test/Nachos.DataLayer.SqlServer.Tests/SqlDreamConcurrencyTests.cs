@@ -512,6 +512,38 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
     }
 
     [Fact]
+    public async Task DerivationWhoseReplacedConclusionIsTombstonedAfterItWasReadWritesNothing()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, session) = await ArrangeSessionAsync(store);
+        var target = (await SeedAsync(store, workspace, session, "old"))["old"];
+        await AppendFromBobAsync(store, workspace, session);
+        var lease = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+
+        // Holding the collection row stops the commit between reading its targets and updating them.
+        await using var blocker = await OpenAsync();
+        var blockerSession = await SessionIdAsync(blocker);
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        await ExecuteAsync(
+            blocker,
+            blocking,
+            "SELECT c.Id FROM dbo.Collections AS c WITH (UPDLOCK, ROWLOCK) JOIN dbo.Conclusions AS x ON x.CollectionId = c.Id WHERE x.PublicId = @id;",
+            ("@id", target));
+        var commit = Task.Run(() => store.Conclusions.CommitDerivationAsync(
+            lease,
+            new DerivationChanges(workspace, [Told("another", session)], [], [new ConclusionReplacement(target, "newer text", null)]),
+            Ct));
+        await WaitForRowLockWaiterAsync("Collections", blockerSession);
+        await ExecuteAsync(blocker, blocking, "UPDATE dbo.Conclusions SET DeletedAt = SYSDATETIMEOFFSET() WHERE PublicId = @id;", ("@id", target));
+        await blocking.CommitAsync();
+
+        await Should.ThrowAsync<ConflictException>(() => commit.WaitAsync(TimeSpan.FromSeconds(60)));
+        (await LiveContentsAsync(store, workspace)).ShouldBeEmpty();
+        await store.WorkQueue.FailAsync(lease, "conflict", TimeSpan.Zero, 5, Ct);
+        (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+    }
+
+    [Fact]
     public async Task ConflictingRefreshCommitRacingProducersKeepsOneWaitingRefresh()
     {
         for (var iteration = 0; iteration < Iterations; iteration++)

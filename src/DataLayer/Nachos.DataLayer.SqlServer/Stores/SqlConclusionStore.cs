@@ -295,6 +295,9 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         }
 
         var targets = await ResolveTargetsAsync(db, workspaceId, changes.Corroborations, changes.CorroborationSources, replacements, ct);
+        // A tombstone is never undone, so a target already gone here stays gone; one that goes later is caught by its update.
+        var found = targets.Where(t => t.Replacement is not null).Select(t => t.Replacement!.ConclusionId).ToHashSet(StringComparer.Ordinal);
+        RequireReplaced([.. replacements.Select(r => r.ConclusionId).Where(id => !found.Contains(id))]);
 
         await SqlWorkQueue.CompleteItemsAsync(db, lease, now, error: null, ct);
 
@@ -896,8 +899,22 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     }
 
     /// <summary>
+    /// Fails a derivation that replaces a conclusion no longer there: the replacement's text is new, so skipping it would
+    /// lose it. The transaction rolls back, and the queue's retry derives the batch again over what is live.
+    /// </summary>
+    /// <exception cref="ConflictException"><paramref name="goneIds"/> is not empty; the message names ids only.</exception>
+    private static void RequireReplaced(string[] goneIds)
+    {
+        if (goneIds.Length > 0)
+        {
+            throw new ConflictException(
+                $"Replaced conclusions no longer exist: {string.Join(", ", goneIds.Distinct(StringComparer.Ordinal))}. The batch is derived again.");
+        }
+    }
+
+    /// <summary>
     /// Applies corroborations and replacements, one row at a time in <c>Id</c> order; a row tombstoned meanwhile is left
-    /// alone. A row with corroborating message ids is first read under an update lock, so the merge of its
+    /// alone when only corroborated, and fails the commit when replaced (<see cref="RequireReplaced"/>). A row with corroborating message ids is first read under an update lock, so the merge of its
     /// <c>source_message_ids</c> loses no concurrent metadata write.
     /// </summary>
     private static async Task RederiveAsync(NachosDbContext db, List<Target> targets, CancellationToken ct)
@@ -932,7 +949,12 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             }
 
             var sql = string.Concat("UPDATE dbo.Conclusions SET ", assignments, " WHERE Id = @id AND DeletedAt IS NULL");
-            await db.Database.ExecuteSqlRawAsync(sql, parameters, ct);
+            var updated = await db.Database.ExecuteSqlRawAsync(sql, parameters, ct);
+            // The update waits for a tombstone in flight: no row means the replaced conclusion is gone.
+            if (updated == 0 && target.Replacement is { } lost)
+            {
+                RequireReplaced([lost.ConclusionId]);
+            }
         }
     }
 

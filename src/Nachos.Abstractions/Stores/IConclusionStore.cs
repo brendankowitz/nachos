@@ -90,12 +90,15 @@ public interface IConclusionStore
     /// changed), marks the lease's items succeeded and releases the unit.
     /// </summary>
     /// <remarks>
-    /// A corroboration or replacement naming a conclusion that is missing or tombstoned is skipped, so a concurrent
-    /// delete wins. Any exception leaves everything unchanged, including the lease and its items.
+    /// A corroboration naming a conclusion that is missing or tombstoned is skipped, so a concurrent delete wins: it adds
+    /// no text. A replacement of one fails the whole commit instead, because it carries new text that skipping it would
+    /// lose; the queue's retry derives the batch again over what is live. Any exception leaves everything unchanged,
+    /// including the lease and its items.
     /// </remarks>
     /// <exception cref="ArgumentException">An item of the lease belongs to another workspace than the changes.</exception>
     /// <exception cref="LeaseLostException">The lease is no longer held.</exception>
     /// <exception cref="NotFoundException">An insert names a peer or session that does not exist.</exception>
+    /// <exception cref="ConflictException">A replaced conclusion is missing or tombstoned.</exception>
     Task CommitDerivationAsync(WorkLease lease, DerivationChanges changes, CancellationToken ct);
 
     /// <summary>
