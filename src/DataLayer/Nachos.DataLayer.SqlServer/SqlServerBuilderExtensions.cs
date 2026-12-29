@@ -23,7 +23,8 @@ public static class SqlServerBuilderExtensions
     /// search where the server supports it, and reports its readiness through the singleton <see cref="FullTextIndexState"/>.
     /// </summary>
     /// <remarks>
-    /// The last provider selected wins: any earlier <see cref="IMemoryStore"/> registration is removed. Calling this again
+    /// The last provider selected wins: any earlier <see cref="IMemoryStore"/> registration, and everything an earlier
+    /// provider registered, is removed. Calling this again
     /// registers nothing twice; its <paramref name="configure"/> is applied to the same <see cref="SqlServerOptions"/>
     /// instance, after the earlier calls'. The options are read when the container is built, so configure them during
     /// registration only.
@@ -33,50 +34,52 @@ public static class SqlServerBuilderExtensions
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(configure);
 
-        var services = builder.Services;
-        var options = services
-            .Where(descriptor => descriptor.ServiceType == typeof(SqlServerOptions))
-            .Select(descriptor => descriptor.ImplementationInstance)
-            .OfType<SqlServerOptions>()
-            .FirstOrDefault();
-        if (options is null)
+        // Shared with the application, so outside the selection: a later provider must not remove them.
+        builder.Services.TryAddSingleton(TimeProvider.System);
+        builder.Services.AddLogging();
+        return builder.SelectStorageProvider("SqlServer", services =>
         {
-            options = new SqlServerOptions();
-            services.AddSingleton(options);
-        }
+            var options = services
+                .Where(descriptor => descriptor.ServiceType == typeof(SqlServerOptions))
+                .Select(descriptor => descriptor.ImplementationInstance)
+                .OfType<SqlServerOptions>()
+                .FirstOrDefault();
+            if (options is null)
+            {
+                options = new SqlServerOptions();
+                services.AddSingleton(options);
+            }
 
-        configure(options);
+            configure(options);
 
-        services.TryAddSingleton(TimeProvider.System);
-        services.AddLogging();
-        services.RemoveAll<ISchemaManager>();
-        services.AddSingleton<ISchemaManager, SchemaDeployer>();
-        services.RemoveAll<SchemaGate>();
-        services.AddSingleton(provider => new SchemaGate(
-            provider.GetRequiredService<ISchemaManager>(), provider.GetRequiredService<SqlServerOptions>()));
-        services.TryAddSingleton<FullTextIndexState>();
-        services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, FullTextIndexMaintenance>(provider =>
-        {
-            var options = provider.GetRequiredService<SqlServerOptions>();
-            var gate = provider.GetRequiredService<SchemaGate>();
-            var clock = provider.GetRequiredService<TimeProvider>();
-            var logger = provider.GetRequiredService<ILogger<FullTextIndexMaintenance>>();
-            return new FullTextIndexMaintenance(
-                options,
-                gate,
+            services.RemoveAll<ISchemaManager>();
+            services.AddSingleton<ISchemaManager, SchemaDeployer>();
+            services.RemoveAll<SchemaGate>();
+            services.AddSingleton(provider => new SchemaGate(
+                provider.GetRequiredService<ISchemaManager>(), provider.GetRequiredService<SqlServerOptions>()));
+            services.TryAddSingleton<FullTextIndexState>();
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, FullTextIndexMaintenance>(provider =>
+            {
+                var options = provider.GetRequiredService<SqlServerOptions>();
+                var gate = provider.GetRequiredService<SchemaGate>();
+                var clock = provider.GetRequiredService<TimeProvider>();
+                var logger = provider.GetRequiredService<ILogger<FullTextIndexMaintenance>>();
+                return new FullTextIndexMaintenance(
+                    options,
+                    gate,
+                    provider.GetRequiredService<FullTextIndexState>(),
+                    new SqlWorkQueue(new SqlStoreRuntime(options, gate, clock, logger)),
+                    clock,
+                    logger);
+            }));
+            services.RemoveAll<IMemoryStore>();
+            services.AddScoped<IMemoryStore>(provider => new SqlMemoryStore(
+                provider.GetRequiredService<SqlServerOptions>(),
+                provider.GetRequiredService<SchemaGate>(),
                 provider.GetRequiredService<FullTextIndexState>(),
-                new SqlWorkQueue(new SqlStoreRuntime(options, gate, clock, logger)),
-                clock,
-                logger);
-        }));
-        services.RemoveAll<IMemoryStore>();
-        services.AddScoped<IMemoryStore>(provider => new SqlMemoryStore(
-            provider.GetRequiredService<SqlServerOptions>(),
-            provider.GetRequiredService<SchemaGate>(),
-            provider.GetRequiredService<FullTextIndexState>(),
-            provider.GetRequiredService<TimeProvider>(),
-            provider.GetRequiredService<ILogger<SqlMemoryStore>>()));
-        return builder;
+                provider.GetRequiredService<TimeProvider>(),
+                provider.GetRequiredService<ILogger<SqlMemoryStore>>()));
+        });
     }
 
     /// <summary>
