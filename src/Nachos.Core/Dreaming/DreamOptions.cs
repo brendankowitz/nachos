@@ -78,6 +78,15 @@ public sealed class DreamOptions
     /// <summary>The default <see cref="MaxTargetsPerReplacement"/>.</summary>
     public const int DefaultMaxTargetsPerReplacement = 3;
 
+    /// <summary>The default <see cref="MaxCardRemovalsPerRun"/>.</summary>
+    public const int DefaultMaxCardRemovalsPerRun = 10;
+
+    /// <summary>
+    /// The most entries of the peer card one dream run may remove or change, both <c>omni</c> specialists together; default 10.
+    /// A card refresh that covers a deletion, and a rebuild, are not held to it.
+    /// </summary>
+    public int MaxCardRemovalsPerRun { get; set; } = DefaultMaxCardRemovalsPerRun;
+
     /// <summary>
     /// The most conclusions one replacement may supersede, and the most card entries one conclusion may justify removing,
     /// in one dream run; default 3.

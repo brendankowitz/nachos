@@ -69,11 +69,8 @@ public sealed class DreamAgentContext
     /// </summary>
     public IReadOnlyList<string>? CardEntries { get; }
 
-    /// <summary>
-    /// The card entries each conclusion has justified removing. An <c>omni</c> dream's specialists share one, so the cap
-    /// is per run.
-    /// </summary>
-    internal Dictionary<string, HashSet<string>> CardRemovals { get; init; } = new(StringComparer.Ordinal);
+    /// <summary>What this run has staged for removal from the card.</summary>
+    internal CardRemovalTally CardRemovals { get; init; } = new();
 
     /// <summary>What this run's read tools have shown the model (<see cref="DreamToolset"/> records it).</summary>
     internal EvidenceCollector Reads { get; } = new(traceId: null);

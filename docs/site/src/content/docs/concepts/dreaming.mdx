@@ -226,7 +226,9 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   sources for every entry it includes, even unchanged ones. An entry that stays unchanged may keep
   any form (a card written through the API may have no category, or more than 40 entries; it can
   keep its size or shrink, not grow). One conclusion justifies removing at most
-  `Dream:MaxTargetsPerReplacement` (3) entries in a run. An entry that a dream leaves out or changes must also be listed in the tool's `removed`
+  `Dream:MaxTargetsPerReplacement` (3) entries in a run, and a run removes or changes at most
+  `Dream:MaxCardRemovalsPerRun` (10) entries in total. A card refresh caused by a deletion, and a
+  rebuild, are not held to these limits. An entry that a dream leaves out or changes must also be listed in the tool's `removed`
   field, with the conclusions that contradict or supersede it; only a card refresh caused by a
   deletion may drop entries without that, and an `omni` specialist cannot empty a card that has
   entries. The stored card is still a list of strings, and `PUT .../card` is unchanged. A dream
@@ -345,6 +347,7 @@ improves answers.
 | `Dream:MaxToolRounds` | 12 | Tool rounds per specialist, at most 50. |
 | `Dream:MaxInputTokens` | 32,000 | Model input budget per specialist. |
 | `Dream:MaxDeletionsPerSpecialist` | 25 | Conclusions one run may delete. |
+| `Dream:MaxCardRemovalsPerRun` | 10 | Peer card entries one run may remove or change. |
 | `Dream:MaxTargetsPerReplacement` | 3 | Conclusions one replacement may supersede, and card entries one conclusion may justify removing, in a run. |
 
 Every value must be positive. The five-minute delay of a deletion refresh is a fixed constant,

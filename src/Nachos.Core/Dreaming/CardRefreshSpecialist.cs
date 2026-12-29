@@ -48,7 +48,8 @@ public sealed class CardRefreshSpecialist
         var staged = new DreamStagedChanges();
         var budget = new InputBudget(_options.MaxInputTokens);
         IReadOnlyList<AIFunction> tools =
-            _toolset.For(Agent, context, budget, [new UpdatePeerCardTool(_conclusions, context, staged, _options.MaxTargetsPerReplacement)]);
+            _toolset.For(Agent, context, budget, [new UpdatePeerCardTool(
+                _conclusions, context, staged, _options.MaxTargetsPerReplacement, _options.MaxCardRemovalsPerRun)]);
         if (!tools.Any(tool => tool.Name == DreamToolNames.SearchConclusions))
         {
             tools = [.. tools.Where(tool => tool.Name != DreamToolNames.UpdatePeerCard)];

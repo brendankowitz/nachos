@@ -22,12 +22,16 @@ namespace Nachos.Core.Dreaming.Tools;
 /// An entry of the starting card that the call leaves out or changes must be listed in <c>removed</c> with such conclusions,
 /// which count as cited; a card refresh that covers a deletion (<see cref="DreamAgentContext.CoversDeletion"/>) needs no
 /// list, since the evidence of what it drops is gone.
-/// The one exception is every run but a card refresh that covers a deletion: an entry whose text is ordinally identical to an
-/// entry of the card the specialist started from (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin
+/// Except in a card refresh that covers a deletion, an entry whose text is ordinally identical to an entry of the card the specialist started from (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin
 /// returned, for Induction the Deduction commit returned) may cite nothing; sources it does cite are
 /// checked like any other. A card refresh that covers a deletion has no exception, not even for an entry kept
 /// from the current card. An empty card cites nothing and is valid, except that an omni dream cannot empty a card that has entries. Only the texts are staged as the card; the sources are
 /// recorded as cited in the run's <see cref="DreamStagedChanges"/>, which then refuses to delete them.
+/// </para>
+/// <para>
+/// A run removes or changes at most <see cref="DreamOptions.MaxCardRemovalsPerRun"/> entries of the card, and one
+/// conclusion justifies at most <see cref="DreamOptions.MaxTargetsPerReplacement"/> of them; a card refresh that covers a
+/// deletion is held to neither, and a rebuild starts from no card.
 /// </para>
 /// <para>
 /// The check proves that the cited conclusions exist, as described, when the card is staged; it does not prove that an
@@ -50,16 +54,20 @@ public sealed class UpdatePeerCardTool : AIFunction
     private readonly DreamAgentContext _context;
     private readonly DreamStagedChanges _staged;
     private readonly int _maxRemovalsPerConclusion;
+    private readonly int _maxRemovalsPerRun;
 
     /// <exception cref="ArgumentOutOfRangeException">The cap is less than 1.</exception>
     public UpdatePeerCardTool(
         ConclusionService conclusions, DreamAgentContext context, DreamStagedChanges staged,
-        int maxRemovalsPerConclusion = DreamOptions.DefaultMaxTargetsPerReplacement)
+        int maxRemovalsPerConclusion = DreamOptions.DefaultMaxTargetsPerReplacement,
+        int maxRemovalsPerRun = DreamOptions.DefaultMaxCardRemovalsPerRun)
     {
         ArgumentNullException.ThrowIfNull(conclusions);
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(staged);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxRemovalsPerConclusion, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxRemovalsPerRun, 1);
+        _maxRemovalsPerRun = maxRemovalsPerRun;
         _maxRemovalsPerConclusion = maxRemovalsPerConclusion;
         _conclusions = conclusions;
         _context = context;
@@ -83,7 +91,7 @@ public sealed class UpdatePeerCardTool : AIFunction
             ? "Leave out any entry no current conclusion supports. "
             : "Each entry of the current card that you leave out or change must be listed in removed, with its text and the "
                 + "source_ids of the conclusions that contradict or supersede it; one conclusion may justify at most "
-                + $"{_maxRemovalsPerConclusion} removals in this task. ")
+                + $"{_maxRemovalsPerConclusion} removals in this task, and one task may remove or change at most {_maxRemovalsPerRun} entries. ")
         + (_context.Request.Type == DreamType.Omni
             ? "A card that has entries cannot be emptied. "
             : "An empty list clears the card. ")
@@ -135,6 +143,11 @@ public sealed class UpdatePeerCardTool : AIFunction
 
         _staged.SetCard(texts, sources, _context.CardEntries);
         _staged.CardRemovalSourceIds = [.. removed.SelectMany(entry => entry.Sources).Distinct(StringComparer.Ordinal)];
+        if (!CoversDeletionRefresh)
+        {
+            _context.CardRemovals.Entries.UnionWith(LeftOut(texts));
+        }
+
         foreach (var (text, ids) in removed.Select(entry => (entry.Text, entry.Sources)))
         {
             foreach (var id in ids)
@@ -178,7 +191,7 @@ public sealed class UpdatePeerCardTool : AIFunction
             throw new ToolArgumentException($"{path}.text must be a string.");
         }
 
-        // Absent and null read as no sources: only an omni dream's unchanged entry may have none.
+        // Absent and null read as no sources: only an unchanged entry may have none, and not in a refresh that covers a deletion.
         var problem = $"{path}.source_ids must be an array of at most {MaxSourcesPerEntry} conclusion ids.";
         string[] sources = entry["source_ids"] switch
         {
@@ -238,6 +251,14 @@ public sealed class UpdatePeerCardTool : AIFunction
         }
 
         RequireWithinRemovalCap(removed);
+        var total = LeftOut(kept).Union(_context.CardRemovals.Entries, StringComparer.Ordinal).Count();
+        if (total > _maxRemovalsPerRun)
+        {
+            throw new ToolArgumentException(
+                $"This task would remove or change {total} entries of the card; one task may remove or change at most "
+                + $"{_maxRemovalsPerRun} (Dream:MaxCardRemovalsPerRun).");
+        }
+
         var listed = removed.Select(entry => entry.Text).ToHashSet(StringComparer.Ordinal);
         for (var index = 0; index < current.Count; index++)
         {
@@ -251,6 +272,10 @@ public sealed class UpdatePeerCardTool : AIFunction
 
         return cited;
     }
+
+    /// <returns>The entries of the starting card that <paramref name="kept"/> leaves out or changes.</returns>
+    private IEnumerable<string> LeftOut(IEnumerable<string> kept) =>
+        (_context.CardEntries ?? []).Except(kept, StringComparer.Ordinal);
 
     /// <summary>Counts each removed entry once per conclusion that justifies it, over the run's earlier calls and this one.</summary>
     /// <exception cref="ToolArgumentException">A conclusion would justify more removals than the cap.</exception>
@@ -269,9 +294,9 @@ public sealed class UpdatePeerCardTool : AIFunction
     }
 
     private HashSet<string> RemovalsOf(string id) =>
-        _context.CardRemovals.TryGetValue(id, out var texts)
+        _context.CardRemovals.ByConclusion.TryGetValue(id, out var texts)
             ? texts
-            : _context.CardRemovals[id] = new HashSet<string>(StringComparer.Ordinal);
+            : _context.CardRemovals.ByConclusion[id] = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>Checks that every id may be cited, and adds it to <paramref name="cited"/>.</summary>
     /// <exception cref="ToolArgumentException">An id may not; the message names <paramref name="path"/> and the id.</exception>

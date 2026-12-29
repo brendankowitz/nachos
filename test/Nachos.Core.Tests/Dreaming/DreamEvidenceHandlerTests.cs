@@ -267,6 +267,38 @@ public sealed class DreamEvidenceHandlerTests
         (await host.CardAsync()).ShouldNotBeNull().Entries.ShouldBe(entries[3..]);
     }
 
+    [Fact]
+    public async Task TheTotalRemovalCapCoversBothOmniSpecialists()
+    {
+        await using var host = new DreamHost();
+        string[] entries = [.. Enumerable.Range(0, 12).Select(i => $"ATTRIBUTE: fact {i}")];
+        await ArrangeCardAsync(host, DreamHost.Omni(), entries);
+        var sources = new List<string> { (await host.ConclusionsAsync()).Single().PublicId };
+        for (var i = 1; i < 4; i++)
+        {
+            sources.Add((await host.DeriveAsync($"alice trivial {i}")).PublicId);
+        }
+
+        JsonObject Removing(int from, int to)
+        {
+            var arguments = DreamArgs.Card([.. entries[to..].Select(DreamArgs.Unsourced)]);
+            arguments["removed"] = new JsonArray(
+                [.. Enumerable.Range(from, to - from).Select(i => DreamArgs.Entry(entries[i], sources[i / 3]))]);
+            return arguments;
+        }
+
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Removing(0, 9))
+            .EnqueueText("removed nine")
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Removing(9, 11))
+            .EnqueueText("nothing else");
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        ErrorOf(host.Chat.Requests[3]).ShouldContain("MaxCardRemovalsPerRun");
+        (await host.CardAsync()).ShouldNotBeNull().Entries.ShouldBe(entries[9..]);
+    }
+
     /// <summary>A deductive conclusion of bob about alice whose only source is <paramref name="source"/>, stored now.</summary>
     private static async Task<ConclusionRecord> DeduceAsync(DreamHost host, string content, ConclusionRecord source) =>
         (await host.Store.Conclusions.InsertAsync(DreamHost.W,

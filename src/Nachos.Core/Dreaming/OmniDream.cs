@@ -61,8 +61,8 @@ public sealed partial class OmniDream : IDreamRun
         // Reasons of this run that no commit has carried to the store yet.
         var reasons = new List<DreamPartialReason>();
         var failures = new List<DreamSpecialistException>();
-        // Shared by both specialists: the cap on what one conclusion may remove from the card is per run.
-        var cardRemovals = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        // Shared by both specialists: the caps on what may be removed from the card are per run.
+        var cardRemovals = new CardRemovalTally();
         foreach (var phase in pending)
         {
             DreamStagedChanges staged;

@@ -20,6 +20,7 @@ public sealed class DreamOptionsReferenceTests
             [
                 "Dream:CandidateBatchSize",
                 "Dream:IdleMinutes",
+                "Dream:MaxCardRemovalsPerRun",
                 "Dream:MaxDeletionsPerSpecialist",
                 "Dream:MaxInputTokens",
                 "Dream:MaxTargetsPerReplacement",

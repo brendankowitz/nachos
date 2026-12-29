@@ -525,6 +525,58 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task OneRunRemovesAtMostTheConfiguredNumberOfCardEntries()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var sources = new List<string>();
+        for (var i = 0; i < 14; i++)
+        {
+            sources.Add((await f.AddAsync($"alice trivial {i}")).PublicId);
+        }
+
+        string[] entries = [.. Enumerable.Range(0, 40).Select(i => $"ATTRIBUTE: fact {i}")];
+        var card = await CardAsync(f, entries);
+        var staged = new DreamStagedChanges();
+        var tool = new UpdatePeerCardTool(f.Conclusions, DreamToolKit.Context(card: card), staged);
+        // The first count entries removed, three by each conclusion.
+        JsonObject Removing(int count, params int[] also)
+        {
+            int[] gone = [.. Enumerable.Range(0, count), .. also];
+            var arguments = DreamArgs.Card([.. entries.Where((_, i) => !gone.Contains(i)).Select(DreamArgs.Unsourced)]);
+            arguments["removed"] = new JsonArray([.. gone.Select(i => DreamArgs.Entry(entries[i], sources[i / 3]))]);
+            return arguments;
+        }
+
+        var replaced = Removing(40);
+        replaced["entries"]!.AsArray().Add((JsonNode)DreamArgs.Entry("INSTRUCTION: the only entry left", sources[0]));
+        Error(await CallAsync(tool, replaced)).ShouldContain("MaxCardRemovalsPerRun");
+        Error(await CallAsync(tool, Removing(11))).ShouldContain("10");
+        ShouldStageNothing(staged, "over the total");
+
+        (await CallAsync(tool, Removing(10))).ContainsKey("error").ShouldBeFalse();
+        // The same removals sent again count once; an eleventh entry, in a later call, does not fit.
+        (await CallAsync(tool, Removing(10))).ContainsKey("error").ShouldBeFalse();
+        Error(await CallAsync(tool, Removing(0, 30))).ShouldContain("MaxCardRemovalsPerRun");
+        staged.CardEntries.ShouldNotBeNull().Count.ShouldBe(30);
+    }
+
+    [Fact]
+    public async Task ARefreshThatCoversADeletionMayRemoveMoreThanTheTotal()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var card = await CardAsync(f, [.. Enumerable.Range(0, 40).Select(i => $"ATTRIBUTE: fact {i}")]);
+        var staged = new DreamStagedChanges();
+        var context = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh), card, VisibilityPolicy.Unrestricted)
+        {
+            CoversDeletion = true,
+        };
+
+        (await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged), DreamArgs.Card())).ContainsKey("error").ShouldBeFalse();
+
+        staged.CardEntries.ShouldNotBeNull().ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task AnUnchangedEntryMayStayWhateverItsForm()
     {
         using var f = await new MemoryFixture().SeedAsync();
@@ -555,7 +607,7 @@ public sealed class DreamEvidenceToolTests
             arguments["entries"]!.AsArray().Add((JsonNode)DreamArgs.Entry(bad, source.PublicId));
             arguments["removed"] = new JsonArray([.. entries.Skip(10).Distinct().Select(t => DreamArgs.Entry(t, source.PublicId))]);
             var roomy = new UpdatePeerCardTool(
-                f.Conclusions, DreamToolKit.Context(card: card), new DreamStagedChanges(), maxRemovalsPerConclusion: 100);
+                f.Conclusions, DreamToolKit.Context(card: card), new DreamStagedChanges(), maxRemovalsPerConclusion: 100, maxRemovalsPerRun: 100);
             Error(await CallAsync(roomy, arguments), bad).ShouldContain("Entry 11", Case.Sensitive, bad);
         }
     }
