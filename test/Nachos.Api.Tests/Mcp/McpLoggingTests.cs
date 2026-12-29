@@ -1,0 +1,118 @@
+using System.Text.Json;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Server;
+using Nachos.Api.Tests.Auth;
+using Shouldly;
+
+namespace Nachos.Api.Tests.Mcp;
+
+/// <summary>What an MCP request may leave in the logs, whatever levels the deployment configures.</summary>
+public sealed class McpLoggingTests
+{
+    private const string Marker = "marker-name";
+    private const string Sdk = "ModelContextProtocol";
+
+    public static TheoryData<string> Requests => [.. Bodies.Keys];
+
+    private static readonly Dictionary<string, object> Bodies = new()
+    {
+        ["unknown tool, long"] = Rpc("tools/call", new { name = Marker + new string('x', 100_000) }),
+        ["unknown tool, control characters"] = Rpc("tools/call", new { name = Marker + "\nforged\u001b[31m\r" }),
+        ["hidden tool"] = Rpc("tools/call", new { name = "peer_get_card", arguments = new { workspace_id = "A", peer_id = Marker } }),
+        ["unknown method, long"] = Rpc(Marker + new string('x', 100_000), new { }),
+        ["unknown method, control characters"] = Rpc(Marker + "\nforged", new { }),
+        ["request id"] = Rpc("tools/list", new { }, Marker + "\n" + new string('x', 100_000)),
+        ["cancellation reason"] = new
+        {
+            jsonrpc = "2.0", method = "notifications/cancelled",
+            @params = new { requestId = Marker + "\nforged", reason = Marker + new string('x', 100_000) },
+        },
+        ["wrong parameters"] = Rpc("tools/call", new Dictionary<string, object> { [Marker + "\nforged"] = Marker, ["name"] = 5 }),
+        ["memory text"] = Rpc("tools/call", new { name = "session_get_context", arguments = new { workspace_id = "A", session_id = "s1" } }),
+    };
+
+    private static object Rpc(string method, object parameters, string id = "1") => new { jsonrpc = "2.0", id, method, @params = parameters };
+
+    [Theory]
+    [MemberData(nameof(Requests))]
+    public async Task ARequest_LeavesNothingItCarriesInTheLogs(string request)
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        // The most an operator can ask for, by category and for one provider.
+        host.ConfigurationOverride = configuration => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Logging:LogLevel:Default"] = "Trace",
+            ["Logging:LogLevel:Microsoft.AspNetCore"] = "Trace",
+            [$"Logging:LogLevel:{Sdk}.Server.McpServer"] = "Trace",
+            [$"Logging:Capture:LogLevel:{Sdk}"] = "Trace",
+        });
+        await host.SeedAll();
+        var token = AuthHost.Key("session");
+        logs.Entries.Clear();
+
+        using var content = new StringContent(JsonSerializer.Serialize(Bodies[request]), new System.Net.Http.Headers.MediaTypeHeaderValue("application/json"));
+        await host.Post(token, content);
+
+        var entries = logs.Entries.ToArray();
+        entries.ShouldContain(entry => entry.Level == LogLevel.Trace || entry.Level == LogLevel.Debug);
+        entries.ShouldContain(entry => entry.Category.StartsWith(Sdk, StringComparison.Ordinal));
+        foreach (var entry in entries)
+        {
+            (entry.Level < LogLevel.Error).ShouldBeTrue(entry.Text);
+            foreach (var text in new[] { Marker, "forged", "hello from p1", token })
+            {
+                entry.Text.ShouldNotContain(text, Case.Sensitive, entry.Category);
+            }
+
+            if (entry.Category.StartsWith(Sdk, StringComparison.Ordinal))
+            {
+                entry.Text.Length.ShouldBeLessThan(1_000);
+                entry.Text.Any(char.IsControl).ShouldBeFalse();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AFaultInTheSdk_IsStillLogged_WithItsTypeAndPlace()
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        var services = host.ServicesOverride!;
+        host.ServicesOverride = collection =>
+        {
+            services(collection);
+            // Outside our own error filter, so only the SDK sees it.
+            collection.PostConfigure<McpServerOptions>(options =>
+                options.Filters.Request.CallToolFilters.Insert(0, _ => (_, _) => throw Broken()));
+        };
+        await host.SeedAll();
+        logs.Entries.Clear();
+
+        await host.Post(AuthHost.Key("admin"), McpHost.CallContext());
+
+        var entry = logs.Entries.Where(entry => entry.Level == LogLevel.Error).ShouldHaveSingleItem();
+        entry.Category.ShouldStartWith(Sdk);
+        entry.Text.ShouldContain(nameof(InvalidOperationException));
+        entry.Text.ShouldContain(nameof(TimeoutException));
+        entry.Text.ShouldContain(nameof(AFaultInTheSdk_IsStillLogged_WithItsTypeAndPlace));
+        entry.Text.ShouldNotContain(Marker);
+
+        static InvalidOperationException Broken() => new(Marker, new TimeoutException(Marker));
+    }
+
+    [Fact]
+    public void OtherCategories_AreLoggedUnchanged()
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        var error = new InvalidOperationException("the reason");
+
+        host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Nachos.Other").Log(
+            LogLevel.Error, default, KeyValuePair.Create("Value", "v1"), error, (state, _) => state.ToString());
+
+        logs.Entries.ShouldContain(entry => entry.Category == "Nachos.Other" && entry.Text == $"[Value, v1]||{error}");
+    }
+}

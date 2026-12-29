@@ -13,8 +13,10 @@ public static class NachosMcpServiceCollectionExtensions
         A failed call returns a code (unauthorized, not_found, conflict, invalid, unavailable or internal) and a detail.
         """;
 
-    public static IMcpServerBuilder AddNachosMcp(this IServiceCollection services) =>
-        services.AddMcpServer(options =>
+    public static IMcpServerBuilder AddNachosMcp(this IServiceCollection services)
+    {
+        SdkLoggerFactory.Wrap(services);
+        return services.AddMcpServer(options =>
             {
                 options.ServerInfo = new Implementation
                 {
@@ -25,4 +27,5 @@ public static class NachosMcpServiceCollectionExtensions
             })
             .WithTools<NachosTools>()
             .WithRequestFilters(filters => filters.AddCallToolFilter(ToolErrors.Filter));
+    }
 }

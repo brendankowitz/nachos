@@ -5,11 +5,15 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Client;
 using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Work;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
 using Nachos.Client;
+using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
 
@@ -19,12 +23,13 @@ internal static class McpHost
     internal const string Url = "/mcp";
 
     /// <summary>A host whose <paramref name="probe"/> sees the HttpContext of every /v3 request, inner ones included.</summary>
-    internal static AuthHost Create(Func<HttpContext, Task>? probe = null, OfflineEntra? entra = null) => new()
+    internal static AuthHost Create(Func<HttpContext, Task>? probe = null, OfflineEntra? entra = null, LogCapture? logs = null) => new()
     {
         Entra = entra,
         ServicesOverride = services =>
         {
             if (probe is not null) services.AddSingleton<IAuthorizationHandler>(new Probe(probe));
+            if (logs is not null) services.AddSingleton<ILoggerProvider>(logs);
         },
     };
 
@@ -40,15 +45,30 @@ internal static class McpHost
         await admin.SetPeerCardAsync("A", "p1", ["p2 likes coffee"], "p2");
     }
 
-    internal static NachosHttpClient Rest(this AuthHost host, string? token) =>
-        new(host.CreateClient(), new NachosClientOptions { BaseAddress = new Uri("http://localhost/"), ApiKey = token });
+    /// <summary>Adds a message to s1 and saves a summary that covers it, as the summarizer would.</summary>
+    internal static async Task SeedSummary(this AuthHost host, string text)
+    {
+        var intent = new SummaryIntent(1, 1);
+        var message = (await host.Store.Messages.AppendAsync("A", "s1",
+            new MessageAppend([new NewMessage("p1", "covered", 1, null, null)], Summary: intent), default))[^1];
+        var policy = new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Summary] = WorkBatchPolicy.Immediate };
+        var lease = (await host.Store.WorkQueue.TryAcquireAsync("test", policy, TimeSpan.FromMinutes(5), default)).ShouldNotBeNull();
+        await host.Store.Summaries.SaveAsync(lease, "A", "s1",
+            [new(SummaryKind.Short, text, message.PublicId, message.Seq, 5)], default);
+    }
+
+    internal static NachosHttpClient Rest(this AuthHost host, string? token)
+    {
+        var http = host.CreateClient();
+        return new(http, new NachosClientOptions { BaseAddress = http.BaseAddress!, ApiKey = token });
+    }
 
     internal static async Task<McpClient> Connect(this AuthHost host, string? token)
     {
         var http = host.CreateClient();
         if (token is not null) http.DefaultRequestHeaders.Authorization = new("Bearer", token);
         return await McpClient.CreateAsync(new HttpClientTransport(
-            new() { Endpoint = new Uri("http://localhost/mcp"), TransportMode = HttpTransportMode.StreamableHttp }, http));
+            new() { Endpoint = new Uri(http.BaseAddress!, Url), TransportMode = HttpTransportMode.StreamableHttp }, http));
     }
 
     /// <summary>One raw JSON-RPC POST, for what the SDK client hides (headers, exact bytes, other verbs).</summary>
