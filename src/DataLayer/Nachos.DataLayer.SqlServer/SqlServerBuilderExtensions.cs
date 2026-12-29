@@ -48,7 +48,10 @@ public static class SqlServerBuilderExtensions
         builder.Services.AddLogging();
         return builder.SelectStorageProvider("SqlServer", services =>
         {
-            if (!services.Any(descriptor => descriptor.ServiceType == typeof(SqlServerOptions)))
+            // Only this instance counts: a factory or keyed registration of the application must not hide it.
+            if (!services.Any(descriptor => descriptor.ServiceType == typeof(SqlServerOptions)
+                && !descriptor.IsKeyedService
+                && ReferenceEquals(descriptor.ImplementationInstance, options)))
             {
                 services.AddSingleton(options);
             }

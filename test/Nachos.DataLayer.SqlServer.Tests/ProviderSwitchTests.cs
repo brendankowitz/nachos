@@ -160,6 +160,31 @@ public sealed class ProviderSwitchTests
     }
 
     [Fact]
+    public void AnApplicationFactoryForTheOptions_DoesNotReplaceTheConfiguredOnes()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(_ => new SqlServerOptions { ConnectionString = "Server=app;Database=unused" });
+        services.AddNachos(UseUnusedSqlServer);
+        using var provider = services.BuildServiceProvider();
+
+        provider.GetRequiredService<SqlServerOptions>().ConnectionString.ShouldBe("Server=unused;Database=unused");
+    }
+
+    [Fact]
+    public void AKeyedApplicationRegistrationOfTheOptions_DoesNotHideTheConfiguredOnes()
+    {
+        var keyed = new SqlServerOptions { ConnectionString = "Server=app;Database=unused" };
+        var services = new ServiceCollection();
+        services.AddKeyedSingleton("app", keyed);
+        services.AddNachos(UseUnusedSqlServer);
+        using var provider = services.BuildServiceProvider();
+
+        provider.GetRequiredService<SqlServerOptions>().ConnectionString.ShouldBe("Server=unused;Database=unused");
+        provider.GetRequiredKeyedService<SqlServerOptions>("app").ShouldBeSameAs(keyed);
+        keyed.ConnectionString.ShouldBe("Server=app;Database=unused");
+    }
+
+    [Fact]
     public async Task HostStart_UseSqlServer_ConnectsToTheServer()
     {
         // The control for the test below: the same host does reach this listener while SQL Server is selected.
