@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using ModelContextProtocol;
 using ModelContextProtocol.Server;
 using Nachos.Api.Tests.Auth;
 using Shouldly;
@@ -79,29 +80,76 @@ public sealed class McpLoggingTests
     [Fact]
     public async Task AFaultInTheSdk_IsStillLogged_WithItsTypeAndPlace()
     {
+        var entry = (await SdkEntriesWhenACallThrows(() => throw new InvalidOperationException(Marker, new TimeoutException(Marker))))
+            .Where(entry => entry.Level == LogLevel.Error).ShouldHaveSingleItem();
+
+        entry.Text.ShouldContain(nameof(InvalidOperationException));
+        entry.Text.ShouldContain(nameof(TimeoutException));
+        entry.Text.ShouldContain(nameof(AFaultInTheSdk_IsStillLogged_WithItsTypeAndPlace));
+        entry.Text.ShouldNotContain(Marker);
+    }
+
+    // The SDK reports its own faults with this exception type too, not only the caller's mistakes.
+    [Fact]
+    public async Task AnInternalProtocolError_IsLoggedAsAFault()
+    {
+        var entry = (await SdkEntriesWhenACallThrows(Fail)).Where(entry => entry.Level == LogLevel.Error).ShouldHaveSingleItem();
+
+        entry.Text.ShouldContain(nameof(McpProtocolException));
+        entry.Text.ShouldContain(nameof(Fail));
+        entry.Text.ShouldContain(nameof(InvalidOperationException));
+        entry.Text.ShouldContain(nameof(Cause));
+        entry.Text.ShouldNotContain(Marker);
+
+        static void Fail()
+        {
+            try
+            {
+                Cause();
+            }
+            catch (InvalidOperationException cause)
+            {
+                throw new McpProtocolException(Marker, cause, McpErrorCode.InternalError);
+            }
+        }
+
+        static void Cause() => throw new InvalidOperationException(Marker);
+    }
+
+    [Theory]
+    [InlineData("peer_get_card")]
+    [InlineData("no_such_tool")]
+    public async Task AHiddenOrUnknownTool_IsLoggedAtInformation_WithoutAStack(string tool)
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+
+        await host.Post(AuthHost.Key("session"), McpHost.Rpc("tools/call", new { name = tool }));
+
+        var failures = logs.Entries.Where(entry => entry.Text.Contains(nameof(McpProtocolException), StringComparison.Ordinal)).ToArray();
+        failures.ShouldNotBeEmpty();
+        failures.ShouldAllBe(entry => entry.Level == LogLevel.Information && !entry.Text.Contains('\n'));
+    }
+
+    /// <summary>The SDK's entries for a call that fails outside our own error filter, so that only the SDK sees it.</summary>
+    private static async Task<LogCapture.Entry[]> SdkEntriesWhenACallThrows(Action fail)
+    {
         var logs = new LogCapture();
         using var host = McpHost.Create(logs: logs);
         var services = host.ServicesOverride!;
         host.ServicesOverride = collection =>
         {
             services(collection);
-            // Outside our own error filter, so only the SDK sees it.
-            collection.PostConfigure<McpServerOptions>(options =>
-                options.Filters.Request.CallToolFilters.Insert(0, _ => (_, _) => throw Broken()));
+            collection.PostConfigure<McpServerOptions>(options => options.Filters.Request.CallToolFilters.Insert(0, next => (request, ct) =>
+            {
+                fail();
+                return next(request, ct);
+            }));
         };
         await host.SeedAll();
         logs.Entries.Clear();
-
         await host.Post(AuthHost.Key("admin"), McpHost.CallContext());
-
-        var entry = logs.Entries.Where(entry => entry.Level == LogLevel.Error).ShouldHaveSingleItem();
-        entry.Category.ShouldStartWith(Sdk);
-        entry.Text.ShouldContain(nameof(InvalidOperationException));
-        entry.Text.ShouldContain(nameof(TimeoutException));
-        entry.Text.ShouldContain(nameof(AFaultInTheSdk_IsStillLogged_WithItsTypeAndPlace));
-        entry.Text.ShouldNotContain(Marker);
-
-        static InvalidOperationException Broken() => new(Marker, new TimeoutException(Marker));
+        return [.. logs.Entries.Where(entry => entry.Category.StartsWith(Sdk, StringComparison.Ordinal))];
     }
 
     [Fact]

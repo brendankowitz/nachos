@@ -48,8 +48,8 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            // An unknown tool or method: the caller's mistake, already told to the caller.
-            if (exception is McpProtocolException && logLevel > LogLevel.Information)
+            // Such as an unknown tool or method, which the caller has already been told about.
+            if (IsCallersMistake(exception) && logLevel > LogLevel.Information)
             {
                 logLevel = LogLevel.Information;
             }
@@ -60,6 +60,10 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
                 inner.Log(logLevel, eventId, message, null, static (text, _) => text);
             }
         }
+
+        // With InternalError the fault can be the server's.
+        private static bool IsCallersMistake(Exception? exception) =>
+            exception is McpProtocolException { ErrorCode: not McpErrorCode.InternalError };
 
         /// <summary>The message as the SDK's source has it, with the names of its values and not the values.</summary>
         private static string Template<TState>(TState state) =>
@@ -73,7 +77,7 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
             for (; exception is not null; exception = exception.InnerException)
             {
                 text += " " + exception.GetType().FullName;
-                if (exception is McpProtocolException or JsonException)
+                if (IsCallersMistake(exception) || exception is JsonException)
                 {
                     // A request that could not be read or served: where it was found out does not matter.
                     break;
