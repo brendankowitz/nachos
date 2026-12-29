@@ -32,7 +32,8 @@ public interface IDreamStore
 
     /// <summary>
     /// Applies one phase of the leased dream in one fenced transaction, completing the item when asked. Evidence is rechecked
-    /// inside it: a tombstone whose replacement is no longer live, or is itself being deleted, is skipped and counted as
+    /// inside it: a tombstone whose replacement is no longer live, or is itself being deleted, or whose target's content has
+    /// changed since it was staged, is skipped and counted as
     /// dropped, and a card one of whose source conclusions is no longer live is left unchanged; either adds
     /// <see cref="DreamPartialReason.InvalidReference"/>. A card refresh that covers a deletion and conflicts is enqueued
     /// again, at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times in a row.

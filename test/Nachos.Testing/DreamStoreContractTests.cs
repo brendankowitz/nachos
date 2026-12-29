@@ -1002,7 +1002,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
             Inferred("a and b", ConclusionLevel.Inductive, ids["a"], ids["b"]),
         ]), Ct);
 
-        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Step(DreamPhase.Induction, tombstoned: [new(ids["a"], ids["b"])]), Ct);
+        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Step(DreamPhase.Induction, tombstoned: [new(ids["a"], ids["b"], "a")]), Ct);
 
         result.Tombstoned.ShouldBe(2);
         (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["b", "a and b"], ignoreOrder: true);
@@ -1150,7 +1150,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
 
         await store.Dreams.CommitAsync(lease, Omni(workspace), Step(DreamPhase.Deduction,
             [Inferred("d", ConclusionLevel.Deductive, ids["a"]), Inferred("i", ConclusionLevel.Inductive, ids["a"], ids["b"])],
-            [new(ids["b"], ids["a"])]), Ct);
+            [new(ids["b"], ids["a"], "b")]), Ct);
 
         var collection = await CollectionAsync(store, workspace);
         collection.LastActivityAt.ShouldBe(derivedAt);
@@ -1184,7 +1184,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         clock.Advance(Lease + TimeSpan.FromSeconds(1));
         await LeaseDreamAsync(store, "worker-2");
         var everything = new DreamCommit(
-            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [new(ids["b"], ids["a"])], ["card"], null, DreamPhase.Deduction,
+            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [new(ids["b"], ids["a"], "b")], ["card"], null, DreamPhase.Deduction,
             [DreamPartialReason.ToolRoundCap], Complete: true);
 
         await Should.ThrowAsync<LeaseLostException>(() => store.Dreams.CommitAsync(lost, Omni(workspace), everything, Ct));
@@ -1210,7 +1210,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
 
         var result = await store.Dreams.CommitAsync(lease, Omni(workspace, session: session), new DreamCommit(
-            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [new(ids["a"], "replacement")], ["card"], null, DreamPhase.Deduction, [], Complete: false), Ct);
+            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [new(ids["a"], "replacement", "a")], ["card"], null, DreamPhase.Deduction, [], Complete: false), Ct);
 
         result.Discarded.ShouldBeTrue();
         result.Terminal.ShouldBe(DreamOutcome.Deleted);
@@ -1332,7 +1332,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var lease = await BegunOmniAsync(store, workspace);
 
         var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Step(
-            DreamPhase.Deduction, [Inferred("d", ConclusionLevel.Deductive, ids["a"], ids["b"])], [new(ids["a"], ids["b"])]), Ct);
+            DreamPhase.Deduction, [Inferred("d", ConclusionLevel.Deductive, ids["a"], ids["b"])], [new(ids["a"], ids["b"], "a")]), Ct);
 
         result.Tombstoned.ShouldBe(1);
         result.Created.ShouldBe(0);
@@ -1397,7 +1397,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var collection = await CollectionAsync(store, workspace);
 
         await Should.ThrowAsync<ArgumentOutOfRangeException>(store.Dreams.CommitAsync(lease, Omni(workspace), new DreamCommit(
-            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [new(ids["b"], ids["a"])], null, null, DreamPhase.Induction,
+            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [new(ids["b"], ids["a"], "b")], null, null, DreamPhase.Induction,
             [DreamPartialReason.ToolRoundCap, (DreamPartialReason)99], Complete: true), Ct));
 
         (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["a", "b"], ignoreOrder: true);
@@ -1416,7 +1416,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var foreign = (await LiveAsync(store, workspace)).Single(c => c.Content == "self").PublicId;
         var lease = await BegunOmniAsync(store, workspace);
 
-        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(foreign, "replacement"), new("unknown-id", "replacement")] }, Ct);
+        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(foreign, "replacement", "self"), new("unknown-id", "replacement", "x")] }, Ct);
 
         result.Tombstoned.ShouldBe(0);
         result.Dropped.ShouldBe(2);
@@ -1513,7 +1513,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         await store.Dreams.CommitAsync(
             lease, Omni(workspace), Step(DreamPhase.Deduction, [Inferred("d", ConclusionLevel.Deductive, ids["a"])]), Ct);
 
-        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(ids["a"], ids["b"])] }, Ct);
+        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(ids["a"], ids["b"], "a")] }, Ct);
 
         result.Tombstoned.ShouldBe(2);
         var item = (await ItemsAsync(store, workspace)).ShouldHaveSingleItem();
@@ -1558,7 +1558,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
 
         var result = await store.Dreams.CommitAsync(lease, Omni(workspace), new DreamCommit(
             [Inferred("from b", ConclusionLevel.Deductive, ids["b"]), Inferred("late", ConclusionLevel.Deductive, ids["a"])],
-            [new(ids["a"], ids["b"])], null, null, DreamPhase.Induction, [], Complete: true), Ct);
+            [new(ids["a"], ids["b"], "a")], null, null, DreamPhase.Induction, [], Complete: true), Ct);
 
         (result.Tombstoned, result.Created, result.Dropped).ShouldBe((2, 1, 1));
         (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["b", "from b"], ignoreOrder: true);
@@ -1652,7 +1652,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         await RemoveAsync(store, workspace, second, replacement, purged);
 
         var result = await store.Dreams.CommitAsync(
-            lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(target, replacement)] }, Ct);
+            lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(target, replacement, "old")] }, Ct);
 
         (result.Tombstoned, result.Dropped).ShouldBe((0, 1));
         (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["old"]);
@@ -1673,7 +1673,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
             Omni(workspace),
             CardWrite(["IDENTITY: kept"], null, complete: true) with
             {
-                Tombstones = [new(ids["old 1"], ids["new 1"]), new(ids["old 2"], ids["new 2"])],
+                Tombstones = [new(ids["old 1"], ids["new 1"], "old 1"), new(ids["old 2"], ids["new 2"], "old 2")],
                 CardSourceIds = [ids["new 2"]],
             },
             Ct);
@@ -1735,6 +1735,26 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         }
 
         (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CommitKeepsATargetEnrichedSinceItsDeletionWasStaged()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "old", "new");
+        var lease = await BegunOmniAsync(store, workspace);
+        await AppendFromBobAsync(store, workspace, session);
+        var derivation = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        await store.Conclusions.CommitDerivationAsync(
+            derivation, new DerivationChanges(workspace, [], [], [new ConclusionReplacement(ids["old"], "old, in detail", null)]), Ct);
+
+        var result = await store.Dreams.CommitAsync(
+            lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(ids["old"], ids["new"], "old")] }, Ct);
+
+        (result.Tombstoned, result.Dropped).ShouldBe((0, 1));
+        (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["old, in detail", "new"], ignoreOrder: true);
+        (await OmniErrorAsync(store, workspace)).ShouldBe(DreamOutcomes.PartialError([DreamPartialReason.InvalidReference]));
     }
 
     // ---------------------------------------------------------------- helpers

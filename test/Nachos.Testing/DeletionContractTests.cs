@@ -546,7 +546,7 @@ public abstract class DeletionContractTests : M3ContractTestBase
         (await store.Dreams.BeginAsync(dream, Gates, Ct)).Ended.ShouldBeNull();
         var newer = await AddAsync(store, workspace, Told("bob likes coffee", session: null));
         // A dream commit tombstones without enqueueing a refresh (D27).
-        (await store.Dreams.CommitAsync(dream, omni, new DreamCommit([], [new(stated.PublicId, newer.PublicId)], null, null, DreamPhase.Deduction, [], Complete: false), Ct))
+        (await store.Dreams.CommitAsync(dream, omni, new DreamCommit([], [new(stated.PublicId, newer.PublicId, "bob likes tea")], null, null, DreamPhase.Deduction, [], Complete: false), Ct))
             .Tombstoned.ShouldBe(1);
 
         await store.Conclusions.TombstoneAsync(workspace, stated.PublicId, Ct);

@@ -328,13 +328,13 @@ public sealed class DreamEvidenceToolTests
     {
         // The staging area holds the rule itself, whichever tool stages through it.
         var staged = new DreamStagedChanges();
-        staged.Tombstone([new("a", "b")]);
+        staged.Tombstone([new("a", "b", "text a")]);
         staged.SetCard(["IDENTITY: Al"], ["c"]);
 
-        Should.Throw<ArgumentException>(() => staged.Tombstone([new("b", "d")]), "b is cited as a replacement");
-        Should.Throw<ArgumentException>(() => staged.Tombstone([new("c", "d")]), "c is cited as a card source");
-        Should.Throw<ArgumentException>(() => staged.Tombstone([new("d", "a")]), "a is staged for deletion");
-        Should.Throw<ArgumentException>(() => staged.Tombstone([new("d", "e"), new("e", "f")]), "e is deleted in the same call");
+        Should.Throw<ArgumentException>(() => staged.Tombstone([new("b", "d", "text b")]), "b is cited as a replacement");
+        Should.Throw<ArgumentException>(() => staged.Tombstone([new("c", "d", "text c")]), "c is cited as a card source");
+        Should.Throw<ArgumentException>(() => staged.Tombstone([new("d", "a", "text d")]), "a is staged for deletion");
+        Should.Throw<ArgumentException>(() => staged.Tombstone([new("d", "e", "text d"), new("e", "f", "text e")]), "e is deleted in the same call");
         Should.Throw<ArgumentException>(() => staged.SetCard(["IDENTITY: Al"], ["a"]), "a is staged for deletion");
 
         staged.TombstonedConclusionIds.ShouldBe(["a"]);
@@ -346,13 +346,13 @@ public sealed class DreamEvidenceToolTests
     public void CommitCarriesEachDeletionsReplacementAndOnlyTheFinalCardsSources()
     {
         var staged = new DreamStagedChanges();
-        staged.Tombstone([new("a", "b"), new("c", "d")]);
+        staged.Tombstone([new("a", "b", "text a"), new("c", "d", "text c")]);
         staged.SetCard(["IDENTITY: Al"], ["e"]);
         staged.SetCard(["IDENTITY: Alex"], ["f"]);
 
         var commit = staged.ToCommit(phase: null, expectedCardUpdatedAt: null, [], complete: true);
 
-        commit.Tombstones.ShouldBe([new("a", "b"), new("c", "d")]);
+        commit.Tombstones.ShouldBe([new("a", "b", "text a"), new("c", "d", "text c")]);
         commit.CardSourceIds.ShouldBe(["f"]);
     }
 

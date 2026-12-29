@@ -28,6 +28,7 @@ public sealed record DreamCommit(
 
 /// <summary>
 /// One deletion of a dream: the conclusion to tombstone and the newer conclusion that replaces it, which must still be
-/// live when the commit applies it.
+/// live when the commit applies it. <paramref name="ExpectedContent"/> is the target's content when the deletion was staged:
+/// a target whose content has changed since (a derivation enriched it) is kept.
 /// </summary>
-public sealed record DreamTombstone(string ConclusionId, string ReplacedById);
+public sealed record DreamTombstone(string ConclusionId, string ReplacedById, string ExpectedContent);

@@ -817,7 +817,7 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
             ("@publicId", source));
 
         var commit = Task.Run(() => store.Dreams.CommitAsync(
-            omni, Omni(workspace, DreamTrigger.Manual), new DreamCommit([], [new(source, replacement)], null, null, DreamPhase.Induction, [], Complete: true), Ct));
+            omni, Omni(workspace, DreamTrigger.Manual), new DreamCommit([], [new(source, replacement, "source")], null, null, DreamPhase.Induction, [], Complete: true), Ct));
         await WaitForLockWaitersAsync(1);
         var begin = Task.Run(() => store.Dreams.BeginAsync(refresh, Gates, Ct));
         await WaitForLockWaitersAsync(2);
@@ -911,7 +911,7 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
             var dream = await LeaseDreamAsync(store);
             (await store.Dreams.BeginAsync(dream, Gates, Ct)).Ended.ShouldBeNull();
             var changes = new DreamCommit(
-                [Inferred("over told", ConclusionLevel.Deductive, live["told"])], [new(live["deduced"], live["told"])], null, null, DreamPhase.Induction, [], Complete: true);
+                [Inferred("over told", ConclusionLevel.Deductive, live["told"])], [new(live["deduced"], live["told"], "deduced")], null, null, DreamPhase.Induction, [], Complete: true);
 
             var commit = Task.Run(() => store.Dreams.CommitAsync(dream, Omni(workspace, DreamTrigger.Manual), changes, Ct));
             var step = Task.Run(() => store.Deletion.PurgeBatchAsync(lease, target, 500, Ct));
@@ -1190,7 +1190,7 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
         await AppendFromBobAsync(store, workspace, session);
         var derivation = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
         var commit = new DreamCommit(
-            [Inferred("deduced", ConclusionLevel.Deductive, seeded["kept"])], [new(seeded["dropped"], seeded["kept"])], null, null, DreamPhase.Induction, [], Complete: true);
+            [Inferred("deduced", ConclusionLevel.Deductive, seeded["kept"])], [new(seeded["dropped"], seeded["kept"], "dropped")], null, null, DreamPhase.Induction, [], Complete: true);
         return (workspace, session, new RaceSeeds(dream, derivation, commit));
     }
 

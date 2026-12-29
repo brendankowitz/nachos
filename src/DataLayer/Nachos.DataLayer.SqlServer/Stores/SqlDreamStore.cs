@@ -501,7 +501,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     /// <summary>
     /// Tombstones the requested conclusions that are live in the pair's collection and whose replacement still is (in
     /// <c>Id</c> order), then runs the support cascade; returns the rows tombstoned in all and how many deletions were dropped:
-    /// a target that names no conclusion of the collection, or a replacement that is gone or is itself being deleted, so a
+    /// a target that names no conclusion of the collection or whose content changed since it was staged, or a replacement that is gone or is itself being deleted, so a
     /// target and its replacement are never both lost. A target already tombstoned is neither.
     /// </summary>
     private static async Task<(int Tombstoned, int Dropped)> TombstoneAsync(
@@ -522,8 +522,8 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             db, collectionId, evidence.Values.Where(row => row.CollectionId == collectionId).Select(row => row.Id), ct);
         var deleting = tombstones.Select(t => t.ConclusionId).ToHashSet(StringComparer.Ordinal);
         var dropped = 0;
-        var targets = new List<long>();
-        foreach (var (id, replacedBy) in tombstones)
+        var targets = new List<TargetContent>();
+        foreach (var (id, replacedBy, expected) in tombstones)
         {
             if (!evidence.TryGetValue(id, out var target) || target.CollectionId != collectionId)
             {
@@ -540,7 +540,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             }
             else
             {
-                targets.Add(target.Id);
+                targets.Add(new TargetContent(target.Id, Convert.ToHexString(ContentHash.Of(expected))));
             }
         }
 
@@ -549,19 +549,24 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             return (0, dropped);
         }
 
-        targets.Sort();
+        targets.Sort((left, right) => left.Id.CompareTo(right.Id));
+        // A target whose text changed since the deletion was staged says something the dream never judged, so its hash must
+        // still match.
         var tombstoned = await db.Database
             .SqlQueryRaw<long>(
                 """
                 UPDATE c SET DeletedAt = @now
                 OUTPUT inserted.Id AS [Value]
-                FROM dbo.Conclusions AS c WITH (FORCESEEK) JOIN OPENJSON(@ids) WITH (Id bigint '$') AS j ON c.Id = j.Id
-                WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL
+                FROM dbo.Conclusions AS c WITH (FORCESEEK)
+                JOIN OPENJSON(@targets) WITH (Id bigint, Hash char(64)) AS j ON c.Id = j.Id
+                WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL AND c.ContentHash = CONVERT(binary(32), j.Hash, 2)
                 """,
                 SqlParameters.Time("@now", now),
-                SqlParameters.LongText("@ids", JsonSerializer.Serialize(targets)),
+                SqlParameters.LongText("@targets", JsonSerializer.Serialize(targets)),
                 SqlParameters.Long("@collection", collectionId))
             .ToListAsync(ct);
+        // Every target was live and locked above, so one the update passed over has changed text.
+        dropped += targets.Count - tombstoned.Count;
         return (tombstoned.Count + await ConclusionSupportCascade.RunAsync(db, workspaceId, tombstoned, now, ct), dropped);
     }
 
@@ -978,6 +983,8 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         DateTimeOffset? LastDreamAt);
 
     private sealed record CandidateFactRow(int Position, DateTimeOffset? LastFailedOmniAt, bool HasPendingDerivation);
+
+    private sealed record TargetContent(long Id, string Hash);
 
     private sealed record ConclusionRow(long Id, string PublicId, long CollectionId);
 

@@ -215,7 +215,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         var dropped = 0;
         var tombstonedIds = new List<string>();
         var targets = commit.Tombstones.Select(t => t.ConclusionId).ToHashSet(StringComparer.Ordinal);
-        foreach (var (id, replacedBy) in commit.Tombstones)
+        foreach (var (id, replacedBy, expected) in commit.Tombstones)
         {
             if (workspace.Conclusions.GetValueOrDefault(id) is not { } stored || !stored.InCollection(observer, observed))
             {
@@ -225,7 +225,9 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             {
                 continue;
             }
-            else if (targets.Contains(replacedBy) || !IsLiveHere(replacedBy))
+            // A target whose text changed since the deletion was staged says something the dream never judged.
+            else if (targets.Contains(replacedBy) || !IsLiveHere(replacedBy)
+                || !string.Equals(stored.Record.Content, expected, StringComparison.Ordinal))
             {
                 dropped++;
             }

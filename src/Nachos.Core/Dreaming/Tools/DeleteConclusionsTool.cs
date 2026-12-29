@@ -75,6 +75,7 @@ public sealed class DeleteConclusionsTool : AIFunction
         ArgumentNullException.ThrowIfNull(arguments);
         Deletion[] items;
         string[] ids;
+        Dictionary<string, ConclusionRecord> targets;
         try
         {
             items = [.. Items(arguments).Select(Read)];
@@ -86,14 +87,14 @@ public sealed class DeleteConclusionsTool : AIFunction
                     $"At most {_maxDeletions} conclusions can be deleted in this task, and {staged.Count} already are.");
             }
 
-            await RequireEvidenceAsync(items, ids, cancellationToken).ConfigureAwait(false);
+            targets = await RequireEvidenceAsync(items, ids, cancellationToken).ConfigureAwait(false);
         }
         catch (ToolArgumentException ex)
         {
             return BoundDialecticTool.ErrorResult(ex.Message);
         }
 
-        _staged.Tombstone([.. items.Select(item => new DreamTombstone(item.Id, item.ReplacedBy))]);
+        _staged.Tombstone([.. items.Select(item => new DreamTombstone(item.Id, item.ReplacedBy, targets[item.Id].Content))]);
         return new JsonObject { ["staged"] = ids.Length }.ToJsonString();
     }
 
@@ -138,11 +139,13 @@ public sealed class DeleteConclusionsTool : AIFunction
             : throw new ToolArgumentException($"items[{index}].{name} must be a conclusion id.");
 
     /// <summary>Checks every item's target and replacement (<see cref="DeleteConclusionsTool"/>); <paramref name="ids"/> are the call's targets.</summary>
+    /// <returns>Each target as it reads now, by id.</returns>
     /// <exception cref="ToolArgumentException">An item breaks a rule; the message names the item, the argument and the id.</exception>
-    private async Task RequireEvidenceAsync(Deletion[] items, string[] ids, CancellationToken ct)
+    private async Task<Dictionary<string, ConclusionRecord>> RequireEvidenceAsync(Deletion[] items, string[] ids, CancellationToken ct)
     {
         // One read per distinct id: a target can be another item's replacement, and ids repeat.
         var read = new Dictionary<string, ConclusionRecord?>(StringComparer.Ordinal);
+        var targets = new Dictionary<string, ConclusionRecord>(StringComparer.Ordinal);
         for (var index = 0; index < items.Length; index++)
         {
             var (id, replacedBy) = items[index];
@@ -154,6 +157,7 @@ public sealed class DeleteConclusionsTool : AIFunction
 
             var target = await FindAsync(id, read, ct).ConfigureAwait(false)
                 ?? throw new ToolArgumentException($"items[{index}].id: '{id}' is not a live conclusion of this memory.");
+            targets[id] = target;
             if (replacedBy == id)
             {
                 throw new ToolArgumentException($"items[{index}].replaced_by: '{replacedBy}' is the conclusion being deleted.");
@@ -183,6 +187,8 @@ public sealed class DeleteConclusionsTool : AIFunction
                 throw new ToolArgumentException($"items[{index}].replaced_by: '{replacedBy}' is not newer than '{id}'.");
             }
         }
+
+        return targets;
     }
 
     /// <returns>
