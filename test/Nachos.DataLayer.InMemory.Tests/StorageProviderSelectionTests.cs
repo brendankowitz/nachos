@@ -101,6 +101,24 @@ public sealed class StorageProviderSelectionTests
     }
 
     [Theory]
+    [InlineData("first")]
+    [InlineData("second")]
+    public void SelectingInsideRegister_Throws_AndChangesNothing(string nested)
+    {
+        var services = new ServiceCollection();
+        var builder = new NachosBuilder(services);
+        var before = services.ToList();
+
+        var thrown = Should.Throw<InvalidOperationException>(() => builder.SelectStorageProvider("first", s =>
+            new NachosBuilder(s).SelectStorageProvider(nested, _ => { })));
+
+        thrown.Message.ShouldContain("register");
+        services.ShouldBe(before);
+        builder.SelectStorageProvider("second", s => s.AddSingleton<Second>());
+        services.ShouldContain(d => d.ServiceType == typeof(Second));
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData(" ")]
     public void ABlankName_Throws(string name)
