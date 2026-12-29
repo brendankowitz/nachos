@@ -69,6 +69,7 @@ public sealed class McpLoggingTests
 
             if (entry.Category.StartsWith(Sdk, StringComparison.Ordinal))
             {
+                entry.Level.ShouldNotBe(LogLevel.Trace);
                 entry.Text.Length.ShouldBeLessThan(1_000);
                 entry.Text.Any(char.IsControl).ShouldBeFalse();
             }

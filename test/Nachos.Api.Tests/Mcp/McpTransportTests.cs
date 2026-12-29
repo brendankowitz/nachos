@@ -126,6 +126,7 @@ public sealed class McpTransportTests
     [InlineData("127.0.0.1.example", 403)]
     [InlineData("[::1]nachos.example", 403)]
     [InlineData("[::1]nachos.example:5000", 403)]
+    [InlineData("[::1%nachos]", 403)]
     [InlineData("192.0.2.1", 403)]
     public async Task WithAuthDisabled_TheHostMustBeLoopback(string name, int expected)
     {
