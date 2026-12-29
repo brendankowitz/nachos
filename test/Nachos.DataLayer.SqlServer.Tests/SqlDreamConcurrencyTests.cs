@@ -480,6 +480,68 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
         (await ItemsAsync(workspace)).ShouldHaveSingleItem().State.ShouldBe(DreamItemState.Succeeded);
     }
 
+    /// <summary>
+    /// A card refresh's commit may enqueue its successor, so it takes the producer lock as a producer does: before its
+    /// item's row lock. A producer holding the lock can therefore still lock the item while the commit waits.
+    /// </summary>
+    [Fact]
+    public async Task CardRefreshCommitTakesTheProducerLockBeforeItsItem()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var workspace = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion, rebuild: false), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+        (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
+        var key = RefreshKey(workspace, Alice, Bob);
+        await using var blocker = await OpenAsync();
+        var blockerSession = await SessionIdAsync(blocker);
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        (await GetAppLockAsync(blocker, blocking, key)).ShouldBe(0);
+
+        var commit = Task.Run(() => store.Dreams.CommitAsync(
+            lease, Refresh(workspace, DreamTrigger.Deletion, rebuild: false), new DreamCommit([], [], null, null, null, [], Complete: true), Ct));
+        await WaitForAppLockWaiterAsync(DreamEnqueue.LockResource(key), session => session != blockerSession);
+        await ExecuteAsync(
+            blocker,
+            blocking,
+            "SELECT Id FROM dbo.WorkItems WITH (UPDLOCK, ROWLOCK, NOWAIT, INDEX(PK_WorkItems), FORCESEEK) WHERE Id = CAST(@id AS bigint);",
+            ("@id", lease.Items[0].Id.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        await blocking.RollbackAsync();
+
+        (await commit.WaitAsync(TimeSpan.FromSeconds(60))).Terminal.ShouldBe(DreamOutcome.Succeeded);
+    }
+
+    [Fact]
+    public async Task ConflictingRefreshCommitRacingProducersKeepsOneWaitingRefresh()
+    {
+        for (var iteration = 0; iteration < Iterations; iteration++)
+        {
+            var store = Database.CreateStore(new FakeTimeProvider(Start));
+            var (workspace, session) = await ArrangeSessionAsync(store);
+            var source = (await SeedAsync(store, workspace, session, "source"))["source"];
+            var request = Refresh(workspace, DreamTrigger.Deletion, rebuild: false);
+            await store.Dreams.ScheduleAsync(request, Start, Ct);
+            var lease = await LeaseDreamAsync(store);
+            (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
+            var card = await store.PeerCards.SetAsync(workspace, Alice, Bob, ["IDENTITY: written meanwhile"], PeerCardAuthor.Api, Ct);
+
+            var commit = Task.Run(() => store.Dreams.CommitAsync(
+                lease, request, new DreamCommit([], [], ["IDENTITY: stale"], card.UpdatedAt.AddTicks(-1), null, [], Complete: true), Ct));
+            var manual = Task.Run(() => store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Manual, rebuild: false), Start, Ct));
+            var tombstone = Task.Run(() => store.Conclusions.TombstoneAsync(workspace, source, Ct));
+            await Task.WhenAll(commit, manual, tombstone).WaitAsync(TimeSpan.FromSeconds(60));
+
+            (await commit).CardConflict.ShouldBeTrue();
+            (await RefreshIdsAsync(workspace)).Count.ShouldBe(1, $"iteration {iteration}");
+
+            // The database is shared by the iterations: the waiting refresh must not be the next one's claim.
+            await using var cleaner = await OpenAsync();
+            await using var cleaning = (SqlTransaction)await cleaner.BeginTransactionAsync();
+            await ExecuteAsync(cleaner, cleaning, "DELETE FROM dbo.WorkItems WHERE WorkUnitKey = @key;", ("@key", RefreshKey(workspace, Alice, Bob)));
+            await cleaning.CommitAsync();
+        }
+    }
+
     // ---------------------------------------------------------------- multi-pair enqueue (D26, D28)
 
     /// <summary>

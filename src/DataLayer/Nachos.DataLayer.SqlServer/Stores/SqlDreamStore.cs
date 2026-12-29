@@ -20,8 +20,8 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// (<see cref="SqlConclusionStore.LockSupportAsync"/>), the lease's dream item (update-locked, so the started state and
 /// the persisted progress it reads are authoritative), the pair's collection (update-locked), then the conclusions
 /// (tombstones, their cascade, the created rows' sources, the inserts), the peer card, the item's progress and completion,
-/// and last the lease release. None of them takes a dream unit's application lock: only producers do
-/// (<see cref="DreamEnqueue"/>). Caller input is validated and copied before the transaction opens.
+/// and last the lease release. Only producers take a dream unit's application lock (<see cref="DreamEnqueue"/>), and a card
+/// refresh's commit is one: it takes that lock between the support lock and its item. Caller input is validated and copied before the transaction opens.
 /// </remarks>
 internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 {
@@ -187,7 +187,10 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             throw new ArgumentException($"The request names '{key}', but the lease holds '{lease.WorkUnitKey}'.", nameof(request));
         }
 
-        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceId, workspaceName, lockSupport: true, ct);
+        // A card refresh may enqueue its own successor, which needs the unit's application lock: every producer takes it
+        // before the unit's item rows, so this transaction does too.
+        var (item, admitted) = await AdmitAndLockItemAsync(
+            db, lease, workspaceId, workspaceName, lockSupport: true, ct, lockUnit: request.Type == DreamType.CardRefresh);
         if (!admitted)
         {
             await CompleteAsync(db, transaction, lease, item.Id, payload: null, DreamOutcomes.ResourceDeleted, now, ct);
@@ -229,6 +232,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
 
         DreamPayload.RecordProgress(payload, owned.Phase, reasons);
+        if (owned.Complete && cardConflict && request.Type == DreamType.CardRefresh)
+        {
+            await RequeueForDeletionAsync(db, workspaceId, payload, request, now, ct);
+        }
+
         var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: false, ct);
         DreamOutcome? terminal = null;
         if (owned.Complete)
@@ -315,7 +323,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     /// <exception cref="LeaseLostException">The lease's item no longer exists (its session was purged).</exception>
     /// <exception cref="DreamEnqueueContentionException">The support lock timed out or was a deadlock victim (transient).</exception>
     private static async Task<(ItemRow Item, bool Admitted)> AdmitAndLockItemAsync(
-        NachosDbContext db, WorkLease lease, long workspaceId, string workspaceName, bool lockSupport, CancellationToken ct)
+        NachosDbContext db, WorkLease lease, long workspaceId, string workspaceName, bool lockSupport, CancellationToken ct, bool lockUnit = false)
     {
         var seen = await ReadItemAsync(db, lease, locked: false, ct);
         var admitted = await WriteAdmission.AdmitWorkerAsync(db, workspaceName, SessionsOf(seen), [], ct);
@@ -327,6 +335,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             {
                 await SqlConclusionStore.LockSupportAsync(db, [collectionId], ct);
             }
+        }
+
+        if (lockUnit)
+        {
+            await DreamEnqueue.LockAsync(db, lease.WorkUnitKey, ct);
         }
 
         var item = await ReadItemAsync(db, lease, locked: true, ct);
@@ -431,6 +444,29 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 SqlParameters.Text("@key", WorkUnitKeys.Dream(DreamType.Omni, request.WorkspaceName, request.ObserverName, request.ObservedName)))
             .ToListAsync(ct))
         .SingleOrDefault();
+
+    /// <summary>
+    /// Enqueues a card refresh again when it covered a deletion and its card write conflicted, at most
+    /// <see cref="DreamCommit.MaxCardConflictRequeues"/> times: otherwise the deleted evidence could stay on the card.
+    /// </summary>
+    private static async Task RequeueForDeletionAsync(
+        NachosDbContext db, long workspaceId, JsonObject payload, DreamRequest request, DateTimeOffset now, CancellationToken ct)
+    {
+        var requeues = DreamPayload.ConflictRequeues(payload);
+        if (DreamPayload.CoversDeletion(payload) && requeues < DreamCommit.MaxCardConflictRequeues)
+        {
+            await DreamEnqueue.RequeueAfterConflictAsync(
+                db,
+                workspaceId,
+                new DreamRequest(
+                    request.WorkspaceName, DreamType.CardRefresh, request.ObserverName, request.ObservedName,
+                    Rebuild: false, SessionName: null, DreamTrigger.Deletion),
+                requeues + 1,
+                now + DreamDefaults.DeletionRefreshDelay,
+                now,
+                ct);
+        }
+    }
 
     /// <summary>
     /// Tombstones the requested conclusions that are live in the pair's collection (in <c>Id</c> order), then runs the

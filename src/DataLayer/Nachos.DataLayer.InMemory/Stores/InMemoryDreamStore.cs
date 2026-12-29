@@ -285,6 +285,11 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         }
 
         DreamPayload.RecordProgress(item.Payload, commit.Phase, reasons);
+        if (commit.Complete && cardConflict && request.Type == DreamType.CardRefresh)
+        {
+            RequeueForDeletion(item, request, now);
+        }
+
         DreamOutcome? terminal = null;
         if (commit.Complete)
         {
@@ -294,6 +299,25 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         }
 
         return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, CardOf(workspace, request), terminal);
+    }
+
+    /// <summary>
+    /// Enqueues a card refresh again when it covered a deletion and its card write conflicted, at most
+    /// <see cref="DreamCommit.MaxCardConflictRequeues"/> times: otherwise the deleted evidence could stay on the card.
+    /// </summary>
+    private void RequeueForDeletion(QueuedItem item, DreamRequest request, DateTimeOffset now)
+    {
+        var requeues = DreamPayload.ConflictRequeues(item.Payload);
+        if (DreamPayload.CoversDeletion(item.Payload) && requeues < DreamCommit.MaxCardConflictRequeues)
+        {
+            state.Queue.EnqueueDream(
+                new DreamRequest(
+                    request.WorkspaceName, DreamType.CardRefresh, request.ObserverName, request.ObservedName,
+                    Rebuild: false, SessionName: null, DreamTrigger.Deletion),
+                now + DreamDefaults.DeletionRefreshDelay,
+                now,
+                requeues + 1);
+        }
     }
 
     /// <summary>

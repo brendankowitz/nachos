@@ -1588,6 +1588,57 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         item.State.ShouldBe(DreamItemState.Open);
     }
 
+    [Fact]
+    public async Task DeletionRefreshWithCardConflictIsRequeuedUpToTheLimit()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+
+        for (var run = 0; run <= DreamCommit.MaxCardConflictRequeues; run++)
+        {
+            await ConflictingRefreshAsync(store, workspace);
+
+            var open = (await ItemsAsync(store, workspace)).Where(item => item.State == DreamItemState.Open).ToList();
+            if (run == DreamCommit.MaxCardConflictRequeues)
+            {
+                open.ShouldBeEmpty();
+                return;
+            }
+
+            var successor = open.ShouldHaveSingleItem();
+            successor.ShouldBe(Pending(
+                DreamType.CardRefresh, workspace, DreamTrigger.Deletion, clock.GetUtcNow() + DreamDefaults.DeletionRefreshDelay));
+            clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        }
+    }
+
+    [Fact]
+    public async Task ManualRefreshThatAbsorbedADeletionIsRequeuedOnCardConflict()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+
+        await ConflictingRefreshAsync(store, workspace);
+
+        (await ItemsAsync(store, workspace)).Where(item => item.State == DreamItemState.Open)
+            .ShouldHaveSingleItem().Trigger.ShouldBe(DreamTrigger.Deletion);
+    }
+
+    [Fact]
+    public async Task ManualRefreshWithoutADeletionIsNotRequeuedOnCardConflict()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+
+        await ConflictingRefreshAsync(store, workspace);
+
+        (await ItemsAsync(store, workspace)).ShouldHaveSingleItem().State.ShouldNotBe(DreamItemState.Open);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /// <summary>
@@ -1766,6 +1817,17 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var lease = await LeaseDreamAsync(store);
         (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
         return lease;
+    }
+
+    /// <summary>Runs the due card refresh with a card written under it, so that its own write conflicts.</summary>
+    private static async Task ConflictingRefreshAsync(IMemoryStore store, string workspace)
+    {
+        var lease = await LeaseDreamAsync(store);
+        var request = (await store.Dreams.BeginAsync(lease, Gates, Ct)).Request;
+        var read = (await SetCardAsync(store, workspace, "IDENTITY: written meanwhile")).UpdatedAt;
+        var result = await store.Dreams.CommitAsync(
+            lease, request, new DreamCommit([], [], ["IDENTITY: stale"], read.AddTicks(-1), null, [], Complete: true), Ct);
+        result.CardConflict.ShouldBeTrue();
     }
 
     /// <summary>A commit writing the card, expecting <paramref name="expected"/> (<see langword="null"/>: no card yet).</summary>

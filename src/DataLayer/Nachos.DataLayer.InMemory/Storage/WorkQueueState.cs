@@ -85,7 +85,8 @@ internal sealed class WorkQueueState
     /// <paramref name="availableAt"/>, promotes the unit's unstarted item (leased or not) to a manual request, or does
     /// nothing; a deletion that meets an unstarted item also clears that item's session scope. At most one unstarted item exists per unit, because only this method inserts.
     /// </summary>
-    public DreamScheduleResult EnqueueDream(DreamRequest request, DateTimeOffset availableAt, DateTimeOffset now)
+    public DreamScheduleResult EnqueueDream(
+        DreamRequest request, DateTimeOffset availableAt, DateTimeOffset now, int conflictRequeues = 0)
     {
         var key = WorkUnitKeys.Dream(request.Type, request.WorkspaceName, request.ObserverName, request.ObservedName);
         var open = _items.Where(item => item.IsOpen && string.Equals(item.WorkUnitKey, key, StringComparison.Ordinal)).ToList();
@@ -99,14 +100,14 @@ internal sealed class WorkQueueState
                 // The deletion is covered by the waiting item only while nothing narrows it: a scoped item's session can be
                 // deleted, taking the item with it.
                 unstarted.SessionName = null;
-                DreamPayload.ClearScope(unstarted.Payload);
+                DreamPayload.CoverDeletion(unstarted.Payload);
                 return DreamScheduleResult.NoOp;
             case DreamTrigger.Manual when unstarted is not null:
                 return PromoteDream(unstarted, request, availableAt);
         }
 
         Enqueue(id => new QueuedItem(
-            id, request.WorkspaceName, WorkTaskType.Dream, key, DreamPayload.Create(request, now), 1, request.SessionName, null, null, [], now)
+            id, request.WorkspaceName, WorkTaskType.Dream, key, DreamPayload.Create(request, now, conflictRequeues), 1, request.SessionName, null, null, [], now)
         {
             AvailableAt = availableAt,
         });
@@ -430,21 +431,35 @@ internal sealed class WorkQueueState
     /// </summary>
     internal static class DreamPayload
     {
-        public static JsonObject Create(DreamRequest request, DateTimeOffset now) => new()
+        public static JsonObject Create(DreamRequest request, DateTimeOffset now, int conflictRequeues = 0)
         {
-            ["dream_type"] = request.Type switch
+            var payload = new JsonObject
             {
-                DreamType.Omni => "omni",
-                DreamType.CardRefresh => "card_refresh",
-                _ => throw new ArgumentOutOfRangeException(nameof(request), request.Type, "Unknown dream type."),
-            },
-            ["observer"] = request.ObserverName,
-            ["observed"] = request.ObservedName,
-            ["rebuild"] = request.Rebuild,
-            ["session_id"] = request.SessionName,
-            ["trigger"] = TriggerName(request.Trigger),
-            ["enqueued_at"] = Timestamp(now),
-        };
+                ["dream_type"] = request.Type switch
+                {
+                    DreamType.Omni => "omni",
+                    DreamType.CardRefresh => "card_refresh",
+                    _ => throw new ArgumentOutOfRangeException(nameof(request), request.Type, "Unknown dream type."),
+                },
+                ["observer"] = request.ObserverName,
+                ["observed"] = request.ObservedName,
+                ["rebuild"] = request.Rebuild,
+                ["session_id"] = request.SessionName,
+                ["trigger"] = TriggerName(request.Trigger),
+                ["enqueued_at"] = Timestamp(now),
+            };
+            if (request.Trigger == DreamTrigger.Deletion)
+            {
+                payload["covers_deletion"] = true;
+            }
+
+            if (conflictRequeues > 0)
+            {
+                payload["conflict_requeues"] = conflictRequeues;
+            }
+
+            return payload;
+        }
 
         /// <summary>The request the payload holds now (after any promotion).</summary>
         public static DreamRequest RequestOf(string workspaceName, JsonObject payload) => new(
@@ -486,7 +501,18 @@ internal sealed class WorkQueueState
         public static IReadOnlyList<DreamPartialReason> PartialReasons(JsonObject payload) =>
             [.. Names(payload["partial_reasons"]).Select(DreamOutcomes.ParseReason)];
 
-        public static void ClearScope(JsonObject payload) => payload["session_id"] = null;
+        /// <summary>True when the item must take a deletion's evidence out of the card: created or joined by one.</summary>
+        public static bool CoversDeletion(JsonObject payload) => payload["covers_deletion"] is not null;
+
+        /// <summary>How often this refresh has been enqueued again after a <c>card_conflict</c>.</summary>
+        public static int ConflictRequeues(JsonObject payload) => (int?)payload["conflict_requeues"] ?? 0;
+
+        /// <summary>Records that a deletion joined this unstarted item, and removes its session scope.</summary>
+        public static void CoverDeletion(JsonObject payload)
+        {
+            payload["covers_deletion"] = true;
+            payload["session_id"] = null;
+        }
 
         /// <summary>Makes the payload a manual request, widening <c>rebuild</c> and setting the scope (D29).</summary>
         public static void Promote(JsonObject payload, bool rebuild, string? sessionName)
