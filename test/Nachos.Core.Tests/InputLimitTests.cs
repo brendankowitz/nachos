@@ -104,7 +104,7 @@ public sealed class InputLimitTests
         error.Type.ShouldBe(type);
         if (entries > InputLimits.MaxPeerCardEntries)
         {
-            error.Message.ShouldBe($"List should have at most {InputLimits.MaxPeerCardEntries} items");
+            error.Msg.ShouldBe($"List should have at most {InputLimits.MaxPeerCardEntries} items");
         }
         counter.Inputs.ShouldBeEmpty();
         (await f.Service.GetPeerCardAsync("W", "alice")).PeerCard.ShouldBeNull();
