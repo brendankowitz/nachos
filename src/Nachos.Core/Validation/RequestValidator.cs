@@ -140,7 +140,8 @@ public sealed class RequestValidator
 
     private bool ExceedsInstructionBudget(string? instructions) =>
         instructions is not null
-        && (instructions.Length > (long)_maxCustomInstructionsTokens * _tokenCounter.MaxCharactersPerToken
+        && ((_tokenCounter.MaxCharactersPerToken is > 0 and var perToken
+                && instructions.Length > (long)_maxCustomInstructionsTokens * perToken)
             || _tokenCounter.Count(instructions) > _maxCustomInstructionsTokens);
 
     private static RequestValidationException Invalid(IReadOnlyList<object> location, string message, string type) =>

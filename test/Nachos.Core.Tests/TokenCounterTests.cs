@@ -25,12 +25,10 @@ public sealed class TokenCounterTests
             .GetManifestResourceStream("o200k_base.tiktoken.deflate")!;
         using var reader = new StreamReader(new DeflateStream(resource, CompressionMode.Decompress));
         var longest = 0;
+        reader.ReadLine().ShouldStartWith("Capacity:");
         while (reader.ReadLine() is { } line)
         {
-            if (line.Length > 0)
-            {
-                longest = Math.Max(longest, Convert.FromBase64String(line[..line.IndexOf(' ', StringComparison.Ordinal)]).Length);
-            }
+            longest = Math.Max(longest, Convert.FromBase64String(line).Length);
         }
 
         new TiktokenTokenCounter().MaxCharactersPerToken.ShouldBe(longest);
