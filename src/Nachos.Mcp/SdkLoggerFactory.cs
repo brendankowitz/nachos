@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 
@@ -26,6 +27,7 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
             registered.ImplementationInstance
             ?? registered.ImplementationFactory?.Invoke(provider)
             ?? provider.GetRequiredService(registered.ImplementationType!))));
+        services.AddHostedService<Check>();
     }
 
     public ILogger CreateLogger(string categoryName)
@@ -37,6 +39,17 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
     public void AddProvider(ILoggerProvider provider) => inner.AddProvider(provider);
 
     public void Dispose() => inner.Dispose();
+
+    /// <summary>Stops a host in which a factory registered later has replaced this one.</summary>
+    private sealed class Check(ILoggerFactory factory) : IHostedService
+    {
+        public Task StartAsync(CancellationToken cancellationToken) => factory is SdkLoggerFactory
+            ? Task.CompletedTask
+            : throw new InvalidOperationException(
+                "An ILoggerFactory was registered after AddNachosMcp. Register it before, so that AddNachosMcp can keep request text out of the MCP SDK's log entries.");
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    }
 
     private sealed class SdkLogger(ILogger inner) : ILogger
     {

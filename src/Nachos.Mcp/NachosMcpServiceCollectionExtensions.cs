@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
 
 namespace Nachos.Mcp;
@@ -13,6 +14,10 @@ public static class NachosMcpServiceCollectionExtensions
         A failed call returns a code (unauthorized, not_found, conflict, invalid, too_large, unavailable or internal) and a detail.
         """;
 
+    /// <summary>
+    /// Call it after logging is registered. The host does not start if an <see cref="ILoggerFactory"/> is registered later,
+    /// because that would replace the one that keeps request text out of the SDK's log entries; log providers may be.
+    /// </summary>
     public static IMcpServerBuilder AddNachosMcp(this IServiceCollection services)
     {
         SdkLoggerFactory.Wrap(services);

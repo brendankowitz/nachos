@@ -1,10 +1,12 @@
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
 using Nachos.Api.Tests.Auth;
+using Nachos.Mcp;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
@@ -150,6 +152,31 @@ public sealed class McpLoggingTests
         logs.Entries.Clear();
         await host.Post(AuthHost.Key("admin"), McpHost.CallContext());
         return [.. logs.Entries.Where(entry => entry.Category.StartsWith(Sdk, StringComparison.Ordinal))];
+    }
+
+    // No web host here: a stdio host starts the same way.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFactoryRegisteredLater_StopsTheHost_AndALaterProviderDoesNot(bool factory)
+    {
+        var builder = Microsoft.Extensions.Hosting.Host.CreateEmptyApplicationBuilder(null);
+        builder.Services.AddNachosMcp();
+        var logs = new LogCapture();
+        builder.Logging.AddProvider(logs);
+        if (factory) builder.Services.AddSingleton<ILoggerFactory, LoggerFactory>();
+        using var host = builder.Build();
+
+        if (factory)
+        {
+            (await Should.ThrowAsync<InvalidOperationException>(() => host.StartAsync())).Message.ShouldContain("AddNachosMcp");
+            return;
+        }
+
+        await host.StartAsync();
+        host.Services.GetRequiredService<ILoggerFactory>().CreateLogger(Sdk).Log(LogLevel.Error, default, "text", null, (state, _) => state);
+        logs.Entries.ShouldContain(entry => entry.Category == Sdk);
+        await host.StopAsync();
     }
 
     [Fact]
