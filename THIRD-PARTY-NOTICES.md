@@ -183,3 +183,13 @@ catalog pins `BAAI/bge-small-en-v1.5` (MIT) and
 SHA-256 hashes (`src/Nachos.Core/Llm/LocalEmbeddingModel.cs`). Anyone who
 redistributes those model files takes on their licence terms, including the
 Apache-2.0 attribution and NOTICE conditions for MiniLM.
+
+## Model Context Protocol C# SDK 2.4.1
+
+The API's MCP endpoint and `Nachos.Mcp` use `ModelContextProtocol`,
+`ModelContextProtocol.Core` and `ModelContextProtocol.AspNetCore` 2.4.1
+(© Model Context Protocol a Series of LF Projects, LLC.), published under the
+**Apache License 2.0** from
+[modelcontextprotocol/csharp-sdk](https://github.com/modelcontextprotocol/csharp-sdk).
+They are used unmodified. The packages carry no license file of their own, so
+release producers must supply the Apache-2.0 text with a redistributed build.
