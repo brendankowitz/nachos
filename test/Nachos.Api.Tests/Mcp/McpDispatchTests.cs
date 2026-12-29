@@ -204,7 +204,10 @@ public sealed class McpDispatchTests
         using var host = McpHost.Create();
         await host.Seed();
         await host.Post(AuthHost.Key("admin"), McpHost.CallContext());
-        using var inner = host.Inner(null);
+        using var filled = host.Inner(AuthHost.Key("admin"));
+        await filled.Client.GetQueueStatusAsync("A");
+
+        using var inner = host.Unfilled();
         await Should.ThrowAsync<AuthException>(() => inner.Client.GetQueueStatusAsync("A"));
     }
 

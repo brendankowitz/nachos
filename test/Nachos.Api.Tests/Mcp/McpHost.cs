@@ -111,18 +111,21 @@ internal static class McpHost
         new { name = "session_get_context", arguments = new { workspace_id = "A", session_id = session } });
 
     /// <summary>The in-process handler as a request with this token gets it, in a scope of its own.</summary>
-    internal static InnerClient Inner(this AuthHost host, string? token) => new(host.Services, token);
+    internal static InnerClient Inner(this AuthHost host, string? token) => new(host.Services, token, capture: true);
+
+    /// <summary>The same in a scope that no <c>/mcp</c> request ever filled.</summary>
+    internal static InnerClient Unfilled(this AuthHost host) => new(host.Services, null, capture: false);
 
     internal sealed class InnerClient : IDisposable
     {
         private readonly IServiceScope _scope;
 
-        internal InnerClient(IServiceProvider services, string? token)
+        internal InnerClient(IServiceProvider services, string? token, bool capture)
         {
             _scope = services.CreateScope();
             IHeaderDictionary headers = new HeaderDictionary();
             if (token is not null) headers.Authorization = "Bearer " + token;
-            _scope.ServiceProvider.GetRequiredService<McpCaller>().Capture(headers);
+            if (capture) _scope.ServiceProvider.GetRequiredService<McpCaller>().Capture(headers);
             Handler = new(_scope.ServiceProvider.GetRequiredService<InProcessHandler>(), disposeHandler: false);
             Http = new HttpClient(_scope.ServiceProvider.GetRequiredService<InProcessHandler>(), disposeHandler: false)
             {

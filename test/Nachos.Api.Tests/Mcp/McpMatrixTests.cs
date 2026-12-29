@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
 using Nachos.Abstractions;
@@ -9,6 +10,7 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Api.Auth;
 using Nachos.Api.Tests.Auth;
+using Nachos.Core.Keys;
 using Nachos.Mcp;
 using Shouldly;
 
@@ -252,6 +254,36 @@ public sealed class McpMatrixTests
             using var response = await host.Http.SendAsync(request);
             response.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
         }
+    }
+
+    [Theory]
+    [InlineData("/mcp")]
+    [InlineData("/MCP/")]
+    public async Task AnExpiredKey_IsA401(string url)
+    {
+        using var host = McpHost.Create();
+        string Expiring(double minutes) => new HmacKeyIssuer(Options.Create(AuthHost.Ring), TimeProvider.System)
+            .Issue(new(true, null, null, null, DateTimeOffset.UtcNow.AddMinutes(minutes)));
+
+        (await host.Post(Expiring(-1), McpHost.Rpc("tools/list"), url)).Status.ShouldBe(HttpStatusCode.Unauthorized);
+        (await host.Post(Expiring(5), McpHost.Rpc("tools/list"), url)).Status.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task ParallelLists_EachGetTheirOwnTools()
+    {
+        string[] context = ["session_get_context"], peer = [.. context, "peer_get_card"], all = [.. peer, "workspace_queue_status"];
+        (string Identity, string[] Tools)[] callers = [("admin", all), ("peer", peer), ("session", context), ("other", all), ("nonmember", peer)];
+        using var host = McpHost.Create();
+        _ = host.Http;
+
+        await Task.WhenAll(Enumerable.Range(0, 60).Select(i => callers[i % callers.Length]).Select(async caller =>
+        {
+            var body = (await host.Post(AuthHost.Key(caller.Identity), McpHost.Rpc("tools/list"))).Body;
+            var answer = JsonElement.Parse(body[body.IndexOf('{', StringComparison.Ordinal)..]);
+            answer.GetProperty("result").GetProperty("tools").EnumerateArray().Select(tool => tool.GetProperty("name").GetString())
+                .ShouldBe(caller.Tools, ignoreOrder: true, caller.Identity);
+        }));
     }
 
     /// <summary>Over the whole route table (whose levels <see cref="ScopeMatrixTests"/> checks against the host), not only today's tools.</summary>
