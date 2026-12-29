@@ -24,6 +24,10 @@ namespace Nachos.Testing;
 /// A dream of (alice, bob) never reads, cites, replaces, deletes or writes another pair's or another workspace's
 /// conclusions or card, and reads messages only as alice saw them: each dream tool, and the commit, over a provider.
 /// </summary>
+/// <remarks>
+/// One effect does cross pairs: the support cascade is workspace-wide, so a dream's deletion also removes another pair's
+/// conclusion that cites the deleted one.
+/// </remarks>
 public abstract class DreamIsolationContractTests : M3ContractTestBase
 {
     private const string Alice = "alice";
@@ -99,7 +103,6 @@ public abstract class DreamIsolationContractTests : M3ContractTestBase
                 result["error"].ShouldNotBeNull(because).GetValue<string>().ShouldContain(foreign.PublicId, Case.Sensitive, because);
             }
 
-            staged.TombstonedConclusionIds.ShouldBeEmpty();
             staged.CitedConclusionIds.ShouldBeEmpty();
         }
 
@@ -153,6 +156,7 @@ public abstract class DreamIsolationContractTests : M3ContractTestBase
         var created = world.Foreign
             .Select(f => new NewConclusion(Alice, Bob, null, ConclusionLevel.Deductive, $"from {f.Content}", null, [f.PublicId], null))
             .Append(new NewConclusion(Carol, Bob, null, ConclusionLevel.Deductive, "for carol", null, [world.InS1.PublicId], null))
+            .Append(new NewConclusion(Alice, Carol, null, ConclusionLevel.Deductive, "about carol", null, [world.InS1.PublicId], null))
             .ToList();
 
         var result = await world.Store.Dreams.CommitAsync(
@@ -191,21 +195,27 @@ public abstract class DreamIsolationContractTests : M3ContractTestBase
         }
     }
 
-    [Fact]
-    public async Task CommitWritesOnlyThePairsRowsAndCard()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommitWritesOnlyThePairsRowsAndCard(bool hasCard)
     {
         var world = await ArrangeWorldAsync();
+        DateTimeOffset? read = hasCard
+            ? (await world.Store.PeerCards.SetAsync(world.Workspace, Alice, Bob, ["IDENTITY: before"], PeerCardAuthor.Api, Ct)).UpdatedAt
+            : null;
         var lease = await BegunAsync(world);
         var others = (await SnapshotAsync(world)).Where(line => !line.StartsWith("pair ", StringComparison.Ordinal)).ToList();
 
+        // The new row rests on a conclusion the same commit keeps, so it must be written.
         var result = await world.Store.Dreams.CommitAsync(
             lease,
             Request(world.Workspace),
             new DreamCommit(
-                [new NewConclusion(Alice, Bob, null, ConclusionLevel.Deductive, "derived", null, [world.InS1.PublicId], null)],
+                [new NewConclusion(Alice, Bob, null, ConclusionLevel.Deductive, "derived", null, [world.Newest.PublicId], null)],
                 [new(world.InS1.PublicId, world.InS2.PublicId, world.InS1.Content)],
                 ["IDENTITY: written"],
-                null,
+                read,
                 DreamPhase.Induction,
                 [],
                 Complete: true)
@@ -214,10 +224,64 @@ public abstract class DreamIsolationContractTests : M3ContractTestBase
             },
             Ct);
 
-        result.Tombstoned.ShouldBeGreaterThan(0);
+        (result.Created, result.Tombstoned, result.Dropped, result.CardConflict).ShouldBe((1, 1, 0, false));
         var after = await SnapshotAsync(world);
         after.Where(line => !line.StartsWith("pair ", StringComparison.Ordinal)).ShouldBe(others);
         after.ShouldContain("pair card IDENTITY: written");
+        after.ShouldContain(line => line.StartsWith("pair ", StringComparison.Ordinal) && line.EndsWith(" derived", StringComparison.Ordinal));
+    }
+
+    /// <summary>The card a run reads into its prompt, and the one its commit returns, are the pair's own.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BeginAndCommitReturnOnlyThePairsCard(bool hasCard)
+    {
+        var world = await ArrangeWorldAsync();
+        if (hasCard)
+        {
+            await world.Store.PeerCards.SetAsync(world.Workspace, Alice, Bob, ["IDENTITY: mine"], PeerCardAuthor.Api, Ct);
+        }
+
+        var lease = await LeasedAsync(world);
+        var begun = await world.Store.Dreams.BeginAsync(lease, Gates, Ct);
+        var committed = await world.Store.Dreams.CommitAsync(
+            lease, Request(world.Workspace), new DreamCommit([], [], null, null, DreamPhase.Induction, [], Complete: true), Ct);
+
+        foreach (var card in new[] { begun.Snapshot.ShouldNotBeNull().Card, committed.Card })
+        {
+            if (hasCard)
+            {
+                var own = card.ShouldNotBeNull();
+                (own.WorkspaceName, own.ObserverName, own.ObservedName).ShouldBe((world.Workspace, Alice, Bob));
+                own.Entries.ShouldBe(["IDENTITY: mine"]);
+            }
+            else
+            {
+                card.ShouldBeNull();
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommitRefusesARequestThatIsNotItsLeases(bool otherWorkspace)
+    {
+        var world = await ArrangeWorldAsync();
+        var lease = await BegunAsync(world);
+        var before = await SnapshotAsync(world);
+        var request = otherWorkspace
+            ? Request(world.Other)
+            : new DreamRequest(world.Workspace, DreamType.Omni, Carol, Bob, false, null, DreamTrigger.Manual);
+
+        await Should.ThrowAsync<ArgumentException>(() => world.Store.Dreams.CommitAsync(
+            lease,
+            request,
+            new DreamCommit([], [], ["IDENTITY: foreign"], null, DreamPhase.Induction, [], Complete: true),
+            Ct));
+
+        (await SnapshotAsync(world)).ShouldBe(before);
     }
 
     // ---------------------------------------------------------------- helpers
@@ -347,13 +411,19 @@ public abstract class DreamIsolationContractTests : M3ContractTestBase
 
     private static async Task<WorkLease> BegunAsync(World world)
     {
+        var lease = await LeasedAsync(world);
+        (await world.Store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
+        return lease;
+    }
+
+    private static async Task<WorkLease> LeasedAsync(World world)
+    {
         await world.Store.Dreams.ScheduleAsync(Request(world.Workspace), Start, Ct);
         var lease = (await world.Store.WorkQueue.TryAcquireAsync(
             "worker-1",
             new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Dream] = WorkBatchPolicy.Immediate },
             Lease,
             Ct)).ShouldNotBeNull();
-        (await world.Store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
         return lease;
     }
 
