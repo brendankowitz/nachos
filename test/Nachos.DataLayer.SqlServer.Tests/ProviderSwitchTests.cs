@@ -108,9 +108,11 @@ public sealed class ProviderSwitchTests
         var after = new ApplicationService();
         var services = new ServiceCollection();
         services.AddSingleton<IHostedService>(before);
-        services.AddNachos(UseUnusedSqlServer);
+        // A bare builder: AddNachos registers TimeProvider itself, which would hide its removal.
+        var nachos = new NachosBuilder(services);
+        UseUnusedSqlServer(nachos);
         services.AddSingleton<IHostedService>(after);
-        services.AddNachos(UseMemory);
+        UseMemory(nachos);
         using var provider = services.BuildServiceProvider();
 
         var hosted = provider.GetServices<IHostedService>().ToList();
