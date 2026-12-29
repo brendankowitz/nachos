@@ -17,7 +17,7 @@ public sealed record DreamCommit(
     bool Complete)
 {
     /// <summary>
-    /// How often a card refresh that covers a deletion is enqueued again after ending in <c>card_conflict</c>, so that the
+    /// How often a card refresh that covers a deletion is enqueued again after its card write is refused (<c>card_conflict</c>, or a source gone), so that the
     /// deleted evidence still leaves the card. A later deletion starts a fresh count.
     /// </summary>
     public const int MaxCardConflictRequeues = 3;

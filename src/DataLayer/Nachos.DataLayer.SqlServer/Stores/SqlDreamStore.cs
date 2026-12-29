@@ -236,7 +236,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
 
         DreamPayload.RecordProgress(payload, owned.Phase, reasons);
-        if (owned.Complete && cardConflict && request.Type == DreamType.CardRefresh)
+        if (owned.Complete && (cardConflict || cardSourceGone) && request.Type == DreamType.CardRefresh)
         {
             await RequeueForDeletionAsync(db, workspaceId, payload, request, now, ct);
         }
@@ -450,7 +450,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         .SingleOrDefault();
 
     /// <summary>
-    /// Enqueues a card refresh again when it covered a deletion and its card write conflicted, at most
+    /// Enqueues a card refresh again when it covered a deletion and its card write was refused, at most
     /// <see cref="DreamCommit.MaxCardConflictRequeues"/> times: otherwise the deleted evidence could stay on the card.
     /// </summary>
     private static async Task RequeueForDeletionAsync(

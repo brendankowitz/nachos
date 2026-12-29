@@ -35,8 +35,8 @@ public interface IDreamStore
     /// inside it: a tombstone whose replacement is no longer live, or is itself being deleted, or whose target's content has
     /// changed since it was staged, is skipped and counted as
     /// dropped, and a card one of whose source conclusions is no longer live is left unchanged; either adds
-    /// <see cref="DreamPartialReason.InvalidReference"/>. A card refresh that covers a deletion and conflicts is enqueued
-    /// again, at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times in a row.
+    /// <see cref="DreamPartialReason.InvalidReference"/>. A card refresh that covers a deletion and whose card write is refused
+    /// for either reason is enqueued again, at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times in a row.
     /// </summary>
     /// <exception cref="LeaseLostException">The lease is no longer held, or its item is gone; nothing was written.</exception>
     /// <exception cref="ArgumentOutOfRangeException">

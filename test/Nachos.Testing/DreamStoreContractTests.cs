@@ -1614,6 +1614,29 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task DeletionRefreshWhoseCardSourceWasSupersededMeanwhileIsRequeued()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "source", "replacement");
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+        var refresh = await LeaseDreamAsync(store);
+        var request = (await store.Dreams.BeginAsync(refresh, Gates, Ct)).Request;
+
+        // An omni dream of the pair supersedes the card's source while the refresh runs; its commit queues no refresh.
+        var omni = await BegunOmniAsync(store, workspace);
+        await store.Dreams.CommitAsync(
+            omni, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(ids["source"], ids["replacement"], "source")] }, Ct);
+        await store.Dreams.CommitAsync(
+            refresh, request, CardWrite(["IDENTITY: new"], null, complete: true) with { CardSourceIds = [ids["source"]] }, Ct);
+
+        (await ItemsAsync(store, workspace)).Where(item => item.State == DreamItemState.Open)
+            .ShouldHaveSingleItem()
+            .ShouldBe(Pending(
+                DreamType.CardRefresh, workspace, DreamTrigger.Deletion, clock.GetUtcNow() + DreamDefaults.DeletionRefreshDelay));
+    }
+
+    [Fact]
     public async Task ManualRefreshThatAbsorbedADeletionIsRequeuedOnCardConflict()
     {
         var (store, _) = await NewStoreAsync();

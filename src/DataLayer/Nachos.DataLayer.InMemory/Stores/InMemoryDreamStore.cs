@@ -307,7 +307,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         }
 
         DreamPayload.RecordProgress(item.Payload, commit.Phase, reasons);
-        if (commit.Complete && cardConflict && request.Type == DreamType.CardRefresh)
+        if (commit.Complete && (cardConflict || cardSourceGone) && request.Type == DreamType.CardRefresh)
         {
             RequeueForDeletion(item, request, now);
         }
@@ -324,7 +324,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
     }
 
     /// <summary>
-    /// Enqueues a card refresh again when it covered a deletion and its card write conflicted, at most
+    /// Enqueues a card refresh again when it covered a deletion and its card write was refused, at most
     /// <see cref="DreamCommit.MaxCardConflictRequeues"/> times: otherwise the deleted evidence could stay on the card.
     /// </summary>
     private void RequeueForDeletion(QueuedItem item, DreamRequest request, DateTimeOffset now)
