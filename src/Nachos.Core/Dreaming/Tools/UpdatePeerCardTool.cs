@@ -43,7 +43,7 @@ public sealed class UpdatePeerCardTool : AIFunction
 
     private static readonly JsonElement Schema = JsonElement.Parse(
         """
-        {"type":"object","properties":{"entries":{"type":"array","maxItems":40,"items":{"type":"object","properties":{"text":{"type":"string","minLength":1,"description":"The entry, starting with IDENTITY:, ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:."},"source_ids":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"The ids of the conclusions that support the entry, each an explicit conclusion with no source conclusions of its own; at most 10."}},"required":["text","source_ids"],"additionalProperties":false},"description":"The whole card, one entry per item."},"removed":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string","description":"An entry of the current card that entries leaves out, exactly as it reads."},"source_ids":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string"},"description":"The ids of the conclusions that contradict or supersede it, each an explicit conclusion with no source conclusions of its own."}},"required":["text","source_ids"],"additionalProperties":false}}},"required":["entries"],"additionalProperties":false}
+        {"type":"object","properties":{"entries":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string","description":"The entry: unchanged from the current card, or starting with IDENTITY:, ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:."},"source_ids":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"The ids of the conclusions that support the entry, each an explicit conclusion with no source conclusions of its own; at most 10."}},"required":["text","source_ids"],"additionalProperties":false},"description":"The whole card, one entry per item."},"removed":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string","description":"An entry of the current card that entries leaves out, exactly as it reads."},"source_ids":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string"},"description":"The ids of the conclusions that contradict or supersede it, each an explicit conclusion with no source conclusions of its own."}},"required":["text","source_ids"],"additionalProperties":false}}},"required":["entries"],"additionalProperties":false}
         """);
 
     private readonly ConclusionService _conclusions;
@@ -70,7 +70,8 @@ public sealed class UpdatePeerCardTool : AIFunction
 
     public override string Description =>
         "Replaces the peer card with the entries given: send the whole card as it should be; one call may add, edit and remove "
-        + "several entries. At most 40 entries, with no duplicates. Each entry has its text, starting with IDENTITY:, "
+        + "several entries. At most 40 entries, with no duplicates (a longer card may keep its size, and an entry kept unchanged "
+        + "may stay as it is). Each entry has its text; a new or changed one starts with IDENTITY:, "
         + $"ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION: and at most {PeerCardPolicy.MaxEntryCharacters} characters long, and its source_ids: 1 to 10 ids of explicit conclusions with no "
         + "source conclusions of their own that support it and are not deleted in this task. "
         + (_context.Request.Type == DreamType.Omni

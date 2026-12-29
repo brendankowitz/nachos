@@ -525,6 +525,42 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task AnUnchangedEntryMayStayWhateverItsForm()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var source = await f.AddAsync("alice is Al");
+        string[] odd = ["likes tea", "  ATTRIBUTE: spaced  ", "ATTRIBUTE: twice", "ATTRIBUTE: twice"];
+        string[] entries = [.. odd, .. Enumerable.Range(0, 41).Select(i => $"ATTRIBUTE: fact {i}")];
+        var card = await CardAsync(f, entries);
+        var tool = new UpdatePeerCardTool(f.Conclusions, DreamToolKit.Context(card: card), new DreamStagedChanges());
+        JsonObject Card(IEnumerable<string> texts) => DreamArgs.Card([.. texts.Select(DreamArgs.Unsourced)]);
+
+        // Kept whole, over 40 entries.
+        (await CallAsync(tool, Card(entries))).ContainsKey("error").ShouldBeFalse();
+
+        // One omitted, one corrected.
+        var changed = Card(entries.Skip(2));
+        changed["entries"]!.AsArray().Add((JsonNode)DreamArgs.Entry("ATTRIBUTE: Likes tea", source.PublicId));
+        changed["removed"] = new JsonArray(
+            DreamArgs.Entry(odd[0], source.PublicId), DreamArgs.Entry(odd[1], source.PublicId));
+        (await CallAsync(tool, changed)).ContainsKey("error").ShouldBeFalse();
+
+        // It may not grow, and what is new follows every rule.
+        var grown = Card(entries);
+        grown["entries"]!.AsArray().Add((JsonNode)DreamArgs.Entry("ATTRIBUTE: one more", source.PublicId));
+        Error(await CallAsync(tool, grown)).ShouldContain("at most 45");
+        foreach (var bad in new[] { "no category", "  ATTRIBUTE: padded ", "ATTRIBUTE: fact 0" })
+        {
+            var arguments = Card(entries.Take(10));
+            arguments["entries"]!.AsArray().Add((JsonNode)DreamArgs.Entry(bad, source.PublicId));
+            arguments["removed"] = new JsonArray([.. entries.Skip(10).Distinct().Select(t => DreamArgs.Entry(t, source.PublicId))]);
+            var roomy = new UpdatePeerCardTool(
+                f.Conclusions, DreamToolKit.Context(card: card), new DreamStagedChanges(), maxRemovalsPerConclusion: 100);
+            Error(await CallAsync(roomy, arguments), bad).ShouldContain("Entry 11", Case.Sensitive, bad);
+        }
+    }
+
+    [Fact]
     public void StagedChangesNeverDeleteWhatTheyCite()
     {
         // The staging area holds the rule itself, whichever tool stages through it.

@@ -37,7 +37,7 @@ When a tool returns an `error`, it tells you what was wrong with the call; corre
 
 The card is a short list of durable facts about the observed peer:
 
-- At most 40 entries. Each starts with exactly one of `IDENTITY:`, `ATTRIBUTE:`, `RELATIONSHIP:` or `INSTRUCTION:`, with no duplicates.
+- At most 40 entries. Each starts with exactly one of `IDENTITY:`, `ATTRIBUTE:`, `RELATIONSHIP:` or `INSTRUCTION:`, with no duplicates. These rules bind the entries you add or change; an entry you keep unchanged may stay as it is, and a card that already has more than 40 entries may keep its size but not grow.
 - Only durable identity facts (name, role, where they live, lasting attributes and relationships) and instructions the peer stated themselves for how to be treated.
 - Never an inferred trait, a guess about personality, a mood or a passing event.
 - Every entry you add or keep rests on a current conclusion you read with `get_recent_conclusions` or `search_conclusions`; cite it in the entry's `source_ids` (for an entry unchanged from `peer_card`, send an empty `source_ids`, `[]`). A message may confirm an entry or settle its wording, but it is never an entry's only support.
