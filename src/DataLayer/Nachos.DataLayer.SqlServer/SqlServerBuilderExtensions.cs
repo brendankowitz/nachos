@@ -34,23 +34,24 @@ public static class SqlServerBuilderExtensions
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(configure);
 
+        // The application's callback runs outside the selection: what it registers is not the provider's, and if it
+        // throws, the earlier provider is still in place.
+        var options = builder.Services
+            .Where(descriptor => descriptor.ServiceType == typeof(SqlServerOptions))
+            .Select(descriptor => descriptor.ImplementationInstance)
+            .OfType<SqlServerOptions>()
+            .FirstOrDefault() ?? new SqlServerOptions();
+        configure(options);
+
         // Shared with the application, so outside the selection: a later provider must not remove them.
         builder.Services.TryAddSingleton(TimeProvider.System);
         builder.Services.AddLogging();
         return builder.SelectStorageProvider("SqlServer", services =>
         {
-            var options = services
-                .Where(descriptor => descriptor.ServiceType == typeof(SqlServerOptions))
-                .Select(descriptor => descriptor.ImplementationInstance)
-                .OfType<SqlServerOptions>()
-                .FirstOrDefault();
-            if (options is null)
+            if (!services.Any(descriptor => descriptor.ServiceType == typeof(SqlServerOptions)))
             {
-                options = new SqlServerOptions();
                 services.AddSingleton(options);
             }
-
-            configure(options);
 
             services.RemoveAll<ISchemaManager>();
             services.AddSingleton<ISchemaManager, SchemaDeployer>();

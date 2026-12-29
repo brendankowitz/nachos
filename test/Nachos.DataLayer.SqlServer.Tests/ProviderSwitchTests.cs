@@ -121,6 +121,43 @@ public sealed class ProviderSwitchTests
     }
 
     [Fact]
+    public void ARegistrationInsideConfigure_SurvivesASwitch()
+    {
+        var application = new ApplicationService();
+        var services = new ServiceCollection();
+        services.AddNachos(nachos =>
+        {
+            nachos.UseSqlServer(options =>
+            {
+                options.ConnectionString = "Server=unused;Database=unused";
+                nachos.Services.AddSingleton<IHostedService>(application);
+            });
+            nachos.UseInMemory();
+        });
+        using var provider = services.BuildServiceProvider();
+
+        provider.GetServices<IHostedService>().ShouldContain(application);
+        provider.GetService<SqlServerOptions>().ShouldBeNull();
+    }
+
+    [Fact]
+    public void AThrowingConfigure_KeepsTheEarlierStore_AndLeavesNothingBehind()
+    {
+        var services = new ServiceCollection();
+        var nachos = new NachosBuilder(services);
+        nachos.UseInMemory();
+        var before = services.ToList();
+
+        Should.Throw<InvalidOperationException>(() =>
+            nachos.UseSqlServer(_ => throw new InvalidOperationException("bad configuration")));
+
+        services.ShouldBe(before);
+        nachos.UseInMemory();
+        services.ShouldNotContain(d => d.ServiceType == typeof(SqlServerOptions));
+        services.ShouldContain(d => d.ServiceType == typeof(IMemoryStore));
+    }
+
+    [Fact]
     public async Task HostStart_UseSqlServer_ConnectsToTheServer()
     {
         // The control for the test below: the same host does reach this listener while SQL Server is selected.
