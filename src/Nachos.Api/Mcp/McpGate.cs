@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Net;
+using System.Text.Json;
 using Nachos.Abstractions;
 using Nachos.Api.Auth;
 using Nachos.Api.Errors;
@@ -34,7 +35,7 @@ internal static class McpGate
             // or a page whose own name was pointed at this machine would pass as same-origin.
             var request = context.Request;
             if (request.Headers.Origin.Any(origin => !allowedOrigins.Contains(origin ?? "")) ||
-                (!authEnabled && !IsLoopback(request.Host.Host)))
+                (!authEnabled && !IsLoopback(request.Host)))
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await NachosExceptionHandler.WriteStatusAsync(context, StatusCodes.Status403Forbidden);
@@ -43,13 +44,28 @@ internal static class McpGate
 
             await BufferBodyAsync(context);
             context.RequestServices.GetRequiredService<McpCaller>().Capture(request.Headers);
-            await next(context);
+            try
+            {
+                await next(context);
+            }
+            catch (JsonException error) when (!context.Response.HasStarted)
+            {
+                // The SDK reads the parameters of initialize before it can answer over MCP.
+                throw new BadHttpRequestException("The MCP request is not valid.", StatusCodes.Status400BadRequest, error);
+            }
         });
     }
 
-    private static bool IsLoopback(string host) =>
-        host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-        (IPAddress.TryParse(host, out var address) && IPAddress.IsLoopback(address));
+    // The whole value must be a loopback name or address and a port, because the parsers skip what follows a valid start.
+    private static bool IsLoopback(HostString host)
+    {
+        var name = host.Port is { } port && host.Value!.EndsWith($":{port}", StringComparison.Ordinal)
+            ? host.Value[..^$":{port}".Length]
+            : host.Value ?? "";
+        return name.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            (IPAddress.TryParse(name, out var address) && IPAddress.IsLoopback(address) &&
+                (name == address.ToString() || name == $"[{address}]"));
+    }
 
     // Counted here, not left to the server's size feature: a body without Content-Length is limited too, and so is one on a
     // host that has no such feature (TestServer).

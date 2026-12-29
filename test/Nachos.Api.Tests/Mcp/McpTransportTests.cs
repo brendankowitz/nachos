@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol.AspNetCore;
 using Nachos.Api.Mcp;
@@ -121,6 +122,10 @@ public sealed class McpTransportTests
     [InlineData("[::1]:5000", 200)]
     [InlineData("nachos.example", 403)]
     [InlineData("localhost.example", 403)]
+    [InlineData("localhost:port", 403)]
+    [InlineData("127.0.0.1.example", 403)]
+    [InlineData("[::1]nachos.example", 403)]
+    [InlineData("[::1]nachos.example:5000", 403)]
     [InlineData("192.0.2.1", 403)]
     public async Task WithAuthDisabled_TheHostMustBeLoopback(string name, int expected)
     {
@@ -128,14 +133,16 @@ public sealed class McpTransportTests
         open.ConfigurationOverride = configuration => configuration.AddInMemoryCollection(
             new Dictionary<string, string?> { ["Nachos:Auth:Enabled"] = "false" });
         await open.SeedAll();
-        var (status, _, body) = await open.Post(null, McpHost.CallContext(), configure: request => request.Headers.Host = name);
+        var (status, _, body) = await open.Post(null, McpHost.CallContext(), configure: SetHost);
         ((int)status).ShouldBe(expected, body);
         body.Contains("hello from p1", StringComparison.Ordinal).ShouldBe(expected == 200);
 
         // With a credential to check, the Host does not matter.
         using var closed = McpHost.Create();
-        (await closed.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/list"), configure: request => request.Headers.Host = name))
+        (await closed.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/list"), configure: SetHost))
             .Status.ShouldBe(HttpStatusCode.OK);
+
+        void SetHost(HttpRequestMessage request) => request.Headers.TryAddWithoutValidation("Host", name).ShouldBeTrue();
     }
 
     [Theory]
@@ -181,6 +188,21 @@ public sealed class McpTransportTests
                 request.Headers.Add("Mcp-Name", tool);
             });
         }
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"protocolVersion":7}""")]
+    public async Task AMalformedInitialize_IsA400(string parameters)
+    {
+        var errors = new LogCapture();
+        using var host = McpHost.Create(logs: errors);
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), McpHost.Rpc("initialize", JsonElement.Parse(parameters)));
+
+        status.ShouldBe(HttpStatusCode.BadRequest, body);
+        body.ShouldContain("\"detail\"");
+        errors.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
     }
 
     [Fact]
