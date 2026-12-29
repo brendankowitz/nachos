@@ -171,6 +171,9 @@ public sealed class ReconcilerTests
 
         generator.Calls.ShouldContain(call => call.SequenceEqual(new[] { "alice likes tea" }));
         (await fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Count.ShouldBe(64);
+
+        // The generator works, so the rejections count and the rows leave the backlog as failed.
+        await Pump.UntilAsync(fixture.Clock, async () => (await fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Count == 0, Interval);
     }
 
     [Fact]
