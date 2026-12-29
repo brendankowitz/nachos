@@ -1,4 +1,6 @@
 using System.Net;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Options;
 
 namespace Nachos.Api.Mcp;
 
@@ -6,15 +8,31 @@ namespace Nachos.Api.Mcp;
 /// Sends a client request through this API's own pipeline, in process, as the caller of the current <c>/mcp</c> request. So a
 /// tool call is authenticated, authorized, validated and answered by the same code as the REST request it stands for.
 /// </summary>
-internal sealed class InProcessHandler(InProcessPipeline pipeline, IServiceScopeFactory scopes, McpCaller caller)
+internal sealed class InProcessHandler(
+    InProcessPipeline pipeline, IServiceScopeFactory scopes, McpCaller caller, IOptions<KestrelServerOptions> server)
     : HttpMessageHandler
 {
-    /// <summary>The most characters of URL and headers one request may have; Kestrel's default header limit, which these requests bypass.</summary>
-    internal const int MaxHeadCharacters = 32 * 1024;
+    // These requests do not pass through the server, so its limits are applied here, for the same outcome as over REST.
+    private readonly KestrelServerLimits _limits = server.Value.Limits;
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        var path = PathString.FromUriComponent(request.RequestUri!);
+        if ($"{request.Method} {request.RequestUri!.PathAndQuery} HTTP/1.1\r\n".Length > _limits.MaxRequestLineSize)
+        {
+            return Refused(request, HttpStatusCode.RequestUriTooLong);
+        }
+
+        PathString path;
+        try
+        {
+            path = PathString.FromUriComponent(request.RequestUri);
+        }
+        catch (InvalidOperationException)
+        {
+            // An escaped NUL, which the server refuses too.
+            return Refused(request, HttpStatusCode.BadRequest);
+        }
+
         // Routing matches this decoded path as it is, so under /v3 no spelling of another path, /mcp above all, can be reached.
         if (!path.StartsWithSegments("/v3", StringComparison.Ordinal))
         {
@@ -30,7 +48,7 @@ internal sealed class InProcessHandler(InProcessPipeline pipeline, IServiceScope
         inner.Scheme = Uri.UriSchemeHttp;
         inner.Host = new HostString("localhost");
         inner.Path = path;
-        inner.QueryString = QueryString.FromUriComponent(request.RequestUri!);
+        inner.QueryString = QueryString.FromUriComponent(request.RequestUri);
         foreach (var (name, values) in request.Headers)
         {
             inner.Headers[name] = values.ToArray();
@@ -50,9 +68,9 @@ internal sealed class InProcessHandler(InProcessPipeline pipeline, IServiceScope
             inner.Body = await content.ReadAsStreamAsync(cancellationToken);
         }
 
-        if (HeadLength(request.RequestUri!, inner.Headers) > MaxHeadCharacters)
+        if (HeadersLength(inner.Headers) > _limits.MaxRequestHeadersTotalSize)
         {
-            return new HttpResponseMessage(HttpStatusCode.RequestHeaderFieldsTooLarge) { RequestMessage = request };
+            return Refused(request, HttpStatusCode.RequestHeaderFieldsTooLarge);
         }
 
         var body = new MemoryStream();
@@ -83,6 +101,9 @@ internal sealed class InProcessHandler(InProcessPipeline pipeline, IServiceScope
         return response;
     }
 
-    private static int HeadLength(Uri uri, IHeaderDictionary headers) =>
-        uri.PathAndQuery.Length + headers.Sum(header => header.Value.Sum(value => header.Key.Length + (value?.Length ?? 0)));
+    private static HttpResponseMessage Refused(HttpRequestMessage request, HttpStatusCode status) =>
+        new(status) { RequestMessage = request };
+
+    private static int HeadersLength(IHeaderDictionary headers) =>
+        headers.Sum(header => header.Value.Sum(value => $"{header.Key}: {value}\r\n".Length));
 }

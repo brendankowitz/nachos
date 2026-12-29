@@ -216,24 +216,28 @@ public sealed class McpDispatchTests
         error.StatusCode.ShouldBe(HttpStatusCode.RequestEntityTooLarge);
     }
 
-    [Fact]
-    public async Task InnerRequest_LimitsItsUrlAndHeaders()
+    // Kestrel's defaults; McpKestrelTests compares the first with a real server.
+    [Theory]
+    [InlineData(8_192, 0, HttpStatusCode.OK)]
+    [InlineData(8_193, 0, HttpStatusCode.RequestUriTooLong)]
+    [InlineData(100, 32_000, HttpStatusCode.OK)]
+    [InlineData(100, 32_768, HttpStatusCode.RequestHeaderFieldsTooLarge)]
+    public async Task InnerRequest_HasTheServersRequestLineAndHeaderLimits(int line, int header, HttpStatusCode expected)
     {
         var reached = 0;
         using var host = McpHost.Create(_ => { reached++; return Task.CompletedTask; });
         await host.SeedAll();
-        await using var mcp = await host.Connect(AuthHost.Key("workspace"));
+        using var inner = host.Inner(AuthHost.Key("workspace"));
         reached = 0;
+        const string Path = "/v3/workspaces/A/queue/status?x=";
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            "http://localhost" + Path + new string('x', line - Path.Length - "GET  HTTP/1.1\r\n".Length));
+        request.Headers.Add("X-Long", new string('h', header));
 
-        async Task<string> Code(int length) => (await mcp.CallToolAsync("session_get_context", new Dictionary<string, object?>
-        {
-            ["workspace_id"] = "A", ["session_id"] = "s1", ["peer_target"] = "p1", ["search_query"] = new string('q', length),
-        })).StructuredContent!.Value.TryGetProperty("code", out var code) ? code.GetString()! : "ok";
+        using var response = await inner.Handler.SendAsync(request, default);
 
-        await Code(InProcessHandler.MaxHeadCharacters - 2_000);
-        reached.ShouldBe(1);
-        (await Code(InProcessHandler.MaxHeadCharacters)).ShouldBe("invalid");
-        reached.ShouldBe(1);
+        response.StatusCode.ShouldBe(expected);
+        reached.ShouldBe(expected == HttpStatusCode.OK ? 1 : 0);
     }
 
     [Fact]
@@ -291,6 +295,7 @@ public sealed class McpDispatchTests
     [InlineData("""{"workspace_id":"A","session_id":"s1","tokens":20001}""")]
     [InlineData("""{"workspace_id":"A","session_id":".."}""")]
     [InlineData("""{"workspace_id":"","session_id":"s1"}""")]
+    [InlineData("""{"workspace_id":"A","session_id":"s\u00001"}""")]
     public async Task UnusableArguments_AreInvalid_AndNothingIsSent(string arguments)
     {
         var reached = 0;
