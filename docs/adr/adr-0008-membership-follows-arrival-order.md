@@ -8,8 +8,7 @@ Accepted. The source gives no date for this decision. It is a later note in the 
 ## Context
 
 In a read from a peer's perspective, a peer sees another peer's message only if it was a member of the session when the message
-arrived. `SessionPeers` has
-`JoinedAt` and `LeftAt`, and messages have `created_at`, so comparing the dates looks obvious.
+arrived. `SessionPeers` has `JoinedAt` and `LeftAt`, and messages have `created_at`, so comparing the dates looks obvious.
 
 It is wrong, because a client may set `created_at` in the past, for example when it imports old messages. By date, a message that
 arrived while a peer was away could fall inside that peer's membership.

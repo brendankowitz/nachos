@@ -57,7 +57,7 @@ A full build prints `CS1573` and `CS0419` warnings from the XML export that [Doc
 - `dotnet test Nachos.slnx -c Release` runs everything, so it needs Docker and the DocsGen variable.
 - Store contract tests are written once in `test/Nachos.Testing` and run by both provider test projects. Add store behaviour there.
 
-The SQL Server and CLI tests that need no Docker (bash or PowerShell):
+The SQL Server and CLI tests that the `Portable` slice runs without Docker (bash or PowerShell):
 
 ```bash
 dotnet test test/Nachos.DataLayer.SqlServer.Tests -c Release --filter 'FullyQualifiedName~.DacpacCatalogTests.|FullyQualifiedName~.DatabaseOptionsTests.|FullyQualifiedName~.DeployReportClassifierTests.|FullyQualifiedName~.DeployScriptAnalysisTests.|FullyQualifiedName~.NoEfMigrationsTests.|FullyQualifiedName~.SchemaDeployerGuardTests.|FullyQualifiedName~.SchemaGateTests.|FullyQualifiedName~.SqlFilterCompilerTests.'
@@ -91,7 +91,7 @@ dotnet test test/Nachos.Cli.Tests -c Release --filter 'FullyQualifiedName!~.Gran
 - [`Directory.Build.props`](Directory.Build.props): `net10.0`, nullable, warnings as errors, latest recommended analyzers.
 - Package versions live only in [`Directory.Packages.props`](Directory.Packages.props), with transitive pinning. A `Version` on a `PackageReference` fails restore (`NU1008`). There are no NuGet lock files; npm and Python use lock files.
 - The dacpac is the only source of table DDL; the full-text index is created at runtime ([ADR-0001](docs/adr/adr-0001-database-project-owns-the-schema.md)). `NoEfMigrationsTests` rejects EF migrations and schema-creating calls in the SQL Server provider.
-- Tests read the wire manifest: every route in it is mapped, routes that are not built answer `501`, and contract shapes are compared with it. An option that is not supported on a built route answers `422` and is never ignored.
+- Tests read the wire manifest: every route in it is mapped, routes that are not built answer `501`, and contract shapes are compared with it. A wire option whose feature is not built yet answers `422` on a built route (`501` for `scopes` on session creation) and is never ignored; some accept their default value.
 - The CLI and API outputs must carry `THIRD-PARTY-NOTICES.md` and the vendor license files byte for byte (`NoticeTests`). Updating one of those packages means updating the paths too.
 - Workflow guards in `eng/ci` and `Nachos.Infra.Tests` check workflow shape and reject unattended Azure commands.
 
@@ -111,7 +111,7 @@ Before you change code, read the matching invariant and ADR.
 
 - **Clean room** ([spec section 3](docs/superpowers/specs/2026-10-07-nachos-design.md#3-clean-room-and-licensing-rules)). Do not read or copy Honcho source, SDK or MCP server source, tests or prompt text. The upstream SDKs are black-box test clients only.
 - **Licenses.** Check the license of any dependency you add or upgrade against spec section 3. Review enforces this, not tooling.
-- **Azure and live models** ([spec 18.3](docs/superpowers/specs/2026-10-07-nachos-design.md#183-azure-deployment-consent-owner-rule-normative)). Agents never run live evals; only the owner dispatches and approves them. Run no command that creates, changes or deletes an Azure resource (a schema publish or image push included), and no `what-if` or preview, unless the owner approved that action and target in an issue or pull request comment. One approval covers one run. Agents never create, store or rotate Azure credentials or repository secrets.
+- **Azure and live models** ([spec 18.3](docs/superpowers/specs/2026-10-07-nachos-design.md#183-azure-deployment-consent-owner-rule-normative)). Agents never run live evals; only the owner dispatches and approves them. Run no command that creates, changes or deletes an Azure resource (a schema publish or image push included), and no `what-if` or preview, unless the owner approved that action and target in an untagged issue or pull request comment. A tagged agent comment never approves. One approval covers one run. Agents never create, store or rotate Azure credentials or repository secrets.
 - **SDK exceptions.** Only the owner edits `test/conformance/sdk-exceptions.json`. Agents never add, change or remove an entry. If one seems needed, ask the owner to make the edit. This is stricter than the [M4 plan, Task 8](docs/superpowers/plans/2026-12-11-nachos-m4-dialectic.md#task-8-api-route-auth-client-conformance), which let an agent commit an approved entry.
 - **Public repository.** No secrets, real user data, or details of unfixed security problems in commits, issues, pull requests or tests.
 - **Never weaken or skip** a test or workflow guard to get a green run.
