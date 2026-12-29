@@ -83,7 +83,7 @@ internal sealed class WorkQueueState
     /// <summary>
     /// The one place that applies the dream dedupe table (D5, D29) to the request's unit: inserts an item available at
     /// <paramref name="availableAt"/>, promotes the unit's unstarted item (leased or not) to a manual request, or does
-    /// nothing. At most one unstarted item exists per unit, because only this method inserts.
+    /// nothing; a deletion that meets an unstarted item also clears that item's session scope. At most one unstarted item exists per unit, because only this method inserts.
     /// </summary>
     public DreamScheduleResult EnqueueDream(DreamRequest request, DateTimeOffset availableAt, DateTimeOffset now)
     {
@@ -93,8 +93,13 @@ internal sealed class WorkQueueState
         switch (request.Trigger)
         {
             case DreamTrigger.Idle when open.Count > 0:
-            case DreamTrigger.Deletion when unstarted is not null:
             case DreamTrigger.Manual when unstarted is null && open.Count > 0:
+                return DreamScheduleResult.NoOp;
+            case DreamTrigger.Deletion when unstarted is not null:
+                // The deletion is covered by the waiting item only while nothing narrows it: a scoped item's session can be
+                // deleted, taking the item with it.
+                unstarted.SessionName = null;
+                DreamPayload.ClearScope(unstarted.Payload);
                 return DreamScheduleResult.NoOp;
             case DreamTrigger.Manual when unstarted is not null:
                 return PromoteDream(unstarted, request, availableAt);
@@ -480,6 +485,8 @@ internal sealed class WorkQueueState
 
         public static IReadOnlyList<DreamPartialReason> PartialReasons(JsonObject payload) =>
             [.. Names(payload["partial_reasons"]).Select(DreamOutcomes.ParseReason)];
+
+        public static void ClearScope(JsonObject payload) => payload["session_id"] = null;
 
         /// <summary>Makes the payload a manual request, widening <c>rebuild</c> and setting the scope (D29).</summary>
         public static void Promote(JsonObject payload, bool rebuild, string? sessionName)

@@ -122,7 +122,8 @@ internal static class DreamEnqueue
     }
 
     /// <summary>
-    /// The dedupe table (D5, D29) over the unit's open items: inserts an item, promotes the unstarted one, or does nothing.
+    /// The dedupe table (D5, D29) over the unit's open items: inserts an item, promotes the unstarted one, or does nothing;
+    /// a deletion that meets an unstarted item also clears that item's session scope.
     /// </summary>
     /// <remarks>
     /// The items are found by an unlocked read (every producer of the unit is serialized by its application lock, so each
@@ -163,8 +164,16 @@ internal static class DreamEnqueue
         switch (request.Trigger)
         {
             case DreamTrigger.Idle when open.Count > 0:
-            case DreamTrigger.Deletion when unstarted.Row is not null:
             case DreamTrigger.Manual when unstarted.Row is null && open.Count > 0:
+                return DreamScheduleResult.NoOp;
+            case DreamTrigger.Deletion when unstarted.Row is not null:
+                // The deletion is covered by the waiting item only while nothing narrows it: a scoped item's session can be
+                // deleted, taking the item with it.
+                if (unstarted.Row.SessionId is not null)
+                {
+                    await ClearScopeAsync(db, unstarted.Row.Id, unstarted.Payload, ct);
+                }
+
                 return DreamScheduleResult.NoOp;
             case DreamTrigger.Manual when unstarted.Row is not null:
                 return await PromoteAsync(db, unstarted.Row, unstarted.Payload, request, sessionId, availableAt, ct);
@@ -186,6 +195,20 @@ internal static class DreamEnqueue
             ],
             ct);
         return DreamScheduleResult.Scheduled;
+    }
+
+    /// <summary>Removes the session scope of an item the caller holds update-locked.</summary>
+    private static async Task ClearScopeAsync(NachosDbContext db, long id, JsonObject payload, CancellationToken ct)
+    {
+        DreamPayload.ClearScope(payload);
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            UPDATE i SET Payload = @payload, SessionId = NULL
+            FROM dbo.WorkItems AS i WITH (FORCESEEK)
+            WHERE i.Id = @id
+            """,
+            [SqlParameters.LongText("@payload", payload.ToJsonString()), SqlParameters.Long("@id", id)],
+            ct);
     }
 
     /// <summary>
@@ -301,6 +324,8 @@ internal static class DreamEnqueue
 
         public static IReadOnlyList<DreamPartialReason> PartialReasons(JsonObject payload) =>
             [.. Names(payload["partial_reasons"]).Select(DreamOutcomes.ParseReason)];
+
+        public static void ClearScope(JsonObject payload) => payload["session_id"] = null;
 
         /// <summary>Makes the payload a manual request, widening <c>rebuild</c> and setting the scope (D29).</summary>
         public static void Promote(JsonObject payload, bool rebuild, string? sessionName)

@@ -1567,6 +1567,27 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         collection.LastDreamAt.ShouldNotBeNull();
     }
 
+    [Fact]
+    public async Task DeletionOntoUnstartedScopedItemClearsItsScope()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, first, second) = await ArrangeTwoSessionsAsync(store);
+        var ids = await SeedAsync(store, workspace, second, "from second");
+        await store.Dreams.ScheduleAsync(Refresh(workspace, session: first), Start, Ct);
+
+        await store.Conclusions.TombstoneAsync(workspace, ids["from second"], Ct);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, first, Ct);
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, first);
+        while (await store.Deletion.PurgeBatchAsync(job, target, 500, Ct))
+        {
+        }
+
+        var item = (await ItemsAsync(store, workspace)).ShouldHaveSingleItem();
+        item.SessionName.ShouldBeNull();
+        item.State.ShouldBe(DreamItemState.Open);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /// <summary>
