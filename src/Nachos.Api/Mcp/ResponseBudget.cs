@@ -58,6 +58,12 @@ internal sealed class ResponseCharge(ResponseBudget budget) : IDisposable
         return true;
     }
 
+    public void Return(long bytes)
+    {
+        Interlocked.Add(ref _taken, -bytes);
+        budget.Return(bytes);
+    }
+
     public void Release() => budget.Return(Interlocked.Exchange(ref _taken, 0));
 
     public void Dispose() => Release();

@@ -116,6 +116,51 @@ public sealed class McpResponseBudgetTests
         logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Warning);
     }
 
+    // Otherwise calls that each hold a part could all refuse each other.
+    [Fact]
+    public async Task ARefusedCall_GivesItsPartToTheOthersAtOnce()
+    {
+        const int Most = Total / 5 * 3;
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrived = 0;
+        using var host = McpHost.Create(async context =>
+        {
+            if (!IsS1(context)) return;
+            if (Interlocked.Increment(ref arrived) == 1)
+            {
+                await Write(context, Most);
+                first.SetResult();
+                await refused.Task.WaitAsync(Patience);
+                await Write(context, Total - Most - 100_000);
+                return;
+            }
+
+            await first.Task.WaitAsync(Patience);
+            await Write(context, Total / 5);
+            try
+            {
+                await Write(context, Most);
+            }
+            finally
+            {
+                context.Response.Body.Length.ShouldBe(0);
+                refused.SetResult();
+                await done.Task.WaitAsync(Patience);
+            }
+        });
+        await host.SeedAll();
+
+        var calls = Enumerable.Range(0, 2).Select(_ => host.Post(AuthHost.Key("admin"), McpHost.CallContext())).ToArray();
+        var winner = await (await Task.WhenAny(calls));
+        done.SetResult();
+
+        winner.Body.ShouldContain("hello from p1");
+        (await Task.WhenAll(calls)).Count(answer => answer.Body.Contains("busy with", StringComparison.Ordinal)).ShouldBe(1);
+        host.Services.GetRequiredService<ResponseBudget>().Held.ShouldBe(0);
+    }
+
     [Theory]
     [InlineData("success", "hello from p1")]
     [InlineData("tool error", "\"code\":\"unavailable\"")]
@@ -159,8 +204,9 @@ public sealed class McpResponseBudgetTests
 
         body.ShouldContain(answer);
         during.ShouldBe(Size - Free);
-        // Still held when the client has read the response and the tool is done with it.
-        (before - others).ShouldBeGreaterThanOrEqualTo(Size - Free);
+        // Still held when the client has read the response and the tool is done with it, unless there is nothing to read.
+        if (outcome == "busy") before.ShouldBe(others);
+        else (before - others).ShouldBeGreaterThanOrEqualTo(Size - Free);
         // Released with the call, not later with the request.
         after().ShouldBe(others);
         budget.Held.ShouldBe(others);

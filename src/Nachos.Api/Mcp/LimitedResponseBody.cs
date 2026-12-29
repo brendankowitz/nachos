@@ -49,6 +49,10 @@ internal sealed class LimitedResponseBody(int limit, ResponseCharge charge, Canc
         var more = Math.Max(0, length - ResponseBudget.FreeBytes) - _charged;
         if (more > 0 && !charge.TryTake(more))
         {
+            // This response will not be read, so its part goes back now: of several large ones, the last can then finish.
+            SetLength(0);
+            Capacity = 0;
+            charge.Return(_charged);
             return new(HttpRequestError.ConfigurationLimitExceeded, "Other responses use up the memory for large ones.",
                 statusCode: HttpStatusCode.ServiceUnavailable);
         }
