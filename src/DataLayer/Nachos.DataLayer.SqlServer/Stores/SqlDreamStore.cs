@@ -238,11 +238,19 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             reasons.Add(DreamPartialReason.InvalidReference);
         }
 
-        DreamPayload.RecordProgress(payload, owned.Phase, reasons);
-        if (owned.Complete && (cardConflict || cardSourceGone) && request.Type == DreamType.CardRefresh)
+        DreamPartialReason? gaveUp = null;
+        if (owned.Complete && (cardConflict || cardSourceGone) && request.Type == DreamType.CardRefresh
+            && DreamPayload.CoversDeletion(payload))
         {
-            await RequeueForDeletionAsync(db, workspaceId, payload, request, now, ct);
+            gaveUp = await RefusedDeletionRefreshAsync(
+                db, workspaceId, observer, observed, payload, request, owned.ExpectedCardUpdatedAt, now, ct);
+            if (gaveUp is { } reason)
+            {
+                reasons.Add(reason);
+            }
         }
+
+        DreamPayload.RecordProgress(payload, owned.Phase, reasons);
 
         var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: false, ct);
         DreamOutcome? terminal = null;
@@ -258,7 +266,12 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             await transaction.CommitAsync(ct);
         }
 
-        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, card, terminal) { Applied = applied };
+        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, card, terminal)
+        {
+            Applied = applied,
+            CardCleared = gaveUp == DreamPartialReason.CardCleared,
+            CardKept = gaveUp == DreamPartialReason.CardKept,
+        };
     }
 
     public async Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct)
@@ -453,26 +466,55 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         .SingleOrDefault();
 
     /// <summary>
-    /// Enqueues a card refresh again when it covered a deletion and its card write was refused, at most
-    /// <see cref="DreamCommit.MaxCardConflictRequeues"/> times: otherwise the deleted evidence could stay on the card.
+    /// A card refresh that covered a deletion was refused its card write, so the deleted evidence could stay on the card.
+    /// It is enqueued again at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times. After that the card, read under
+    /// the commit's lock, is emptied and one fresh refresh queued, unless it was written through the API after the run read
+    /// it. A card with no entries has nothing to remove and queues nothing, so this cannot repeat by itself.
     /// </summary>
-    private static async Task RequeueForDeletionAsync(
-        NachosDbContext db, long workspaceId, JsonObject payload, DreamRequest request, DateTimeOffset now, CancellationToken ct)
+    /// <returns><see cref="DreamPartialReason.CardCleared"/> or <see cref="DreamPartialReason.CardKept"/> on the last refusal.</returns>
+    private static async Task<DreamPartialReason?> RefusedDeletionRefreshAsync(
+        NachosDbContext db,
+        long workspaceId,
+        long observer,
+        long observed,
+        JsonObject payload,
+        DreamRequest request,
+        DateTimeOffset? read,
+        DateTimeOffset now,
+        CancellationToken ct)
     {
         var requeues = DreamPayload.ConflictRequeues(payload);
-        if (DreamPayload.CoversDeletion(payload) && requeues < DreamCommit.MaxCardConflictRequeues)
+        if (requeues < DreamCommit.MaxCardConflictRequeues)
         {
-            await DreamEnqueue.RequeueAfterConflictAsync(
-                db,
-                workspaceId,
-                new DreamRequest(
-                    request.WorkspaceName, DreamType.CardRefresh, request.ObserverName, request.ObservedName,
-                    Rebuild: false, SessionName: null, DreamTrigger.Deletion),
-                requeues + 1,
-                now + DreamDefaults.DeletionRefreshDelay,
-                now,
-                ct);
+            await EnqueueAsync(requeues + 1);
+            return null;
         }
+
+        var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: true, ct);
+        if (card is not { Entries.Count: > 0 })
+        {
+            return null;
+        }
+
+        if (card.UpdatedBy == PeerCardAuthor.Api && card.UpdatedAt != read)
+        {
+            return DreamPartialReason.CardKept;
+        }
+
+        await TrySetCardAsync(db, workspaceId, observer, observed, request, [], card.UpdatedAt, now, ct);
+        await EnqueueAsync(0);
+        return DreamPartialReason.CardCleared;
+
+        Task EnqueueAsync(int count) => DreamEnqueue.RequeueAfterConflictAsync(
+            db,
+            workspaceId,
+            new DreamRequest(
+                request.WorkspaceName, DreamType.CardRefresh, request.ObserverName, request.ObservedName,
+                Rebuild: false, SessionName: null, DreamTrigger.Deletion),
+            count,
+            now + DreamDefaults.DeletionRefreshDelay,
+            now,
+            ct);
     }
 
     /// <summary>

@@ -309,11 +309,18 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             reasons.Add(DreamPartialReason.InvalidReference);
         }
 
-        DreamPayload.RecordProgress(item.Payload, commit.Phase, reasons);
-        if (commit.Complete && (cardConflict || cardSourceGone) && request.Type == DreamType.CardRefresh)
+        DreamPartialReason? gaveUp = null;
+        if (commit.Complete && (cardConflict || cardSourceGone) && request.Type == DreamType.CardRefresh
+            && DreamPayload.CoversDeletion(item.Payload))
         {
-            RequeueForDeletion(item, request, now);
+            gaveUp = RefusedDeletionRefresh(workspace, item, request, commit.ExpectedCardUpdatedAt, now);
+            if (gaveUp is { } reason)
+            {
+                reasons.Add(reason);
+            }
         }
+
+        DreamPayload.RecordProgress(item.Payload, commit.Phase, reasons);
 
         DreamOutcome? terminal = null;
         if (commit.Complete)
@@ -328,26 +335,51 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         {
             Applied = [.. commit.Tombstones.Where(t => applied.Remove(t.ConclusionId))
                 .Select(t => new DreamAppliedTombstone(t.ConclusionId, t.ReplacedById))],
+            CardCleared = gaveUp == DreamPartialReason.CardCleared,
+            CardKept = gaveUp == DreamPartialReason.CardKept,
         };
     }
 
     /// <summary>
-    /// Enqueues a card refresh again when it covered a deletion and its card write was refused, at most
-    /// <see cref="DreamCommit.MaxCardConflictRequeues"/> times: otherwise the deleted evidence could stay on the card.
+    /// A card refresh that covered a deletion was refused its card write, so the deleted evidence could stay on the card.
+    /// It is enqueued again at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times. After that the card is emptied
+    /// and one fresh refresh queued, unless it was written through the API after the run read it. A card with no entries has
+    /// nothing to remove and queues nothing, so this cannot repeat by itself.
     /// </summary>
-    private void RequeueForDeletion(QueuedItem item, DreamRequest request, DateTimeOffset now)
+    /// <returns><see cref="DreamPartialReason.CardCleared"/> or <see cref="DreamPartialReason.CardKept"/> on the last refusal.</returns>
+    private DreamPartialReason? RefusedDeletionRefresh(
+        WorkspaceEntry workspace, QueuedItem item, DreamRequest request, DateTimeOffset? read, DateTimeOffset now)
     {
         var requeues = DreamPayload.ConflictRequeues(item.Payload);
-        if (DreamPayload.CoversDeletion(item.Payload) && requeues < DreamCommit.MaxCardConflictRequeues)
+        if (requeues < DreamCommit.MaxCardConflictRequeues)
         {
-            state.Queue.EnqueueDream(
-                new DreamRequest(
-                    request.WorkspaceName, DreamType.CardRefresh, request.ObserverName, request.ObservedName,
-                    Rebuild: false, SessionName: null, DreamTrigger.Deletion),
-                now + DreamDefaults.DeletionRefreshDelay,
-                now,
-                requeues + 1);
+            Enqueue(requeues + 1);
+            return null;
         }
+
+        var pair = (request.ObserverName, request.ObservedName);
+        if (workspace.PeerCards.GetValueOrDefault(pair) is not { Entries.Count: > 0 } card)
+        {
+            return null;
+        }
+
+        if (card.UpdatedBy == PeerCardAuthor.Api && card.UpdatedAt != read)
+        {
+            return DreamPartialReason.CardKept;
+        }
+
+        workspace.PeerCards[pair] = new PeerCardRecord(
+            workspace.Name, request.ObserverName, request.ObservedName, [], now, PeerCardAuthor.Dream);
+        Enqueue(0);
+        return DreamPartialReason.CardCleared;
+
+        void Enqueue(int count) => state.Queue.EnqueueDream(
+            new DreamRequest(
+                request.WorkspaceName, DreamType.CardRefresh, request.ObserverName, request.ObservedName,
+                Rebuild: false, SessionName: null, DreamTrigger.Deletion),
+            now + DreamDefaults.DeletionRefreshDelay,
+            now,
+            count);
     }
 
     /// <summary>
