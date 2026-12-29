@@ -75,6 +75,12 @@ public sealed class DreamOptions
     /// <summary>The most conclusions one dream specialist may delete in one run; default 25.</summary>
     public int MaxDeletionsPerSpecialist { get; set; } = 25;
 
+    /// <summary>The default <see cref="MaxTargetsPerReplacement"/>.</summary>
+    public const int DefaultMaxTargetsPerReplacement = 3;
+
+    /// <summary>The most conclusions one replacement may supersede in one dream run; default 3.</summary>
+    public int MaxTargetsPerReplacement { get; set; } = DefaultMaxTargetsPerReplacement;
+
     /// <summary>
     /// The automatic gates as the store rechecks them when it begins an unstarted idle dream (D33); <see cref="DreamGate"/>
     /// applies the same values.

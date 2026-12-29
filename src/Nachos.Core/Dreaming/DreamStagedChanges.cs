@@ -27,6 +27,10 @@ public sealed class DreamStagedChanges
     /// <summary>The public ids of the conclusions to tombstone, each once, in the order they were staged.</summary>
     public IReadOnlyList<string> TombstonedConclusionIds => [.. _tombstones.Select(t => t.ConclusionId)];
 
+    /// <summary>How many staged deletions name <paramref name="replacementId"/> as their replacement.</summary>
+    public int TargetsReplacedBy(string replacementId) =>
+        _tombstones.Count(t => string.Equals(t.ReplacedById, replacementId, StringComparison.Ordinal));
+
     /// <summary>The whole card the run proposes, or null when no tool changed it.</summary>
     public IReadOnlyList<string>? CardEntries { get; private set; }
 

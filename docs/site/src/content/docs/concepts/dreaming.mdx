@@ -209,7 +209,8 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   needs at least one live source. To delete an outdated or superseded conclusion, the tool takes
   `{id, reason, replaced_by}`. The replacement must be a different conclusion from the same
   observer/observed pair, created strictly later than the one being deleted, and it must meet
-  the evidence rules below. The limit is `Dream:MaxDeletionsPerSpecialist` (25) per specialist run.
+  the evidence rules below. The limit is `Dream:MaxDeletionsPerSpecialist` (25) per specialist run,
+  and one replacement supersedes at most `Dream:MaxTargetsPerReplacement` (3) conclusions in a run.
 - **Induction** finds patterns across conclusions. It needs at least two distinct sources, a
   `pattern_type` (`preference`, `behavior`, `personality`, `tendency`, `correlation`) and a
   `confidence` (`high`, `medium`, `low`).
@@ -333,6 +334,7 @@ improves answers.
 | `Dream:MaxToolRounds` | 12 | Tool rounds per specialist, at most 50. |
 | `Dream:MaxInputTokens` | 32,000 | Model input budget per specialist. |
 | `Dream:MaxDeletionsPerSpecialist` | 25 | Conclusions one run may delete. |
+| `Dream:MaxTargetsPerReplacement` | 3 | Conclusions one replacement may supersede in a run. |
 
 Every value must be positive. The five-minute delay of a deletion refresh is a fixed constant,
 not a setting. Models come from the profiles `Llm:Agents:dream-deduction`,

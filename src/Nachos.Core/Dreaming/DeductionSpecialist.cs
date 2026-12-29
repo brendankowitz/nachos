@@ -44,7 +44,7 @@ public sealed class DeductionSpecialist
         AIFunction[] mutations =
         [
             new CreateDeductiveConclusionsTool(_conclusions, context, staged),
-            new DeleteConclusionsTool(_conclusions, context, staged, _options.MaxDeletionsPerSpecialist),
+            new DeleteConclusionsTool(_conclusions, context, staged, _options.MaxDeletionsPerSpecialist, _options.MaxTargetsPerReplacement),
             .. context.MayWriteCard ? [new UpdatePeerCardTool(_conclusions, context, staged)] : Array.Empty<AIFunction>(),
         ];
         var tools = _toolset.For(Agent, context, budget, mutations);

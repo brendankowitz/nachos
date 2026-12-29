@@ -46,18 +46,23 @@ public sealed class DeleteConclusionsTool : AIFunction
     private readonly DreamAgentContext _context;
     private readonly DreamStagedChanges _staged;
     private readonly int _maxDeletions;
+    private readonly int _maxTargetsPerReplacement;
 
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxDeletions"/>, the run's cap, is less than 1.</exception>
-    public DeleteConclusionsTool(ConclusionService conclusions, DreamAgentContext context, DreamStagedChanges staged, int maxDeletions)
+    /// <exception cref="ArgumentOutOfRangeException">A cap of the run is less than 1.</exception>
+    public DeleteConclusionsTool(
+        ConclusionService conclusions, DreamAgentContext context, DreamStagedChanges staged, int maxDeletions,
+        int maxTargetsPerReplacement = DreamOptions.DefaultMaxTargetsPerReplacement)
     {
         ArgumentNullException.ThrowIfNull(conclusions);
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(staged);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxDeletions, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxTargetsPerReplacement, 1);
         _conclusions = conclusions;
         _context = context;
         _staged = staged;
         _maxDeletions = maxDeletions;
+        _maxTargetsPerReplacement = maxTargetsPerReplacement;
     }
 
     public override string Name => DreamToolNames.DeleteConclusions;
@@ -66,7 +71,8 @@ public sealed class DeleteConclusionsTool : AIFunction
         "Deletes conclusions that are outdated (a newer conclusion replaces them) or superseded (a newer one says the same, "
         + "better), each with its reason and replaced_by: the id of the newer conclusion that replaces it, an explicit conclusion "
         + "(with no source conclusions of its own) and not deleted in this task. A conclusion you cite as a source, a "
-        + $"replacement or a card source cannot be deleted in this task. At most {_maxDeletions} conclusions in this task. The deletions are "
+        + $"replacement or a card source cannot be deleted in this task. At most {_maxDeletions} conclusions in this task, and "
+        + $"at most {_maxTargetsPerReplacement} replaced by any one conclusion. The deletions are "
         + "saved when you finish.";
 
     public override JsonElement JsonSchema => Schema;
@@ -89,6 +95,7 @@ public sealed class DeleteConclusionsTool : AIFunction
             }
 
             targets = await RequireEvidenceAsync(items, ids, cancellationToken).ConfigureAwait(false);
+            RequireReplacementsWithinCap(items);
         }
         catch (ToolArgumentException ex)
         {
@@ -138,6 +145,32 @@ public sealed class DeleteConclusionsTool : AIFunction
         item[name] is JsonValue value && value.GetValueKind() == JsonValueKind.String && value.GetValue<string>().Length > 0
             ? value.GetValue<string>()
             : throw new ToolArgumentException($"items[{index}].{name} must be a conclusion id.");
+
+    /// <summary>No replacement may stand for more than the cap of targets, counting those staged before.</summary>
+    /// <exception cref="ToolArgumentException">An item takes its replacement over the cap.</exception>
+    private void RequireReplacementsWithinCap(Deletion[] items)
+    {
+        var counted = new HashSet<string>(_staged.TombstonedConclusionIds, StringComparer.Ordinal);
+        var perReplacement = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var index = 0; index < items.Length; index++)
+        {
+            var (id, replacedBy) = items[index];
+            // A target staged before, or repeated, keeps its first replacement and is counted once.
+            if (!counted.Add(id))
+            {
+                continue;
+            }
+
+            var targets = perReplacement.GetValueOrDefault(replacedBy, _staged.TargetsReplacedBy(replacedBy)) + 1;
+            if (targets > _maxTargetsPerReplacement)
+            {
+                throw new ToolArgumentException(
+                    $"items[{index}].replaced_by: '{replacedBy}' can replace at most {_maxTargetsPerReplacement} conclusions in this task.");
+            }
+
+            perReplacement[replacedBy] = targets;
+        }
+    }
 
     /// <summary>Checks every item's target and replacement (<see cref="DeleteConclusionsTool"/>); <paramref name="ids"/> are the call's targets.</summary>
     /// <returns>Each target as it reads now, by id.</returns>

@@ -324,6 +324,39 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task OneReplacementSupersedesAtMostTheConfiguredTargetsAcrossTheRun()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var old = new List<ConclusionRecord>();
+        for (var i = 0; i < 5; i++)
+        {
+            old.Add(await f.AddAsync($"alice old fact {i}"));
+        }
+
+        f.Clock.Advance(TimeSpan.FromMinutes(1));
+        var first = await f.AddAsync("alice new fact");
+        var second = await f.AddAsync("alice newer fact");
+        var staged = new DreamStagedChanges();
+        var tool = new DeleteConclusionsTool(
+            f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 25, maxTargetsPerReplacement: 3);
+        JsonObject Superseding(ConclusionRecord by, params int[] targets) =>
+            DreamArgs.Deletions([.. targets.Select(i => DreamArgs.Deletion(old[i].PublicId, by.PublicId))]);
+
+        Error(await CallAsync(tool, Superseding(first, 0, 1, 2, 3))).ShouldContain("items[3].replaced_by");
+        ShouldStageNothing(staged, "one call over the cap stages nothing");
+
+        (await CallAsync(tool, Superseding(first, 0, 1))).ContainsKey("error").ShouldBeFalse();
+        // A target staged before, or repeated, is counted once.
+        (await CallAsync(tool, Superseding(first, 1, 2, 2))).ContainsKey("error").ShouldBeFalse();
+        var error = Error(await CallAsync(tool, Superseding(first, 3)));
+        error.ShouldContain($"'{first.PublicId}'");
+        error.ShouldContain("3");
+        (await CallAsync(tool, Superseding(second, 3, 4))).ContainsKey("error").ShouldBeFalse();
+
+        staged.TombstonedConclusionIds.Count.ShouldBe(5);
+    }
+
+    [Fact]
     public async Task SourceOfAStagedConclusionCannotBeDeletedNorADeletedOneCited()
     {
         using var f = await new MemoryFixture().SeedAsync();

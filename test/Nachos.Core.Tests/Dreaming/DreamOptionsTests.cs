@@ -24,6 +24,7 @@ public sealed class DreamOptionsTests
         options.MaxToolRounds.ShouldBe(12);
         options.MaxInputTokens.ShouldBe(32000);
         options.MaxDeletionsPerSpecialist.ShouldBe(25);
+        options.MaxTargetsPerReplacement.ShouldBe(3);
     }
 
     [Theory]
