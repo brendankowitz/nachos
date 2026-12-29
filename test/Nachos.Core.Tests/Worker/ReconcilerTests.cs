@@ -160,7 +160,10 @@ public sealed class ReconcilerTests
 
         await InsertAsync(fixture.Store, bad);
         fixture.Clock.Advance(TimeSpan.FromSeconds(1));
-        await InsertAsync(fixture.Store, "alice likes tea");
+        await fixture.Store.Workspaces.GetOrCreateAsync("other", null, null, Ct);
+        await fixture.Store.Peers.GetOrCreateAsync("other", "alice", null, null, Ct);
+        await fixture.Store.Conclusions.InsertAsync(
+            "other", [new NewConclusion("alice", "alice", null, ConclusionLevel.Explicit, "alice likes tea", null, [], null)], Ct);
 
         await using var reconciler = await StartAsync(
             fixture, fixture.Store, generator, options => options.EmbeddingBatchSize = batchSize);
