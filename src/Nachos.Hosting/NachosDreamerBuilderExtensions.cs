@@ -41,6 +41,7 @@ public static class NachosDreamerBuilderExtensions
             .Validate(
                 o => o.MaxInputTokens >= 1 && o.MaxDeletionsPerSpecialist >= 1,
                 "Dream:MaxInputTokens and Dream:MaxDeletionsPerSpecialist must be positive.")
+            .Validate(o => o.MaxTargetsPerReplacement >= 1, "Dream:MaxTargetsPerReplacement must be positive.")
             .ValidateOnStart();
         DreamSchedulerRegistration.AddDreamScheduler(builder.Services);
         // A factory, so the chat model is resolved when a dream first runs instead of being required by start-up validation:

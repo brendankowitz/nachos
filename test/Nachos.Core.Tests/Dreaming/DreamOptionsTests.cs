@@ -36,6 +36,7 @@ public sealed class DreamOptionsTests
     [InlineData(nameof(DreamOptions.MaxToolRounds), "-5")]
     [InlineData(nameof(DreamOptions.MaxInputTokens), "0")]
     [InlineData(nameof(DreamOptions.MaxDeletionsPerSpecialist), "0")]
+    [InlineData(nameof(DreamOptions.MaxTargetsPerReplacement), "0")]
     [InlineData(nameof(DreamOptions.CandidateBatchSize), "1001")]
     [InlineData(nameof(DreamOptions.MaxToolRounds), "51")]
     public void RejectsNonPositiveValues(string key, string value)
