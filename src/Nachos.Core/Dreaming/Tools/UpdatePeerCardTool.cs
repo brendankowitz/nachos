@@ -62,7 +62,7 @@ public sealed class UpdatePeerCardTool : AIFunction
     public override string Description =>
         "Replaces the peer card with the entries given: send the whole card as it should be; one call may add, edit and remove "
         + "several entries. At most 40 entries, with no duplicates. Each entry has its text, starting with IDENTITY:, "
-        + "ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION:, and its source_ids: 1 to 10 ids of explicit conclusions with no "
+        + $"ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION: and at most {PeerCardPolicy.MaxEntryCharacters} characters long, and its source_ids: 1 to 10 ids of explicit conclusions with no "
         + "source conclusions of their own that support it and are not deleted in this task. "
         + (_context.Request.Type == DreamType.Omni
             ? "An entry whose text is unchanged from the card you started from may have empty source_ids. "
@@ -89,7 +89,7 @@ public sealed class UpdatePeerCardTool : AIFunction
         }
 
         List<string> texts = [.. entries.Select(entry => entry.Text)];
-        if (PeerCardPolicy.Validate(texts) is { } reason)
+        if (PeerCardPolicy.Validate(texts, _context.CardEntries) is { } reason)
         {
             return BoundDialecticTool.ErrorResult(reason);
         }
@@ -109,7 +109,7 @@ public sealed class UpdatePeerCardTool : AIFunction
             return BoundDialecticTool.ErrorResult(ex.Message);
         }
 
-        _staged.SetCard(texts, sources);
+        _staged.SetCard(texts, sources, _context.CardEntries);
         return new JsonObject { ["staged"] = true, ["entries"] = texts.Count }.ToJsonString();
     }
 

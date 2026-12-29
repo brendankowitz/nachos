@@ -417,6 +417,28 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task CardEntriesHaveALengthCapThatExistingEntriesAreNotHeldTo()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var source = await f.AddAsync("alice is Al");
+        string Entry(int length) => "IDENTITY: " + new string('a', length - "IDENTITY: ".Length);
+        var longer = Entry(800);
+        var card = await CardAsync(f, longer);
+        var staged = new DreamStagedChanges();
+        var tool = new UpdatePeerCardTool(f.Conclusions, DreamToolKit.Context(card: card), staged);
+
+        Error(await CallAsync(tool, DreamArgs.CardCiting(source.PublicId, longer, Entry(501) + "b"))).ShouldContain("500");
+        staged.CardEntries.ShouldBeNull();
+
+        // The entry already there may stay as it is, beside one at the cap.
+        (await CallAsync(tool, DreamArgs.CardCiting(source.PublicId, longer, Entry(500)))).ContainsKey("error").ShouldBeFalse();
+        staged.CardEntries.ShouldBe([longer, Entry(500)]);
+
+        // Editing it brings it under the cap.
+        Error(await CallAsync(tool, DreamArgs.CardCiting(source.PublicId, Entry(700)))).ShouldContain("500");
+    }
+
+    [Fact]
     public void StagedChangesNeverDeleteWhatTheyCite()
     {
         // The staging area holds the rule itself, whichever tool stages through it.

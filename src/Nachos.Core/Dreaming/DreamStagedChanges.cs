@@ -119,11 +119,12 @@ public sealed class DreamStagedChanges
     /// <exception cref="ArgumentException">
     /// <paramref name="entries"/> breaks <see cref="PeerCardPolicy"/>, or a source is staged for deletion. Nothing is staged.
     /// </exception>
-    public void SetCard(IReadOnlyList<string> entries, IReadOnlyCollection<string> sourceIds)
+    public void SetCard(
+        IReadOnlyList<string> entries, IReadOnlyCollection<string> sourceIds, IReadOnlyList<string>? existing = null)
     {
         ArgumentNullException.ThrowIfNull(entries);
         ArgumentNullException.ThrowIfNull(sourceIds);
-        if (PeerCardPolicy.Validate(entries) is { } reason)
+        if (PeerCardPolicy.Validate(entries, existing) is { } reason)
         {
             throw new ArgumentException($"The card breaks the peer card policy: {reason}", nameof(entries));
         }

@@ -217,7 +217,7 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
 - **Which tools are offered** depends on the workspace's `peer_card.create` (above): when it is
   `false`, the deduction and induction specialists are not offered `update_peer_card`, and their
   prompts say to leave the card as it is. Their other tools are unchanged.
-- **The peer card** holds at most 40 entries, each prefixed `IDENTITY:`, `ATTRIBUTE:`,
+- **The peer card** holds at most 40 entries of at most 500 characters each, prefixed `IDENTITY:`, `ATTRIBUTE:`,
   `RELATIONSHIP:` or `INSTRUCTION:`. The tool takes the whole proposed list as `{text, source_ids}`
   entries, with 1 to 10 conclusion IDs per entry. An `omni` specialist can send `source_ids: []`
   for text unchanged from its starting card; induction starts from the card returned by
