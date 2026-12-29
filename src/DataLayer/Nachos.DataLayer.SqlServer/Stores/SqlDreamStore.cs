@@ -213,20 +213,24 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 ct);
         }
 
-        var (tombstoned, droppedTombstones) = await TombstoneAsync(db, workspaceId, collectionId, owned.TombstonedIds, now, ct);
+        var evidence = await LockEvidenceAsync(db, workspaceId, collectionId, owned, ct);
+        var (tombstoned, droppedTombstones) = await TombstoneAsync(db, workspaceId, collectionId, owned.Tombstones, evidence, now, ct);
         var (created, droppedRows) = await CreateAsync(db, workspaceId, collectionId, request, owned.Created, now, ct);
         var dropped = droppedTombstones + droppedRows;
 
         var reasons = DreamPayload.PartialReasons(payload).Concat(owned.PartialReasons).ToList();
         var cardConflict = false;
-        if (owned.CardEntries is { } entries
+        // The card is written whole or not at all: an entry's source that is gone by now would stay on the card. Read after
+        // the tombstones and their cascade, under the locks taken before them.
+        var cardSourceGone = owned.CardEntries is not null && !await AreLiveAsync(db, collectionId, evidence, owned.CardSourceIds, ct);
+        if (!cardSourceGone && owned.CardEntries is { } entries
             && !await TrySetCardAsync(db, workspaceId, observer, observed, request, entries, owned.ExpectedCardUpdatedAt, now, ct))
         {
             cardConflict = true;
             reasons.Add(DreamPartialReason.CardConflict);
         }
 
-        if (dropped > 0)
+        if (dropped > 0 || cardSourceGone)
         {
             reasons.Add(DreamPartialReason.InvalidReference);
         }
@@ -469,26 +473,83 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     }
 
     /// <summary>
-    /// Tombstones the requested conclusions that are live in the pair's collection (in <c>Id</c> order), then runs the
-    /// support cascade; returns the rows tombstoned in all and how many ids were dropped because they name no conclusion of
-    /// the collection. An id already tombstoned is neither.
+    /// Resolves every conclusion the commit deletes or rests a deletion or the card on, and update-locks those of the pair's
+    /// collection in one pass in <c>Id</c> order, before anything is tombstoned.
+    /// </summary>
+    private static async Task<Dictionary<string, ConclusionRow>> LockEvidenceAsync(
+        NachosDbContext db, long workspaceId, long collectionId, OwnedCommit commit, CancellationToken ct)
+    {
+        var rows = await ResolveConclusionsAsync(
+            db,
+            workspaceId,
+            commit.Tombstones.SelectMany(t => new[] { t.ConclusionId, t.ReplacedById })
+                .Concat(commit.CardEntries is null ? [] : commit.CardSourceIds),
+            ct);
+        await LockLiveSourcesAsync(db, collectionId, rows.Values.Where(row => row.CollectionId == collectionId).Select(row => row.Id), ct);
+        return rows;
+    }
+
+    /// <summary>True when every id is a live conclusion of the pair's collection now.</summary>
+    private static async Task<bool> AreLiveAsync(
+        NachosDbContext db, long collectionId, Dictionary<string, ConclusionRow> evidence, string[] publicIds, CancellationToken ct)
+    {
+        var ids = publicIds.Where(evidence.ContainsKey).Select(id => evidence[id]).Where(row => row.CollectionId == collectionId)
+            .Select(row => row.Id).ToList();
+        return ids.Count == publicIds.Length && (await LockLiveSourcesAsync(db, collectionId, ids, ct)).Count == ids.Count;
+    }
+
+    /// <summary>
+    /// Tombstones the requested conclusions that are live in the pair's collection and whose replacement still is (in
+    /// <c>Id</c> order), then runs the support cascade; returns the rows tombstoned in all and how many deletions were dropped:
+    /// a target that names no conclusion of the collection, or a replacement that is gone or is itself being deleted, so a
+    /// target and its replacement are never both lost. A target already tombstoned is neither.
     /// </summary>
     private static async Task<(int Tombstoned, int Dropped)> TombstoneAsync(
-        NachosDbContext db, long workspaceId, long collectionId, string[] publicIds, DateTimeOffset now, CancellationToken ct)
+        NachosDbContext db,
+        long workspaceId,
+        long collectionId,
+        DreamTombstone[] tombstones,
+        Dictionary<string, ConclusionRow> evidence,
+        DateTimeOffset now,
+        CancellationToken ct)
     {
-        if (publicIds.Length == 0)
+        if (tombstones.Length == 0)
         {
             return (0, 0);
         }
 
-        var found = await ResolveConclusionsAsync(db, workspaceId, publicIds, ct);
-        var targets = found.Values.Where(row => row.CollectionId == collectionId).Select(row => row.Id).Order().ToList();
-        var dropped = publicIds.Length - targets.Count;
+        var live = await LockLiveSourcesAsync(
+            db, collectionId, evidence.Values.Where(row => row.CollectionId == collectionId).Select(row => row.Id), ct);
+        var deleting = tombstones.Select(t => t.ConclusionId).ToHashSet(StringComparer.Ordinal);
+        var dropped = 0;
+        var targets = new List<long>();
+        foreach (var (id, replacedBy) in tombstones)
+        {
+            if (!evidence.TryGetValue(id, out var target) || target.CollectionId != collectionId)
+            {
+                dropped++;
+            }
+            else if (!live.Contains(target.Id))
+            {
+                continue;
+            }
+            else if (deleting.Contains(replacedBy)
+                || !evidence.TryGetValue(replacedBy, out var replacement) || !live.Contains(replacement.Id))
+            {
+                dropped++;
+            }
+            else
+            {
+                targets.Add(target.Id);
+            }
+        }
+
         if (targets.Count == 0)
         {
             return (0, dropped);
         }
 
+        targets.Sort();
         var tombstoned = await db.Database
             .SqlQueryRaw<long>(
                 """
@@ -860,7 +921,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     private static OwnedCommit Own(DreamCommit commit)
     {
         ArgumentNullException.ThrowIfNull(commit.Created);
-        ArgumentNullException.ThrowIfNull(commit.TombstonedConclusionIds);
+        ArgumentNullException.ThrowIfNull(commit.Tombstones);
         ArgumentNullException.ThrowIfNull(commit.PartialReasons);
         if (commit.Created.FirstOrDefault(c => c.Level is not (ConclusionLevel.Deductive or ConclusionLevel.Inductive or ConclusionLevel.Contradiction)) is { } misplaced)
         {
@@ -880,12 +941,13 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                     Vectors.RequireOptional(c.Embedding, nameof(commit)),
                     [.. c.SourceIds.Distinct(StringComparer.Ordinal)])),
             ],
-            [.. commit.TombstonedConclusionIds.Distinct(StringComparer.Ordinal)],
+            [.. commit.Tombstones.DistinctBy(t => t.ConclusionId, StringComparer.Ordinal)],
             commit.CardEntries is null ? null : [.. commit.CardEntries],
             commit.ExpectedCardUpdatedAt,
             commit.Phase,
             [.. commit.PartialReasons],
-            commit.Complete);
+            commit.Complete,
+            [.. commit.CardSourceIds.Distinct(StringComparer.Ordinal)]);
     }
 
     /// <summary>A validated created conclusion: its stored metadata JSON, its embedding and its distinct source ids.</summary>
@@ -893,12 +955,13 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 
     private sealed record OwnedCommit(
         List<OwnedConclusion> Created,
-        string[] TombstonedIds,
+        DreamTombstone[] Tombstones,
         string[]? CardEntries,
         DateTimeOffset? ExpectedCardUpdatedAt,
         DreamPhase? Phase,
         DreamPartialReason[] PartialReasons,
-        bool Complete);
+        bool Complete,
+        string[] CardSourceIds);
 
     private sealed record ItemRow(long Id, string Payload, long? SessionId, string? SessionName);
 

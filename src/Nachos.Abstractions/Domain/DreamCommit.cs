@@ -3,11 +3,13 @@ namespace Nachos.Abstractions.Domain;
 /// <summary>
 /// One fenced commit of a dream run. <paramref name="CardEntries"/> null leaves the card alone; otherwise it replaces the
 /// card only when <paramref name="ExpectedCardUpdatedAt"/> equals the stored card's <c>UpdatedAt</c> (null: no card).
-/// <paramref name="Complete"/> false is an intermediate commit: the item stays leased.
+/// <paramref name="Complete"/> false is an intermediate commit: the item stays leased. Evidence is rechecked in the commit:
+/// a tombstone whose replacement is gone is skipped, and a card one of whose <see cref="CardSourceIds"/> is gone is not
+/// written; either adds <c>invalid_reference</c>.
 /// </summary>
 public sealed record DreamCommit(
     IReadOnlyList<NewConclusion> Created,
-    IReadOnlyList<string> TombstonedConclusionIds,
+    IReadOnlyList<DreamTombstone> Tombstones,
     IReadOnlyList<string>? CardEntries,
     DateTimeOffset? ExpectedCardUpdatedAt,
     DreamPhase? Phase,
@@ -19,4 +21,13 @@ public sealed record DreamCommit(
     /// deleted evidence still leaves the card. A later deletion starts a fresh count.
     /// </summary>
     public const int MaxCardConflictRequeues = 3;
+
+    /// <summary>The conclusions that <see cref="CardEntries"/> rests on.</summary>
+    public IReadOnlyList<string> CardSourceIds { get; init; } = [];
 }
+
+/// <summary>
+/// One deletion of a dream: the conclusion to tombstone and the newer conclusion that replaces it, which must still be
+/// live when the commit applies it.
+/// </summary>
+public sealed record DreamTombstone(string ConclusionId, string ReplacedById);

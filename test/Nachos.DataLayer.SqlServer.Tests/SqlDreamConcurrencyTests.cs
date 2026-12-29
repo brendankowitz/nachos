@@ -794,6 +794,7 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
         var source = (await SeedAsync(store, workspace, session, "source"))["source"];
         var dependent = (await store.Conclusions.InsertAsync(workspace, [Inferred("dependent", ConclusionLevel.Deductive, source)], Ct))
             .Single().PublicId;
+        var replacement = (await SeedAsync(store, workspace, session, "replacement"))["replacement"];
         await store.Dreams.ScheduleAsync(Omni(workspace, DreamTrigger.Manual), Start, Ct);
         var omni = await LeaseDreamAsync(store);
         omni.WorkUnitKey.ShouldBe(OmniKey(workspace));
@@ -816,7 +817,7 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
             ("@publicId", source));
 
         var commit = Task.Run(() => store.Dreams.CommitAsync(
-            omni, Omni(workspace, DreamTrigger.Manual), new DreamCommit([], [source], null, null, DreamPhase.Induction, [], Complete: true), Ct));
+            omni, Omni(workspace, DreamTrigger.Manual), new DreamCommit([], [new(source, replacement)], null, null, DreamPhase.Induction, [], Complete: true), Ct));
         await WaitForLockWaitersAsync(1);
         var begin = Task.Run(() => store.Dreams.BeginAsync(refresh, Gates, Ct));
         await WaitForLockWaitersAsync(2);
@@ -837,7 +838,7 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
 
         (await commit).Terminal.ShouldBe(DreamOutcome.Succeeded);
         (await begin).Ended.ShouldBeNull();
-        (await LiveContentsAsync(store, workspace)).ShouldBeEmpty();
+        (await LiveContentsAsync(store, workspace)).ShouldBe(["replacement"]);
     }
 
     /// <summary>
@@ -910,7 +911,7 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
             var dream = await LeaseDreamAsync(store);
             (await store.Dreams.BeginAsync(dream, Gates, Ct)).Ended.ShouldBeNull();
             var changes = new DreamCommit(
-                [Inferred("over told", ConclusionLevel.Deductive, live["told"])], [live["deduced"]], null, null, DreamPhase.Induction, [], Complete: true);
+                [Inferred("over told", ConclusionLevel.Deductive, live["told"])], [new(live["deduced"], live["told"])], null, null, DreamPhase.Induction, [], Complete: true);
 
             var commit = Task.Run(() => store.Dreams.CommitAsync(dream, Omni(workspace, DreamTrigger.Manual), changes, Ct));
             var step = Task.Run(() => store.Deletion.PurgeBatchAsync(lease, target, 500, Ct));
@@ -1189,7 +1190,7 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
         await AppendFromBobAsync(store, workspace, session);
         var derivation = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
         var commit = new DreamCommit(
-            [Inferred("deduced", ConclusionLevel.Deductive, seeded["kept"])], [seeded["dropped"]], null, null, DreamPhase.Induction, [], Complete: true);
+            [Inferred("deduced", ConclusionLevel.Deductive, seeded["kept"])], [new(seeded["dropped"], seeded["kept"])], null, null, DreamPhase.Induction, [], Complete: true);
         return (workspace, session, new RaceSeeds(dream, derivation, commit));
     }
 

@@ -28,7 +28,8 @@ namespace Nachos.Core.Dreaming.Tools;
 /// </para>
 /// <para>
 /// The check proves that the cited conclusions exist, as described, when the card is staged; it does not prove that an
-/// entry follows from them. It is not repeated inside the fenced commit. Nothing is written here: the run's fenced commit
+/// entry follows from them. The fenced commit rechecks only
+/// that the cited conclusions are still live. Nothing is written here: the run's fenced commit
 /// writes the staged card. Only argument, policy and evidence errors become results; every other exception propagates.
 /// </para>
 /// </remarks>

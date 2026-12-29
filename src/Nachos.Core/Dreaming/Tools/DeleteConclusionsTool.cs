@@ -26,7 +26,8 @@ namespace Nachos.Core.Dreaming.Tools;
 /// </para>
 /// <para>
 /// The check proves that the replacement exists, as described, when the deletion is staged; it does not prove that the
-/// replacement makes the target outdated. It is not repeated inside the fenced commit. Nothing is written here: the run's
+/// replacement makes the target outdated. The fenced commit rechecks only
+/// that the replacement is still live. Nothing is written here: the run's
 /// fenced commit tombstones what is still in the collection, with the support cascade (D27). Bound to one run's
 /// <see cref="DreamStagedChanges"/>.
 /// </para>
@@ -92,7 +93,7 @@ public sealed class DeleteConclusionsTool : AIFunction
             return BoundDialecticTool.ErrorResult(ex.Message);
         }
 
-        _staged.Tombstone(ids, [.. items.Select(item => item.ReplacedBy).Distinct(StringComparer.Ordinal)]);
+        _staged.Tombstone([.. items.Select(item => new DreamTombstone(item.Id, item.ReplacedBy))]);
         return new JsonObject { ["staged"] = ids.Length }.ToJsonString();
     }
 

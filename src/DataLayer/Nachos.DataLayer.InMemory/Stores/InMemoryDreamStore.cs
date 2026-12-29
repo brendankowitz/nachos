@@ -207,19 +207,37 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             };
         }
 
+        bool IsLiveHere(string id) =>
+            workspace.Conclusions.GetValueOrDefault(id) is { IsLive: true } stored && stored.InCollection(observer, observed);
+
+        // Evidence is rechecked before anything is tombstoned: a deletion whose replacement is gone, or is itself being
+        // deleted, is skipped, so the target and its replacement are never both lost.
         var dropped = 0;
         var tombstonedIds = new List<string>();
-        foreach (var id in commit.TombstonedIds)
+        var targets = commit.Tombstones.Select(t => t.ConclusionId).ToHashSet(StringComparer.Ordinal);
+        foreach (var (id, replacedBy) in commit.Tombstones)
         {
             if (workspace.Conclusions.GetValueOrDefault(id) is not { } stored || !stored.InCollection(observer, observed))
             {
                 dropped++;
             }
-            else if (stored.IsLive)
+            else if (!stored.IsLive)
             {
-                workspace.Conclusions[id] = stored with { DeletedAt = now };
+                continue;
+            }
+            else if (targets.Contains(replacedBy) || !IsLiveHere(replacedBy))
+            {
+                dropped++;
+            }
+            else
+            {
                 tombstonedIds.Add(id);
             }
+        }
+
+        foreach (var id in tombstonedIds)
+        {
+            workspace.Conclusions[id] = workspace.Conclusions[id] with { DeletedAt = now };
         }
 
         var tombstoned = tombstonedIds.Count + ConclusionSupportCascade.Run(workspace, tombstonedIds, now);
@@ -264,7 +282,9 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
 
         var reasons = DreamPayload.PartialReasons(item.Payload).Concat(commit.PartialReasons).ToList();
         var cardConflict = false;
-        if (commit.CardEntries is { } entries)
+        // The card is written whole or not at all: an entry's source that is gone by now would stay on the card.
+        var cardSourceGone = commit.CardEntries is not null && !commit.CardSourceIds.All(IsLiveHere);
+        if (commit.CardEntries is { } entries && !cardSourceGone)
         {
             var current = workspace.PeerCards.GetValueOrDefault((observer, observed));
             if (current?.UpdatedAt == commit.ExpectedCardUpdatedAt)
@@ -279,7 +299,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             }
         }
 
-        if (dropped > 0)
+        if (dropped > 0 || cardSourceGone)
         {
             reasons.Add(DreamPartialReason.InvalidReference);
         }
@@ -418,7 +438,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
     private static OwnedCommit Own(DreamCommit commit)
     {
         ArgumentNullException.ThrowIfNull(commit.Created);
-        ArgumentNullException.ThrowIfNull(commit.TombstonedConclusionIds);
+        ArgumentNullException.ThrowIfNull(commit.Tombstones);
         ArgumentNullException.ThrowIfNull(commit.PartialReasons);
         if (commit.Created.FirstOrDefault(c => c.Level is not (ConclusionLevel.Deductive or ConclusionLevel.Inductive or ConclusionLevel.Contradiction)) is { } misplaced)
         {
@@ -439,12 +459,13 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                     VectorMath.OwnOptional(c.Embedding, nameof(commit)),
                     [.. c.SourceIds.Distinct(StringComparer.Ordinal)])),
             ],
-            [.. commit.TombstonedConclusionIds.Distinct(StringComparer.Ordinal)],
+            [.. commit.Tombstones.DistinctBy(t => t.ConclusionId, StringComparer.Ordinal)],
             commit.CardEntries is null ? null : [.. commit.CardEntries],
             commit.ExpectedCardUpdatedAt,
             commit.Phase,
             [.. commit.PartialReasons],
-            commit.Complete);
+            commit.Complete,
+            [.. commit.CardSourceIds.Distinct(StringComparer.Ordinal)]);
     }
 
     /// <summary>A public id unused in the workspace, so the insert cannot fail on a (astronomically unlikely) collision.</summary>
@@ -464,10 +485,11 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
 
     private sealed record OwnedCommit(
         IReadOnlyList<OwnedConclusion> Created,
-        IReadOnlyList<string> TombstonedIds,
+        IReadOnlyList<DreamTombstone> Tombstones,
         string[]? CardEntries,
         DateTimeOffset? ExpectedCardUpdatedAt,
         DreamPhase? Phase,
         IReadOnlyList<DreamPartialReason> PartialReasons,
-        bool Complete);
+        bool Complete,
+        string[] CardSourceIds);
 }
