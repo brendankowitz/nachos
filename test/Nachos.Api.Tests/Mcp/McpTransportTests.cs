@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -164,31 +165,37 @@ public sealed class McpTransportTests
         hidden.Body.ShouldContain("Unknown tool");
         (await Call(Hidden, "peer")).Body.ShouldContain("likes tea");
 
-        Task<(HttpStatusCode Status, System.Net.Http.Headers.HttpResponseHeaders Headers, string Body)> Call(string tool, string identity)
+        Task<(HttpStatusCode Status, HttpResponseHeaders Headers, string Body)> Call(string tool, string identity)
         {
             var parameters = new JsonObject
             {
                 ["name"] = tool,
                 ["arguments"] = new JsonObject { ["workspace_id"] = "A", ["peer_id"] = "p1" },
             };
-            if (latestProtocol)
-            {
-                parameters["_meta"] = new JsonObject
-                {
-                    ["io.modelcontextprotocol/protocolVersion"] = "2026-07-28",
-                    ["io.modelcontextprotocol/clientCapabilities"] = new JsonObject(),
-                    ["io.modelcontextprotocol/clientInfo"] = new JsonObject { ["name"] = "test", ["version"] = "1" },
-                };
-            }
-
-            return host.Post(AuthHost.Key(identity), McpHost.Rpc("tools/call", parameters), configure: request =>
-            {
-                if (!latestProtocol) return;
-                request.Headers.Add("MCP-Protocol-Version", "2026-07-28");
-                request.Headers.Add("Mcp-Method", "tools/call");
-                request.Headers.Add("Mcp-Name", tool);
-            });
+            return latestProtocol
+                ? PostLatest(host, identity, "tools/call", tool, parameters)
+                : host.Post(AuthHost.Key(identity), McpHost.Rpc("tools/call", parameters));
         }
+    }
+
+    /// <summary>A request of the newest protocol, which has no handshake and repeats the method and the name in headers.</summary>
+    private static Task<(HttpStatusCode Status, HttpResponseHeaders Headers, string Body)> PostLatest(
+        AuthHost host, string identity, string method, string name, JsonObject parameters, string? sessionId = null)
+    {
+        const string Protocol = "2026-07-28";
+        parameters["_meta"] = new JsonObject
+        {
+            ["io.modelcontextprotocol/protocolVersion"] = Protocol,
+            ["io.modelcontextprotocol/clientCapabilities"] = new JsonObject(),
+            ["io.modelcontextprotocol/clientInfo"] = new JsonObject { ["name"] = "test", ["version"] = "1" },
+        };
+        return host.Post(AuthHost.Key(identity), McpHost.Rpc(method, parameters), configure: request =>
+        {
+            request.Headers.Add("MCP-Protocol-Version", Protocol);
+            request.Headers.Add("Mcp-Method", method);
+            request.Headers.Add("Mcp-Name", name);
+            if (sessionId is not null) request.Headers.Add("Mcp-Session-Id", sessionId);
+        });
     }
 
     [Theory]
@@ -204,6 +211,67 @@ public sealed class McpTransportTests
         status.ShouldBe(HttpStatusCode.BadRequest, body);
         body.ShouldContain("\"detail\"");
         errors.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("text/plain")]
+    [InlineData("application/json; charset=unknown")]
+    public async Task ABodyThatIsNotDeclaredAsJson_IsA415(string? type)
+    {
+        var errors = new LogCapture();
+        using var host = McpHost.Create(logs: errors);
+        HttpContent Content()
+        {
+            var content = McpHost.Rpc("tools/list");
+            content.Headers.Remove("Content-Type");
+            if (type is not null) content.Headers.TryAddWithoutValidation("Content-Type", type).ShouldBeTrue();
+            return content;
+        }
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), Content());
+
+        status.ShouldBe(HttpStatusCode.UnsupportedMediaType, body);
+        body.ShouldContain("\"detail\"");
+        errors.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
+        (await host.Post(null, Content())).Status.ShouldBe(HttpStatusCode.Unauthorized);
+    }
+
+    [Theory]
+    [InlineData("tools/call", "name", "5")]
+    [InlineData("tools/call", "name", "[]")]
+    [InlineData("prompts/get", "name", "{}")]
+    [InlineData("resources/read", "uri", "true")]
+    public async Task ANameThatIsNotText_IsA400(string method, string member, string value)
+    {
+        var errors = new LogCapture();
+        using var host = McpHost.Create(logs: errors);
+
+        var (status, _, body) = await PostLatest(host, "admin", method, "5", new JsonObject { [member] = JsonNode.Parse(value) });
+
+        status.ShouldBe(HttpStatusCode.BadRequest, body);
+        body.ShouldContain("\"detail\"");
+        errors.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
+    }
+
+    // The same exception type from a request that is in order is the server's fault.
+    [Fact]
+    public async Task AnotherFailureOfTheSameType_IsStillA500()
+    {
+        var errors = new LogCapture();
+        using var host = McpHost.Create(logs: errors);
+        var services = host.ServicesOverride!;
+        host.ServicesOverride = collection =>
+        {
+            services(collection);
+            collection.PostConfigure<HttpServerTransportOptions>(options =>
+                options.ConfigureSessionOptions = (_, _, _) => throw new InvalidOperationException("x"));
+        };
+
+        var (status, _, body) = await PostLatest(host, "admin", "tools/call", "peer_get_card", new JsonObject { ["name"] = "peer_get_card" });
+
+        status.ShouldBe(HttpStatusCode.InternalServerError, body);
+        errors.Entries.ShouldContain(entry => entry.Level >= LogLevel.Error);
     }
 
     [Fact]

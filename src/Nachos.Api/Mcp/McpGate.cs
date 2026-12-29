@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Net;
 using System.Text.Json;
+using Microsoft.Net.Http.Headers;
 using Nachos.Abstractions;
 using Nachos.Api.Auth;
 using Nachos.Api.Errors;
@@ -45,18 +46,41 @@ internal static class McpGate
                 return;
             }
 
-            await BufferBodyAsync(context);
+            if (HttpMethods.IsPost(request.Method) && !IsJson(request))
+            {
+                throw new BadHttpRequestException("The MCP request body must be application/json.", StatusCodes.Status415UnsupportedMediaType);
+            }
+
+            var body = await BufferBodyAsync(context);
             context.RequestServices.GetRequiredService<McpCaller>().Capture(request.Headers);
             try
             {
                 await next(context);
             }
-            catch (JsonException error) when (!context.Response.HasStarted)
+            catch (Exception error) when (!context.Response.HasStarted &&
+                (error is JsonException || (error is InvalidOperationException && HasNameThatIsNotText(body))))
             {
-                // The SDK reads the parameters of initialize before it can answer over MCP.
+                // The SDK reads the parameters of initialize, and the name a newer protocol repeats in a header, before it can
+                // answer over MCP. The second fails with a type that server faults have too, hence the look at the request.
                 throw new BadHttpRequestException("The MCP request is not valid.", StatusCodes.Status400BadRequest, error);
             }
         });
+    }
+
+    // What the SDK needs to read the body at all.
+    private static bool IsJson(HttpRequest request) =>
+        request.HasJsonContentType() && MediaTypeHeaderValue.TryParse(request.ContentType, out var type) &&
+        (!type.Charset.HasValue || type.Encoding is not null);
+
+    private static bool HasNameThatIsNotText(MemoryStream body)
+    {
+        using var json = JsonDocument.Parse(body.GetBuffer().AsMemory(0, (int)body.Length));
+        return json.RootElement.ValueKind == JsonValueKind.Object &&
+            json.RootElement.TryGetProperty("params", out var parameters) && parameters.ValueKind == JsonValueKind.Object &&
+            (IsNotText("name") || IsNotText("uri"));
+
+        bool IsNotText(string member) =>
+            parameters.TryGetProperty(member, out var value) && value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null);
     }
 
     // The whole value must be a loopback name or address and a port, because the parsers skip what follows a valid start.
@@ -72,7 +96,7 @@ internal static class McpGate
 
     // Counted here, not left to the server's size feature: a body without Content-Length is limited too, and so is one on a
     // host that has no such feature (TestServer).
-    private static async Task BufferBodyAsync(HttpContext context)
+    private static async Task<MemoryStream> BufferBodyAsync(HttpContext context)
     {
         if (context.Request.ContentLength > MaxBodyBytes)
         {
@@ -102,6 +126,7 @@ internal static class McpGate
 
         buffer.Position = 0;
         context.Request.Body = buffer;
+        return buffer;
     }
 
     private static BadHttpRequestException BodyTooLarge() =>
