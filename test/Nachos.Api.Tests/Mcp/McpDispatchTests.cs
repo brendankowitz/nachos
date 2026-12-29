@@ -130,7 +130,30 @@ public sealed class McpDispatchTests
             context.RequestAborted.ThrowIfCancellationRequested();
         });
         using var inner = host.Inner(AuthHost.Key("admin"));
-        await Should.ThrowAsync<OperationCanceledException>(() => inner.Client.GetQueueStatusAsync("A", ct: caller.Token));
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://localhost/v3/workspaces/A/queue/status");
+        await Should.ThrowAsync<OperationCanceledException>(() => inner.Handler.SendAsync(request, caller.Token));
+    }
+
+    [Fact]
+    public async Task EachInnerRequest_HasItsOwnScope_DisposedAfterwards()
+    {
+        var scopes = new List<IServiceProvider>();
+        using var host = McpHost.Create(context =>
+        {
+            scopes.Add(context.RequestServices);
+            return Task.CompletedTask;
+        });
+        using var inner = host.Inner(AuthHost.Key("admin"));
+
+        await inner.Client.GetOrCreateWorkspaceAsync("A");
+        await inner.Client.GetQueueStatusAsync("A");
+
+        scopes.Count.ShouldBe(2);
+        scopes.Append(inner.Services).Distinct().Count().ShouldBe(3);
+        foreach (var scope in scopes)
+        {
+            Should.Throw<ObjectDisposedException>(() => scope.GetService<McpCaller>());
+        }
     }
 
     [Fact]

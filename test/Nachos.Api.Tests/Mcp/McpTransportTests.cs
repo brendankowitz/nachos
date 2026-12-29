@@ -76,11 +76,14 @@ public sealed class McpTransportTests
             return content;
         }
 
-        var (status, _, body) = await host.Post(AuthHost.Key("admin"), Content());
+        // Without this the test server's client computes the length and sends it.
+        void Framing(HttpRequestMessage request) => request.Headers.TransferEncodingChunked = chunked;
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), Content(), configure: Framing);
 
         status.ShouldBe(over ? HttpStatusCode.RequestEntityTooLarge : HttpStatusCode.OK, body);
         (body.Contains("hello from p1", StringComparison.Ordinal), body.Contains("\"detail\"", StringComparison.Ordinal)).ShouldBe((!over, over));
-        (await host.Post(null, Content())).Status.ShouldBe(HttpStatusCode.Unauthorized);
+        (await host.Post(null, Content(), configure: Framing)).Status.ShouldBe(HttpStatusCode.Unauthorized);
     }
 
     [Theory]
@@ -184,7 +187,9 @@ public sealed class McpTransportTests
     public async Task OpenApi_DoesNotListTheEndpoint()
     {
         using var host = McpHost.Create();
-        (await host.Http.GetStringAsync("/openapi/v1.json")).ShouldNotContain("/mcp");
+        var document = await host.Http.GetStringAsync("/openapi/v1.json");
+        document.ShouldContain("/v3/workspaces");
+        document.ShouldNotContain("/mcp");
     }
 
     private sealed class Chunked(byte[] bytes) : HttpContent

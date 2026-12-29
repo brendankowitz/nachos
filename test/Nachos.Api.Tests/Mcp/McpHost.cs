@@ -84,6 +84,7 @@ internal static class McpHost
             IHeaderDictionary headers = new HeaderDictionary();
             if (token is not null) headers.Authorization = "Bearer " + token;
             _scope.ServiceProvider.GetRequiredService<McpCaller>().Capture(headers);
+            Handler = new(_scope.ServiceProvider.GetRequiredService<InProcessHandler>(), disposeHandler: false);
             Http = new HttpClient(_scope.ServiceProvider.GetRequiredService<InProcessHandler>(), disposeHandler: false)
             {
                 Timeout = Timeout.InfiniteTimeSpan,
@@ -91,11 +92,16 @@ internal static class McpHost
             Client = new(Http, new NachosClientOptions { BaseAddress = new Uri("http://localhost/") });
         }
 
+        internal IServiceProvider Services => _scope.ServiceProvider;
+
+        /// <summary>The bare handler: HttpClient adds behaviour of its own, such as checking for cancellation.</summary>
+        internal HttpMessageInvoker Handler { get; }
         internal HttpClient Http { get; }
         internal NachosHttpClient Client { get; }
 
         public void Dispose()
         {
+            Handler.Dispose();
             Http.Dispose();
             _scope.Dispose();
         }

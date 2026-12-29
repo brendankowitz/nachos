@@ -41,8 +41,7 @@ internal static class McpEndpoint
     public static void UseInProcessPipeline(this WebApplication app) =>
         ((IApplicationBuilder)app).Use(app.Services.GetRequiredService<InProcessPipeline>().Capture);
 
-    // Not a REST route, so not part of the OpenAPI document.
-    public static void MapMcpEndpoint(this WebApplication app) => app.MapMcp(McpGate.Path).ExcludeFromDescription();
+    public static void MapMcpEndpoint(this WebApplication app) => app.MapMcp(McpGate.Path);
 
     private static void HideTools(McpServerPrimitiveCollection<McpServerTool> tools, NachosPrincipal principal)
     {
