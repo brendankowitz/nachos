@@ -128,6 +128,28 @@ public sealed class McpMatrixTests
         succeeded.ShouldBe(allowed);
     }
 
+    [Fact]
+    public async Task TheSummary_MatchesRest_AndCanBeLeftOut()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        await host.SeedSummary("what was said before");
+        var token = AuthHost.Key("session");
+        await using var mcp = await host.Connect(token);
+
+        foreach (var (query, summary) in new (string, bool?)[] { ("", null), ("&summary=true", true), ("&summary=false", false) })
+        {
+            var (_, rest) = await Get(host, token, "/v3/workspaces/A/sessions/s1/context?tokens=4000" + query);
+            var tool = (await mcp.CallToolAsync("session_get_context", new Dictionary<string, object?>
+            {
+                ["workspace_id"] = "A", ["session_id"] = "s1", ["summary"] = summary,
+            })).StructuredContent!.Value.GetProperty("summary");
+
+            JsonElement.DeepEquals(tool, rest.GetProperty("summary")).ShouldBeTrue(tool.ToString());
+            tool.ToString().Contains("what was said before", StringComparison.Ordinal).ShouldBe(summary != false);
+        }
+    }
+
     private static Dictionary<string, object?> Arguments(Call call) =>
         call.Arguments.ToDictionary(argument => argument.Name, argument => (object?)argument.Value);
 
