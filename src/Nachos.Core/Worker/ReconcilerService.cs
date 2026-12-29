@@ -328,6 +328,9 @@ public sealed partial class ReconcilerService : BackgroundService
             previous = pending;
         }
 
+        // After a save that did not take, the skip is off by that item, so a failed one can be tried twice. It counts once.
+        failures = failures.DistinctBy(f => FailureKey(f.Pending)).ToList();
+
         // When nothing was embedded, a rejection may be of the request (a setting the model refuses) rather than of the
         // input, so it counts only once the probe has been embedded: a configuration mistake must not fail the backlog.
         if (embedded == 0 && failures.Any(f => IsRejection(f.Error)))
