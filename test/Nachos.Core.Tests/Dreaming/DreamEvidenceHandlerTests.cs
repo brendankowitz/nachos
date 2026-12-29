@@ -26,6 +26,7 @@ public sealed class DreamEvidenceHandlerTests
         var b = await DeduceAsync(host, "alice lives in Portugal", a);
         await host.ScheduleAsync(DreamHost.Omni());
         host.Chat
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject())
             .EnqueueToolCall(DreamToolNames.DeleteConclusions,
                 DreamArgs.Deletions(DreamArgs.Deletion(a.PublicId, b.PublicId, "superseded")))
             .EnqueueText("deleted nothing")
@@ -33,7 +34,7 @@ public sealed class DreamEvidenceHandlerTests
 
         await host.HandleAsync(await host.LeaseAsync());
 
-        var error = ErrorOf(host.Chat.Requests[1]);
+        var error = ErrorOf(host.Chat.Requests[2]);
         error.ShouldContain("items[0].replaced_by");
         error.ShouldContain($"'{b.PublicId}'");
         (await LiveIdsAsync(host)).ShouldBe([a.PublicId, b.PublicId], ignoreOrder: true);
@@ -53,13 +54,14 @@ public sealed class DreamEvidenceHandlerTests
         var b = await host.DeriveAsync("alice lives in Lisbon");
         await host.ScheduleAsync(DreamHost.Omni());
         host.Chat
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject())
             .EnqueueToolCall(DreamToolNames.DeleteConclusions, DreamArgs.Deletions(DreamArgs.Deletion(a.PublicId, b.PublicId)))
             .EnqueueText("deleted the old address")
             .EnqueueText("nothing to induce");
 
         await host.HandleAsync(await host.LeaseAsync());
 
-        ResultOf(host.Chat.Requests[1]).ShouldNotContain("\"error\"");
+        ResultOf(host.Chat.Requests[2]).ShouldNotContain("\"error\"");
         var live = await LiveIdsAsync(host);
         live.ShouldBe([b.PublicId], "the target is deleted with its dependent; the replacement, with no sources, survives");
         live.ShouldNotContain(dependent.PublicId);
@@ -79,6 +81,7 @@ public sealed class DreamEvidenceHandlerTests
         var dependent = await DeduceAsync(host, "alice lives in Portugal", a);
         await host.ScheduleAsync(DreamHost.Omni());
         string[] replacements = [tied.PublicId, older.PublicId, a.PublicId, "no-such-id", dependent.PublicId];
+        host.Chat.EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject());
         foreach (var replacement in replacements)
         {
             host.Chat.EnqueueToolCall(DreamToolNames.DeleteConclusions, DreamArgs.Deletions(DreamArgs.Deletion(a.PublicId, replacement)));
@@ -90,7 +93,7 @@ public sealed class DreamEvidenceHandlerTests
 
         for (var i = 0; i < replacements.Length; i++)
         {
-            var error = ErrorOf(host.Chat.Requests[i + 1]);
+            var error = ErrorOf(host.Chat.Requests[i + 2]);
             error.ShouldContain("items[0].replaced_by");
             error.ShouldContain($"'{replacements[i]}'");
         }
@@ -109,6 +112,7 @@ public sealed class DreamEvidenceHandlerTests
         var newer = await host.DeriveAsync("alice is called Ally");
         await host.ScheduleAsync(DreamHost.Omni());
         host.Chat
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject())
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueToolCall(DreamToolNames.DeleteConclusions, DreamArgs.Deletions(DreamArgs.Deletion(name.PublicId, newer.PublicId)))
             .EnqueueText("added her name")
@@ -116,7 +120,7 @@ public sealed class DreamEvidenceHandlerTests
 
         await host.HandleAsync(await host.LeaseAsync());
 
-        var error = ErrorOf(host.Chat.Requests[2]);
+        var error = ErrorOf(host.Chat.Requests[3]);
         error.ShouldContain("items[0].id");
         error.ShouldContain($"'{name.PublicId}'");
         (await LiveIdsAsync(host)).ShouldBe([name.PublicId, newer.PublicId], ignoreOrder: true);
@@ -134,6 +138,7 @@ public sealed class DreamEvidenceHandlerTests
         var newer = await host.DeriveAsync("alice is called Ally");
         await host.ScheduleAsync(DreamHost.Omni());
         host.Chat
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject())
             .EnqueueToolCall(DreamToolNames.DeleteConclusions, DreamArgs.Deletions(DreamArgs.Deletion(name.PublicId, newer.PublicId)))
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("deleted her old name")
@@ -141,7 +146,7 @@ public sealed class DreamEvidenceHandlerTests
 
         await host.HandleAsync(await host.LeaseAsync());
 
-        var error = ErrorOf(host.Chat.Requests[2]);
+        var error = ErrorOf(host.Chat.Requests[3]);
         error.ShouldContain("entries[0].source_ids");
         error.ShouldContain($"'{name.PublicId}'");
         (await LiveIdsAsync(host)).ShouldBe([newer.PublicId], "the deletion staged first still commits");

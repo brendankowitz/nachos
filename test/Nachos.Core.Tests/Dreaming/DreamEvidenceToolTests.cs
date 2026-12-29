@@ -52,7 +52,7 @@ public sealed class DreamEvidenceToolTests
         foreach (var (name, arguments, policy, expected) in cases)
         {
             var staged = new DreamStagedChanges();
-            var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(policy: policy), staged, maxDeletions: 25);
+            var tool = new DeleteConclusionsTool(f.Conclusions, await DreamToolKit.ReadAsync(f, DreamToolKit.Context(policy: policy)), staged, maxDeletions: 25);
 
             var error = Error(await CallAsync(tool, arguments), name);
             if (name is "unknown" or "foreign pair" or "hidden by policy")
@@ -75,7 +75,7 @@ public sealed class DreamEvidenceToolTests
 
         // (control) The same target with a valid replacement is staged, and so is its replacement's citation.
         var accepted = new DreamStagedChanges();
-        var valid = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), accepted, maxDeletions: 25);
+        var valid = new DeleteConclusionsTool(f.Conclusions, await DreamToolKit.ReadAsync(f, DreamToolKit.Context()), accepted, maxDeletions: 25);
         (await CallAsync(valid, DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId))))
             .ContainsKey("error").ShouldBeFalse();
         accepted.TombstonedConclusionIds.ShouldBe([m.Target.PublicId]);
@@ -90,7 +90,7 @@ public sealed class DreamEvidenceToolTests
 
         // In an earlier call: Target is staged, then cited as the replacement of Older.
         var staged = new DreamStagedChanges();
-        var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 25);
+        var tool = new DeleteConclusionsTool(f.Conclusions, await DreamToolKit.ReadAsync(f, DreamToolKit.Context()), staged, maxDeletions: 25);
         (await CallAsync(tool, DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Other.PublicId))))
             .ContainsKey("error").ShouldBeFalse();
         var error = Error(await CallAsync(tool, DreamArgs.Deletions(DreamArgs.Deletion(m.Older.PublicId, m.Target.PublicId))));
@@ -110,7 +110,7 @@ public sealed class DreamEvidenceToolTests
         {
             var fresh = new DreamStagedChanges();
             var sameCall = Error(await CallAsync(
-                new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), fresh, maxDeletions: 25), arguments));
+                new DeleteConclusionsTool(f.Conclusions, await DreamToolKit.ReadAsync(f, DreamToolKit.Context()), fresh, maxDeletions: 25), arguments));
             sameCall.ShouldContain($"items[{index}].replaced_by");
             sameCall.ShouldContain($"'{m.Target.PublicId}'");
             ShouldStageNothing(fresh);
@@ -123,7 +123,7 @@ public sealed class DreamEvidenceToolTests
         using var f = await new MemoryFixture().SeedAsync();
         var m = await SeedAsync(f);
         var staged = new DreamStagedChanges();
-        var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 25);
+        var tool = new DeleteConclusionsTool(f.Conclusions, await DreamToolKit.ReadAsync(f, DreamToolKit.Context()), staged, maxDeletions: 25);
         (await CallAsync(tool, DreamArgs.Deletions(DreamArgs.Deletion(m.Older.PublicId, m.Target.PublicId))))
             .ContainsKey("error").ShouldBeFalse();
 
@@ -141,7 +141,7 @@ public sealed class DreamEvidenceToolTests
         using var f = await new MemoryFixture().SeedAsync();
         var m = await SeedAsync(f);
         var staged = new DreamStagedChanges();
-        var context = DreamToolKit.Context();
+        var context = await DreamToolKit.ReadAsync(f, DreamToolKit.Context());
         var delete = new DeleteConclusionsTool(f.Conclusions, context, staged, maxDeletions: 25);
         var card = new UpdatePeerCardTool(f.Conclusions, context, staged);
         (await CallAsync(delete, DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId))))
@@ -163,7 +163,7 @@ public sealed class DreamEvidenceToolTests
         using var f = await new MemoryFixture().SeedAsync();
         var m = await SeedAsync(f);
         var staged = new DreamStagedChanges();
-        var context = DreamToolKit.Context();
+        var context = await DreamToolKit.ReadAsync(f, DreamToolKit.Context());
         var delete = new DeleteConclusionsTool(f.Conclusions, context, staged, maxDeletions: 25);
         var card = new UpdatePeerCardTool(f.Conclusions, context, staged);
         (await CallAsync(card, DreamArgs.CardCiting(m.Target.PublicId, "ATTRIBUTE: Lives in Porto"))).ContainsKey("error").ShouldBeFalse();
@@ -258,7 +258,7 @@ public sealed class DreamEvidenceToolTests
 
         var deletion = new DreamStagedChanges();
         var deleteError = Error(await CallAsync(
-            new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), deletion, maxDeletions: 25),
+            new DeleteConclusionsTool(f.Conclusions, await DreamToolKit.ReadAsync(f, DreamToolKit.Context()), deletion, maxDeletions: 25),
             DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, derived.PublicId))));
         deleteError.ShouldContain("items[0].replaced_by");
         deleteError.ShouldContain($"'{derived.PublicId}'");
@@ -276,7 +276,7 @@ public sealed class DreamEvidenceToolTests
 
         // (control) An explicit conclusion with no sources is accepted for both.
         var accepted = new DreamStagedChanges();
-        var context = DreamToolKit.Context();
+        var context = await DreamToolKit.ReadAsync(f, DreamToolKit.Context());
         (await CallAsync(new DeleteConclusionsTool(f.Conclusions, context, accepted, maxDeletions: 25),
                 DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId))))
             .ContainsKey("error").ShouldBeFalse();
@@ -341,7 +341,7 @@ public sealed class DreamEvidenceToolTests
         var second = await f.AddAsync("alice newer fact");
         var staged = new DreamStagedChanges();
         var tool = new DeleteConclusionsTool(
-            f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 25, maxTargetsPerReplacement: 3);
+            f.Conclusions, await DreamToolKit.ReadAsync(f, DreamToolKit.Context()), staged, maxDeletions: 25, maxTargetsPerReplacement: 3);
         JsonObject Superseding(ConclusionRecord by, params int[] targets) =>
             DreamArgs.Deletions([.. targets.Select(i => DreamArgs.Deletion(old[i].PublicId, by.PublicId))]);
 
@@ -382,8 +382,8 @@ public sealed class DreamEvidenceToolTests
             AIFunction Create(DreamStagedChanges into) => inductive
                 ? new CreateInductiveConclusionsTool(f.Conclusions, DreamToolKit.Context(), into)
                 : new CreateDeductiveConclusionsTool(f.Conclusions, DreamToolKit.Context(), into);
-            DeleteConclusionsTool Delete(DreamStagedChanges into) =>
-                new(f.Conclusions, DreamToolKit.Context(), into, maxDeletions: 25);
+            var read = await DreamToolKit.ReadAsync(f, DreamToolKit.Context());
+            DeleteConclusionsTool Delete(DreamStagedChanges into) => new(f.Conclusions, read, into, maxDeletions: 25);
 
             var createdFirst = new DreamStagedChanges();
             (await CallAsync(Create(createdFirst), Creation())).ContainsKey("error").ShouldBeFalse();
@@ -572,6 +572,26 @@ public sealed class DreamEvidenceToolTests
             .ContainsKey("error").ShouldBeFalse();
 
         staged.CardEntries.ShouldBe(["IDENTITY: Al"]);
+    }
+
+    [Fact]
+    public async Task DeletingAConclusionTheRunNeverReadIsRejected()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+        var staged = new DreamStagedChanges();
+        var context = DreamToolKit.Context();
+        var tool = new DeleteConclusionsTool(f.Conclusions, context, staged, maxDeletions: 25);
+        JsonObject Arguments() => DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId));
+
+        var error = Error(await CallAsync(tool, Arguments()));
+
+        error.ShouldContain("items[0].id");
+        error.ShouldContain("read");
+        ShouldStageNothing(staged, "never read");
+
+        await DreamToolKit.ReadAsync(f, context);
+        (await CallAsync(tool, Arguments())).ContainsKey("error").ShouldBeFalse();
     }
 
     [Fact]

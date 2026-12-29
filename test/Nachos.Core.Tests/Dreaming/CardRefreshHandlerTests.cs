@@ -242,6 +242,7 @@ public sealed class CardRefreshHandlerTests
         var current = await host.DeriveAsync("alice lives in Lisbon");
         await host.ScheduleAsync(DreamHost.Omni());
         host.Chat
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject())
             .EnqueueToolCall(DreamToolNames.DeleteConclusions, DreamArgs.Deletions(DreamArgs.Deletion(old.PublicId, current.PublicId)))
             .EnqueueText("removed the old address")
             .EnqueueText("no pattern");

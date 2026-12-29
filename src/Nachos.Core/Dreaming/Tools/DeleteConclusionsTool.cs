@@ -68,7 +68,7 @@ public sealed class DeleteConclusionsTool : AIFunction
     public override string Name => DreamToolNames.DeleteConclusions;
 
     public override string Description =>
-        "Deletes conclusions that are outdated (a newer conclusion replaces them) or superseded (a newer one says the same, "
+        "Deletes conclusions you have read in this task that are outdated (a newer conclusion replaces them) or superseded (a newer one says the same, "
         + "better), each with its reason and replaced_by: the id of the newer conclusion that replaces it, an explicit conclusion "
         + "(with no source conclusions of its own) and not deleted in this task. A conclusion you cite as a source, a "
         + $"replacement or a card source cannot be deleted in this task. At most {_maxDeletions} conclusions in this task, and "
@@ -193,7 +193,13 @@ public sealed class DeleteConclusionsTool : AIFunction
             var target = await FindAsync(id, read, ct).ConfigureAwait(false)
                 ?? throw new ToolArgumentException($"items[{index}].id: '{id}' is not a live conclusion of this memory.");
             // The commit keeps a target whose text is not what is staged here, so what is staged must be what the model judged.
-            if (shown.TryGetValue(id, out var seen) && !string.Equals(seen, target.Content, StringComparison.Ordinal))
+            if (!shown.TryGetValue(id, out var seen))
+            {
+                throw new ToolArgumentException(
+                    $"items[{index}].id: '{id}' has not been read in this task; read it with the conclusion tools before deleting it.");
+            }
+
+            if (!string.Equals(seen, target.Content, StringComparison.Ordinal))
             {
                 throw new ToolArgumentException($"items[{index}].id: '{id}' has changed since you read it, so it cannot be deleted in this task.");
             }

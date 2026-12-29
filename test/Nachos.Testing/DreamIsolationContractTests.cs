@@ -96,7 +96,7 @@ public abstract class DreamIsolationContractTests : M3ContractTestBase
         foreach (var foreign in world.Foreign)
         {
             var staged = new DreamStagedChanges();
-            foreach (var (name, tool, arguments) in Mutations(world, Context(world), staged, foreign.PublicId))
+            foreach (var (name, tool, arguments) in Mutations(world, await ReadAsync(world, Context(world)), staged, foreign.PublicId))
             {
                 var because = $"{name} with {foreign.Content}";
                 var result = await CallAsync(tool, arguments);
@@ -107,7 +107,7 @@ public abstract class DreamIsolationContractTests : M3ContractTestBase
         }
 
         // Control: the same calls over the pair's own conclusions are accepted.
-        foreach (var (name, tool, arguments) in Mutations(world, Context(world), new DreamStagedChanges(), world.InS2.PublicId))
+        foreach (var (name, tool, arguments) in Mutations(world, await ReadAsync(world, Context(world)), new DreamStagedChanges(), world.InS2.PublicId))
         {
             (await CallAsync(tool, arguments)).ContainsKey("error").ShouldBeFalse(name);
         }
@@ -362,6 +362,14 @@ public abstract class DreamIsolationContractTests : M3ContractTestBase
 
     private static DreamRequest Request(string workspace) =>
         new(workspace, DreamType.Omni, Alice, Bob, false, null, DreamTrigger.Manual);
+
+    /// <summary>Reads the pair's recent conclusions as the run would: a dream deletes only what it has read.</summary>
+    private static async Task<DreamAgentContext> ReadAsync(World world, DreamAgentContext context)
+    {
+        var tools = Toolset(world.Store).For(DreamAgentLoop.DeductionAgent, context, new InputBudget(1_000_000), []);
+        await CallAsync(tools.Single(t => t.Name == DreamToolNames.GetRecentConclusions), new JsonObject { ["limit"] = 50 });
+        return context;
+    }
 
     private static DreamAgentContext Context(World world, string? session = null, VisibilityPolicy? policy = null) =>
         new(new DreamRequest(world.Workspace, DreamType.Omni, Alice, Bob, false, session, DreamTrigger.Manual), null, policy ?? VisibilityPolicy.Unrestricted);
