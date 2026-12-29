@@ -233,6 +233,29 @@ public sealed class CardRefreshHandlerTests
     }
 
     [Fact]
+    public async Task ACardWriteIsLoggedWithCountsAndTheIdsThatJustifiedARemoval()
+    {
+        await using var host = new DreamHost();
+        await host.SeedAsync();
+        var moved = await host.DeriveAsync("alice lives in Lisbon");
+        await host.Store.PeerCards.SetAsync(DreamHost.W, DreamHost.Observer, DreamHost.Observed,
+            ["ATTRIBUTE: Lives in Porto"], PeerCardAuthor.Api, CancellationToken.None);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        await host.ScheduleAsync(DreamHost.Refresh(DreamTrigger.Manual));
+        var arguments = DreamArgs.Card(DreamArgs.Entry("ATTRIBUTE: Lives in Lisbon", moved.PublicId));
+        arguments["removed"] = new JsonArray(DreamArgs.Entry("ATTRIBUTE: Lives in Porto", moved.PublicId));
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, arguments).EnqueueText("updated");
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        host.Logs.At(LogLevel.Information).ShouldContain(m =>
+            m.Contains("wrote the card: 1 entries, 1 removed", StringComparison.Ordinal)
+            && m.Contains(moved.PublicId, StringComparison.Ordinal));
+        host.Logs.Entries.ShouldNotContain(e => e.Message.Contains("Porto", StringComparison.Ordinal)
+            || e.Message.Contains("Lisbon", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task EachCommitLogsItsCountsAndItsDeletionsByIdOnly()
     {
         await using var host = new DreamHost();

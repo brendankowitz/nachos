@@ -134,6 +134,7 @@ public sealed class UpdatePeerCardTool : AIFunction
         }
 
         _staged.SetCard(texts, sources, _context.CardEntries);
+        _staged.CardRemovalSourceIds = [.. removed.SelectMany(entry => entry.Sources).Distinct(StringComparer.Ordinal)];
         foreach (var (text, ids) in removed.Select(entry => (entry.Text, entry.Sources)))
         {
             foreach (var id in ids)

@@ -58,7 +58,7 @@ public sealed partial class CardRefreshDream : IDreamRun
             lease, request,
             staged.ToCommit(phase: null, card?.UpdatedAt, staged.InputExhausted ? [DreamPartialReason.InputBudget] : [], complete: true),
             ct).ConfigureAwait(false);
-        DreamCommitLog.Write(_logger, request, result);
+        DreamCommitLog.Write(_logger, request, result, staged, card?.UpdatedAt);
         return result.Terminal
             ?? throw new InvalidOperationException("The dream store completed a dream without reporting its outcome.");
     }

@@ -40,6 +40,12 @@ public sealed class DreamStagedChanges
     /// <summary>The whole card the run proposes, or null when no tool changed it.</summary>
     public IReadOnlyList<string>? CardEntries { get; private set; }
 
+    /// <summary>How many entries of the card the run started from the staged card leaves out or changes.</summary>
+    public int CardEntriesRemoved { get; private set; }
+
+    /// <summary>The conclusions the run listed as justifying those removals; none for a removal that needs no list.</summary>
+    public IReadOnlyList<string> CardRemovalSourceIds { get; internal set; } = [];
+
     /// <summary>Stages <paramref name="conclusions"/> for creation, after those staged before.</summary>
     /// <exception cref="ArgumentException">
     /// A conclusion is not one a dream creates: its level is explicit, or it has fewer sources than its level needs (two
@@ -137,6 +143,8 @@ public sealed class DreamStagedChanges
 
         RequireNotTombstoned(sourceIds, nameof(sourceIds));
         CardEntries = [.. entries];
+        CardEntriesRemoved = existing?.Distinct(StringComparer.Ordinal).Count(entry => !entries.Contains(entry, StringComparer.Ordinal)) ?? 0;
+        CardRemovalSourceIds = [];
         _cardSourceIds = [.. sourceIds.Distinct(StringComparer.Ordinal)];
         _cited.UnionWith(sourceIds);
     }

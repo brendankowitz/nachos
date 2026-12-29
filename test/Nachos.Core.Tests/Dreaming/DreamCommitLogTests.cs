@@ -32,4 +32,20 @@ public sealed class DreamCommitLogTests
         error.ShouldContain("(bob, alice)");
         logs.Entries.ShouldNotContain(e => e.Message.Contains("secret", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void ADiscardedCommitIsNotLoggedAsCommitted()
+    {
+        var logs = new RecordingLogs();
+        var request = new DreamRequest("w", DreamType.Omni, "bob", "alice", Rebuild: false, SessionName: null, DreamTrigger.Manual);
+
+        DreamCommitLog.Write(
+            new RecordingLogger<DreamCommitLogTests>(logs),
+            request,
+            new DreamCommitResult(false, 0, 0, 0, Discarded: true, Card: null, DreamOutcome.Deleted));
+
+        var logged = logs.At(LogLevel.Information).ShouldHaveSingleItem();
+        logged.ShouldContain("discarded");
+        logged.ShouldNotContain("committed");
+    }
 }

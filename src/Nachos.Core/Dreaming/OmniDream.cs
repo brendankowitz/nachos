@@ -100,7 +100,7 @@ public sealed partial class OmniDream : IDreamRun
             var last = phase == pending[^1];
             var result = await _store.Dreams.CommitAsync(
                 lease, request, staged.ToCommit(phase, card?.UpdatedAt, reasons, complete: last), ct).ConfigureAwait(false);
-            DreamCommitLog.Write(_logger, request, result);
+            DreamCommitLog.Write(_logger, request, result, staged, card?.UpdatedAt);
             reasons.Clear();
             if (last)
             {
