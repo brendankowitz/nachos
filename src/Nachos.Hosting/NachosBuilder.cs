@@ -15,7 +15,8 @@ public sealed class NachosBuilder(IServiceCollection services)
     /// <remarks>
     /// Only what <paramref name="register"/> adds is owned by the provider and removed on a later switch. Register
     /// anything shared with the application (logging, <see cref="TimeProvider"/>) outside it. Selecting the same
-    /// provider again removes nothing.
+    /// provider again removes nothing. If <paramref name="register"/> throws, <see cref="Services"/> and the selection
+    /// are restored to what they were, and the exception is rethrown.
     /// </remarks>
     /// <param name="provider">A name that identifies the provider.</param>
     /// <param name="register">Adds the provider's registrations to the collection it is given.</param>
@@ -24,37 +25,49 @@ public sealed class NachosBuilder(IServiceCollection services)
         ArgumentException.ThrowIfNullOrWhiteSpace(provider);
         ArgumentNullException.ThrowIfNull(register);
 
-        var selection = Services
-            .Where(descriptor => descriptor.ServiceType == typeof(StorageProviderSelection))
-            .Select(descriptor => (StorageProviderSelection)descriptor.ImplementationInstance!)
-            .FirstOrDefault();
-        if (selection is null)
+        var snapshot = Services.ToList();
+        var marker = snapshot.FirstOrDefault(descriptor => descriptor.ServiceType == typeof(StorageProviderSelection));
+        var previous = (StorageProviderSelection?)marker?.ImplementationInstance;
+        var reselected = previous?.Provider == provider;
+        try
         {
-            selection = new StorageProviderSelection();
-            Services.AddSingleton(selection);
-        }
-
-        if (selection.Provider != provider)
-        {
-            foreach (var descriptor in selection.Owned)
+            if (previous is not null && !reselected)
             {
-                Services.Remove(descriptor);
+                foreach (var descriptor in previous.Owned)
+                {
+                    Services.Remove(descriptor);
+                }
             }
 
-            selection.Owned.Clear();
-            selection.Provider = provider;
+            var before = Services.ToHashSet();
+            register(Services);
+            var owned = Services.Where(descriptor => !before.Contains(descriptor)).ToList();
+            if (reselected)
+            {
+                owned.AddRange(previous!.Owned.Where(before.Contains));
+            }
+
+            if (marker is not null)
+            {
+                Services.Remove(marker);
+            }
+
+            Services.AddSingleton(new StorageProviderSelection(provider, owned));
+        }
+        catch
+        {
+            Services.Clear();
+            foreach (var descriptor in snapshot)
+            {
+                Services.Add(descriptor);
+            }
+
+            throw;
         }
 
-        var before = Services.ToHashSet();
-        register(Services);
-        selection.Owned.AddRange(Services.Where(descriptor => !before.Contains(descriptor)));
         return this;
     }
 
-    private sealed class StorageProviderSelection
-    {
-        public string? Provider { get; set; }
-
-        public List<ServiceDescriptor> Owned { get; } = [];
-    }
+    // Immutable, and replaced on each selection: collections that share copied descriptors share no state.
+    private sealed record StorageProviderSelection(string Provider, IReadOnlyList<ServiceDescriptor> Owned);
 }

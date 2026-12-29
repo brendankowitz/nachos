@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Nachos.Abstractions.Stores;
 using Nachos.Hosting;
 using Shouldly;
@@ -50,6 +51,42 @@ public sealed class StorageProviderSelectionTests
         using var provider = services.BuildServiceProvider();
 
         provider.GetRequiredService<IMemoryStore>().ShouldBeSameAs(wrapper);
+    }
+
+    [Theory]
+    [InlineData("first")]
+    [InlineData("second")]
+    public void ARegisterThatThrows_RestoresTheDescriptorsAndTheSelection(string failingProvider)
+    {
+        var builder = new NachosBuilder(new ServiceCollection());
+        builder.SelectStorageProvider("first", s => s.AddSingleton<First>());
+        var before = builder.Services.ToList();
+
+        Should.Throw<InvalidOperationException>(() => builder.SelectStorageProvider(failingProvider, s =>
+        {
+            s.RemoveAll<First>();
+            s.AddSingleton<Second>();
+            throw new InvalidOperationException("register failed");
+        }));
+
+        builder.Services.ShouldBe(before);
+        builder.SelectStorageProvider("third", _ => { });
+        builder.Services.ShouldNotContain(d => d.ServiceType == typeof(First));
+    }
+
+    [Fact]
+    public void CopiedDescriptors_DoNotShareTheSelection()
+    {
+        var original = new NachosBuilder(new ServiceCollection());
+        original.SelectStorageProvider("first", s => s.AddSingleton<First>());
+        var copy = new ServiceCollection();
+        foreach (var descriptor in original.Services)
+            copy.Add(descriptor);
+
+        new NachosBuilder(copy).SelectStorageProvider("second", _ => { });
+        original.SelectStorageProvider("third", _ => { });
+
+        original.Services.ShouldNotContain(d => d.ServiceType == typeof(First));
     }
 
     [Theory]
