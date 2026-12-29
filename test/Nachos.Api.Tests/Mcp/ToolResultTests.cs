@@ -129,6 +129,86 @@ public sealed class ToolResultTests
     }
 
     [Fact]
+    public async Task AQueueWithManySessions_IsCappedThroughTheTool()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var admin = host.Rest(AuthHost.Key("admin"));
+        for (var i = 0; i < 400; i++)
+        {
+            var session = $"session-{i}-{new string('x', 100)}";
+            await admin.GetOrCreateSessionAsync("A", session);
+            await host.Store.Messages.AppendAsync("A", session,
+                new([new("p1", "text", 1, null, null)], Summary: new(1, 1)), default);
+        }
+
+        var json = await Capped(host, "admin", "workspace_queue_status", new() { ["workspace_id"] = "A" });
+
+        json.GetProperty("sessions").EnumerateObject().Count().ShouldBeInRange(100, 399);
+        json.GetProperty("total_work_units").GetInt64().ShouldBeGreaterThanOrEqualTo(400);
+    }
+
+    [Fact]
+    public async Task ALongCard_IsCappedThroughTheTool()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        await host.Rest(AuthHost.Key("admin")).SetPeerCardAsync("A", "p1", [.. Enumerable.Range(0, 100).Select(i => $"{i} {new string('x', 900)}")]);
+
+        var json = await Capped(host, "peer", "peer_get_card", new() { ["workspace_id"] = "A", ["peer_id"] = "p1" });
+
+        json.GetProperty("peer_card").GetArrayLength().ShouldBeInRange(50, 99);
+        json.GetProperty("peer_card")[0].GetString()!.ShouldStartWith("0 ");
+    }
+
+    [Theory]
+    [InlineData("summary")]
+    [InlineData("messages")]
+    [InlineData("peer_representation")]
+    [InlineData("peer_card")]
+    public async Task EachLongPartOfAContext_IsCappedThroughTheTool(string part)
+    {
+        string[] entries = [.. Enumerable.Range(0, 40).Select(i => $"start {i} {new string('x', 3_000)}")];
+        var text = string.Join('\n', entries);
+        var now = DateTimeOffset.UnixEpoch;
+        using var host = McpHost.Create();
+        host.AnswerToolsWith(() => Task.FromResult(new SessionContext("s1",
+            part == "messages" ? [.. entries.Select((entry, i) => new Message($"m{i}", entry, "p1", "s1", [], now, "A", 1))] : [],
+            part == "summary" ? new Summary(text, "m0", "short", now, 1) : null,
+            part == "peer_representation" ? text : null,
+            part == "peer_card" ? entries : null)));
+
+        var json = await Capped(host, "workspace", "session_get_context", new() { ["workspace_id"] = "A", ["session_id"] = "s1" });
+
+        var kept = json.GetProperty(part);
+        switch (part)
+        {
+            case "summary":
+                kept.GetProperty("content").GetString()!.ShouldStartWith("start 0 ");
+                kept.GetProperty("content").GetString()!.Length.ShouldBeGreaterThan(40_000);
+                break;
+            case "messages":
+                kept.EnumerateArray().Last().GetProperty("content").GetString()!.ShouldStartWith("start 39 ");
+                break;
+            case "peer_representation":
+                kept.GetString()!.ShouldStartWith("start 0 ");
+                break;
+            case "peer_card":
+                kept[0].GetString()!.ShouldStartWith("start 0 ");
+                break;
+        }
+    }
+
+    private static async Task<JsonElement> Capped(AuthHost host, string identity, string tool, Dictionary<string, object?> arguments)
+    {
+        await using var mcp = await host.Connect(AuthHost.Key(identity));
+        var json = Read(await mcp.CallToolAsync(tool, arguments));
+        json.GetProperty("truncated").GetBoolean().ShouldBeTrue();
+        json.GetRawText().Length.ShouldBeGreaterThan(40_000);
+        return json;
+    }
+
+    [Fact]
     public async Task ASessionOverTheCap_KeepsItsNewestMessages()
     {
         using var host = McpHost.Create();

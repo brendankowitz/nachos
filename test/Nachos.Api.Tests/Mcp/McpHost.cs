@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
@@ -7,12 +8,14 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Client;
+using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Work;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
 using Nachos.Client;
+using Nachos.Mcp;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
@@ -32,6 +35,22 @@ internal static class McpHost
             if (logs is not null) services.AddSingleton<ILoggerProvider>(logs);
         },
     };
+
+    /// <summary>Gives the tools a client whose every call has this outcome, whatever the store holds.</summary>
+    internal static void AnswerToolsWith(this AuthHost host, Func<Task> outcome)
+    {
+        var services = host.ServicesOverride!;
+        host.ServicesOverride = collection =>
+        {
+            services(collection);
+            collection.AddScoped(_ =>
+            {
+                var client = DispatchProxy.Create<INachosClient, FixedClient>();
+                ((FixedClient)(object)client).Outcome = outcome;
+                return new ToolClient(client);
+            });
+        };
+    }
 
     /// <summary>A: s1 (p1, one message) and s2 (p2). B exists too. p1 has a card and a view of p2.</summary>
     internal static async Task SeedAll(this AuthHost host)
@@ -125,6 +144,15 @@ internal static class McpHost
             Http.Dispose();
             _scope.Dispose();
         }
+    }
+
+#pragma warning disable CA1852 // DispatchProxy derives from this class.
+    internal class FixedClient : DispatchProxy
+#pragma warning restore CA1852
+    {
+        internal Func<Task> Outcome { get; set; } = null!;
+
+        protected override object Invoke(MethodInfo? targetMethod, object?[]? args) => Outcome();
     }
 
     // Runs inside the pipeline, for every /v3 request that reaches authorization, and decides nothing.
