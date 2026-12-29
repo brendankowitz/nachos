@@ -22,11 +22,11 @@ namespace Nachos.Core.Dreaming.Tools;
 /// An entry of the starting card that the call leaves out or changes must be listed in <c>removed</c> with such conclusions,
 /// which count as cited; a card refresh that covers a deletion (<see cref="DreamAgentContext.CoversDeletion"/>) needs no
 /// list, since the evidence of what it drops is gone.
-/// The one exception is an omni dream: an entry whose text is ordinally identical to an entry of the card
-/// the specialist started from (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin
+/// The one exception is every run but a card refresh that covers a deletion: an entry whose text is ordinally identical to an
+/// entry of the card the specialist started from (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin
 /// returned, for Induction the Deduction commit returned) may cite nothing; sources it does cite are
-/// checked like any other. A card refresh has no exception, not even for an entry kept from the current
-/// card. An empty card cites nothing and is valid, except that an omni dream cannot empty a card that has entries. Only the texts are staged as the card; the sources are
+/// checked like any other. A card refresh that covers a deletion has no exception, not even for an entry kept
+/// from the current card. An empty card cites nothing and is valid, except that an omni dream cannot empty a card that has entries. Only the texts are staged as the card; the sources are
 /// recorded as cited in the run's <see cref="DreamStagedChanges"/>, which then refuses to delete them.
 /// </para>
 /// <para>
@@ -66,6 +66,8 @@ public sealed class UpdatePeerCardTool : AIFunction
         _staged = staged;
     }
 
+    private bool CoversDeletionRefresh => _context.CoversDeletion && _context.Request.Type == DreamType.CardRefresh;
+
     public override string Name => DreamToolNames.UpdatePeerCard;
 
     public override string Description =>
@@ -74,10 +76,10 @@ public sealed class UpdatePeerCardTool : AIFunction
         + "may stay as it is). Each entry has its text; a new or changed one starts with IDENTITY:, "
         + $"ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION: and at most {PeerCardPolicy.MaxEntryCharacters} characters long, and its source_ids: 1 to 10 ids of explicit conclusions with no "
         + "source conclusions of their own that support it and are not deleted in this task. "
-        + (_context.Request.Type == DreamType.Omni
-            ? "An entry whose text is unchanged from the card you started from may have empty source_ids. "
-            : "Every entry needs source_ids, including one kept unchanged from the current card. ")
-        + (_context.CoversDeletion && _context.Request.Type == DreamType.CardRefresh
+        + (CoversDeletionRefresh
+            ? "Every entry needs source_ids, including one kept unchanged from the current card. "
+            : "An entry whose text is unchanged from the card you started from may have empty source_ids. ")
+        + (CoversDeletionRefresh
             ? "Leave out any entry no current conclusion supports. "
             : "Each entry of the current card that you leave out or change must be listed in removed, with its text and the "
                 + "source_ids of the conclusions that contradict or supersede it; one conclusion may justify at most "
@@ -105,7 +107,7 @@ public sealed class UpdatePeerCardTool : AIFunction
         }
 
         // A covering refresh checks no removals, so it records none.
-        if (_context.CoversDeletion && _context.Request.Type == DreamType.CardRefresh)
+        if (CoversDeletionRefresh)
         {
             removed = [];
         }
@@ -193,7 +195,7 @@ public sealed class UpdatePeerCardTool : AIFunction
     /// <exception cref="ToolArgumentException">An entry or removal breaks a rule; the message names it and the id.</exception>
     private async Task<HashSet<string>> RequireEvidenceAsync(List<Entry> entries, List<Entry> removed, CancellationToken ct)
     {
-        var mayKeep = _context.Request.Type == DreamType.Omni ? _context.CardEntries : null;
+        var mayKeep = CoversDeletionRefresh ? null : _context.CardEntries;
         var cited = new HashSet<string>(StringComparer.Ordinal);
         // One read per distinct id: entries often share a source.
         var read = new Dictionary<string, ConclusionRecord?>(StringComparer.Ordinal);
@@ -210,7 +212,7 @@ public sealed class UpdatePeerCardTool : AIFunction
         }
 
         // A refresh that covers a deletion drops what the deleted evidence supported, and nothing is left to cite for it.
-        if (_context.CoversDeletion && _context.Request.Type == DreamType.CardRefresh)
+        if (CoversDeletionRefresh)
         {
             return cited;
         }

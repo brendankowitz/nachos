@@ -561,6 +561,20 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task ARefreshThatCoversNoDeletionMayKeepAnEntryWithoutSources()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var card = await CardAsync(f, "IDENTITY: Al");
+        var staged = new DreamStagedChanges();
+        var context = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh), card, VisibilityPolicy.Unrestricted);
+
+        (await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged), DreamArgs.Card(DreamArgs.Unsourced("IDENTITY: Al"))))
+            .ContainsKey("error").ShouldBeFalse();
+
+        staged.CardEntries.ShouldBe(["IDENTITY: Al"]);
+    }
+
+    [Fact]
     public void StagedChangesNeverDeleteWhatTheyCite()
     {
         // The staging area holds the rule itself, whichever tool stages through it.
