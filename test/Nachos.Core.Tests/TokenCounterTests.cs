@@ -17,6 +17,25 @@ namespace Nachos.Core.Tests;
 
 public sealed class TokenCounterTests
 {
+    /// <summary>The instruction check refuses text uncounted on the strength of this bound, so it must hold.</summary>
+    [Fact]
+    public void MaxCharactersPerToken_IsTheLongestVocabularyToken()
+    {
+        using var resource = Assembly.Load("Microsoft.ML.Tokenizers.Data.O200kBase")
+            .GetManifestResourceStream("o200k_base.tiktoken.deflate")!;
+        using var reader = new StreamReader(new DeflateStream(resource, CompressionMode.Decompress));
+        var longest = 0;
+        while (reader.ReadLine() is { } line)
+        {
+            if (line.Length > 0)
+            {
+                longest = Math.Max(longest, Convert.FromBase64String(line[..line.IndexOf(' ', StringComparison.Ordinal)]).Length);
+            }
+        }
+
+        new TiktokenTokenCounter().MaxCharactersPerToken.ShouldBe(longest);
+    }
+
     [Theory]
     [InlineData("", 0)]
     [InlineData("hello world", 2)]

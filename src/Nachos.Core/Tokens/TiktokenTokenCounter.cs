@@ -19,6 +19,9 @@ public sealed class TiktokenTokenCounter : ITokenCounter
 
     private static readonly TiktokenTokenizer Tokenizer = CreateTokenizer();
 
+    // The pinned vocabulary's longest token is 128 bytes, and a UTF-16 code unit is at least one byte.
+    public int MaxCharactersPerToken => 128;
+
     public int Count(string text)
     {
         ArgumentNullException.ThrowIfNull(text);

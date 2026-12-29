@@ -2,6 +2,7 @@ using Microsoft.OpenApi;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Json;
+using Nachos.Core.Validation;
 
 namespace Nachos.Api.Endpoints;
 
@@ -43,7 +44,7 @@ internal static class PeerMemoryEndpoints
                 QueryParameters.Integer(request, "max_conclusions"));
             return TypedResults.Ok(await client.GetPeerContextAsync(workspace_id, peer_id, query, http.RequestAborted));
         }).Produces<PeerContext>().WithQuery(
-            new("target", JsonSchemaType.String), new("search_query", JsonSchemaType.String),
+            new("target", JsonSchemaType.String), new("search_query", JsonSchemaType.String, MaxLength: InputLimits.MaxQueryCharacters),
             new("search_top_k", JsonSchemaType.Integer, "1", "100"), new("search_max_distance", JsonSchemaType.Number, "0", "1"),
             new("include_most_frequent", JsonSchemaType.Boolean), new("max_conclusions", JsonSchemaType.Integer, "1", "100"));
     }

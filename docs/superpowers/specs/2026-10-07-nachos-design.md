@@ -365,6 +365,8 @@ Key defaults (parity values):
 | Pagination | page ≥ 1, size 1–100 (default 50) |
 | Search `limit` | 1–100 (default 10) |
 | Chat query length | 1–10,000 chars |
+| Search query length | ≤ 10,000 chars |
+| `PUT` card entries / per entry / total | 100 / 2,000 chars / 40,000 chars |
 | Lease timeout | 5 min |
 
 ---
@@ -763,7 +765,7 @@ Its tools are the same as the peer dialectic's, parameterized by pair.
 
 **`card_refresh`:** the CardRefreshSpecialist can only search and update the card. `rebuild = true` starts from an empty card.
 
-**Peer card policy:** at most 40 entries. Each entry is prefixed with a category: `IDENTITY`, `ATTRIBUTE`, `RELATIONSHIP`, or `INSTRUCTION`. Cards hold only durable identity facts and stated standing instructions, never inferred traits or transient events. Δ (M2, Q4) The cap and the prefixes bind **agent-written** cards (dreams, M5). `PUT P/card` stores the entries the caller sends, with no cap or prefix check (the wire has no bound).
+**Peer card policy:** at most 40 entries. Each entry is prefixed with a category: `IDENTITY`, `ATTRIBUTE`, `RELATIONSHIP`, or `INSTRUCTION`. Cards hold only durable identity facts and stated standing instructions, never inferred traits or transient events. Δ (M2, Q4) The cap and the prefixes bind **agent-written** cards (dreams, M5). `PUT P/card` stores the entries the caller sends, with no cap or prefix check (the wire has no bound). Δ (M3 review) `PUT P/card` is bounded by size, because card entries are tokenized when a context is assembled: at most 100 entries, 2,000 characters per entry and 40,000 in all, else `422`. Session context uses only the leading entries of a stored card that are within those limits. Search queries (message search, conclusion query and every `search_query`) are at most 10,000 characters, as chat queries are, else `422`. These are Nachos limits: Honcho's public documentation gives no query length limit and limits cards to 40 facts.
 
 All mutation tools validate their inputs server-side (source existence, collection ownership, level rules) and write with fencing tokens. Dream outcomes are recorded as `Succeeded` or `PartiallySucceeded`.
 
