@@ -8,7 +8,9 @@
   <ItemGroup>
     <PackageReference Include="Aspire.Hosting.Testing" />
     <PackageReference Include="MessagePack" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" />
+    <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 
   <ItemGroup>
