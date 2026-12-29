@@ -1637,6 +1637,24 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task ADeletionJoiningARequeuedRefreshStartsAFreshRequeueCount()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+        for (var run = 0; run < DreamCommit.MaxCardConflictRequeues; run++)
+        {
+            await ConflictingRefreshAsync(store, workspace);
+            clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        }
+
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), clock.GetUtcNow(), Ct);
+        await ConflictingRefreshAsync(store, workspace);
+
+        (await ItemsAsync(store, workspace)).Where(item => item.State == DreamItemState.Open).ShouldHaveSingleItem();
+    }
+
+    [Fact]
     public async Task ManualRefreshThatAbsorbedADeletionIsRequeuedOnCardConflict()
     {
         var (store, _) = await NewStoreAsync();

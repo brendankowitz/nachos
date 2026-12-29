@@ -356,6 +356,8 @@ internal static class DreamEnqueue
         {
             payload["covers_deletion"] = true;
             payload["session_id"] = null;
+            // The deletion gets its own retries, whatever an earlier one used up.
+            payload.Remove("conflict_requeues");
         }
 
         /// <summary>Makes the payload a manual request, widening <c>rebuild</c> and setting the scope (D29).</summary>
