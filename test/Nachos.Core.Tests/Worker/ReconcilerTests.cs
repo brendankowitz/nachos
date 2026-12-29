@@ -234,6 +234,33 @@ public sealed class ReconcilerTests
     }
 
     [Fact]
+    public async Task ServiceThatStartsFailingEverything_AfterASuccess_CostsOneBatch()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        string[] failing = [.. Enumerable.Range(0, 80).Select(i => $"flaky {i}")];
+        var generator = new SelectiveEmbeddings();
+        foreach (var content in failing)
+        {
+            generator.Erroring.Add(content);
+        }
+
+        await InsertAsync(fixture.Store, "one", "two", "three", "four");
+        fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        await InsertAsync(fixture.Store, failing);
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options =>
+        {
+            options.EmbeddingBatchSize = 4;
+            options.EmbeddingMaxAttempts = 1;
+        });
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, Interval);
+
+        // The four that embedded and the one batch of four that failed have left the backlog.
+        (await fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Count.ShouldBe(76);
+    }
+
+    [Fact]
     public async Task ServerErrorFailure_CountsOnlyInTicksWhereAnotherEmbeddingSucceeded()
     {
         await using var fixture = new WorkerFixture(handlerType: null);

@@ -303,6 +303,7 @@ public sealed partial class ReconcilerService : BackgroundService
             }
 
             var failed = failures.Count;
+            var before = embedded;
             embedded += await EmbedBatchAsync(generator, pending, failures, ct).ConfigureAwait(false);
             if (pending.Count < _options.EmbeddingBatchSize)
             {
@@ -315,8 +316,9 @@ public sealed partial class ReconcilerService : BackgroundService
                 break;
             }
 
-            // With nothing embedded yet, only rejections by a generator shown to work are worth reading past.
-            if (added.Count > 0 && embedded == 0
+            // A batch with failures that saved nothing is worth reading past only if the generator rejected its inputs and
+            // is shown to work. Otherwise it may be failing everything, and reading on would count the whole backlog.
+            if (added.Count > 0 && embedded == before
                 && !(added.All(f => IsRejection(f.Error))
                      && (generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false))))
             {
