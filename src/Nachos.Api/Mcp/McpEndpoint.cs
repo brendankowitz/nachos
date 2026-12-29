@@ -13,6 +13,8 @@ internal static class McpEndpoint
     {
         services.AddSingleton<InProcessPipeline>();
         services.AddScoped<McpCaller>();
+        services.AddSingleton<ResponseBudget>();
+        services.AddScoped<ResponseCharge>();
         services.AddScoped<InProcessHandler>();
         // No retries and no timeout: the call runs in this process, so only the caller's cancellation bounds it, as over REST.
         services.AddScoped(provider => new ToolClient(new NachosHttpClient(
@@ -35,7 +37,17 @@ internal static class McpEndpoint
 
                 return Task.CompletedTask;
             };
-        });
+        }).WithRequestFilters(filters => filters.AddCallToolFilter(next => async (request, cancellationToken) =>
+        {
+            try
+            {
+                return await next(request, cancellationToken);
+            }
+            finally
+            {
+                request.Services!.GetRequiredService<ResponseCharge>().Release();
+            }
+        }));
     }
 
     /// <summary>Lets tool calls run through everything registered after this, so it must come first.</summary>

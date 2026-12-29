@@ -9,7 +9,8 @@ namespace Nachos.Api.Mcp;
 /// tool call is authenticated, authorized, validated and answered by the same code as the REST request it stands for.
 /// </summary>
 internal sealed class InProcessHandler(
-    InProcessPipeline pipeline, IServiceScopeFactory scopes, McpCaller caller, IOptions<KestrelServerOptions> server)
+    InProcessPipeline pipeline, IServiceScopeFactory scopes, McpCaller caller, ResponseCharge charge,
+    IOptions<KestrelServerOptions> server)
     : HttpMessageHandler
 {
     /// <summary>
@@ -80,28 +81,27 @@ internal sealed class InProcessHandler(
             return Refused(request, HttpStatusCode.RequestHeaderFieldsTooLarge);
         }
 
-        var body = new LimitedResponseBody(MaxResponseBytes, stop);
+        var body = new LimitedResponseBody(MaxResponseBytes, charge, stop);
         context.Response.Body = body;
         try
         {
             await pipeline.InvokeAsync(context);
             // The pipeline ends an aborted request quietly, without a usable response.
             cancellationToken.ThrowIfCancellationRequested();
-            if (!body.Exceeded)
+            if (body.Refusal is null)
             {
                 await context.Response.CompleteAsync();
             }
         }
-        catch (Exception) when (body.Exceeded)
+        catch (Exception) when (body.Refusal is not null)
         {
             // Whatever the pipeline made of the stop, the outcome is the one below.
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (body.Exceeded)
+        if (body.Refusal is { } refusal)
         {
-            // What HttpClient reports for its own response limit, so the client passes it on as such.
-            throw new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "The response is too large.");
+            throw refusal;
         }
 
         return Response(request, context.Response, body);

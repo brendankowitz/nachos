@@ -1,14 +1,18 @@
+using System.Net;
+
 namespace Nachos.Api.Mcp;
 
 /// <summary>
-/// Holds one inner response up to a size. The write that would pass it stores nothing, cancels the inner request and fails as
-/// that cancellation, which the pipeline ends quietly: no error body, no error entry. The response's PipeWriter and text
+/// Holds one inner response up to a size and within what the <see cref="ResponseBudget"/> has left. The write that would pass
+/// either stores nothing, cancels the inner request and fails as that cancellation, which the pipeline ends quietly: no error body, no error entry. The response's PipeWriter and text
 /// helpers write here too, when they flush.
 /// </summary>
-internal sealed class LimitedResponseBody(int limit, CancellationTokenSource request) : MemoryStream
+internal sealed class LimitedResponseBody(int limit, ResponseCharge charge, CancellationTokenSource request) : MemoryStream
 {
-    /// <summary>Whether a write was refused; it tells this stop from the caller's own cancellation.</summary>
-    public bool Exceeded { get; private set; }
+    private long _charged;
+
+    /// <summary>Why a write was refused, or null; it tells this stop from the caller's own cancellation.</summary>
+    public HttpRequestException? Refusal { get; private set; }
 
     // MemoryStream sends the other writes of a derived class, asynchronous ones included, through this one.
     public override void Write(byte[] buffer, int offset, int count)
@@ -25,11 +29,31 @@ internal sealed class LimitedResponseBody(int limit, CancellationTokenSource req
 
     private void Admit(int count)
     {
-        if (Exceeded || count > limit - Length)
+        Refusal ??= Refuse(Length + count);
+        if (Refusal is not null)
         {
-            Exceeded = true;
             request.Cancel();
-            throw new OperationCanceledException("The response reached its size limit.", request.Token);
+            throw new OperationCanceledException("The response was stopped.", request.Token);
         }
+    }
+
+    // HttpClient reports its own response limit with the same error, so the client passes it on as such. The status tells the
+    // tools that another try can work.
+    private HttpRequestException? Refuse(long length)
+    {
+        if (length > limit)
+        {
+            return new(HttpRequestError.ConfigurationLimitExceeded, "The response is too large.");
+        }
+
+        var more = Math.Max(0, length - ResponseBudget.FreeBytes) - _charged;
+        if (more > 0 && !charge.TryTake(more))
+        {
+            return new(HttpRequestError.ConfigurationLimitExceeded, "Other responses use up the memory for large ones.",
+                statusCode: HttpStatusCode.ServiceUnavailable);
+        }
+
+        _charged += more;
+        return null;
     }
 }

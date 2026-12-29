@@ -53,7 +53,7 @@ public sealed class McpResponseLimitTests
         var captured = new InProcessPipeline();
         captured.Capture(pipeline);
         return new InProcessHandler(captured, new ServiceCollection().BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
-            new McpCaller(), Options.Create(new KestrelServerOptions()));
+            new McpCaller(), new ResponseCharge(new ResponseBudget()), Options.Create(new KestrelServerOptions()));
     }
 
     private static async Task<HttpResponseMessage> Send(InProcessHandler handler, CancellationToken ct = default)
@@ -177,7 +177,7 @@ public sealed class McpResponseLimitTests
     [Fact]
     public async Task OverTheRealPipeline_TheToolSaysTooLarge_AndOthersAreUnaffected()
     {
-        const int Calls = 8;
+        const int Calls = 4;
         var logs = new LogCapture();
         var stopped = new ConcurrentBag<(long Stored, bool Cancelled)>();
         // Stands in for the endpoint of s1.
@@ -196,16 +196,15 @@ public sealed class McpResponseLimitTests
         await host.SeedAll();
         logs.Entries.Clear();
 
-        var answers = await Task.WhenAll(Enumerable.Range(0, Calls).Select(async i =>
-            (Large: i % 2 == 0, (await host.Post(AuthHost.Key("admin"), McpHost.CallContext(i % 2 == 0 ? "s1" : "s2"))).Body)));
-
-        foreach (var (large, body) in answers)
+        var others = Task.WhenAll(Enumerable.Range(0, Calls).Select(_ => host.Post(AuthHost.Key("admin"), McpHost.CallContext("s2"))));
+        // One at a time: McpResponseBudgetTests has the parallel ones.
+        for (var i = 0; i < Calls; i++)
         {
-            body.Contains("\"code\":\"too_large\"", StringComparison.Ordinal).ShouldBe(large, body[..Math.Min(500, body.Length)]);
-            body.Contains("hello from p2", StringComparison.Ordinal).ShouldBe(!large);
+            (await host.Post(AuthHost.Key("admin"), McpHost.CallContext())).Body.ShouldContain("\"code\":\"too_large\"");
         }
 
-        stopped.ShouldBe(Enumerable.Repeat(((long)Limit, true), Calls / 2));
+        (await others).ShouldAllBe(answer => answer.Body.Contains("hello from p2", StringComparison.Ordinal));
+        stopped.ShouldBe(Enumerable.Repeat(((long)Limit, true), Calls));
         logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Warning);
     }
 
