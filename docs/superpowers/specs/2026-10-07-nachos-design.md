@@ -691,7 +691,7 @@ Multi-row locks are always taken in `Id` order. Integration tests (§17, item 2)
 
 ### 11.2 Deriver (explicit-fact extraction)
 
-**Input:** a batch of messages from one session for one observed sender, plus a little preceding context. Each message is speaker-tagged and timestamped. Resolved custom instructions are included.
+**Input:** a batch of messages from one session for one observed sender, plus a little surrounding context, limited to what the observers it is extracted for could read (see Δ below). Each message is speaker-tagged and timestamped. Resolved custom instructions are included.
 
 **Behavioral requirements for the (clean-room) prompt:**
 
@@ -716,6 +716,7 @@ Multi-row locks are always taken in `Id` order. Integration tests (§17, item 2)
 - **Q8:** the Deriver writes **no peer cards** in M2, even when `peer_card.create` is true; cards are set with `PUT P/card` until dreams maintain them (M5). Δ (M5, D8) A `card_refresh` dream now maintains the card (§11.10); the deriver still writes none. Δ (M5-14, parent D-43) For dreams, `peer_card.create` is now read: the dream handler resolves the **workspace** value over the deployment default (unset means `true`), and when it is `false` no dream writes the card (§11.10). `PUT P/card`, `peer_card.use` and the session-level value are unchanged by this, and dreams do not read them.
 - Corroboration is not a `ConclusionCorroborations` row: one fenced derivation commit applies the batch (D14).
 - Workspace and session `custom_instructions` (and their `reasoning.custom_instructions`) go in the system prompt. Message-level `reasoning.custom_instructions` travel in the user message as data (`message_instructions`), which the prompt says cannot override its rules. Blank messages are not sent to the model.
+- Δ (issue 2, parent DECISION deriver-visibility@1) **An observer never receives a fact extracted from a model input that held a message it could not read.** An observer's readable set is the batch's target messages whose enqueued snapshot names it, plus the targets and context messages that its membership windows cover or that it sent itself (§9.4 entry 19). The snapshot is authoritative: the visibility read only narrows what an input holds. It never adds an observer, and an observer it wrongly hides a target from still gets that target and its facts, but none of the context it cannot read. The sender, observing itself, follows the same rule. Observers with the same readable set share one model call, so a batch that everyone could read makes exactly one. `message_instructions` hold only those of the call's own targets. A fact still reaches an observer only if every message it cites has that observer in its snapshot. A batch makes at most max(4, target messages) calls, one after the other: with more distinct readable sets than that, each target gets one call for its snapshot's observers, with at most 10 earlier messages that all of them could read as context. That can lose context but never leaks. Each observer's facts from all its calls are deduplicated together, once per collection, and the batch still commits once, so a fact found by two calls counts once.
 
 ### 11.3 Summarizer
 

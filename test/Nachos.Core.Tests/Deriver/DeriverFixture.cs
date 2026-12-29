@@ -31,10 +31,12 @@ internal sealed class DeriverFixture : IDisposable
     private readonly List<IServiceScope> _scopes = [];
 
     /// <param name="decorateStore">Wraps the store the Deriver sees; <see cref="Store"/> stays the undecorated one.</param>
+    /// <param name="chat">The model to use instead of <see cref="Chat"/>; ignored with <paramref name="configureAi"/>.</param>
     public DeriverFixture(
         Action<NachosBuilder>? configureAi = null,
         Action<NachosOptions>? configureOptions = null,
-        Func<IMemoryStore, IMemoryStore>? decorateStore = null)
+        Func<IMemoryStore, IMemoryStore>? decorateStore = null,
+        IChatClient? chat = null)
     {
         Store = new InMemoryMemoryStore(Clock);
         var services = new ServiceCollection();
@@ -48,7 +50,7 @@ internal sealed class DeriverFixture : IDisposable
             builder.UseInMemory();
             if (configureAi is null)
             {
-                builder.UseChatClient((_, _) => Chat).UseEmbeddingGenerator(_ => Embeddings, _ => EmbeddingChunking.Cl100kBase());
+                builder.UseChatClient((_, _) => chat ?? Chat).UseEmbeddingGenerator(_ => Embeddings, _ => EmbeddingChunking.Cl100kBase());
             }
             else
             {
@@ -109,6 +111,13 @@ internal sealed class DeriverFixture : IDisposable
             new Dictionary<string, SessionPeerConfig> { ["alice"] = new(), ["bob"] = new(ObserveOthers: true) },
             Ct);
     }
+
+    /// <summary>Makes the peers members that observe others, from the session's next message on.</summary>
+    public Task JoinAsync(params string[] peers) =>
+        Store.Sessions.AddPeersAsync(
+            WorkspaceId, SessionId, peers.ToDictionary(peer => peer, _ => new SessionPeerConfig(ObserveOthers: true)), Ct);
+
+    public Task LeaveAsync(string peer) => Store.Sessions.RemovePeersAsync(WorkspaceId, SessionId, [peer], Ct);
 
     /// <summary>
     /// Appends one message; by default only alice's messages enqueue derivation, so every lease is alice's unit.
