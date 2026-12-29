@@ -19,6 +19,15 @@ public static class InputLimits
     /// <summary>The most characters of all a card's entries together.</summary>
     public const int MaxPeerCardCharacters = 40_000;
 
+    /// <summary>
+    /// The longest custom-instruction text, per token of <c>Deriver.MaxCustomInstructionsTokens</c>. Ordinary text runs
+    /// well under it. Counting one long run of the same kind of character takes time that grows with its square.
+    /// </summary>
+    public const int MaxInstructionCharactersPerToken = 8;
+
+    /// <summary>The most characters of all the distinct custom-instruction texts of one request.</summary>
+    public const int MaxInstructionCharactersPerRequest = 100_000;
+
     /// <summary>Whether <paramref name="text"/> has more than <paramref name="max"/> characters.</summary>
     public static bool Exceeds(string text, int max)
     {
@@ -49,6 +58,13 @@ public static class InputLimits
         }
 
         return count == entries.Count ? entries : [.. entries.Take(count)];
+    }
+
+    /// <summary>The characters of <paramref name="text"/>.</summary>
+    public static int Length(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return CountUpTo(text, int.MaxValue);
     }
 
     private static int CountUpTo(string text, int stop)

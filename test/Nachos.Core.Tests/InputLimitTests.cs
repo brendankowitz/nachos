@@ -1,10 +1,10 @@
-using System.Text;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Tokens;
 using Nachos.Core.Validation;
+using Microsoft.Extensions.Options;
 using Shouldly;
 
 namespace Nachos.Core.Tests;
@@ -16,8 +16,6 @@ public sealed class InputLimitTests
     private sealed class SpyCounter : ITokenCounter
     {
         public List<string> Inputs { get; } = [];
-
-        public int MaxCharactersPerToken => 4;
 
         public int Count(string text)
         {
@@ -116,17 +114,72 @@ public sealed class InputLimitTests
         counter.Inputs.ShouldNotContain(text => text.StartsWith("OVER", StringComparison.Ordinal) || text == "last");
     }
 
+    private static readonly int InstructionLimit =
+        new Configuration.NachosOptions().Deriver.MaxCustomInstructionsTokens * InputLimits.MaxInstructionCharactersPerToken;
+
+    private static MessageCreate Instructed(string instructions) =>
+        new("hello", "alice", Configuration: new(new(CustomInstructions: instructions)));
+
+    private static RequestValidator Validator(ITokenCounter counter) =>
+        new(Options.Create(new Configuration.NachosOptions()), counter);
+
     [Fact]
-    public async Task InstructionsThatCannotFitTheBudget_AreRefusedUncounted()
+    public void Instructions_AreRefusedOverTheCharacterLimit_Uncounted()
     {
         var counter = new SpyCounter();
-        using var f = new InMemoryServiceFixture(counter);
-        var budget = new Configuration.NachosOptions().Deriver.MaxCustomInstructionsTokens;
-        var text = new StringBuilder().Append('x', budget * counter.MaxCharactersPerToken + 1).ToString();
 
-        await Should.ThrowAsync<NachosValidationException>(
-            () => f.Service.GetOrCreateWorkspaceAsync("W", configuration: new WorkspaceConfiguration(CustomInstructions: text)));
-
+        Should.Throw<NachosValidationException>(() => Validator(counter).ValidateWorkspaceConfiguration(
+                new WorkspaceConfiguration(CustomInstructions: new string('x', InstructionLimit + 1))))
+            .Message.ShouldContain($"{InstructionLimit} characters");
         counter.Inputs.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Instructions_AtTheCharacterLimit_AreCounted()
+    {
+        var counter = new SpyCounter();
+        var text = new string('x', InstructionLimit);
+
+        // Refused for its tokens, at four characters each, so it passed the character limit.
+        Should.Throw<NachosValidationException>(() => Validator(counter).ValidateMessages([Instructed(text)]))
+            .Message.ShouldContain("token limit");
+        counter.Inputs.ShouldBe([text]);
+    }
+
+    [Fact]
+    public void Instructions_ABatchRepeats_AreCountedOnce()
+    {
+        var counter = new SpyCounter();
+
+        Validator(counter).ValidateMessages([.. Enumerable.Range(0, 100).Select(_ => Instructed(new string('x', 4_000)))]);
+
+        counter.Inputs.Count.ShouldBe(1);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public void DistinctInstructions_OfARequest_HaveATotalLimit(int over, bool refused)
+    {
+        var counter = new SpyCounter();
+        const int Length = 5_000;
+        var count = InputLimits.MaxInstructionCharactersPerRequest / Length;
+        MessageCreate[] messages =
+        [
+            .. Enumerable.Range(0, count).Select(i => Instructed(
+                ((char)('a' + i)).ToString() + new string('x', Length - 1 + (i == 0 ? over : 0)))),
+        ];
+
+        if (refused)
+        {
+            Should.Throw<NachosValidationException>(() => Validator(counter).ValidateMessages(messages))
+                .Message.ShouldContain($"{InputLimits.MaxInstructionCharactersPerRequest} characters");
+            counter.Inputs.ShouldBeEmpty();
+        }
+        else
+        {
+            Validator(counter).ValidateMessages(messages);
+            counter.Inputs.Count.ShouldBe(count);
+        }
     }
 }
