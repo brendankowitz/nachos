@@ -258,8 +258,9 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// deleted, or a lease session that is gone, the result is discarded and the items complete as
     /// <see cref="SqlWorkQueue.ResourceDeleted"/>), the lease's work items (succeeded), the collections (created for
     /// inserts; then the dream counters, in <c>Id</c> order), the conclusions (inserts; then one update per corroborated or replaced row, in <c>Id</c> order), and last the
-    /// lease release. Corroboration and replacement targets are read first, from the snapshot: a target tombstoned after
-    /// that read still has its collection's <c>LastActivityAt</c> bumped, but its row is not changed.
+    /// lease release. Corroboration and replacement targets are read first, from the snapshot: a corroboration target
+    /// tombstoned after that read still has its collection's <c>LastActivityAt</c> bumped, but its row is not changed, and a
+    /// replacement target gone by its update fails the whole commit (<see cref="RequireReplaced"/>).
     /// </remarks>
     public async Task CommitDerivationAsync(WorkLease lease, DerivationChanges changes, CancellationToken ct)
     {
@@ -357,10 +358,10 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// One transaction (D37): the workspace's S admission (<see cref="WriteAdmission.AdmitWorkspaceAsync"/>), the row's
     /// collection support lock (<see cref="LockSupportAsync"/>), the row's tombstone, then
     /// <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when no live row matched.
-    /// </remarks>
-    /// <remarks>
+    /// <para>
     /// Retried as a dream producer is (<see cref="DeadlockRetry"/>): each attempt is its own transaction, and a tombstone
     /// of a row already tombstoned writes nothing.
+    /// </para>
     /// </remarks>
     public async Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct)
     {

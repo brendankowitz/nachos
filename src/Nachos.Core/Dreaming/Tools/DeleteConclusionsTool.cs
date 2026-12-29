@@ -28,7 +28,7 @@ namespace Nachos.Core.Dreaming.Tools;
 /// <para>
 /// The check proves that the replacement exists, as described, when the deletion is staged; it does not prove that the
 /// replacement makes the target outdated. The fenced commit rechecks only
-/// that the replacement is still live. Nothing is written here: the run's
+/// that the replacement is still live and that the target reads as it did when staged. Nothing is written here: the run's
 /// fenced commit tombstones what is still in the collection, with the support cascade (D27). Bound to one run's
 /// <see cref="DreamStagedChanges"/>.
 /// </para>

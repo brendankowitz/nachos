@@ -252,8 +252,7 @@ canonical text and in telemetry.
 | Outcome | Meaning |
 | --- | --- |
 | `succeeded` | The dream finished without a partial reason (two specialists for `omni`, one for `card_refresh`). |
-| `partially_succeeded` | One specialist failed, or a commit dropped a row. The reasons are `card_conflict`, `deduction_failed`, `induction_failed`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
-| `partially_succeeded` | One specialist failed, a commit dropped a row, or a specialist ran out of `Dream:MaxInputTokens` (logged as a warning). The reasons are `card_conflict`, `card_cleared`, `deduction_failed`, `induction_failed`, `input_budget`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
+| `partially_succeeded` | One specialist failed, a commit dropped a row, or a specialist ran out of `Dream:MaxInputTokens` (logged as a warning). The reasons are `card_conflict`, `card_cleared`, `card_kept`, `deduction_failed`, `induction_failed`, `input_budget`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
 | `deleted` | The resource was deleted first (`resource_deleted`, `superseded_by_workspace_deletion`). |
 | `failed` | Dead-lettered after repeated failures. |
 
@@ -295,8 +294,12 @@ Deletion keeps dreamed conclusions honest.
 - The affected pairs include the pair that owned a conclusion that was removed. A **session
   purge** refreshes the pairs whose own conclusions it removed, even when nothing depended on
   them. A direct `DELETE .../conclusions/{id}` refreshes its own pair too.
-- Deletion never erases peer card entries by itself; only a refresh that may write the card can
-  change them. When the workspace's `peer_card.create` is `false`, the queued refresh ends as
+- Deletion does not erase peer card entries by itself; only a refresh that may write the card can
+  change them. The exception is a refresh whose card write is refused four times in a row: the card
+  is then emptied and one fresh refresh queued (`card_cleared`), unless it was written with
+  `PUT .../card` after that last run read it, which is kept (`card_kept`; check that it does not
+  repeat a deleted fact). Both are logged as errors. A refresh that is dead-lettered leaves the card
+  as it was. When the workspace's `peer_card.create` is `false`, the queued refresh ends as
   `cancelled_disabled`, so an entry learned from deleted content stays until you edit the card with
   `PUT .../card`, or card creation is enabled again and a later dream updates it.
 - A purge never fails because its workspace is being deleted: it skips the refresh.

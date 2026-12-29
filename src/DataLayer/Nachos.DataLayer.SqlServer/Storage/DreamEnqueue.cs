@@ -136,7 +136,7 @@ internal static class DreamEnqueue
     /// <remarks>
     /// The items are found by an unlocked read (every producer of the unit is serialized by its application lock, so each
     /// committed insert is visible), then update-locked one at a time by clustered key in ascending id, as a claim locks the
-    /// unit's first open row before anything else of it and a worker locks only its item's row (D26, spec §13.1). Each row
+    /// unit's first open row before anything else of it and a worker locks only its item's row, except a card refresh commit queuing its successor, which holds that application lock (D26, spec §13.1). Each row
     /// is re-read under its lock; one a worker ended meanwhile is no longer open and drops out (an ended item never
     /// reopens), and a started_at a worker set meanwhile is seen. Index keys are locked only by the promotion, under the
     /// row it already holds. Seeking the unit index under update locks instead would hold a key a claim holding the first
