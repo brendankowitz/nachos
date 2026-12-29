@@ -9,7 +9,9 @@ namespace Nachos.Mcp;
 /// <summary>
 /// Keeps what a request carries out of the MCP SDK's log entries. The SDK logs tool and method names, ids and reasons exactly
 /// as the caller sent them, and whole messages, memory text included, at Trace. This wraps the factory the SDK creates its
-/// loggers from, not a log filter, so no configured level or provider can bring that text back. Other loggers pass through.
+/// loggers from, not a log filter, so no configured level or provider can bring that text back. It covers the SDK's own
+/// entries only: other loggers pass through, and ASP.NET's routing, for one, names the paths of inner requests at Debug, ids
+/// included, as it does over REST.
 /// </summary>
 internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
 {
