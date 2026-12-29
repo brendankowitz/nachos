@@ -318,7 +318,7 @@ public sealed partial class ReconcilerService : BackgroundService
             // With nothing embedded yet, only rejections by a generator shown to work are worth reading past.
             if (added.Count > 0 && embedded == 0
                 && !(added.All(f => IsRejection(f.Error))
-                     && (generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false)).Value))
+                     && (generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false))))
             {
                 break;
             }
