@@ -2,7 +2,7 @@
 
 Nachos is an MIT-licensed .NET 10 memory service for stateful agents. It stores workspaces, peers, sessions and messages, and forms conclusions from them in the background. It runs in process (`INachosClient`) or as an HTTP API that follows the Honcho v3 API shape, on an in-memory or SQL Server store.
 
-It is pre-release and publishes no packages or images. Routes that are not built (workspace chat, webhooks, scopes, MCP) answer `501`. See the [README](README.md) for what works today and its limits. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) also describes work that does not exist yet.
+It is pre-release and publishes no packages or images. Routes that are not built (workspace chat, webhooks, scopes, session clone, message upload, dream runs) answer `501`; the list is in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs). There is no MCP server yet. See the [README](README.md) for what works today and its limits. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) also describes work that does not exist yet.
 
 ## Project map
 
@@ -14,10 +14,11 @@ It is pre-release and publishes no packages or images. Routes that are not built
 | `src/DataLayer` | In-memory and SQL Server providers; two database projects that own the DDL |
 | `src/Nachos.Api`, `Nachos.Client`, `Nachos.Cli` | HTTP API, HTTP client, `nachos` command line |
 | `src/Nachos.Worker`, `Nachos.AppHost`, `Nachos.ServiceDefaults` | Background host, Aspire local host, telemetry and health |
-| `test` | One test project per area; `Nachos.Testing` (shared contract tests), `evals`, `conformance` (Python and TypeScript SDK smoke), `contracts` (wire manifest) |
+| `test` | One test project per area; `Nachos.Testing` (shared contract tests), `Nachos.Benchmarks`, `evals`, `conformance` (Python and TypeScript SDK smoke), `contracts` (wire manifest) |
 | `eng` | `ci` scripts and workflow guards, `conformance` launcher, `contracts` exporter, `docker`, `DocsGen`, third-party `licenses` |
 | `infra`, `azure.yaml` | Bicep and `azd` definitions, validated offline |
 | `docs` | `site` (published docs), `superpowers` (spec and plans), ADRs, invariants |
+| `research` | Measurement and feasibility notes |
 
 ### Allowed dependencies
 
@@ -47,26 +48,29 @@ dotnet test test/Nachos.Core.Tests -c Release --filter "FullyQualifiedName~Signi
 
 A full build prints `CS1573` and `CS0419` warnings from the XML export that [DocsGen](eng/DocsGen/README.md) uses. Other warnings are errors.
 
-| Run `dotnet test <project> -c Release` | Local time | Needs |
-| --- | --- | --- |
-| `test/Nachos.Api.Tests` | 4 min | |
-| `test/Nachos.Core.Tests` | 20 s | Real-model tests skip unless `NACHOS_LOCAL_MODEL_DIR` is set |
-| `test/Nachos.DataLayer.InMemory.Tests` | 11 s | |
-| `test/Nachos.Client.Tests`, `test/evals/Nachos.Evals.Tests` | 10 s each | |
-| `test/Nachos.DocsGen.Tests` | 10 s | `NACHOS_DOCSGEN_TEST_ROOT` set to the repository root |
-| `test/Nachos.Abstractions.Tests`, `Nachos.Worker.Tests`, `Nachos.Architecture.Tests` | 2 s each | |
-| `test/Nachos.Infra.Tests` | seconds without Bicep | Bicep CLI 0.48.1+, `bash`, `pwsh`; without them tests skip or fail |
-| `test/Nachos.DataLayer.SqlServer.Tests`, `Nachos.Cli.Tests`, `Nachos.AppHost.Tests` | about 67 min together on CI | Docker |
+`dotnet test <project> -c Release` runs one project. Most take seconds; `Nachos.Core.Tests` about 20 s and `Nachos.Api.Tests` about 4 min.
 
-`dotnet test Nachos.slnx -c Release` runs everything, so it needs Docker and `NACHOS_DOCSGEN_TEST_ROOT`.
+- `Nachos.DocsGen.Tests` needs the repository root: `NACHOS_DOCSGEN_TEST_ROOT="$PWD" dotnet test test/Nachos.DocsGen.Tests -c Release`. In PowerShell, set `$env:NACHOS_DOCSGEN_TEST_ROOT = $PWD.Path` first.
+- `Nachos.Core.Tests` skips the real-model tests unless `NACHOS_LOCAL_MODEL_DIR` is set.
+- `Nachos.Infra.Tests` needs Bicep CLI 0.48.1+, `bash` and `pwsh`; without them tests skip or fail.
+- `Nachos.DataLayer.SqlServer.Tests`, `Nachos.Cli.Tests` and `Nachos.AppHost.Tests` need Docker (together about 67 min on CI).
+- `dotnet test Nachos.slnx -c Release` runs everything, so it needs Docker and the DocsGen variable.
+- Store contract tests are written once in `test/Nachos.Testing` and run by both provider test projects. Add store behaviour there.
+
+The SQL Server and CLI tests that need no Docker (bash or PowerShell):
+
+```bash
+dotnet test test/Nachos.DataLayer.SqlServer.Tests -c Release --filter 'FullyQualifiedName~.DacpacCatalogTests.|FullyQualifiedName~.DatabaseOptionsTests.|FullyQualifiedName~.DeployReportClassifierTests.|FullyQualifiedName~.DeployScriptAnalysisTests.|FullyQualifiedName~.NoEfMigrationsTests.|FullyQualifiedName~.SchemaDeployerGuardTests.|FullyQualifiedName~.SchemaGateTests.|FullyQualifiedName~.SqlFilterCompilerTests.'
+dotnet test test/Nachos.Cli.Tests -c Release --filter 'FullyQualifiedName!~.GrantCommandTests.&FullyQualifiedName!~.SchemaCommandTests.&FullyQualifiedName!~.ServerErrorDisclosureTests.&FullyQualifiedName!~.EmbeddingCommandTests.'
+```
 
 ### The CI slices (PowerShell 7)
 
 [`eng/ci/Invoke-CheckedTests.ps1`](eng/ci/Invoke-CheckedTests.ps1) `-Slice Portable|Sql|Schema|Infra` runs what CI runs. Build Release first.
 
-- `Portable` runs every test project except Infra, with the Docker tests filtered out of the three mixed projects. On CI it takes about 3 min 15 s on Ubuntu; on Windows the build takes about 2 min 20 s and the tests about 4 min.
+- `Portable` runs every test project except Infra, without the Docker tests (about 3 min on CI's Ubuntu, longer on Windows).
 - `Sql` runs the three Docker projects without filters. `Schema` runs the schema subset (about 32 min on CI).
-- It fails on skipped tests. For `Portable`, fetch both local models and set `NACHOS_LOCAL_MODEL_DIR`, as [`ci.yml`](.github/workflows/ci.yml) does.
+- It fails on skipped tests, except the POSIX-only Infra tests on Windows. For `Portable`, fetch both local models and set `NACHOS_LOCAL_MODEL_DIR`, as [`ci.yml`](.github/workflows/ci.yml) does.
 - It refuses stale results. Delete `artifacts/ci/tests/<Slice>` before a rerun.
 - A new test project must be added to a lane in this script, or the script stops.
 
@@ -79,23 +83,23 @@ A full build prints `CS1573` and `CS0419` warnings from the XML export that [Doc
 
 ## Docker and the Full-Text Search image
 
-- The SQL Server tests build [`eng/docker/mssql-fts`](eng/docker/mssql-fts/Dockerfile) themselves (SQL Server 2025 plus Full-Text Search) through Testcontainers. The AppHost builds the same Dockerfile. The build downloads from `mcr.microsoft.com` and `packages.microsoft.com` and takes about 1 min on CI.
-- Some SQL tests and the CLI tests use the stock SQL Server 2025 image.
-- These tests have no skip path for a missing Docker: they fail. Without Docker, run the projects that do not need it, or the `Portable` slice.
-- The image and both test fixtures pin the same SQL Server cumulative update. Change them together.
+- The SQL Server tests and the AppHost build [`eng/docker/mssql-fts`](eng/docker/mssql-fts/Dockerfile) (SQL Server 2025 plus Full-Text Search) themselves. Some SQL tests and the CLI tests use the stock image.
+- Without Docker these tests fail; they do not skip. The image and the test fixtures pin the same SQL Server update, so change them together.
 
 ## Rules that are enforced
 
 - [`Directory.Build.props`](Directory.Build.props): `net10.0`, nullable, warnings as errors, latest recommended analyzers.
 - Package versions live only in [`Directory.Packages.props`](Directory.Packages.props), with transitive pinning. A `Version` on a `PackageReference` fails restore (`NU1008`). There are no NuGet lock files; npm and Python use lock files.
-- The dacpac is the only source of DDL. `NoEfMigrationsTests` rejects EF migrations and schema-creating calls in the SQL Server provider.
-- Tests read the wire manifest: every route in it is mapped, routes that are not built answer `501`, and contract shapes are compared with it.
+- The dacpac is the only source of table DDL; the full-text index is created at runtime ([ADR-0001](docs/adr/adr-0001-database-project-owns-the-schema.md)). `NoEfMigrationsTests` rejects EF migrations and schema-creating calls in the SQL Server provider.
+- Tests read the wire manifest: every route in it is mapped, routes that are not built answer `501`, and contract shapes are compared with it. An option that is not supported on a built route answers `422` and is never ignored.
 - The CLI and API outputs must carry `THIRD-PARTY-NOTICES.md` and the vendor license files byte for byte (`NoticeTests`). Updating one of those packages means updating the paths too.
-- Workflow guards in `eng/ci` and `Nachos.Infra.Tests` check workflow shape and reject unattended Azure commands in `.github` and `eng`.
+- Workflow guards in `eng/ci` and `Nachos.Infra.Tests` check workflow shape and reject unattended Azure commands.
 
 Followed in the code, but not enforced: file-scoped namespaces, `sealed` types by default, Shouldly assertions, test names as `Subject_Behavior` (noted in [`.editorconfig`](.editorconfig)), and versioned prompt files (`Prompts/<name>.v1.md`) next to the feature that uses them.
 
 ## Where things are written down
+
+Before you change code, read the matching invariant and ADR.
 
 - [Design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) and [milestone plans](docs/superpowers/plans).
 - [Invariants](docs/invariants.md): rules a change must keep.
@@ -105,10 +109,10 @@ Followed in the code, but not enforced: file-scoped namespaces, `sealed` types b
 
 ## Hard limits
 
-- **Clean room** ([spec section 3](docs/superpowers/specs/2026-10-07-nachos-design.md#3-clean-room-and-licensing-rules)). Do not read or copy Honcho source, SDK source, tests or prompt text. The upstream SDKs are black-box test clients only.
+- **Clean room** ([spec section 3](docs/superpowers/specs/2026-10-07-nachos-design.md#3-clean-room-and-licensing-rules)). Do not read or copy Honcho source, SDK or MCP server source, tests or prompt text. The upstream SDKs are black-box test clients only.
 - **Licenses.** Check the license of any dependency you add or upgrade against spec section 3. Review enforces this, not tooling.
-- **Azure and live models** ([spec 18.3](docs/superpowers/specs/2026-10-07-nachos-design.md#183-azure-deployment-consent-owner-rule-normative)). Deploy or change nothing in Azure, run no `what-if` or preview, and run no live eval without the owner's explicit consent for that run.
-- **SDK exceptions.** Agents never add or edit an entry in `test/conformance/sdk-exceptions.json`. Only the owner does, or an agent commits one quoting the owner's verbatim approval of that exact entry ([M4 plan, Task 8](docs/superpowers/plans/2026-12-11-nachos-m4-dialectic.md#task-8-api-route-auth-client-conformance)).
+- **Azure and live models** ([spec 18.3](docs/superpowers/specs/2026-10-07-nachos-design.md#183-azure-deployment-consent-owner-rule-normative)). Agents never run live evals; only the owner dispatches and approves them. Run no command that creates, changes or deletes an Azure resource (a schema publish or image push included), and no `what-if` or preview, unless the owner approved that action and target in an issue or pull request comment. One approval covers one run. Agents never create, store or rotate Azure credentials or repository secrets.
+- **SDK exceptions.** Only the owner edits `test/conformance/sdk-exceptions.json`. Agents never add, change or remove an entry. If one seems needed, ask the owner to make the edit. This is stricter than the [M4 plan, Task 8](docs/superpowers/plans/2026-12-11-nachos-m4-dialectic.md#task-8-api-route-auth-client-conformance), which let an agent commit an approved entry.
 - **Public repository.** No secrets, real user data, or details of unfixed security problems in commits, issues, pull requests or tests.
 - **Never weaken or skip** a test or workflow guard to get a green run.
 
