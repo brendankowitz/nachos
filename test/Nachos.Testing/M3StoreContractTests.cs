@@ -102,6 +102,27 @@ public abstract class M3StoreContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task ListPending_Skip_LeavesOutTheOldest_AcrossKindsAndWorkspaces()
+    {
+        var (store, _) = await NewStoreAsync();
+        foreach (var content in new[] { "one", "two" })
+        {
+            var (workspace, session) = await NewSessionAsync(store);
+            await store.Sessions.AddPeersAsync(workspace, session, Members("alice", "bob"), Ct);
+            await store.Conclusions.InsertAsync(
+                workspace, [new NewConclusion("alice", "bob", session, ConclusionLevel.Explicit, content, null, [], null)], Ct);
+            await store.Messages.AppendAsync(
+                workspace, session, new MessageAppend([Msg("bob", content)], Chunks: [[content]]), Ct);
+        }
+
+        var all = await store.Embeddings.ListPendingAsync(100_000, Ct);
+
+        (await store.Embeddings.ListPendingAsync(2, 1, Ct)).ShouldBe(all.Skip(1).Take(2));
+        (await store.Embeddings.ListPendingAsync(100_000, all.Count - 1, Ct)).ShouldBe(all.Skip(all.Count - 1));
+        (await store.Embeddings.ListPendingAsync(10, all.Count, Ct)).ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task ChunkEmbedding_SaveAndMarkFailed_LeaveTheBacklog()
     {
         var (store, _) = await NewStoreAsync();

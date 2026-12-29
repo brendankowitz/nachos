@@ -128,25 +128,46 @@ public sealed class ReconcilerTests
     }
 
     [Fact]
-    public async Task RejectedConclusion_CountsInTicksThatEmbedSomething_ThenIsMarkedFailed()
+    public async Task RejectedConclusion_AloneInTheBacklog_IsMarkedFailedAfterTheAllowedTicks()
     {
         await using var fixture = new WorkerFixture(handlerType: null);
         await fixture.SeedAsync();
         var generator = new SelectiveEmbeddings { Rejected = { "poison" } };
         await InsertAsync(fixture.Store, "alice likes tea", "poison");
 
-        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingMaxAttempts = 2);
-        // Tick 1: the batch fails, then each conclusion alone; tea is saved, so the poison's rejection counts.
-        // The ticks after retry the poison alone: a rejection of everything with nothing embedded does not count.
-        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 4, Interval);
-        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Single().Content.ShouldBe("poison");
-
-        // With another conclusion embedded in the same tick, the second rejection counts and marks it failed.
-        await InsertAsync(fixture.Store, "alice owns a cat");
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingMaxAttempts = 3);
+        // Tick 1 saves the tea, so the rejection counts. Later ticks hold the poison alone: the generator embeds the
+        // probe, so those rejections count too.
         await Pump.UntilAsync(fixture.Clock, async () => (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Count == 0, Interval);
+
         generator.Calls.Take(2).ShouldBe([["alice likes tea", "poison"], ["alice likes tea"]]);
-        (await QueryAsync(fixture.Store, "alice owns a cat")).Select(m => m.Conclusion.Content)
-            .ShouldBe(["alice owns a cat", "alice likes tea"], ignoreOrder: true);
+        generator.Calls.Count(call => call is ["poison"]).ShouldBe(3);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(16)]
+    public async Task RejectedRowsAtTheHead_DoNotHoldBackTheRows_BehindThem(int batchSize)
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        string[] bad = [.. Enumerable.Range(0, 64).Select(i => $"poison {i}")];
+        var generator = new SelectiveEmbeddings();
+        foreach (var content in bad)
+        {
+            generator.Rejected.Add(content);
+        }
+
+        await InsertAsync(fixture.Store, bad);
+        fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        await InsertAsync(fixture.Store, "alice likes tea");
+
+        await using var reconciler = await StartAsync(
+            fixture, fixture.Store, generator, options => options.EmbeddingBatchSize = batchSize);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, Interval);
+
+        generator.Calls.ShouldContain(call => call.SequenceEqual(new[] { "alice likes tea" }));
+        (await fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Count.ShouldBe(64);
     }
 
     [Fact]

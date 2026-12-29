@@ -28,13 +28,14 @@ namespace Nachos.Core.Worker;
 /// </para>
 /// <para>
 /// Embedding: pending conclusions are embedded oldest first in batches of
-/// <see cref="ReconcilerOptions.EmbeddingBatchSize"/>, while batches come back full (at most 100 batches per tick). When a
+/// <see cref="ReconcilerOptions.EmbeddingBatchSize"/>, while batches come back full (at most 100 batches per tick),
+/// reading past the items that failed, so rejected items at the head of the backlog cannot hold back the rest. When a
 /// batch call fails each of its conclusions is retried alone, so one bad conclusion cannot hold back the rest; but a
 /// failure that would fail any input ends the step for the tick instead: the service failing (429, 503, a gateway error,
 /// a timeout, a connection error; not 500, which one input can provoke) or a misconfigured generator (401, 403, 404,
 /// vectors of the wrong number or size). Such failures never count. Any other failure counts only when another
-/// embedding of the tick succeeded, or when the service rejected that input (HTTP 400) and not every failure of the
-/// tick was a rejection, so a setting that makes every request a 400 cannot fail the whole backlog. During an outage
+/// embedding of the tick succeeded, or when the service rejected that input (HTTP 400) and then embedded a short fixed
+/// probe text, so a setting that makes every request a 400 cannot fail the whole backlog. During an outage
 /// nothing counts. A conclusion with
 /// <see cref="ReconcilerOptions.EmbeddingMaxAttempts"/> counted failures, at most one per tick, is marked failed and
 /// leaves the backlog (until its content is replaced). Failure counts live in memory and restart with the lease holder.
@@ -51,6 +52,9 @@ public sealed partial class ReconcilerService : BackgroundService
 {
     /// <summary>Bounds one tick's embedding work, so the other steps run even under a large backlog.</summary>
     private const int MaxBatchesPerTick = 100;
+
+    /// <summary>Embedded when every input of a tick was rejected, to tell bad inputs from a generator that rejects all.</summary>
+    private const string ProbeText = "embedding health check";
 
     private readonly IMemoryStore _store;
     private readonly TimeProvider _clock;
@@ -285,10 +289,13 @@ public sealed partial class ReconcilerService : BackgroundService
     {
         var embedded = 0;
         var failures = new List<(PendingEmbedding Pending, Exception Error)>();
+        bool? generatorWorks = null;
         IReadOnlyList<PendingEmbedding> previous = [];
         for (var batch = 0; batch < MaxBatchesPerTick; batch++)
         {
-            var pending = await _store.Embeddings.ListPendingAsync(_options.EmbeddingBatchSize, ct).ConfigureAwait(false);
+            // Items that failed stay at the head of the backlog, so skipping as many as have failed reads past them.
+            var pending = await _store.Embeddings.ListPendingAsync(_options.EmbeddingBatchSize, failures.Count, ct)
+                .ConfigureAwait(false);
             // A save that did not take (the store kept the conclusion pending) would otherwise repeat one batch for the rest of the tick.
             if (pending.Count == 0 || pending.Select(FailureKey).SequenceEqual(previous.Select(FailureKey)))
             {
@@ -297,8 +304,21 @@ public sealed partial class ReconcilerService : BackgroundService
 
             var failed = failures.Count;
             embedded += await EmbedBatchAsync(generator, pending, failures, ct).ConfigureAwait(false);
-            // A failed conclusion stays pending, so keep going only after a clean, full batch.
-            if (failures.Count > failed || pending.Count < _options.EmbeddingBatchSize)
+            if (pending.Count < _options.EmbeddingBatchSize)
+            {
+                break;
+            }
+
+            var added = failures.Skip(failed).ToList();
+            if (added.Any(f => IsBatchWide(f.Error, ct)))
+            {
+                break;
+            }
+
+            // With nothing embedded yet, only rejections by a generator shown to work are worth reading past.
+            if (added.Count > 0 && embedded == 0
+                && !(added.All(f => IsRejection(f.Error))
+                     && (generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false)).Value))
             {
                 break;
             }
@@ -306,18 +326,22 @@ public sealed partial class ReconcilerService : BackgroundService
             previous = pending;
         }
 
-        // When every failure is a rejection and nothing was embedded, the cause is more likely the request (a setting the
-        // model refuses) than each conclusion, so none counts: a configuration mistake must not fail the whole backlog.
-        var everyFailureRejected = failures.All(f => IsRejection(f.Error));
+        // When nothing was embedded, a rejection may be of the request (a setting the model refuses) rather than of the
+        // input, so it counts only once the probe has been embedded: a configuration mistake must not fail the backlog.
+        if (embedded == 0 && failures.Any(f => IsRejection(f.Error)))
+        {
+            generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false);
+        }
+
         var counted = failures
-            .Where(f => !IsBatchWide(f.Error, ct) && (embedded > 0 || (IsRejection(f.Error) && !everyFailureRejected)))
+            .Where(f => !IsBatchWide(f.Error, ct) && (embedded > 0 || (IsRejection(f.Error) && generatorWorks == true)))
             .ToList();
         if (counted.Count < failures.Count)
         {
             LogServiceUnavailable(failures.Count - counted.Count);
         }
 
-        TrackFailedTick(embedded, failures, ct);
+        TrackFailedTick(embedded > 0 || generatorWorks == true, failures, ct);
 
         var markedFailed = 0;
         foreach (var (pending, _) in counted)
@@ -329,9 +353,9 @@ public sealed partial class ReconcilerService : BackgroundService
     }
 
     /// <summary>Counts consecutive ticks in which embeddings failed and none succeeded, and escalates a long run.</summary>
-    private void TrackFailedTick(int embedded, List<(PendingEmbedding Pending, Exception Error)> failures, CancellationToken ct)
+    private void TrackFailedTick(bool generatorWorked, List<(PendingEmbedding Pending, Exception Error)> failures, CancellationToken ct)
     {
-        if (embedded > 0 || failures.Count == 0)
+        if (generatorWorked || failures.Count == 0)
         {
             _failedEmbeddingTicks = 0;
             return;
@@ -351,6 +375,20 @@ public sealed partial class ReconcilerService : BackgroundService
         else
         {
             LogEmbeddingMisconfigured(last, _failedEmbeddingTicks);
+        }
+    }
+
+    /// <summary>Whether the generator embeds <see cref="ProbeText"/>.</summary>
+    private static async Task<bool> ProbeAsync(IEmbeddingGenerator<string, Embedding<float>> generator, CancellationToken ct)
+    {
+        try
+        {
+            var probe = await generator.GenerateAsync([ProbeText], cancellationToken: ct).ConfigureAwait(false);
+            return probe.Count == 1 && probe[0].Vector.Length == VectorSpace.Dimensions;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false;
         }
     }
 
