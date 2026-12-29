@@ -7,7 +7,8 @@ namespace Nachos.Core.Dreaming;
 /// (<see cref="ToCommit"/>). A model's call reaches storage only through it.
 /// </summary>
 /// <remarks>
-/// It never holds a conclusion both staged for deletion and cited as evidence (a deletion's replacement or a card source)
+/// It never holds a conclusion both staged for deletion and cited as evidence (a new conclusion's source, a deletion's replacement or a card
+/// source)
 /// in this run: the commit's support cascade would otherwise take the evidence with the deletion (dream-evidence@2). Not
 /// thread-safe: the agent loop invokes one tool at a time.
 /// </remarks>
@@ -32,7 +33,7 @@ public sealed class DreamStagedChanges
     /// <summary>Stages <paramref name="conclusions"/> for creation, after those staged before.</summary>
     /// <exception cref="ArgumentException">
     /// A conclusion is not one a dream creates: its level is explicit, or it has fewer sources than its level needs (two
-    /// distinct for an inductive one, one otherwise).
+    /// distinct for an inductive one, one otherwise), or a source is staged for deletion. Nothing is staged.
     /// </exception>
     public void Create(IReadOnlyList<NewConclusion> conclusions)
     {
@@ -53,10 +54,13 @@ public sealed class DreamStagedChanges
             }
         }
 
+        string[] sources = [.. conclusions.SelectMany(c => c.SourceIds)];
+        RequireNotTombstoned(sources, nameof(conclusions));
         _created.AddRange(conclusions);
+        _cited.UnionWith(sources);
     }
 
-    /// <summary>The public ids of every conclusion this run cited as a replacement or a card source, in any call.</summary>
+    /// <summary>The public ids of every conclusion this run cited as a source, a replacement or a card source, in any call.</summary>
     public IReadOnlySet<string> CitedConclusionIds => _cited;
 
     /// <summary>

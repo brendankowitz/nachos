@@ -324,6 +324,48 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task SourceOfAStagedConclusionCannotBeDeletedNorADeletedOneCited()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var m = await SeedAsync(f);
+
+        foreach (var inductive in new[] { false, true })
+        {
+            JsonObject Creation() => DreamArgs.Deletions(inductive
+                ? new JsonObject
+                {
+                    ["content"] = "alice is settled", ["pattern_type"] = "preference", ["confidence"] = "high",
+                    ["source_ids"] = DreamArgs.Ids([m.Target.PublicId, m.Other.PublicId]),
+                }
+                : new JsonObject
+                {
+                    ["content"] = "alice is in Portugal", ["kind"] = "deductive",
+                    ["source_ids"] = DreamArgs.Ids([m.Target.PublicId]),
+                });
+            var deletion = DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Replacement.PublicId));
+            AIFunction Create(DreamStagedChanges into) => inductive
+                ? new CreateInductiveConclusionsTool(f.Conclusions, DreamToolKit.Context(), into)
+                : new CreateDeductiveConclusionsTool(f.Conclusions, DreamToolKit.Context(), into);
+            DeleteConclusionsTool Delete(DreamStagedChanges into) =>
+                new(f.Conclusions, DreamToolKit.Context(), into, maxDeletions: 25);
+
+            var createdFirst = new DreamStagedChanges();
+            (await CallAsync(Create(createdFirst), Creation())).ContainsKey("error").ShouldBeFalse();
+            var refusedDelete = Error(await CallAsync(Delete(createdFirst), deletion.DeepClone().AsObject()));
+            refusedDelete.ShouldContain("items[0].id");
+            refusedDelete.ShouldContain($"'{m.Target.PublicId}'");
+            createdFirst.TombstonedConclusionIds.ShouldBeEmpty();
+
+            var deletedFirst = new DreamStagedChanges();
+            (await CallAsync(Delete(deletedFirst), deletion)).ContainsKey("error").ShouldBeFalse();
+            var refusedCreate = Error(await CallAsync(Create(deletedFirst), Creation()));
+            refusedCreate.ShouldContain("source_ids");
+            refusedCreate.ShouldContain($"'{m.Target.PublicId}'");
+            deletedFirst.Created.ShouldBeEmpty();
+        }
+    }
+
+    [Fact]
     public void StagedChangesNeverDeleteWhatTheyCite()
     {
         // The staging area holds the rule itself, whichever tool stages through it.
@@ -337,8 +379,13 @@ public sealed class DreamEvidenceToolTests
         Should.Throw<ArgumentException>(() => staged.Tombstone([new("d", "e", "text d"), new("e", "f", "text e")]), "e is deleted in the same call");
         Should.Throw<ArgumentException>(() => staged.SetCard(["IDENTITY: Al"], ["a"]), "a is staged for deletion");
 
+        Should.Throw<ArgumentException>(() => staged.Create([Derived("a")]), "a is staged for deletion");
+        staged.Created.ShouldBeEmpty();
+        staged.Create([Derived("g")]);
+        Should.Throw<ArgumentException>(() => staged.Tombstone([new("g", "h", "text g")]), "g is cited as a source");
+
         staged.TombstonedConclusionIds.ShouldBe(["a"]);
-        staged.CitedConclusionIds.ShouldBe(["b", "c"], ignoreOrder: true);
+        staged.CitedConclusionIds.ShouldBe(["b", "c", "g"], ignoreOrder: true);
         staged.CardEntries.ShouldBe(["IDENTITY: Al"]);
     }
 
@@ -386,6 +433,9 @@ public sealed class DreamEvidenceToolTests
         await f.Store.PeerCards.SetAsync(MemoryFixture.W, "bob", "alice", entries, PeerCardAuthor.Api, Ct);
         return (await f.Store.PeerCards.GetAsync(MemoryFixture.W, "bob", "alice", Ct)).ShouldNotBeNull();
     }
+
+    private static NewConclusion Derived(string source) =>
+        new("bob", "alice", null, ConclusionLevel.Deductive, "text", null, [source], null);
 
     private static void ShouldStageNothing(DreamStagedChanges staged, string? because = null)
     {
