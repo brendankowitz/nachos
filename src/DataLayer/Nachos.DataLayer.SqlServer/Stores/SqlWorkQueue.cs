@@ -369,6 +369,7 @@ internal sealed partial class SqlWorkQueue(SqlStoreRuntime runtime) : IWorkQueue
     /// Completes the items of a commit that goes on to write results. A deletion job can cancel a unit's items without
     /// fencing a lease first taken while the job was running, so an item that is gone makes this a lost lease: the caller's
     /// transaction rolls back, and a result derived from deleted data cannot reach a new resource of the same name.
+    /// The rollback also leaves the lease row held, so the unit can be leased again only once the lease expires.
     /// </summary>
     /// <exception cref="LeaseLostException">An item the lease claimed is gone or closed.</exception>
     internal static async Task CompleteResultItemsAsync(
