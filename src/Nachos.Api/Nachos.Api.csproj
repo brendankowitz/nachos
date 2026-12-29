@@ -8,11 +8,14 @@
     <InternalsVisibleTo Include="Nachos.Api.Tests" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
     <PackageReference Include="Microsoft.Identity.Web" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" />
     <PackageReference Include="Azure.Core" Aliases="global,AzureCore" />
     <PackageReference Include="Microsoft.Extensions.ApiDescription.Server" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Nachos.Hosting\Nachos.Hosting.csproj" />
+    <ProjectReference Include="..\Nachos.Client\Nachos.Client.csproj" />
+    <ProjectReference Include="..\Nachos.Mcp\Nachos.Mcp.csproj" />
     <ProjectReference Include="..\Nachos.Core\Nachos.Core.csproj" />
     <ProjectReference Include="..\Nachos.Abstractions\Nachos.Abstractions.csproj" />
     <ProjectReference Include="..\Nachos.ServiceDefaults\Nachos.ServiceDefaults.csproj" />
