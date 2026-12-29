@@ -19,8 +19,10 @@ milestone plans, and checked against the code.
 | [ADR-0008](adr-0008-membership-follows-arrival-order.md) | Session membership follows arrival order, not message dates | By 2026-12-11 | Accepted |
 | [ADR-0009](adr-0009-one-embedding-model-per-database.md) | One embedding model per database, stored at 1536 dimensions | 2026-11-08 | Accepted |
 | [ADR-0010](adr-0010-exact-vector-search-with-a-cap.md) | Vector search is exact, with a candidate cap for workspace search | 2026-10-07 | Accepted |
+| [ADR-0011](adr-0011-json-stored-as-text.md) | JSON is stored as checked text, not in the native `json` type | 2026-10-07 | Accepted |
 
-The date is the one the source gives for the decision. When the source gives none, it is the date of the source document.
+The date is the one the source gives for the decision. When the source gives none, it is the date of the source
+document. "By" marks the earliest later document that already relies on the decision.
 
 ## When to write a record
 

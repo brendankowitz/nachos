@@ -28,13 +28,13 @@ must succeed or fail together, they belong to **one** store method:
 - `IWorkQueue` has no general enqueue method. A producer whose work item must match another write enqueues it inside the store
   method that does that write.
 - One store instance is safe for concurrent use, so an implementation cannot share a `DbContext` between calls.
+  `StoreContractTests.GetOrCreate_IsIdempotentUnderConcurrency` overlaps calls on one store instance, in both providers.
 - Appended messages and their derivation work commit together. `WorkQueueContractTests.Append_EnqueuesRepresentationWork_Atomically`
   runs against both providers.
 
 ## Consequences
 
-A new atomic operation needs a new store method, or a new field on an existing request record, in both providers. In return,
-callers cannot leave a transaction open, and each store method can document its complete lock order.
+A new atomic operation needs a new store method, or a new field on an existing request record, in both providers.
 
 ## Sources
 

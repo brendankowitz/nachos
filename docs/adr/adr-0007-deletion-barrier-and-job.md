@@ -16,23 +16,26 @@ data under a resource that is being deleted.
 Deletion has two parts:
 
 1. **Acceptance.** One transaction locks the target row exclusively, marks it `Deleting` and enqueues a deletion job. The API
-   answers `202`. A repeated delete returns the same job.
+   answers `202`. A repeated delete returns the same job. Deleting a workspace that still has active sessions is refused
+   with `409`.
 2. **The job.** A worker cancels the target's other work, deletes its rows in bounded batches, and removes the target row last.
    After that, the name can be used again.
 
-While the target is `Deleting`, ordinary writes under it are refused with `409`. A late worker result is discarded.
+While the target is `Deleting`, ordinary API writes under it are refused with `409`. A derivation, summary or dream that finishes
+late is discarded.
 
 ## What must stay true
 
-- A write that adds or changes content under a workspace or session passes `WriteAdmission` in its own transaction. The admission
-  takes a shared lock on the parent row, held to the commit. Without a transaction, it throws. An update of the workspace row
-  itself checks the lifecycle state in its own `UPDATE` instead.
-- Acceptance takes its exclusive lock before it checks anything. Checking first would allow a race, for example with a new session.
+- `WriteAdmission` is the check that a write path uses against the barrier. It runs in the write's own transaction, and takes a
+  shared lock on the parent row, held to the commit. Without a transaction, it throws.
+- A write that updates the parent row itself checks the state through that `UPDATE` instead: a workspace update, a session update,
+  or an append, which allocates `Seq` on the session row.
+- Acceptance takes the exclusive lock on the target row before it checks that row's state or, for a workspace, its sessions.
+  Checking first would allow a race, for example with a new session.
 - Lock order is lease rows, then the workspace row, then session rows in `Id` order, then child rows.
-- Only the deletion job may write under a `Deleting` target. Its item must match the target's `DeletionJobId`, and its lease must
-  still be held.
+- A step of the deletion job is admitted only if its item matches the target's `DeletionJobId` and its lease is still held.
 - The job can stop and resume. Its progress is the set of rows still in the store; there is no separate checkpoint record.
-- If the job fails for good, the target stays `Deleting` and writes stay blocked.
+- If the job fails for good, the target stays `Deleting` and ordinary API writes stay blocked.
 
 `DeletionContractTests` and `DeletionPurgeContractTests` run against both providers. `SqlDeletionBarrierTests` covers the races
 in SQL Server.
@@ -40,7 +43,8 @@ in SQL Server.
 ## Consequences
 
 A new table under a session or workspace needs a step in the purge. A new write path needs an admission check. `202` means
-"accepted", not "gone"; clients follow the job through the workspace's jobs route.
+"accepted", not "gone". Clients follow a session's deletion through the workspace's jobs route. When a workspace deletion
+finishes, its job record is removed with it.
 
 ## Sources
 

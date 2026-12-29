@@ -24,11 +24,14 @@ A worker can also stop for a while, lose its lease, and then try to write. Its o
 ## What must stay true
 
 - One owner holds a unit at a time, and its items are processed in `Id` order.
-- Handler results and item completion commit together, after the fence check. Lease rows are never deleted, so a token never restarts.
-- The claim's lock hints follow the spec exactly. `READPAST` needs `READCOMMITTEDLOCK` when read committed snapshot is on, and
-  `ROWLOCK` must not be combined with `READCOMMITTEDLOCK`.
+- Every handler write checks the fence in its own transaction. A derivation stores its results and completes its items in one
+  transaction. A deletion job or a dream may commit in several steps, each one fenced.
+- Lease rows are never deleted, so a token never restarts.
+- In the claim, `READPAST` needs `READCOMMITTEDLOCK`, because read committed snapshot is on. `ROWLOCK` must not be combined with
+  `READCOMMITTEDLOCK`.
 - Lock order is lease rows, then the workspace row, then session rows, then child rows. `SqlWorkQueue` and `WriteAdmission`
-  document it.
+  document it. The claim is the exception: it locks a work item before the lease row, but it never waits for a lease row that
+  another transaction holds.
 - The in-memory queue follows the same contract. It is a lock-guarded table, not a `Channel`: consumers poll the same
   interface, so a channel would add nothing.
 

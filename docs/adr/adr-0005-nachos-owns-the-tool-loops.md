@@ -30,7 +30,8 @@ dreams stage changes and have a hard round cap, and they do not stream.
 ## What must stay true
 
 - Model input is charged to the request's or run's `InputBudget` before it is sent.
-- After the first successful call, a request stays on the provider that answered (`FallbackPin`).
+- After the first successful call, a request stays on the provider that answered (`FallbackPin`). `FallbackChatClientTests`
+  covers this.
 - A tool's argument error goes back to the model. Any other tool exception leaves the loop.
 - In a dream, transient provider failures leave the loop unchanged, so the queue can release the work without charging an attempt.
 - Tools stay plain `AIFunction`s, which keeps a later move to an agent framework possible.
@@ -52,4 +53,5 @@ above, write a new record before replacing a loop.
   [`DreamAgentLoop`](../../src/Nachos.Core/Dreaming/DreamAgentLoop.cs),
   [`FallbackPin`](../../src/Nachos.Core/Llm/FallbackPin.cs).
 - Tests: [`DreamAgentLoopTests`](../../test/Nachos.Core.Tests/Dreaming/DreamAgentLoopTests.cs),
-  [`DialecticToolLoopTests`](../../test/Nachos.Core.Tests/Dialectic/DialecticToolLoopTests.cs).
+  [`DialecticToolLoopTests`](../../test/Nachos.Core.Tests/Dialectic/DialecticToolLoopTests.cs),
+  [`FallbackChatClientTests`](../../test/Nachos.Core.Tests/Llm/FallbackChatClientTests.cs).

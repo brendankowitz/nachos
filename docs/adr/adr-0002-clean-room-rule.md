@@ -31,8 +31,8 @@ is not a licensing boundary.
 
 ## Consequences
 
-Some questions about compatibility take longer, because they need public documentation or a black-box test. When neither
-gives an answer, choose the behavior and record it as a deviation in the spec. Do not settle it by reading the source.
+Some questions about compatibility take longer, because they need public documentation or a black-box test. Do not
+settle them by reading the source. Intentional deviations are listed in section 9.4 of the spec.
 
 ## Sources
 

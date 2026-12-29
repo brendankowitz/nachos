@@ -26,7 +26,7 @@ The spec does not record a separate reason for rejecting EF Core migrations.
 - A schema change is an edit to the `.sql` files of the first project. `NoEfMigrationsTests` fails if the SQL Server provider
   gains a migration or a call such as `EnsureCreated`.
 - The schema uses only features that both platforms have, because both builds validate the same files.
-- `AllowIncompatiblePlatform` is never set.
+- `AllowIncompatiblePlatform` is never set. No test covers this directly.
 - Automatic deployment is off by default. When it is on, an existing database gets only changes classified as auto-safe.
   `SchemaGateTests` covers this.
 - Full-text DDL stays out of the dacpac. A dacpac with `CREATE FULLTEXT INDEX` does not deploy to a server without Full-Text

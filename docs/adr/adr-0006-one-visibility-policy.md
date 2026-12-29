@@ -7,13 +7,18 @@ Accepted. Date: 2026-10-07 (the design spec's date). Extracted from the design s
 ## Context
 
 Memory is read in many places: representations, peer cards, context, summaries, search, chat prompts and agent tools. A small
-check inside each new endpoint or tool looks harmless. The spec adopted one policy after an independent study reported that
-Honcho scopes peer cards inconsistently in peer chat.
+check inside each new endpoint or tool looks harmless.
+
+The spec's cross-check also notes an independent report that Honcho scopes peer cards inconsistently in peer chat. The policy's
+peer card rule avoids that.
 
 ## Decision
 
 `VisibilityPolicy` decides what one request may read. Every read path that returns or assembles memory passes through it,
-including the reads that feed a model. New features use it and may add rules to it. They never add a parallel check.
+including the reads that feed chat and dreams. The exemptions are listed below. New features use the policy and may add rules to
+it. They never add a parallel check.
+
+A dream starts from the unrestricted policy, because its agents read as the observer and not on behalf of a caller.
 
 With a session allowlist, the policy shows only:
 
@@ -26,8 +31,9 @@ Peer cards are left out, because a card combines all sessions and cannot be attr
 
 - An empty allowlist shows nothing. It never means "no restriction".
 - Narrowing a policy (`Narrow`) can only remove access.
-- Conclusion and message reads apply the policy twice: the store query is narrowed (`Restrict`, `RestrictMessages`), and each
-  returned row is checked again (`Allows`). Narrowing in the store keeps totals and page sizes correct.
+- Conclusion lists and queries, and message searches, apply the policy twice: the store query is narrowed (`Restrict`,
+  `RestrictMessages`), and each returned row is checked again (`Allows`). Narrowing in the store keeps their totals and page sizes
+  correct. A lookup by id or by source checks the returned rows.
 - A request that names a scope is rejected, not read without its restriction. Scopes are planned for milestone M6.
 - A method that reads the conclusion, peer card, message search or summary store takes a `VisibilityPolicy`.
   `ArchitectureTests.MemoryReads_RequireVisibilityPolicy` checks the compiled code, with a short list of exemptions for the

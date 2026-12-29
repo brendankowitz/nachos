@@ -7,7 +7,8 @@ Accepted. The source gives no date for this decision. It is a later note in the 
 
 ## Context
 
-A peer may see another peer's message only if it was a member of the session when the message arrived. `SessionPeers` has
+In a read from a peer's perspective, a peer sees another peer's message only if it was a member of the session when the message
+arrived. `SessionPeers` has
 `JoinedAt` and `LeftAt`, and messages have `created_at`, so comparing the dates looks obvious.
 
 It is wrong, because a client may set `created_at` in the past, for example when it imports old messages. By date, a message that
@@ -33,7 +34,8 @@ The windows are stored in `dbo.SessionPeerWindows`. They decide peer-perspective
 - A membership has at most one open window. A unique index enforces this.
 - The values of `JoinedAt` and `LeftAt` do not set boundaries. They are kept for compatibility with earlier builds. An open window
   counts only while `LeftAt` is null.
-- Sessions from an earlier build keep the date rule for their older messages only. The spec describes this fence.
+- In a session from an earlier build, the date rule applies only to messages stored before the new build's first membership change
+  or append.
 
 `SearchContractTests` and `WorkQueueContractTests` cover the rule on both providers, including backdated messages.
 
