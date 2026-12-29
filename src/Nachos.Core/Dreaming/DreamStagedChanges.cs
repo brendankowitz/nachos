@@ -31,6 +31,12 @@ public sealed class DreamStagedChanges
     public int TargetsReplacedBy(string replacementId) =>
         _tombstones.Count(t => string.Equals(t.ReplacedById, replacementId, StringComparison.Ordinal));
 
+    /// <summary>Whether the run's input budget ended its tool rounds, so what is staged may be incomplete.</summary>
+    public bool InputExhausted { get; private set; }
+
+    /// <summary>Records that the input budget ran out.</summary>
+    public void ExhaustInput() => InputExhausted = true;
+
     /// <summary>The whole card the run proposes, or null when no tool changed it.</summary>
     public IReadOnlyList<string>? CardEntries { get; private set; }
 

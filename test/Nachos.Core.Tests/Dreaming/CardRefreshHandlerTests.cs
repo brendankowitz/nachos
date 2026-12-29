@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
@@ -206,6 +207,29 @@ public sealed class CardRefreshHandlerTests
         item.State.ShouldBe(DreamItemState.Succeeded);
         item.Error.ShouldBeNull();
         probe.Outcomes.ShouldBe([("card_refresh", "succeeded")]);
+    }
+
+    [Theory]
+    [InlineData(DreamType.Omni)]
+    [InlineData(DreamType.CardRefresh)]
+    public async Task RunningOutOfInputBudgetIsAPartialSuccessWithAWarning(DreamType type)
+    {
+        await using var host = new DreamHost(dream: options => options.MaxInputTokens = 8000);
+        await ArrangeAsync(host, type == DreamType.Omni ? DreamHost.Omni() : DreamHost.Refresh(DreamTrigger.Manual));
+        // A call too large to charge ends the specialist's tool use; it then answers from what it has read.
+        var oversized = new JsonObject { ["query"] = string.Concat(Enumerable.Repeat("tea ", 20_000)) };
+        for (var specialist = 0; specialist < (type == DreamType.Omni ? 2 : 1); specialist++)
+        {
+            host.Chat.EnqueueToolCall(DreamToolNames.SearchMessages, oversized.DeepClone().AsObject()).EnqueueText("out of room");
+        }
+
+        using var probe = TelemetryProbe.Start();
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        host.Item(type).Error.ShouldBe("partially_succeeded:input_budget");
+        probe.Outcomes.ShouldHaveSingleItem().Outcome.ShouldBe("partially_succeeded");
+        host.Logs.At(LogLevel.Warning).ShouldContain(m => m.Contains("Dream:MaxInputTokens", StringComparison.Ordinal));
     }
 
     [Fact]

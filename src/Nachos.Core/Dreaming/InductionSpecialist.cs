@@ -47,7 +47,8 @@ public sealed class InductionSpecialist
             .. context.MayWriteCard ? [new UpdatePeerCardTool(_conclusions, context, staged)] : Array.Empty<AIFunction>(),
         ];
         var tools = _toolset.For(Agent, context, budget, mutations);
-        await _loop.RunAsync(Agent, DreamAgentLoop.Prompt(Agent), context, tools, budget, ct).ConfigureAwait(false);
+        await _loop.RunAsync(Agent, DreamAgentLoop.Prompt(Agent), context, tools, budget, ct, staged.ExhaustInput)
+            .ConfigureAwait(false);
         return staged;
     }
 }

@@ -85,6 +85,7 @@ public sealed class DreamAgentLoop
     /// with <paramref name="toolset"/> (as <see cref="DreamToolset.For"/> bound it for this run) offered, until the model
     /// answers without calling a tool. <paramref name="budget"/> is the run's, sized by <see cref="DreamOptions.MaxInputTokens"/>.
     /// </summary>
+    /// <param name="inputExhausted">Called once when the budget ends the tool rounds before the model did.</param>
     /// <returns>The final answer's text, never blank.</returns>
     /// <exception cref="ArgumentException"><paramref name="agent"/> is not one of <see cref="Agents"/>.</exception>
     /// <exception cref="DreamSpecialistException">
@@ -98,7 +99,8 @@ public sealed class DreamAgentLoop
         DreamAgentContext userContext,
         IReadOnlyList<AIFunction> toolset,
         InputBudget budget,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action? inputExhausted = null)
     {
         ArgumentNullException.ThrowIfNull(systemPrompt);
         ArgumentNullException.ThrowIfNull(userContext);
@@ -161,6 +163,7 @@ public sealed class DreamAgentLoop
             }
         }
 
+        inputExhausted?.Invoke();
         // No room for another round: the agent answers from what it has read. The declarations it no longer gets were
         // charged with the fixed part, so this call fits.
         var final = options.Clone();

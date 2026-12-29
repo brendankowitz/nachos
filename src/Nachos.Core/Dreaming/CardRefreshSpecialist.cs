@@ -54,7 +54,8 @@ public sealed class CardRefreshSpecialist
             tools = [.. tools.Where(tool => tool.Name != DreamToolNames.UpdatePeerCard)];
         }
 
-        await _loop.RunAsync(Agent, DreamAgentLoop.Prompt(Agent), context, tools, budget, ct).ConfigureAwait(false);
+        await _loop.RunAsync(Agent, DreamAgentLoop.Prompt(Agent), context, tools, budget, ct, staged.ExhaustInput)
+            .ConfigureAwait(false);
         return staged;
     }
 }

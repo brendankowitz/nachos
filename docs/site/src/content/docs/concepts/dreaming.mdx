@@ -253,7 +253,7 @@ canonical text and in telemetry.
 | --- | --- |
 | `succeeded` | The dream finished without a partial reason (two specialists for `omni`, one for `card_refresh`). |
 | `partially_succeeded` | One specialist failed, or a commit dropped a row. The reasons are `card_conflict`, `deduction_failed`, `induction_failed`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
-| `cancelled` | A gate stopped holding (`cancelled_not_due`, `cancelled_new_activity`), or dreaming was switched off, or a `card_refresh` may not write the card because `peer_card.create` is `false` (both `cancelled_disabled`). Nothing was consumed. |
+| `partially_succeeded` | One specialist failed, a commit dropped a row, or a specialist ran out of `Dream:MaxInputTokens` (logged as a warning). The reasons are `card_conflict`, `card_cleared`, `deduction_failed`, `induction_failed`, `input_budget`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
 | `deleted` | The resource was deleted first (`resource_deleted`, `superseded_by_workspace_deletion`). |
 | `failed` | Dead-lettered after repeated failures. |
 
