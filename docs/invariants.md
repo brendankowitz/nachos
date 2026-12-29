@@ -39,7 +39,7 @@ Derived conclusions and peer cards mix sessions, so an allowlist hides them. A r
 never widen it.
 
 - **Enforced by**
-  - `src/Nachos.Core/Memory/VisibilityPolicy.cs`: `Create`, `Narrow`, `Restrict`, `Allows`, `AllowsSession`, `IncludesPeerCard`
+  - `src/Nachos.Core/Memory/VisibilityPolicy.cs`: `Create`, `Narrow`, `Restrict`, `RestrictMessages`, `Allows`, `AllowsSession`, `IncludesPeerCard`
   - `src/Nachos.Core/Search/HybridSearchService.cs`: checks each message again after the store returns it
 - **Proved by**
   - `test/Nachos.Core.Tests/Memory/VisibilityNegativeTests.cs`: `Representation_AllowlistedSession_ExcludesOthers`, `Representation_EmptyAllowlist_FailsClosed`, `Card_OmittedUnderAllowlist`, `Context_RequestNarrowing_NeverWidensAccess`
@@ -47,10 +47,13 @@ never widen it.
   - `test/Nachos.Core.Tests/Dialectic/MessageToolVisibilityNegativeTests.cs`: `MessageTools_ConfinedToAllowlist`, `EmptyAllowlist_ReadsNothing`
   - `test/Nachos.Core.Tests/Dreaming/DreamToolsVisibilityTests.cs`: `EveryReadToolFiltersThroughPolicy`
 - **Providers:** In-memory.
+- **Limit:** on the session context route, an empty `sessions` value means that no list was given. A list there narrows the
+  representation and the peer card, not the session's own messages and summary.
 
-### INV-2: Membership at a message's `Seq`, not its date, decides which peers observe the message and whether a search from a peer's perspective returns it.
+### INV-2: A message's `Seq`, not its date, decides whether another peer was a member when it arrived, both for observing the message and for a search from that peer's perspective.
 
-A peer that leaves and rejoins keeps its earlier windows. Messages from the gaps stay hidden from its perspective.
+The `observe_me` and `observe_others` settings then decide which members observe the message. A peer that leaves and
+rejoins keeps its earlier windows. Messages that others sent in the gaps stay hidden from its perspective; its own do not.
 
 - **Enforced by**
   - `src/Nachos.Abstractions/Observation/MemberWindow.cs`: `IsActiveAt`
@@ -61,10 +64,11 @@ A peer that leaves and rejoins keeps its earlier windows. Messages from the gaps
   - `test/Nachos.Testing/SearchContractTests.cs`: `Search_PeerPerspective_RespectsMembershipWindows`, `Search_PeerPerspective_Rejoining_KeepsEveryEarlierWindowAndHidesTheGaps`, `Search_PeerPerspective_AMessageArrivingInsideTheWindow_IsVisibleWhateverItsDate`
   - `test/Nachos.Testing/WorkQueueContractTests.cs`: `Append_ResolvesObserversAtMessageSeq_AndSnapshotsThem`, `Append_LeaveAndRejoin_ObserversAndPerspectiveSearchFollowTheSameWindows`
 - **Providers:** Both.
+- **Limit:** in a SQL Server database, dates still decide for messages stored by a build that did not record windows.
 
 ## Isolation
 
-### INV-3: A read for one observer and observed pair returns only that pair's conclusions, and a dream neither cites nor deletes a conclusion of another pair.
+### INV-3: A read for one observer and observed pair returns only that pair's conclusions, and a dream neither cites nor directly deletes a conclusion of another pair.
 
 - **Enforced by**
   - `src/Nachos.Core/Memory/ConclusionCollection.cs`: `Filter`
@@ -105,16 +109,17 @@ A peer that leaves and rejoins keeps its earlier windows. Messages from the gaps
 
 On the chat and session context routes, a peer key may ask only from its own perspective, and may name only sessions
 where it is an active member. On the context route, a session key may name only its own session.
+A peer key may also use the read routes in `MemberReadRoutes` for a session where its peer is an active member.
 
 - **Enforced by**
   - `src/Nachos.Api/Auth/RouteRequirements.cs`: `For`
+  - `src/Nachos.Api/Auth/MemberReadRoutes.cs`: `All`
   - `src/Nachos.Api/Auth/NachosAuthorizationHandler.cs`: `SessionKeyMayReadContext`, `PeerKeyMayReadContextAsync`, `PeerKeyMayChatAsync`, `IsActiveMemberAsync`
 - **Proved by**
-  - `test/Nachos.Api.Tests/Auth/ScopeMatrixTests.cs`: `ActualRouteAndVerifiedPrincipal_EnforceNarrowestScope`, `MatrixExactlyCoversEveryV3EndpointAndAuthorizationMetadata`, `Chat_PeerKey_OtherPeer_401`, `Chat_PeerKey_NonMemberSessionId_401`, `Chat_PeerKey_NonMemberAllowlist_401`
+  - `test/Nachos.Api.Tests/Auth/ScopeMatrixTests.cs`: `ActualRouteAndVerifiedPrincipal_EnforceNarrowestScope`, `MatrixExactlyCoversEveryV3EndpointAndAuthorizationMetadata`, `MemberRead_UsesCurrentMembershipAndConfigPeerEquality`, `Chat_PeerKey_OtherPeer_401`, `Chat_PeerKey_NonMemberSessionId_401`, `Chat_PeerKey_NonMemberAllowlist_401`
   - `test/Nachos.Api.Tests/SessionContextEndpointTests.cs`: `Context_PeerKey_NonMemberSessionsParam_401`, `Context_PeerKey_OtherPerspective_401`, `Context_SessionKey_NamesOnlyItsOwnSession`
 - **Providers:** In-memory.
-- **Limit:** the admin default for an unlisted route. No test covers this directly. The matrix test fails when a route is
-  added without a row in it.
+- **Limit:** the matrix test fails when a route is added without a row in it, so a new route needs its own row.
 
 ## Messages and background work
 
@@ -132,9 +137,11 @@ Order by `Seq`. The caller sets `created_at`, which can be in the past.
   - `test/Nachos.DataLayer.SqlServer.Tests/SqlConcurrencyTests.cs`: `Append_InParallel_AllocatesGapFreeUniqueSeq`
 - **Providers:** Both. The parallel test is SQL Server only.
 
-### INV-8: Until its idempotency record expires, a repeated key returns the first response unchanged and writes nothing, and the same key with a different body or session is refused.
+### INV-8: While the session exists and the idempotency record has not expired, a repeated key returns the first response unchanged and writes nothing, and the same key with a different body or session is refused.
 
 Authorization runs first, so a denied caller never sees a stored response. Keys are separate for each workspace.
+Bodies are compared as canonical JSON. A session that was deleted and created again under the same name counts as a
+different session. A record expires after 24 hours.
 
 - **Enforced by**
   - `src/Nachos.Core/NachosService.Messages.cs`: `CreateMessagesResponseAsync`
@@ -142,8 +149,9 @@ Authorization runs first, so a denied caller never sees a stored response. Keys 
 - **Proved by**
   - `test/Nachos.Api.Tests/IdempotencyTests.cs`: `SameKey_ReplaysExactCapturedStatusAndUtf8_AfterLiveMetadataUpdate`, `DifferentBodyOrSession_ReturnsReusedProblem_WithoutMutation`, `SameKey_InDifferentWorkspace_IsAnIndependentNamespace`
   - `test/Nachos.Api.Tests/Auth/AdmissionReplayTests.cs`: `PopulatedRealReplay_DenialDoesNotReadRecord`
+  - `test/Nachos.Core.Tests/Deletion/NachosServiceDeletionTests.cs`: `IdempotentAppend_ReplayedAfterTheSessionIsDeletedAndRecreated_IsAReusedKey`
   - `test/Nachos.Testing/StoreContractTests.cs`: `Append_ConcurrentSameFreshKey_OneWinner`
-- **Providers:** Both for the store test. In-memory for the HTTP tests.
+- **Providers:** Both for the store test. In-memory for the others.
 
 ### INV-9: A worker whose lease on a work unit was released, or taken over by another worker, cannot commit results for that unit.
 
@@ -161,18 +169,21 @@ derivation commit together with the completion of its work items.
 
 ## Deletion
 
-### INV-10: Once a session or workspace is marked for deletion, new writes to it are refused and late worker results are discarded.
+### INV-10: Once a session or workspace is marked for deletion, new API writes to it are refused, and late derivation, summary and session-scoped dream results are discarded.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Storage/WriteAdmission.cs`: `AdmitWorkspaceAsync`, `AdmitSessionAsync`, `AdmitWorkerAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDeletionStore.cs`: `BeginDeleteSessionAsync`, `BeginDeleteWorkspaceAsync`
 - **Proved by**
   - `test/Nachos.Testing/DeletionContractTests.cs`: `WritesUnderDeleting_Throw`, `WritesUnderDeletingWorkspace_Throw`, `WorkerCommitsUnderDeleting_AreDiscardedAndCompleted`
+  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitUnderDeletingResourceIsDiscarded`
 - **Providers:** Both.
+- **Limit:** a dream that is not limited to one session belongs to the workspace, so it can still commit while a session
+  is being deleted. Deleting one conclusion of that session is also still allowed.
 
-### INV-11: When a deletion tombstones a conclusion, it also tombstones every derived conclusion that has no live source left, at any depth.
+### INV-11: When a deletion tombstones or removes a conclusion, it also tombstones every derived conclusion that has no live source left, at any depth.
 
-A tombstoned conclusion is invisible to every read.
+No read returns a tombstoned conclusion. Its id can stay in the `source_ids` of a live conclusion until it is purged.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/ConclusionSupportCascade.cs`: `ConclusionSupportCascade`
@@ -185,44 +196,57 @@ A tombstoned conclusion is invisible to every read.
 
 ### INV-12: An interrupted deletion job continues from its last committed batch, and repeating the delete request before the job finishes returns the same job.
 
+The exception is a session whose workspace is also being deleted: repeating the session delete is then refused with a
+conflict.
+
 - **Enforced by**
-  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDeletionStore.cs`: `BeginDeleteSessionAsync`, `PurgeBatchAsync`
-  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDeletionStore.cs`: `BeginDeleteSessionAsync`, `PurgeBatchAsync`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDeletionStore.cs`: `BeginDeleteSessionAsync`, `BeginDeleteWorkspaceAsync`, `PurgeBatchAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDeletionStore.cs`: `BeginDeleteSessionAsync`, `BeginDeleteWorkspaceAsync`, `PurgeBatchAsync`
 - **Proved by**
   - `test/Nachos.Testing/DeletionPurgeContractTests.cs`: `Purge_IsResumableFromCheckpoint`
-  - `test/Nachos.Testing/DeletionContractTests.cs`: `DeleteSession_Repeat_ReturnsSameJob`
+  - `test/Nachos.Testing/DeletionContractTests.cs`: `DeleteSession_Repeat_ReturnsSameJob`, `DeleteWorkspace_ActiveSessions_Conflicts`
 - **Providers:** Both.
 
-### INV-13: Deleting a session or a conclusion never edits a peer card; it queues a card refresh, and only a refresh that may write the card changes it.
+### INV-13: Deleting a session or a conclusion never edits a peer card; it queues a card refresh for each observer and observed pair that lost a conclusion.
 
-Do not tell users that deletion removes what a card learned. When `peer_card.create` is `false`, the refresh is cancelled
-and the card stays as it was. Deleting the workspace does remove its cards. See the
+Do not tell users that deletion removes what a card learned. The card stays as it was until that
+refresh, a later dream or a card update writes it. The refresh is cancelled when `peer_card.create` is `false`, or when
+dreams or reasoning are disabled. Deleting the workspace does remove its cards. See the
 [deletion guide](site/src/content/docs/guides/delete-data.mdx).
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDeletionStore.cs`: `PurgeBatchAsync`, whose only step on `PeerCards` is in the workspace purge
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDeletionStore.cs`: `PurgeBatchAsync`, in the same way
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlConclusionStore.cs`: `TombstoneAsync`, `CascadeAndRefreshAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryConclusionStore.cs`: `TombstoneAsync`, `CascadeAndRefresh`
 - **Proved by**
-  - `test/Nachos.Testing/DeletionContractTests.cs`: `PurgeEnqueuesOneDelayedCardRefreshPerPair`
+  - `test/Nachos.Testing/DeletionContractTests.cs`: `PurgeEnqueuesOneDelayedCardRefreshPerPair`, `DirectTombstoneCascadesAndEnqueuesRefresh`
   - `test/Nachos.Core.Tests/Dreaming/PeerCardCreateTests.cs`: `CardRefreshWithoutCreateIsCancelledDisabled`
 - **Providers:** Both for the queued refresh. In-memory for the cancelled refresh.
-- **Limit:** the tests do not check that the card is unchanged after the purge step itself. No test covers this directly.
+- **Limit:** that the card is unchanged right after a session purge or a conclusion delete. No test covers this directly.
 
 ## Schema
 
-### INV-14: Only the SQL database projects define the schema; EF Core never creates or migrates it.
+### INV-14: Only the SQL database projects define the tables; EF Core never creates or migrates the schema.
+
+The full-text catalog and index are the exception to "schema in the projects": `FullTextIndexMaintenance` creates them at
+run time, because a database project that contains them does not deploy to a server without Full-Text Search. See
+[ADR-0001](adr/adr-0001-database-project-owns-the-schema.md).
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer.Database/Nachos.DataLayer.SqlServer.Database.sqlproj`: the schema
   - `src/DataLayer/Nachos.DataLayer.SqlServer.Database.Sql2025/Nachos.DataLayer.SqlServer.Database.Sql2025.sqlproj`: the SQL Server 2025 target
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Schema/SchemaDeployer.cs`: `SchemaDeployer`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Search/FullTextIndexMaintenance.cs`: `FullTextIndexMaintenance`, the exception
 - **Proved by**
   - `test/Nachos.DataLayer.SqlServer.Tests/NoEfMigrationsTests.cs`: `NoEfMigrations_Exist`
 - **Providers:** SQL Server. The test needs no database.
+- **Limit:** the test finds EF Core migrations and schema calls, not other DDL in raw SQL. No test covers this directly.
 
 ### INV-15: An automatic upgrade of an existing database applies only changes classified as safe; anything else needs an operator's review.
 
-Safe means additive, for example a new table or a new nullable column at the end of a table. Drops, table rebuilds,
+Safe means additive or replaceable, for example a new table, a new nullable column at the end of a table, or a changed
+procedure or view. Drops, table rebuilds,
 database option changes and anything the classifier does not recognise are refused. So are a database that Nachos did not
 create and one with a newer schema version. Data loss needs a separate, explicit permission.
 
@@ -265,7 +289,7 @@ create and one with a newer schema version. Data loss needs a separate, explicit
   - `src/Nachos.Core/Dialectic/DialecticRequestReader.cs`: `CheckQuery`
   - `src/Nachos.Core/Dialectic/SessionAllowlist.cs`: `CheckRaw`
 - **Proved by**
-  - `test/Nachos.Core.Tests/MessageServiceTests.cs`: `BatchAndContentAndInstructionBudgets_AreCheckedBeforeAppend`
+  - `test/Nachos.Core.Tests/MessageServiceTests.cs`: `BatchAndContentAndInstructionBudgets_AreCheckedBeforeAppend`, `InvalidEnvelopeShape_HasNoAppend`
   - `test/Nachos.Core.Tests/Dialectic/DialecticRequestReaderTests.cs`: `QueryBounds_422`
   - `test/Nachos.Api.Tests/Auth/ScopeMatrixTests.cs`: `Chat_PeerKey_Over100DuplicateEntries_422BeforeMembership`
 - **Providers:** In-memory for the allowlist test. None for the others, which use test doubles or no store.
@@ -274,7 +298,9 @@ create and one with a newer schema version. Data loss needs a separate, explicit
 
 ## Text from users and models
 
-### INV-18: Message, conclusion, summary and card text reaches a model only in user or tool messages, never in the system prompt.
+### INV-18: Message, conclusion, summary and card text never goes into the system prompt.
+
+It reaches a model in user or tool messages, or inside the model's own earlier replies.
 
 Custom instructions are different. The deriver, the summarizer and chat put the ones set on a workspace or session in the
 system message. The deriver sends the ones set on a single message as data in the user message.
@@ -290,6 +316,8 @@ system message. The deriver sends the ones set on a single message as data in th
   - `test/Nachos.Core.Tests/Summarizer/SummarizerTests.cs`: `CustomInstructions_GoInSystemPrompt_AndMessageTextStaysInTheUserMessage`
   - `test/Nachos.Core.Tests/Dreaming/DreamAgentLoopTests.cs`: `StopsOnFinalAnswer`
 - **Providers:** In-memory.
+- **Limit:** for the deriver, the tests check that message instructions stay out of the system prompt, but not message
+  content. No test covers this directly.
 
 ### INV-19: Ids and tool calls that a model proposes are checked by code before they change memory.
 
@@ -299,8 +327,11 @@ conclusions of its own pair that its visibility policy shows, and can call only 
 - **Enforced by**
   - `src/Nachos.Core/Deriver/DeriverService.cs`: `Validate`, `BuildChangesAsync`
   - `src/Nachos.Core/Dreaming/DreamToolset.cs`: `For`
+  - `src/Nachos.Core/Dreaming/DreamAgentLoop.cs`: `RunRoundAsync`
   - `src/Nachos.Core/Dreaming/Tools/CreateDeductiveConclusionsTool.cs`: `CreateDeductiveConclusionsTool`
+  - `src/Nachos.Core/Dreaming/Tools/CreateInductiveConclusionsTool.cs`: `CreateInductiveConclusionsTool`
   - `src/Nachos.Core/Dreaming/Tools/DeleteConclusionsTool.cs`: `DeleteConclusionsTool`
+  - `src/Nachos.Core/Dreaming/Tools/UpdatePeerCardTool.cs`: `UpdatePeerCardTool`
 - **Proved by**
   - `test/Nachos.Core.Tests/Deriver/DeriverTests.cs`: `InvalidSourceIds_FactDropped`, `FactReachesOnlyObserversOfEverySourceMessage`
   - `test/Nachos.Core.Tests/Dreaming/DreamMutationToolTests.cs`: `DeductiveRequiresExistingSource`, `SourcesFromAnotherCollectionAreRejected`, `TombstonedSourcesAreRejected`, `EachAgentIsOfferedExactlyItsTools`
@@ -311,7 +342,7 @@ conclusions of its own pair that its visibility policy shows, and can call only 
 
 ### INV-20: Unexpected errors and failed jobs do not show exception text to API callers, and the client and CLI remove the credentials they were given from the errors they show.
 
-A 500 response has a fixed text. A failed job stores and lists only the exception's type name.
+A 500 response has a fixed text. A failed job stores and lists a fixed text, with at most the exception's type name.
 
 - **Enforced by**
   - `src/Nachos.Api/Errors/NachosExceptionHandler.cs`: `TryHandleAsync`
@@ -322,5 +353,34 @@ A 500 response has a fixed text. A failed job stores and lists only the exceptio
   - `test/Nachos.Api.Tests/TransportBoundaryTests.cs`: `ExceptionMapping_PreservesExpectedStatusAndHidesServerDetails`
   - `test/Nachos.Core.Tests/Deletion/DeletionServiceTests.cs`: `DeadLettered_LeavesDeleting`
   - `test/Nachos.Client.Tests/TransportRedactionTests.cs`: `EchoedBearer_InAMalformedResponse_NeverReachesExceptionsOrLogs`
-  - `test/Nachos.Cli.Tests/ConnectionStringDisclosureTests.cs`: `PasswordWithUnescapedSemicolon_IsNotEchoed_RealProcess`, `UnreachableWellFormedConnection_GivesAUsefulNetworkError_WithoutTheStringsContents_RealProcess`
+  - `test/Nachos.Cli.Tests/ConnectionStringDisclosureTests.cs`: `ConnectionStringTokens_AreRedactedFromAnyRuntimeMessage_AnyCase`, `PasswordWithUnescapedSemicolon_IsNotEchoed_RealProcess`, `UnreachableWellFormedConnection_GivesAUsefulNetworkError_WithoutTheStringsContents_RealProcess`
 - **Providers:** In-memory for the job test. None for the others.
+
+## Unsupported scopes and embedding models
+
+### INV-21: A memory read that names a scope is refused, never answered as if no scope was given.
+
+Scopes are not built yet. This covers representations, workspace search, session context and chat.
+
+- **Enforced by**
+  - `src/Nachos.Core/Memory/VisibilityPolicy.cs`: `Create`
+- **Proved by**
+  - `test/Nachos.Core.Tests/Memory/VisibilityNegativeTests.cs`: `Policy_AnyScope_FailsClosed`
+  - `test/Nachos.Core.Tests/Search/HybridSearchTests.cs`: `WorkspaceScope_422`
+  - `test/Nachos.Core.Tests/Context/SessionContextValidationTests.cs`: `Scope_422NotSupported`
+  - `test/Nachos.Core.Tests/Dialectic/DialecticRequestReaderTests.cs`: `Scope_NonNull_422NotSupported`
+- **Providers:** In-memory.
+
+### INV-22: A host whose embedding model differs from the one the database records does not run.
+
+Vectors of different models must not be compared. A mismatch fails startup. If the database cannot be reached at startup,
+embeddings wait for the check, and a mismatch then stops the host. See
+[ADR-0009](adr/adr-0009-one-embedding-model-per-database.md).
+
+- **Enforced by**
+  - `src/Nachos.Core/Llm/EmbeddingSpaceCheck.cs`: `StartAsync`, `RecheckAsync`
+  - `src/Nachos.Core/Llm/GatedEmbeddingGenerator.cs`: `GatedEmbeddingGenerator`
+- **Proved by**
+  - `test/Nachos.Core.Tests/Llm/EmbeddingSpaceCheckTests.cs`: `Mismatch_FailsWithResetCommand`, `Unstamped_OtherRecordedModel_Fails`, `StoreUnavailableAtStartup_RecheckMismatch_KeepsEmbeddingsHeldAndStopsTheHostWithExitCode1`
+  - `test/Nachos.Testing/EmbeddingSpaceContractTests.cs`: `EmbeddingSpace_Unstamped_IsNull_AndTheFirstStampWins`
+- **Providers:** Both for the recorded model. In-memory for the check.
