@@ -295,7 +295,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
         var targets = await ResolveTargetsAsync(db, workspaceId, changes.Corroborations, replacements, ct);
 
-        await SqlWorkQueue.CompleteResultItemsAsync(db, lease, now, ct);
+        await SqlWorkQueue.CompleteItemsAsync(db, lease, now, error: null, ct);
 
         var resolved = await ResolveReferencesAsync(db, workspaceId, changes.WorkspaceName, inserts, now, ct);
         var counters = new SortedDictionary<long, int>();

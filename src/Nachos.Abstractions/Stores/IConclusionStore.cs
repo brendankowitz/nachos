@@ -94,9 +94,7 @@ public interface IConclusionStore
     /// delete wins. Any exception leaves everything unchanged, including the lease and its items.
     /// </remarks>
     /// <exception cref="ArgumentException">An item of the lease belongs to another workspace than the changes.</exception>
-    /// <exception cref="LeaseLostException">
-    /// The lease is no longer held, or an item it claimed has been cancelled since.
-    /// </exception>
+    /// <exception cref="LeaseLostException">The lease is no longer held.</exception>
     /// <exception cref="NotFoundException">An insert names a peer or session that does not exist.</exception>
     Task CommitDerivationAsync(WorkLease lease, DerivationChanges changes, CancellationToken ct);
 
