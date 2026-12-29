@@ -18,7 +18,8 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
     /// <summary>Wraps the registered factory, so logging must be registered first; every .NET host builder does that.</summary>
     public static void Wrap(IServiceCollection services)
     {
-        var registered = services.Last(service => service.ServiceType == typeof(ILoggerFactory));
+        var registered = services.LastOrDefault(service => service.ServiceType == typeof(ILoggerFactory) && !service.IsKeyedService)
+            ?? throw new InvalidOperationException("No ILoggerFactory is registered. Call AddLogging before AddNachosMcp.");
         services.Remove(registered);
         if (registered.ImplementationType is { } type)
         {

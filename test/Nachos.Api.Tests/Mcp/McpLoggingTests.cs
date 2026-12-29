@@ -180,6 +180,30 @@ public sealed class McpLoggingTests
     }
 
     [Fact]
+    public void AKeyedFactory_IsLeftAlone()
+    {
+        var logs = new LogCapture();
+        using var other = new LoggerFactory();
+        var services = new ServiceCollection();
+        services.AddLogging(logging => logging.AddProvider(logs));
+        services.AddKeyedSingleton<ILoggerFactory>("other", other);
+        services.AddNachosMcp();
+        using var provider = services.BuildServiceProvider();
+
+        provider.GetRequiredKeyedService<ILoggerFactory>("other").ShouldBeSameAs(other);
+        provider.GetRequiredService<ILoggerFactory>().CreateLogger(Sdk).Log(LogLevel.Error, default, Marker, null, (state, _) => state);
+        logs.Entries.ShouldHaveSingleItem().Text.ShouldNotContain(Marker);
+    }
+
+    [Fact]
+    public void WithoutLogging_TheMessageSaysWhatIsMissing()
+    {
+        var services = new ServiceCollection();
+        services.AddKeyedSingleton<ILoggerFactory>("other", new LoggerFactory());
+        Should.Throw<InvalidOperationException>(() => services.AddNachosMcp()).Message.ShouldContain("AddLogging");
+    }
+
+    [Fact]
     public void OtherCategories_AreLoggedUnchanged()
     {
         var logs = new LogCapture();
