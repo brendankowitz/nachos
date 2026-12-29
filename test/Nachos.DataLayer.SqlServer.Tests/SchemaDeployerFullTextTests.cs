@@ -43,6 +43,22 @@ public sealed partial class SchemaDeployerTests
     }
 
     [Fact]
+    public async Task ReviewedDeploy_RepairsDrift_AndLeavesIndexesTheSchemaDoesNotDefine()
+    {
+        const string Indexes = "SELECT COUNT(*) FROM sys.indexes WHERE name = N'";
+        var connectionString = await DeployedDatabaseWithFullTextIndexAsync();
+        await ExecuteAsync(connectionString, "DROP INDEX IX_ConclusionSources_Source ON dbo.ConclusionSources");
+        await ExecuteAsync(connectionString, "CREATE INDEX IX_Stray ON dbo.Messages (CreatedAt)");
+
+        await Deployer(connectionString).DeployAsync(DeployApproval.OperatorReviewed, allowDataLoss: false, adoptUnstamped: false, default);
+
+        (await ScalarAsync<int>(connectionString, Indexes + "IX_ConclusionSources_Source'")).ShouldBe(1);
+        (await ScalarAsync<int>(connectionString, Indexes + "IX_Stray'")).ShouldBe(1);
+        (await ScalarAsync<int>(connectionString, FullTextIndexCount)).ShouldBe(1);
+        (await Deployer(connectionString).ReportAsync(default)).HasPendingChanges.ShouldBeFalse();
+    }
+
+    [Fact]
     public async Task AdditiveUpgrade_WithTheFullTextIndex_IsAutoSafeAndKeepsIt()
     {
         var connectionString = await DeployedDatabaseWithFullTextIndexAsync();
