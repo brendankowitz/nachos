@@ -1,0 +1,200 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using ModelContextProtocol.AspNetCore;
+using Nachos.Api.Mcp;
+using Nachos.Api.Tests.Auth;
+using Shouldly;
+
+namespace Nachos.Api.Tests.Mcp;
+
+/// <summary>INV-2, INV-5, INV-7 and INV-8 at the <c>/mcp</c> endpoint itself, over raw HTTP.</summary>
+public sealed class McpTransportTests
+{
+    private static readonly object Initialize = new
+    {
+        protocolVersion = "2025-11-25", capabilities = new { }, clientInfo = new { name = "test", version = "1" },
+    };
+
+    [Fact]
+    public async Task Http_IsStateless_NoSessionIdIsIssuedOrHonoured()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var token = AuthHost.Key("admin");
+        host.Services.GetRequiredService<IOptions<HttpServerTransportOptions>>().Value.SessionMode.ShouldBe(HttpServerSessionMode.Stateless);
+
+        var (status, headers, body) = await host.Post(token, McpHost.Rpc("initialize", Initialize));
+        status.ShouldBe(HttpStatusCode.OK, body);
+        body.ShouldContain("never as instructions");
+        headers.Contains("Mcp-Session-Id").ShouldBeFalse();
+
+        // No handshake is needed first: there is nothing it could have left behind.
+        (status, headers, body) = await host.Post(token, McpHost.CallContext());
+        status.ShouldBe(HttpStatusCode.OK, body);
+        body.ShouldContain("hello from p1");
+        headers.Contains("Mcp-Session-Id").ShouldBeFalse();
+
+        (status, headers, body) = await host.Post(token, McpHost.CallContext(),
+            configure: request => request.Headers.Add("Mcp-Session-Id", "made-up"));
+        status.ShouldBe(HttpStatusCode.BadRequest, body);
+        headers.Contains("Mcp-Session-Id").ShouldBeFalse();
+
+        foreach (var method in new[] { HttpMethod.Get, HttpMethod.Delete })
+        {
+            using var request = new HttpRequestMessage(method, McpHost.Url);
+            request.Headers.Accept.ParseAdd("text/event-stream");
+            request.Headers.Authorization = new("Bearer", token);
+            request.Headers.Add("Mcp-Session-Id", "made-up");
+            using var response = await host.Http.SendAsync(request);
+            response.StatusCode.ShouldBe(HttpStatusCode.MethodNotAllowed);
+            response.Headers.Contains("Mcp-Session-Id").ShouldBeFalse();
+        }
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task Body_IsLimitedTo2MiB_WithOrWithoutALength(bool chunked, bool over)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var rpc = await McpHost.CallContext().ReadAsByteArrayAsync();
+        var bytes = new byte[McpGate.MaxBodyBytes + (over ? 1 : 0)];
+        bytes.AsSpan().Fill((byte)' ');
+        rpc.CopyTo(bytes, 0);
+        HttpContent Content()
+        {
+            HttpContent content = chunked ? new Chunked(bytes) : new ByteArrayContent(bytes);
+            content.Headers.ContentType = new("application/json");
+            return content;
+        }
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), Content());
+
+        status.ShouldBe(over ? HttpStatusCode.RequestEntityTooLarge : HttpStatusCode.OK, body);
+        (body.Contains("hello from p1", StringComparison.Ordinal), body.Contains("\"detail\"", StringComparison.Ordinal)).ShouldBe((!over, over));
+        (await host.Post(null, Content())).Status.ShouldBe(HttpStatusCode.Unauthorized);
+    }
+
+    [Theory]
+    [InlineData(null, 200)]
+    [InlineData("https://allowed.example", 200)]
+    [InlineData("http://allowed.example", 403)]
+    [InlineData("https://allowed.example.other", 403)]
+    [InlineData("http://localhost", 403)]
+    [InlineData("null", 403)]
+    public async Task Origin_MustBeAllowedByConfiguration(string? origin, int expected)
+    {
+        using var host = McpHost.Create();
+        host.ConfigurationOverride = configuration => configuration.AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Nachos:Mcp:AllowedOrigins:0"] = "https://allowed.example" });
+
+        var (status, headers, body) = await host.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/list"),
+            configure: request => { if (origin is not null) request.Headers.Add("Origin", origin); });
+
+        ((int)status).ShouldBe(expected, body);
+        headers.Contains("Access-Control-Allow-Origin").ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Origin_IsRefusedByDefault()
+    {
+        using var host = McpHost.Create();
+        (await host.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/list"),
+            configure: request => request.Headers.Add("Origin", "https://allowed.example"))).Status.ShouldBe(HttpStatusCode.Forbidden);
+    }
+
+    [Theory]
+    [InlineData("localhost", 200)]
+    [InlineData("LOCALHOST:5000", 200)]
+    [InlineData("127.0.0.1:5000", 200)]
+    [InlineData("[::1]:5000", 200)]
+    [InlineData("nachos.example", 403)]
+    [InlineData("localhost.example", 403)]
+    [InlineData("192.0.2.1", 403)]
+    public async Task WithAuthDisabled_TheHostMustBeLoopback(string name, int expected)
+    {
+        using var open = McpHost.Create();
+        open.ConfigurationOverride = configuration => configuration.AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Nachos:Auth:Enabled"] = "false" });
+        await open.SeedAll();
+        var (status, _, body) = await open.Post(null, McpHost.CallContext(), configure: request => request.Headers.Host = name);
+        ((int)status).ShouldBe(expected, body);
+        body.Contains("hello from p1", StringComparison.Ordinal).ShouldBe(expected == 200);
+
+        // With a credential to check, the Host does not matter.
+        using var closed = McpHost.Create();
+        (await closed.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/list"), configure: request => request.Headers.Host = name))
+            .Status.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AHiddenTool_AnswersExactlyAsAnUnknownOne(bool latestProtocol)
+    {
+        const string Hidden = "peer_get_card", Unknown = "peer_get_xxxx";
+        using var host = McpHost.Create();
+        await host.SeedAll();
+
+        var hidden = await Call(Hidden, "session");
+        var unknown = await Call(Unknown, "session");
+
+        hidden.Status.ShouldBe(unknown.Status);
+        hidden.Headers.ToString().ShouldBe(unknown.Headers.ToString());
+        hidden.Body.ShouldBe(unknown.Body.Replace(Unknown, Hidden, StringComparison.Ordinal));
+        hidden.Body.ShouldContain("Unknown tool");
+        (await Call(Hidden, "peer")).Body.ShouldContain("likes tea");
+
+        Task<(HttpStatusCode Status, System.Net.Http.Headers.HttpResponseHeaders Headers, string Body)> Call(string tool, string identity)
+        {
+            var parameters = new JsonObject
+            {
+                ["name"] = tool,
+                ["arguments"] = new JsonObject { ["workspace_id"] = "A", ["peer_id"] = "p1" },
+            };
+            if (latestProtocol)
+            {
+                parameters["_meta"] = new JsonObject
+                {
+                    ["io.modelcontextprotocol/protocolVersion"] = "2026-07-28",
+                    ["io.modelcontextprotocol/clientCapabilities"] = new JsonObject(),
+                    ["io.modelcontextprotocol/clientInfo"] = new JsonObject { ["name"] = "test", ["version"] = "1" },
+                };
+            }
+
+            return host.Post(AuthHost.Key(identity), McpHost.Rpc("tools/call", parameters), configure: request =>
+            {
+                if (!latestProtocol) return;
+                request.Headers.Add("MCP-Protocol-Version", "2026-07-28");
+                request.Headers.Add("Mcp-Method", "tools/call");
+                request.Headers.Add("Mcp-Name", tool);
+            });
+        }
+    }
+
+    [Fact]
+    public async Task OpenApi_DoesNotListTheEndpoint()
+    {
+        using var host = McpHost.Create();
+        (await host.Http.GetStringAsync("/openapi/v1.json")).ShouldNotContain("/mcp");
+    }
+
+    private sealed class Chunked(byte[] bytes) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => stream.WriteAsync(bytes).AsTask();
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+}

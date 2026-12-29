@@ -1,0 +1,109 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using ModelContextProtocol.Client;
+using Nachos.Abstractions.Contracts;
+using Nachos.Api.Mcp;
+using Nachos.Api.Tests.Auth;
+using Nachos.Client;
+
+namespace Nachos.Api.Tests.Mcp;
+
+/// <summary>The real API host with real keys, plus the ways a test reaches <c>/mcp</c>, REST and the in-process handler.</summary>
+internal static class McpHost
+{
+    internal const string Url = "/mcp";
+
+    /// <summary>A host whose <paramref name="probe"/> sees the HttpContext of every /v3 request, inner ones included.</summary>
+    internal static AuthHost Create(Func<HttpContext, Task>? probe = null, OfflineEntra? entra = null) => new()
+    {
+        Entra = entra,
+        ServicesOverride = services =>
+        {
+            if (probe is not null) services.AddSingleton<IAuthorizationHandler>(new Probe(probe));
+        },
+    };
+
+    /// <summary>A: s1 (p1, one message) and s2 (p2). B exists too. p1 has a card and a view of p2.</summary>
+    internal static async Task SeedAll(this AuthHost host)
+    {
+        await host.Seed();
+        var admin = host.Rest(AuthHost.Key("admin"));
+        await admin.GetOrCreateSessionAsync("A", "s2", peers: new Dictionary<string, SessionPeerConfig> { ["p2"] = new() });
+        await admin.CreateMessagesAsync("A", "s1", [new MessageCreate("hello from p1", "p1")]);
+        await admin.CreateMessagesAsync("A", "s2", [new MessageCreate("hello from p2", "p2")]);
+        await admin.SetPeerCardAsync("A", "p1", ["likes tea"]);
+        await admin.SetPeerCardAsync("A", "p1", ["p2 likes coffee"], "p2");
+    }
+
+    internal static NachosHttpClient Rest(this AuthHost host, string? token) =>
+        new(host.CreateClient(), new NachosClientOptions { BaseAddress = new Uri("http://localhost/"), ApiKey = token });
+
+    internal static async Task<McpClient> Connect(this AuthHost host, string? token)
+    {
+        var http = host.CreateClient();
+        if (token is not null) http.DefaultRequestHeaders.Authorization = new("Bearer", token);
+        return await McpClient.CreateAsync(new HttpClientTransport(
+            new() { Endpoint = new Uri("http://localhost/mcp"), TransportMode = HttpTransportMode.StreamableHttp }, http));
+    }
+
+    /// <summary>One raw JSON-RPC POST, for what the SDK client hides (headers, exact bytes, other verbs).</summary>
+    internal static async Task<(HttpStatusCode Status, HttpResponseHeaders Headers, string Body)> Post(
+        this AuthHost host, string? token, HttpContent content, string url = Url, Action<HttpRequestMessage>? configure = null,
+        CancellationToken ct = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+        request.Headers.Accept.ParseAdd("application/json, text/event-stream");
+        if (token is not null) request.Headers.Authorization = new("Bearer", token);
+        configure?.Invoke(request);
+        using var response = await host.Http.SendAsync(request, ct);
+        return (response.StatusCode, response.Headers, await response.Content.ReadAsStringAsync(ct));
+    }
+
+    internal static StringContent Rpc(string method, object? parameters = null) =>
+        new(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method, @params = parameters ?? new { } }),
+            Encoding.UTF8, "application/json");
+
+    internal static StringContent CallContext(string session = "s1") => Rpc("tools/call",
+        new { name = "session_get_context", arguments = new { workspace_id = "A", session_id = session } });
+
+    /// <summary>The in-process handler as a request with this token gets it, in a scope of its own.</summary>
+    internal static InnerClient Inner(this AuthHost host, string? token) => new(host.Services, token);
+
+    internal sealed class InnerClient : IDisposable
+    {
+        private readonly IServiceScope _scope;
+
+        internal InnerClient(IServiceProvider services, string? token)
+        {
+            _scope = services.CreateScope();
+            IHeaderDictionary headers = new HeaderDictionary();
+            if (token is not null) headers.Authorization = "Bearer " + token;
+            _scope.ServiceProvider.GetRequiredService<McpCaller>().Capture(headers);
+            Http = new HttpClient(_scope.ServiceProvider.GetRequiredService<InProcessHandler>(), disposeHandler: false)
+            {
+                Timeout = Timeout.InfiniteTimeSpan,
+            };
+            Client = new(Http, new NachosClientOptions { BaseAddress = new Uri("http://localhost/") });
+        }
+
+        internal HttpClient Http { get; }
+        internal NachosHttpClient Client { get; }
+
+        public void Dispose()
+        {
+            Http.Dispose();
+            _scope.Dispose();
+        }
+    }
+
+    // Runs inside the pipeline, for every /v3 request that reaches authorization, and decides nothing.
+    private sealed class Probe(Func<HttpContext, Task> probe) : IAuthorizationHandler
+    {
+        public Task HandleAsync(AuthorizationHandlerContext context) => probe((HttpContext)context.Resource!);
+    }
+}
