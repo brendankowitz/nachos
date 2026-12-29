@@ -200,7 +200,9 @@ public sealed class McpResponseLimitTests
         // One at a time: McpResponseBudgetTests has the parallel ones.
         for (var i = 0; i < Calls; i++)
         {
-            (await host.Post(AuthHost.Key("admin"), McpHost.CallContext())).Body.ShouldContain("\"code\":\"too_large\"");
+            var (_, _, body) = await host.Post(AuthHost.Key("admin"), McpHost.CallContext());
+            body.ShouldContain("\"code\":\"too_large\"");
+            body.ShouldContain("if this tool has arguments");
         }
 
         (await others).ShouldAllBe(answer => answer.Body.Contains("hello from p2", StringComparison.Ordinal));

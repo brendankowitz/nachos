@@ -46,7 +46,7 @@ internal static partial class ToolErrors
         HttpRequestException { HttpRequestError: HttpRequestError.ConfigurationLimitExceeded, StatusCode: HttpStatusCode.ServiceUnavailable } =>
             ToolResult.Error("unavailable", "The server is busy with other large requests. Try again."),
         HttpRequestException { HttpRequestError: HttpRequestError.ConfigurationLimitExceeded } => ToolResult.Error("too_large",
-            "The answer is too large. Ask for less, for example with a smaller token budget or a narrower filter."),
+            "The answer is too large. Ask for less if this tool has arguments that narrow it; the same call will fail again."),
         // The server's own text stays out of every 5xx.
         ServiceUnavailableException or HttpRequestException { StatusCode: HttpStatusCode.ServiceUnavailable } =>
             ToolResult.Error("unavailable", "A service this call depends on is unavailable. Try again later."),
