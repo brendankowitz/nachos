@@ -734,6 +734,24 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task CancelWithLostLeaseWritesNothing()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        var lost = await BegunOmniAsync(store, workspace);
+        clock.Advance(Lease + TimeSpan.FromSeconds(1));
+        var held = await LeaseDreamAsync(store, "worker-2");
+        (await store.Dreams.BeginAsync(held, Gates, Ct)).Ended.ShouldBeNull();
+
+        await Should.ThrowAsync<LeaseLostException>(() => store.Dreams.CancelAsync(lost, DreamCancelReason.Disabled, Ct));
+
+        (await ItemsAsync(store, workspace)).ShouldHaveSingleItem()
+            .ShouldSatisfyAllConditions(item => item.State.ShouldBe(DreamItemState.Open), item => item.Error.ShouldBeNull());
+        // The new holder's lease is untouched: its own cancel still goes through.
+        (await store.Dreams.CancelAsync(held, DreamCancelReason.Disabled, Ct)).ShouldBe(DreamOutcome.Cancelled);
+    }
+
+    [Fact]
     public async Task BeginRejectsALeaseWithoutExactlyOneDreamItem()
     {
         var (store, _) = await NewStoreAsync();
