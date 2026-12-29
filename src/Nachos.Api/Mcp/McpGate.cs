@@ -15,6 +15,9 @@ internal static class McpGate
 
     public static void UseMcpGate(this WebApplication app, bool authEnabled)
     {
+        // Nachos:Mcp:AllowedOrigins only stops this gate from refusing a request that names one of these origins. It is not CORS:
+        // no CORS header is sent, and a preflight, which carries no credential, gets the same 401 as any other request without
+        // one. So a page in a browser cannot call /mcp from another origin; other clients that send an Origin can.
         var allowedOrigins = (app.Configuration.GetSection("Nachos:Mcp:AllowedOrigins").Get<string[]>() ?? [])
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         app.Use(async (context, next) =>
