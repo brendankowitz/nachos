@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Nachos.Abstractions.Stores;
 using Nachos.Hosting;
+using NSubstitute;
 using Shouldly;
 
 namespace Nachos.DataLayer.InMemory.Tests;
@@ -45,12 +46,22 @@ public sealed class StorageProviderSelectionTests
     {
         var services = new ServiceCollection();
         services.AddNachos(nachos => nachos.UseInMemory());
-        var wrapper = new InMemoryMemoryStore(TimeProvider.System);
-        services.AddSingleton<IMemoryStore>(wrapper);
+        var original = services.Single(d => d.ServiceType == typeof(IMemoryStore));
+        IMemoryStore? inner = null;
+        var wrapper = Substitute.For<IMemoryStore>();
+        services.Replace(ServiceDescriptor.Singleton<IMemoryStore>(provider =>
+        {
+            inner = (IMemoryStore)original.ImplementationFactory!(provider);
+            wrapper.Workspaces.Returns(inner.Workspaces);
+            return wrapper;
+        }));
 
         using var provider = services.BuildServiceProvider();
+        var resolved = provider.GetRequiredService<IMemoryStore>();
 
-        provider.GetRequiredService<IMemoryStore>().ShouldBeSameAs(wrapper);
+        resolved.ShouldBeSameAs(wrapper);
+        inner.ShouldBeOfType<InMemoryMemoryStore>();
+        resolved.Workspaces.ShouldBeSameAs(inner.Workspaces);
     }
 
     [Theory]
