@@ -1,0 +1,57 @@
+using Nachos.Abstractions.Schema;
+using Nachos.DataLayer.SqlServer.Search;
+using Shouldly;
+
+namespace Nachos.DataLayer.SqlServer.Tests;
+
+/// <summary>
+/// The full-text index is created at runtime and is not in the dacpac, so schema reports and deploys must leave it alone.
+/// </summary>
+public sealed partial class SchemaDeployerTests
+{
+    private const string FullTextIndexCount =
+        "SELECT COUNT(*) FROM sys.fulltext_indexes WHERE object_id = OBJECT_ID(N'dbo.Messages')";
+
+    private async Task<string> DeployedDatabaseWithFullTextIndexAsync()
+    {
+        var database = await SqlTestDatabase.CreateAsync(fixture);
+        await database.CreateFullTextIndexMaintenance(new FullTextIndexState(), TimeProvider.System).CheckAsync(default);
+        (await ScalarAsync<int>(database.ConnectionString, FullTextIndexCount)).ShouldBe(1);
+        return database.ConnectionString;
+    }
+
+    [Fact]
+    public async Task RuntimeFullTextIndex_LeavesNothingPending()
+    {
+        var connectionString = await DeployedDatabaseWithFullTextIndexAsync();
+
+        var report = await Deployer(connectionString).ReportAsync(default);
+
+        report.Reasons.ShouldBeEmpty();
+        report.HasPendingChanges.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task OperatorReviewedDeploy_KeepsTheFullTextIndex()
+    {
+        var connectionString = await DeployedDatabaseWithFullTextIndexAsync();
+        await SetVersionAsync(connectionString, 0);
+
+        await Deployer(connectionString).DeployAsync(DeployApproval.OperatorReviewed, allowDataLoss: false, adoptUnstamped: false, default);
+
+        (await ScalarAsync<int>(connectionString, FullTextIndexCount)).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task AdditiveUpgrade_WithTheFullTextIndex_IsAutoSafeAndKeepsIt()
+    {
+        var connectionString = await DeployedDatabaseWithFullTextIndexAsync();
+        await ExecuteAsync(connectionString, "ALTER TABLE dbo.SessionPeers DROP COLUMN LeftAt");
+        await SetVersionAsync(connectionString, 0);
+
+        (await AutoSafeDeployAsync(connectionString)).Applied.ShouldBeTrue();
+
+        (await ColumnCountAsync(connectionString, "dbo.SessionPeers", "LeftAt")).ShouldBe(1);
+        (await ScalarAsync<int>(connectionString, FullTextIndexCount)).ShouldBe(1);
+    }
+}
