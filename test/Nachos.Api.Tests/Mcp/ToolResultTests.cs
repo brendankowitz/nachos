@@ -96,6 +96,38 @@ public sealed class ToolResultTests
         json.GetProperty("sessions").EnumerateObject().Count().ShouldBeInRange(500, 1_999);
     }
 
+    // Session ids are chosen by callers, so one may equal a member name of ours.
+    [Fact]
+    public void KeyedEntries_NamedLikeOurMembers_AreStillEntries()
+    {
+        string[] names = ["content", "summary", "messages", "sessions", "peer_card", "peer_representation", "truncated"];
+        var sessions = new JsonObject(names.Concat(Enumerable.Range(0, 2_000).Select(i => $"session-{i}")).Select(name =>
+            KeyValuePair.Create(name, (JsonNode?)new JsonObject { ["session_id"] = name, ["total_work_units"] = 1 })));
+
+        var json = Read(ToolResult.Success(new JsonObject { ["sessions"] = sessions }, "sessions")).GetProperty("sessions");
+
+        json.EnumerateObject().Count().ShouldBeInRange(500, 1_999);
+        foreach (var name in names)
+        {
+            json.GetProperty(name).GetProperty("session_id").GetString().ShouldBe(name);
+        }
+    }
+
+    [Fact]
+    public void AHugeMember_LeavesTheOthersAShare()
+    {
+        var messages = new JsonArray([.. Enumerable.Range(0, 100).Select(i => Message(i, new string('x', 1_000)))]);
+        var json = Read(ToolResult.Success(new JsonObject
+        {
+            ["peer_representation"] = new string('r', 500_000),
+            ["messages"] = messages,
+        }, "messages", "peer_representation"));
+
+        json.GetProperty("messages").GetArrayLength().ShouldBeInRange(15, 25);
+        json.GetProperty("messages").EnumerateArray().Last().GetProperty("id").GetString().ShouldBe("m99");
+        json.GetProperty("peer_representation").GetString()!.Length.ShouldBeGreaterThan(20_000);
+    }
+
     [Fact]
     public async Task ASessionOverTheCap_KeepsItsNewestMessages()
     {

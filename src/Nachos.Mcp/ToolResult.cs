@@ -16,8 +16,9 @@ internal static class ToolResult
 
     /// <param name="data">The result.</param>
     /// <param name="trimmable">
-    /// The members to shorten when the result is over <see cref="MaxCharacters"/>, the most expendable first. Everything else
-    /// must be small (ids and counts), so that shortening these always makes it fit.
+    /// The members to shorten when the result is over <see cref="MaxCharacters"/>, the most expendable first. Each keeps an
+    /// equal share, so that one huge member does not empty the others. Everything else must be small (ids and counts), so
+    /// that shortening these always makes it fit.
     /// </param>
     public static CallToolResult Success(JsonObject data, params string[] trimmable) => Create(data, trimmable, isError: false);
 
@@ -30,15 +31,15 @@ internal static class ToolResult
         if (text.Length > MaxCharacters)
         {
             data["truncated"] = true;
+            // One share more than there are members, for everything else.
+            var share = MaxCharacters / (trimmable.Length + 1);
             foreach (var name in trimmable)
             {
-                var excess = Length(data) - MaxCharacters;
-                if (excess <= 0)
+                var excess = Math.Min(Length(data) - MaxCharacters, Length(data[name]) - share);
+                if (excess > 0)
                 {
-                    break;
+                    Trim(data, name, excess);
                 }
-
-                Trim(data, name, excess);
             }
 
             text = data.ToJsonString(Json);
@@ -80,7 +81,8 @@ internal static class ToolResult
                 }
 
                 break;
-            case JsonObject summary when summary.ContainsKey("content"):
+            // By our own member name: the keys of the other objects are session ids, and those can be anything.
+            case JsonObject summary when name == "summary":
                 Trim(summary, "content", excess);
                 break;
             case JsonObject map:
