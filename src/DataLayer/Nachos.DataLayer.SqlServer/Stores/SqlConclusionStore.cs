@@ -358,10 +358,25 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// collection support lock (<see cref="LockSupportAsync"/>), the row's tombstone, then
     /// <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when no live row matched.
     /// </remarks>
+    /// <remarks>
+    /// Retried as a dream producer is (<see cref="DeadlockRetry"/>): each attempt is its own transaction, and a tombstone
+    /// of a row already tombstoned writes nothing.
+    /// </remarks>
     public async Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct)
     {
         ReentryGuard.ThrowIfReentered();
         ArgumentNullException.ThrowIfNull(publicId);
+        await DeadlockRetry.RunAsync(
+            async attempt =>
+            {
+                await TombstoneOnceAsync(workspaceName, publicId, attempt);
+                return true;
+            },
+            ct);
+    }
+
+    private async Task TombstoneOnceAsync(string workspaceName, string publicId, CancellationToken ct)
+    {
         await using var db = await runtime.OpenAsync(ct);
         var now = runtime.Clock.GetUtcNow();
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);

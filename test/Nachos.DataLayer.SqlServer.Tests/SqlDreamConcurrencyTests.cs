@@ -979,6 +979,59 @@ public sealed class SqlDreamConcurrencyTests(SqlServerFixture fixture, ITestOutp
         }
     }
 
+    /// <summary>A direct tombstone that loses the support lock once runs again, as the dream producers do.</summary>
+    [Fact]
+    public async Task DirectTombstoneRetriesSupportLockContention()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, source, _) = await ArrangePurgeRaceAsync(store);
+        await using var blocker = await OpenAsync();
+        await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+        await using (var hold = new SqlCommand(
+            """
+            DECLARE @resource nvarchar(255) =
+                (SELECT CONCAT(N'nachos:support:', CollectionId) FROM dbo.Conclusions WHERE PublicId = @source);
+            EXEC sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction';
+            """,
+            blocker,
+            blocking))
+        {
+            hold.Parameters.AddWithValue("@source", source);
+            await hold.ExecuteNonQueryAsync();
+        }
+
+        var tombstone = Task.Run(() => store.Conclusions.TombstoneAsync(workspace, source, Ct));
+        var attempts = new HashSet<long>();
+        await using (var monitor = await OpenAsync())
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+            while (!tombstone.IsCompleted && attempts.Count < 2)
+            {
+                await using var command = new SqlCommand(
+                    """
+                    SELECT request_owner_id FROM sys.dm_tran_locks
+                    WHERE resource_type = N'APPLICATION' AND request_status = N'WAIT' AND resource_database_id = DB_ID()
+                    """,
+                    monitor);
+                await using (var reader = await command.ExecuteReaderAsync(timeout.Token))
+                {
+                    while (await reader.ReadAsync(timeout.Token))
+                    {
+                        attempts.Add(reader.GetInt64(0));
+                    }
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(100), timeout.Token);
+            }
+        }
+
+        await blocking.RollbackAsync();
+        await tombstone;
+
+        attempts.Count.ShouldBe(2);
+        (await LiveContentsAsync(store, workspace)).ShouldBeEmpty();
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /// <summary>
