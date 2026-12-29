@@ -1,0 +1,52 @@
+# ADR-0004: A SQL work queue with fenced leases
+
+## Status
+
+Accepted. Date: 2026-10-07 (the design spec's date). Extracted from the design spec. The choice of inline SQL over stored
+procedures comes from the M2 plan, dated 2026-10-28.
+
+## Context
+
+Derivation, summaries, dreams and deletion run in the background. A message broker is a common choice for this. But the queue
+must agree with the database: a message must never commit without its work. The spec compares its design with an independent
+one, and both chose a queue in the database. The spec defers Service Bus.
+
+A worker can also stop for a while, lose its lease, and then try to write. Its old result must not be stored.
+
+## Decision
+
+- Work is stored in `dbo.WorkItems`, written in the same transaction as the change that causes it.
+- Items are grouped into work units. A worker leases a whole unit through `dbo.WorkUnitLeases`.
+- Every lease has a fencing token that only grows. A handler's write checks the token in its own transaction. A worker that
+  lost its lease gets `LeaseLostException` and writes nothing.
+- Claiming uses inline SQL in `SqlWorkQueue`, not stored procedures.
+
+## What must stay true
+
+- One owner holds a unit at a time, and its items are processed in `Id` order.
+- Handler results and item completion commit together, after the fence check. Lease rows are never deleted, so a token never restarts.
+- The claim's lock hints follow the spec exactly. `READPAST` needs `READCOMMITTEDLOCK` when read committed snapshot is on, and
+  `ROWLOCK` must not be combined with `READCOMMITTEDLOCK`.
+- Lock order is lease rows, then the workspace row, then session rows, then child rows. `SqlWorkQueue` and `WriteAdmission`
+  document it.
+- The in-memory queue follows the same contract. It is a lock-guarded table, not a `Channel`: consumers poll the same
+  interface, so a channel would add nothing.
+
+`WorkQueueContractTests` runs against both providers. `SqlWorkQueueTests` covers concurrent claims, reclaim races and deadlocks.
+
+## Consequences
+
+There is no broker to deploy. Workers poll the database. A new kind of work needs a task type, an `IWorkHandler`, and a fenced
+store method for its writes.
+
+## Sources
+
+- Spec: [5. Cross-check](../superpowers/specs/2026-10-07-nachos-design.md#5-cross-check-against-the-independent-astra-mapping) (queue row),
+  [10.2 Enqueue](../superpowers/specs/2026-10-07-nachos-design.md#102-enqueue-transactional), [10.3 Claim and lease](../superpowers/specs/2026-10-07-nachos-design.md#103-claim-and-lease) and
+  [7.5 In-memory provider](../superpowers/specs/2026-10-07-nachos-design.md#75-in-memory-provider).
+- M2 plan: [divergences D1, D2, D8 and D14](../superpowers/plans/2026-10-28-nachos-m2-memory-formation.md#spec-vs-code-divergences-resolved-by-this-plan).
+- Code: [`IWorkQueue`](../../src/Nachos.Abstractions/Stores/IWorkQueue.cs), [`SqlWorkQueue`](../../src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlWorkQueue.cs),
+  [`IWorkHandler`](../../src/Nachos.Core/Worker/IWorkHandler.cs),
+  [`QueueConsumerService`](../../src/Nachos.Core/Worker/QueueConsumerService.cs).
+- Tests: [`WorkQueueContractTests`](../../test/Nachos.Testing/WorkQueueContractTests.cs),
+  [`SqlWorkQueueTests`](../../test/Nachos.DataLayer.SqlServer.Tests/SqlWorkQueueTests.cs).
