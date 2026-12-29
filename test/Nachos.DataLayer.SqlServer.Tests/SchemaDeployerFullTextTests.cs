@@ -59,6 +59,24 @@ public sealed partial class SchemaDeployerTests
     }
 
     [Fact]
+    public async Task AddedUniqueIndex_StopsAPlainDeploy_AndAReviewedOneFinishesKeepingIt()
+    {
+        var database = await SqlTestDatabase.CreateAsync(fixture);
+        var connectionString = database.ConnectionString;
+        await ExecuteAsync(connectionString, "CREATE UNIQUE INDEX UX_Added ON dbo.Peers (CreatedAt)");
+        await SetVersionAsync(connectionString, 0);
+
+        var refused = await Should.ThrowAsync<SchemaDeployRefusedException>(() => AutoSafeDeployAsync(connectionString));
+        refused.Reasons.ShouldContain(reason => reason.Contains("Peers.UX_Added", StringComparison.Ordinal));
+
+        var approved = await Deployer(connectionString).DeployAsync(
+            DeployApproval.OperatorReviewed, allowDataLoss: false, adoptUnstamped: false, default);
+
+        approved.Applied.ShouldBeTrue();
+        (await ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM sys.indexes WHERE name = N'UX_Added'")).ShouldBe(1);
+    }
+
+    [Fact]
     public async Task AdditiveUpgrade_WithTheFullTextIndex_IsAutoSafeAndKeepsIt()
     {
         var connectionString = await DeployedDatabaseWithFullTextIndexAsync();

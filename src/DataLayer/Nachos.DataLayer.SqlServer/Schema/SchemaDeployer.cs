@@ -121,7 +121,9 @@ public sealed class SchemaDeployer(SqlServerOptions options) : ISchemaManager
             await Task.Run(() => Deploy(observed, allowDataLoss, scriptDatabaseOptions, ct), ct);
 
             var after = await ReadAsync(ct);
-            var afterReport = await Task.Run(() => BuildReport(after, ct), ct);
+            // An added unique index stops an unreviewed deploy, but a deploy leaves it in place, so finding it afterwards
+            // does not mean the deploy failed.
+            var afterReport = await Task.Run(() => BuildReport(after with { UniqueIndexes = [] }, ct), ct);
             if (after.Status.State != SchemaState.Current || afterReport.HasPendingChanges)
             {
                 throw new InvalidOperationException(
@@ -247,7 +249,8 @@ public sealed class SchemaDeployer(SqlServerOptions options) : ISchemaManager
         {
             reasons.Add(
                 $"Unique index(es) not in the schema exist and can make writes fail: {string.Join(", ", unexpected)}. " +
-                "A deploy does not drop them; drop them with your own reviewed script, then re-run 'nachos schema report'.");
+                "A deploy does not drop them. To upgrade and keep them, re-run with --approve-reviewed after reviewing; " +
+                "to remove one, drop it with your own script.");
             Escalate(DeployClassification.Unsafe);
         }
 
