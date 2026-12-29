@@ -399,6 +399,24 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task OmniDreamCannotEmptyACardThatHasEntries()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var card = await CardAsync(f, "IDENTITY: Al");
+
+        var staged = new DreamStagedChanges();
+        var tool = new UpdatePeerCardTool(f.Conclusions, DreamToolKit.Context(card: card), staged);
+        Error(await CallAsync(tool, DreamArgs.Card())).ShouldContain("empty");
+        staged.CardEntries.ShouldBeNull();
+
+        // With no entries to lose, an empty card is still valid.
+        var bare = new DreamStagedChanges();
+        (await CallAsync(new UpdatePeerCardTool(f.Conclusions, DreamToolKit.Context(), bare), DreamArgs.Card()))
+            .ContainsKey("error").ShouldBeFalse();
+        bare.CardEntries.ShouldNotBeNull().ShouldBeEmpty();
+    }
+
+    [Fact]
     public void StagedChangesNeverDeleteWhatTheyCite()
     {
         // The staging area holds the rule itself, whichever tool stages through it.

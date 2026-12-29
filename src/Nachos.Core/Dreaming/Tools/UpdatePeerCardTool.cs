@@ -23,7 +23,7 @@ namespace Nachos.Core.Dreaming.Tools;
 /// the specialist started from (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin
 /// returned, for Induction the Deduction commit returned) may cite nothing; sources it does cite are
 /// checked like any other. A card refresh has no exception, not even for an entry kept from the current
-/// card. An empty card cites nothing and is valid. Only the texts are staged as the card; the sources are
+/// card. An empty card cites nothing and is valid, except that an omni dream cannot empty a card that has entries. Only the texts are staged as the card; the sources are
 /// recorded as cited in the run's <see cref="DreamStagedChanges"/>, which then refuses to delete them.
 /// </para>
 /// <para>
@@ -67,7 +67,10 @@ public sealed class UpdatePeerCardTool : AIFunction
         + (_context.Request.Type == DreamType.Omni
             ? "An entry whose text is unchanged from the card you started from may have empty source_ids. "
             : "Every entry needs source_ids, including one kept unchanged from the current card. ")
-        + "An empty list clears the card. The card is saved when you finish.";
+        + (_context.Request.Type == DreamType.Omni
+            ? "A card that has entries cannot be emptied. "
+            : "An empty list clears the card. ")
+        + "The card is saved when you finish.";
 
     public override JsonElement JsonSchema => Schema;
 
@@ -89,6 +92,11 @@ public sealed class UpdatePeerCardTool : AIFunction
         if (PeerCardPolicy.Validate(texts) is { } reason)
         {
             return BoundDialecticTool.ErrorResult(reason);
+        }
+
+        if (texts.Count == 0 && _context.Request.Type == DreamType.Omni && _context.CardEntries is { Count: > 0 })
+        {
+            return BoundDialecticTool.ErrorResult("This task cannot empty a card that has entries: send the entries that stay.");
         }
 
         HashSet<string> sources;
