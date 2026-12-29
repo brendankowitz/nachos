@@ -210,7 +210,8 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   `{id, reason, replaced_by}`. The replacement must be a different conclusion from the same
   observer/observed pair, created strictly later than the one being deleted, and it must meet
   the evidence rules below. The limit is `Dream:MaxDeletionsPerSpecialist` (25) per specialist run,
-  and one replacement supersedes at most `Dream:MaxTargetsPerReplacement` (3) conclusions in a run.
+  one replacement supersedes at most `Dream:MaxTargetsPerReplacement` (3) conclusions in a run, and
+  only a conclusion the run has read can be deleted.
 - **Induction** finds patterns across conclusions. It needs at least two distinct sources, a
   `pattern_type` (`preference`, `behavior`, `personality`, `tendency`, `correlation`) and a
   `confidence` (`high`, `medium`, `low`).
@@ -221,8 +222,11 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   `RELATIONSHIP:` or `INSTRUCTION:`. The tool takes the whole proposed list as `{text, source_ids}`
   entries, with 1 to 10 conclusion IDs per entry. An `omni` specialist can send `source_ids: []`
   for text unchanged from its starting card; induction starts from the card returned by
-  deduction's commit. A `card_refresh` needs sources for every entry it includes, even unchanged
-  ones. An entry that a dream leaves out or changes must also be listed in the tool's `removed`
+  deduction's commit, and so can a manual card refresh. A card refresh caused by a deletion needs
+  sources for every entry it includes, even unchanged ones. An entry that stays unchanged may keep
+  any form (a card written through the API may have no category, or more than 40 entries; it can
+  keep its size or shrink, not grow). One conclusion justifies removing at most
+  `Dream:MaxTargetsPerReplacement` (3) entries in a run. An entry that a dream leaves out or changes must also be listed in the tool's `removed`
   field, with the conclusions that contradict or supersede it; only a card refresh caused by a
   deletion may drop entries without that, and an `omni` specialist cannot empty a card that has
   entries. The stored card is still a list of strings, and `PUT .../card` is unchanged. A dream
@@ -298,7 +302,8 @@ Deletion keeps dreamed conclusions honest.
   change them. The exception is a refresh whose card write is refused four times in a row: the card
   is then emptied and one fresh refresh queued (`card_cleared`), unless it was written with
   `PUT .../card` after that last run read it, which is kept (`card_kept`; check that it does not
-  repeat a deleted fact). Both are logged as errors. A refresh that is dead-lettered leaves the card
+  repeat a deleted fact). Both are logged as errors. In the rare case that `PUT .../card`
+  and then an `omni` dream both write the card during that last run, it is cleared. A refresh that is dead-lettered leaves the card
   as it was. When the workspace's `peer_card.create` is `false`, the queued refresh ends as
   `cancelled_disabled`, so an entry learned from deleted content stays until you edit the card with
   `PUT .../card`, or card creation is enabled again and a later dream updates it.
@@ -340,7 +345,7 @@ improves answers.
 | `Dream:MaxToolRounds` | 12 | Tool rounds per specialist, at most 50. |
 | `Dream:MaxInputTokens` | 32,000 | Model input budget per specialist. |
 | `Dream:MaxDeletionsPerSpecialist` | 25 | Conclusions one run may delete. |
-| `Dream:MaxTargetsPerReplacement` | 3 | Conclusions one replacement may supersede in a run. |
+| `Dream:MaxTargetsPerReplacement` | 3 | Conclusions one replacement may supersede, and card entries one conclusion may justify removing, in a run. |
 
 Every value must be positive. The five-minute delay of a deletion refresh is a fixed constant,
 not a setting. Models come from the profiles `Llm:Agents:dream-deduction`,
