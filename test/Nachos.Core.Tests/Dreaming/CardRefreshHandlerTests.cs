@@ -115,7 +115,8 @@ public sealed class CardRefreshHandlerTests
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard,
                 DreamArgs.Card(DreamArgs.Entry("IDENTITY: Al", name.PublicId), DreamArgs.Entry("likes tea", tea.PublicId)))
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard,
-                DreamArgs.Card(DreamArgs.Entry("IDENTITY: Alice", name.PublicId), DreamArgs.Entry("ATTRIBUTE: Likes tea", tea.PublicId)))
+                DreamArgs.Card(DreamArgs.Entry("IDENTITY: Alice", name.PublicId), DreamArgs.Entry("ATTRIBUTE: Likes tea", tea.PublicId))
+                    .Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.Card(
                 DreamArgs.Entry("IDENTITY: Alice", name.PublicId),
                 DreamArgs.Entry("ATTRIBUTE: Likes tea", tea.PublicId),
@@ -150,7 +151,7 @@ public sealed class CardRefreshHandlerTests
             }
         };
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
@@ -175,7 +176,7 @@ public sealed class CardRefreshHandlerTests
         before.NewExplicitCount.ShouldBe(2, "the premise: two explicit conclusions to count");
         host.Clock.Advance(TimeSpan.FromMinutes(5));
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("renamed her");
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -243,7 +244,7 @@ public sealed class CardRefreshHandlerTests
             }
         };
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("rebuilt the card from one conclusion");
         using var probe = TelemetryProbe.Start();
 
@@ -288,7 +289,7 @@ public sealed class CardRefreshHandlerTests
         var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         // The agent stages a card, then gives a blank final answer: a single specialist cannot be partial.
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText(" ");
         var lease = await host.LeaseAsync();
         using var probe = TelemetryProbe.Start();
@@ -350,9 +351,9 @@ public sealed class CardRefreshHandlerTests
         await using var host = new DreamHost(maxAttempts: 1, services: ContendedStore.Register);
         var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("renamed her")
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
         var store = host.Services.GetRequiredService<ContendedStore>();

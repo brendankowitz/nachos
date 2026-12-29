@@ -127,7 +127,10 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                                 collection.LastDreamAt,
                                 CardOf(workspace, request),
                                 DreamPayload.PhasesDone(item.Payload),
-                                DreamPayload.PartialReasons(item.Payload)),
+                                DreamPayload.PartialReasons(item.Payload))
+                            {
+                                CoversDeletion = DreamPayload.CoversDeletion(item.Payload),
+                            },
                             Ended: null);
                     }
                 }

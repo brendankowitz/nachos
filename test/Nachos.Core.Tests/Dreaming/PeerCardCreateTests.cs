@@ -38,7 +38,7 @@ public sealed class PeerCardCreateTests
         var (before, name) = await ArrangeAsync(host, DreamHost.Omni(), workspaceCreate: false);
         // Each specialist tries to write the card anyway: it is told the tool is not offered, then answers.
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("nothing to deduce")
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice", "ATTRIBUTE: Drinks tea"))
             .EnqueueText("nothing to induce");
@@ -72,7 +72,7 @@ public sealed class PeerCardCreateTests
         await using var host = new DreamHost();
         var (before, name) = await ArrangeAsync(host, DreamHost.Refresh(trigger, rebuild), workspaceCreate: false);
         // What a model would do if one were called.
-        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice")).EnqueueText("renamed her");
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al")).EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -86,7 +86,7 @@ public sealed class PeerCardCreateTests
     {
         await using var host = new DreamHost(nachos: options => options.PeerCard = new(Create: false));
         var (before, name) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), workspaceCreate: null);
-        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice")).EnqueueText("renamed her");
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al")).EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -101,7 +101,7 @@ public sealed class PeerCardCreateTests
         // (guard) The workspace's create=true wins over a deployment default of false.
         await using var host = new DreamHost(nachos: options => options.PeerCard = new(Create: false));
         var (_, name) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), workspaceCreate: true);
-        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice")).EnqueueText("renamed her");
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al")).EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -115,7 +115,7 @@ public sealed class PeerCardCreateTests
         // (guard) No workspace value and no deployment value: create defaults to true.
         await using var host = new DreamHost();
         var (_, name) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), workspaceCreate: null);
-        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice")).EnqueueText("renamed her");
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al")).EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -130,7 +130,7 @@ public sealed class PeerCardCreateTests
         await using var host = new DreamHost();
         var (_, name) = await ArrangeAsync(host, DreamHost.Omni(), workspaceCreate: null);
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("added her name")
             .EnqueueText("nothing to induce");
 

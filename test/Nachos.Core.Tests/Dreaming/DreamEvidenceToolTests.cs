@@ -294,7 +294,10 @@ public sealed class DreamEvidenceToolTests
         var start = await CardAsync(f, "IDENTITY: Al");
         var deletion = new DreamAgentContext(
             new DreamRequest(MemoryFixture.W, DreamType.CardRefresh, "bob", "alice", false, null, DreamTrigger.Deletion),
-            start, VisibilityPolicy.Unrestricted);
+            start, VisibilityPolicy.Unrestricted)
+        {
+            CoversDeletion = true,
+        };
         var rebuild = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh, rebuild: true), start, VisibilityPolicy.Unrestricted);
 
         foreach (var (name, context, entry) in new[]
@@ -436,6 +439,60 @@ public sealed class DreamEvidenceToolTests
 
         // Editing it brings it under the cap.
         Error(await CallAsync(tool, DreamArgs.CardCiting(source.PublicId, Entry(700)))).ShouldContain("500");
+    }
+
+    [Theory]
+    [InlineData(DreamType.Omni)]
+    [InlineData(DreamType.CardRefresh)]
+    public async Task RemovingACardEntryNeedsTheConclusionThatReplacesIt(DreamType type)
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var keeps = await f.AddAsync("alice is Al");
+        var moved = await f.AddAsync("alice lives in Lisbon");
+        var derived = (await f.Store.Conclusions.InsertAsync(MemoryFixture.W,
+            [new NewConclusion("bob", "alice", null, ConclusionLevel.Deductive, "alice is Portuguese", null, [moved.PublicId], null)],
+            Ct)).Single();
+        var card = await CardAsync(f, "IDENTITY: Al", "ATTRIBUTE: Lives in Porto");
+        var staged = new DreamStagedChanges();
+        var tool = new UpdatePeerCardTool(
+            f.Conclusions, new DreamAgentContext(DreamToolKit.Request(type: type), card, VisibilityPolicy.Unrestricted), staged);
+        JsonObject Replace(JsonObject? removed)
+        {
+            var arguments = DreamArgs.Card(
+                DreamArgs.Entry("IDENTITY: Al", keeps.PublicId), DreamArgs.Entry("ATTRIBUTE: Lives in Lisbon", moved.PublicId));
+            if (removed is not null)
+            {
+                arguments["removed"] = new JsonArray(removed);
+            }
+
+            return arguments;
+        }
+
+        Error(await CallAsync(tool, Replace(null))).ShouldContain("removed");
+        Error(await CallAsync(tool, Replace(DreamArgs.Entry("ATTRIBUTE: Lives in Porto")))).ShouldContain("removed[0]");
+        Error(await CallAsync(tool, Replace(DreamArgs.Entry("ATTRIBUTE: Lives in Porto", derived.PublicId)))).ShouldContain("removed[0]");
+        Error(await CallAsync(tool, Replace(DreamArgs.Entry("ATTRIBUTE: Never there", moved.PublicId)))).ShouldContain("removed[0]");
+        staged.CardEntries.ShouldBeNull();
+
+        (await CallAsync(tool, Replace(DreamArgs.Entry("ATTRIBUTE: Lives in Porto", moved.PublicId)))).ContainsKey("error").ShouldBeFalse();
+        staged.CardEntries.ShouldBe(["IDENTITY: Al", "ATTRIBUTE: Lives in Lisbon"]);
+        staged.CitedConclusionIds.ShouldBe([keeps.PublicId, moved.PublicId], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task ARefreshThatCoversADeletionDropsEntriesWithoutEvidence()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var card = await CardAsync(f, "IDENTITY: Al");
+        var staged = new DreamStagedChanges();
+        var context = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh), card, VisibilityPolicy.Unrestricted)
+        {
+            CoversDeletion = true,
+        };
+
+        (await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged), DreamArgs.Card())).ContainsKey("error").ShouldBeFalse();
+
+        staged.CardEntries.ShouldNotBeNull().ShouldBeEmpty();
     }
 
     [Fact]

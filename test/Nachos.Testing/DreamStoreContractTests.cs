@@ -309,6 +309,27 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task BeginStillReportsADeletionAfterAManualPromotion()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        var (plain, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+        await store.Dreams.ScheduleAsync(Refresh(workspace), clock.GetUtcNow(), Ct);
+        await store.Dreams.ScheduleAsync(Refresh(plain), Start, Ct);
+
+        var begun = new[]
+        {
+            await store.Dreams.BeginAsync(await LeaseDreamAsync(store), Gates, Ct),
+            await store.Dreams.BeginAsync(await LeaseDreamAsync(store), Gates, Ct),
+        };
+
+        begun.Single(b => b.Request.WorkspaceName == workspace).Request.Trigger.ShouldBe(DreamTrigger.Manual);
+        begun.Single(b => b.Request.WorkspaceName == workspace).Snapshot.ShouldNotBeNull().CoversDeletion.ShouldBeTrue();
+        begun.Single(b => b.Request.WorkspaceName == plain).Snapshot.ShouldNotBeNull().CoversDeletion.ShouldBeFalse();
+    }
+
+    [Fact]
     public async Task DeletionSuccessorIsNeverIdleCancelled()
     {
         var (store, clock) = await NewStoreAsync();

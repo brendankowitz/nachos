@@ -165,7 +165,10 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 collection.LastDreamAt,
                 card,
                 DreamPayload.PhasesDone(payload),
-                DreamPayload.PartialReasons(payload)),
+                DreamPayload.PartialReasons(payload))
+            {
+                CoversDeletion = DreamPayload.CoversDeletion(payload),
+            },
             Ended: null);
     }
 

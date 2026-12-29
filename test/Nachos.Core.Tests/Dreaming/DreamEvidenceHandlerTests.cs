@@ -222,7 +222,7 @@ public sealed class DreamEvidenceHandlerTests
     public async Task EmptyCardClearsTheCard()
     {
         await using var host = new DreamHost();
-        await ArrangeCardAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
+        await ArrangeCardAsync(host, DreamHost.Refresh(DreamTrigger.Deletion), "IDENTITY: Al");
         host.Chat
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.Card())
             .EnqueueText("no conclusion supports any entry");

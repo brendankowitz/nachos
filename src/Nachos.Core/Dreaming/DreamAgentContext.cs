@@ -59,6 +59,9 @@ public sealed class DreamAgentContext
     /// </summary>
     public bool MayWriteCard { get; init; } = true;
 
+    /// <summary>The run's <see cref="DreamSnapshot.CoversDeletion"/>: its card entries may be dropped without evidence.</summary>
+    public bool CoversDeletion { get; init; }
+
     /// <summary>
     /// The card entries the agent starts from, or null when it starts from no card: there is none, the request rebuilds it,
     /// or the policy hides cards.
