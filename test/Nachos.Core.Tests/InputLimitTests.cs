@@ -2,6 +2,8 @@ using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
+using Microsoft.Extensions.AI;
+using Nachos.Core.Llm;
 using Nachos.Core.Tokens;
 using Nachos.Core.Validation;
 using Microsoft.Extensions.Options;
@@ -22,6 +24,24 @@ public sealed class InputLimitTests
             Inputs.Add(text);
             return (text.Length + 3) / 4;
         }
+    }
+
+    private sealed class CountingGenerator : IEmbeddingGenerator<string, Embedding<float>>
+    {
+        private readonly DeterministicEmbeddingGenerator _inner = new();
+
+        public int Calls { get; private set; }
+
+        public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
+            IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            return _inner.GenerateAsync(values, options, cancellationToken);
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => _inner.GetService(serviceType, serviceKey);
+
+        public void Dispose() => _inner.Dispose();
     }
 
     private static readonly string TooLongQuery = new('q', InputLimits.MaxQueryCharacters + 1);
@@ -45,13 +65,15 @@ public sealed class InputLimitTests
     public async Task QueryOverTheLimit_IsRefusedUntokenized(string route)
     {
         var counter = new SpyCounter();
-        using var f = new InMemoryServiceFixture(counter, withEmbeddings: true);
+        using var generator = new CountingGenerator();
+        using var f = new InMemoryServiceFixture(counter, withEmbeddings: true, generator);
         await f.Seed();
 
         var refused = await Should.ThrowAsync<RequestValidationException>(() => SearchAsync(f.Service, route, TooLongQuery));
 
         refused.Errors.ShouldHaveSingleItem().Type.ShouldBe("string_too_long");
         counter.Inputs.ShouldBeEmpty();
+        generator.Calls.ShouldBe(0);
     }
 
     [Fact]
@@ -78,7 +100,12 @@ public sealed class InputLimitTests
         var refused = await Should.ThrowAsync<RequestValidationException>(
             () => f.Service.SetPeerCardAsync("W", "alice", [.. Enumerable.Repeat(new string('c', length), entries)]));
 
-        refused.Errors.ShouldHaveSingleItem().Type.ShouldBe(type);
+        var error = refused.Errors.ShouldHaveSingleItem();
+        error.Type.ShouldBe(type);
+        if (entries > InputLimits.MaxPeerCardEntries)
+        {
+            error.Message.ShouldBe($"List should have at most {InputLimits.MaxPeerCardEntries} items");
+        }
         counter.Inputs.ShouldBeEmpty();
         (await f.Service.GetPeerCardAsync("W", "alice")).PeerCard.ShouldBeNull();
     }
@@ -95,6 +122,42 @@ public sealed class InputLimitTests
         var card = await f.Service.SetPeerCardAsync("W", "alice", [.. Enumerable.Repeat(new string('c', length), entries)]);
 
         card.PeerCard.ShouldNotBeNull().Count.ShouldBe(entries);
+    }
+
+    [Fact]
+    public async Task CardLengths_CountCharacters_NotCodeUnits()
+    {
+        using var f = new InMemoryServiceFixture();
+        await f.Seed();
+        await f.Service.GetOrCreatePeerAsync("W", "alice");
+        var entry = string.Concat(Enumerable.Repeat("\U0001F600", InputLimits.MaxPeerCardEntryCharacters));
+
+        var card = await f.Service.SetPeerCardAsync("W", "alice", [.. Enumerable.Repeat(entry, 20)]);
+
+        card.PeerCard.ShouldNotBeNull().Count.ShouldBe(20);
+    }
+
+    [Theory]
+    [InlineData(InputLimits.MaxPeerCardEntries + 1, 1, InputLimits.MaxPeerCardEntries)]
+    [InlineData(1, InputLimits.MaxPeerCardEntryCharacters + 1, 0)]
+    public async Task SessionContext_OverAStoredCard_KeepsWhatFits_OrNoCard(int entries, int length, int kept)
+    {
+        using var f = new InMemoryServiceFixture();
+        await f.Seed();
+        await f.Service.GetOrCreatePeerAsync("W", "alice");
+        await f.Store.PeerCards.SetAsync(
+            "W", "alice", "alice", [.. Enumerable.Repeat(new string('c', length), entries)], PeerCardAuthor.Api, default);
+
+        var context = await f.Service.GetSessionContextAsync("W", "S", new SessionContextQuery(PeerTarget: "alice"));
+
+        if (kept == 0)
+        {
+            context.PeerCard.ShouldBeNull();
+        }
+        else
+        {
+            context.PeerCard.ShouldNotBeNull().Count.ShouldBe(kept);
+        }
     }
 
     /// <summary>A card stored over the limits, by another writer or before them.</summary>
