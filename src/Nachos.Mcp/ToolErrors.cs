@@ -43,6 +43,8 @@ internal static partial class ToolErrors
         RequestValidationException validation => ToolResult.Error("invalid",
             string.Join("; ", validation.Errors.Select(e => $"{string.Join('.', e.Loc)}: {e.Msg}"))),
         NachosValidationException or IdempotencyKeyReusedException => ToolResult.Error("invalid", error.Message),
+        HttpRequestException { HttpRequestError: HttpRequestError.ConfigurationLimitExceeded } => ToolResult.Error("too_large",
+            "The answer is too large. Ask for less, for example with a smaller token budget or a narrower filter."),
         // The server's own text stays out of every 5xx.
         ServiceUnavailableException or HttpRequestException { StatusCode: HttpStatusCode.ServiceUnavailable } =>
             ToolResult.Error("unavailable", "A service this call depends on is unavailable. Try again later."),

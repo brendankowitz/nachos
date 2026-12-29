@@ -12,6 +12,12 @@ internal sealed class InProcessHandler(
     InProcessPipeline pipeline, IServiceScopeFactory scopes, McpCaller caller, IOptions<KestrelServerOptions> server)
     : HttpMessageHandler
 {
+    /// <summary>
+    /// The most bytes one inner response may have, so that a tool call holds a bounded amount of memory. It must hold the
+    /// largest ordinary session context, about 12.6 MB; the rest is margin.
+    /// </summary>
+    internal const int MaxResponseBytes = 16 * 1024 * 1024;
+
     // These requests do not pass through the server, so its limits are applied here, for the same outcome as over REST.
     private readonly KestrelServerLimits _limits = server.Value.Limits;
 
@@ -40,8 +46,9 @@ internal sealed class InProcessHandler(
         }
 
         await using var scope = scopes.CreateAsyncScope();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         // Built directly: IHttpContextFactory would replace the outer request's context in IHttpContextAccessor.
-        var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider, RequestAborted = cancellationToken };
+        var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider, RequestAborted = stop.Token };
         var inner = context.Request;
         inner.Protocol = HttpProtocol.Http11;
         inner.Method = request.Method.Method;
@@ -73,12 +80,30 @@ internal sealed class InProcessHandler(
             return Refused(request, HttpStatusCode.RequestHeaderFieldsTooLarge);
         }
 
-        var body = new MemoryStream();
+        var body = new LimitedResponseBody(MaxResponseBytes, stop);
         context.Response.Body = body;
-        await pipeline.InvokeAsync(context);
-        // The pipeline ends an aborted request quietly, without a usable response.
+        try
+        {
+            await pipeline.InvokeAsync(context);
+            // The pipeline ends an aborted request quietly, without a usable response.
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!body.Exceeded)
+            {
+                await context.Response.CompleteAsync();
+            }
+        }
+        catch (Exception) when (body.Exceeded)
+        {
+            // Whatever the pipeline made of the stop, the outcome is the one below.
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
-        await context.Response.CompleteAsync();
+        if (body.Exceeded)
+        {
+            // What HttpClient reports for its own response limit, so the client passes it on as such.
+            throw new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "The response is too large.");
+        }
+
         return Response(request, context.Response, body);
     }
 
