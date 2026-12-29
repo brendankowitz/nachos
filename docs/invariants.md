@@ -369,9 +369,10 @@ Scopes are not built yet. This covers representations, workspace search, session
   - `test/Nachos.Core.Tests/Search/HybridSearchTests.cs`: `WorkspaceScope_422`
   - `test/Nachos.Core.Tests/Context/SessionContextValidationTests.cs`: `Scope_422NotSupported`
   - `test/Nachos.Core.Tests/Dialectic/DialecticRequestReaderTests.cs`: `Scope_NonNull_422NotSupported`
+  - `test/Nachos.Core.Tests/Memory/PeerContextServiceTests.cs`: `Scope_Is422_NotSupported`
 - **Providers:** In-memory.
 
-### INV-22: A host whose embedding model differs from the one the database records does not run.
+### INV-22: A host checks at startup that its embedding model is the one the database records, and does not keep running after a mismatch.
 
 Vectors of different models must not be compared. A mismatch fails startup. If the database cannot be reached at startup,
 embeddings wait for the check, and a mismatch then stops the host. See
@@ -384,3 +385,5 @@ embeddings wait for the check, and a mismatch then stops the host. See
   - `test/Nachos.Core.Tests/Llm/EmbeddingSpaceCheckTests.cs`: `Mismatch_FailsWithResetCommand`, `Unstamped_OtherRecordedModel_Fails`, `StoreUnavailableAtStartup_RecheckMismatch_KeepsEmbeddingsHeldAndStopsTheHostWithExitCode1`
   - `test/Nachos.Testing/EmbeddingSpaceContractTests.cs`: `EmbeddingSpace_Unstamped_IsNull_AndTheFirstStampWins`
 - **Providers:** Both for the recorded model. In-memory for the check.
+- **Limit:** a host that is already running is not checked again. Stop every API and worker before
+  `nachos embeddings reset`, because the command does not detect a running host.
