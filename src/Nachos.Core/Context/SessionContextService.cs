@@ -5,6 +5,7 @@ using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Memory;
 using Nachos.Core.Tokens;
+using Nachos.Core.Validation;
 
 namespace Nachos.Core.Context;
 
@@ -87,6 +88,12 @@ public sealed partial class SessionContextService(
     {
         var card = await peerContext.GetCardAsync(workspaceName, peers.ObserverName, peers.ObservedName, policy, ct)
             .ConfigureAwait(false);
+        if (card is { Count: > 0 })
+        {
+            var leading = InputLimits.LeadingCardEntries(card);
+            card = leading.Count == 0 ? null : leading;
+        }
+
         var cardTokens = card?.Sum(tokenCounter.Count) ?? 0;
         if (cardTokens > budget.PeerShare)
         {
