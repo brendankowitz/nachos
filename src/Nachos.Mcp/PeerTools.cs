@@ -54,7 +54,7 @@ internal sealed class PeerTools(ToolClient client)
 
     [McpServerTool(Name = "peer_chat", ReadOnly = true, Destructive = false, Idempotent = false, OpenWorld = false)]
     [RestRoute("POST", Routes.Peer + "/chat")]
-    [Description("Asks a question and answers it from what a peer knows. This runs a language model on the server: it costs tokens, takes longer than the other tools and may word the answer differently each time. To only read what is stored, use peer_get_context or peer_search. content is null when nothing relevant is known.")]
+    [Description("Asks a question and answers it from what a peer knows. This runs a language model on the server: it costs tokens, takes longer than the other tools and may word the answer differently each time. To only read what is stored, use peer_get_context or peer_search. content is null when nothing was found to answer from.")]
     public async Task<CallToolResult> PeerChatAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The peer whose knowledge answers.")] string peer_id,
@@ -128,7 +128,7 @@ internal sealed class PeerTools(ToolClient client)
 
     [McpServerTool(Name = "peer_search", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Peer + "/search")]
-    [Description("Searches the messages a peer could have seen, from anyone, by meaning and by words, best matches first: those of its sessions sent while it was a member. Message metadata is not included; message_get reads it." + Listing.LongMatches)]
+    [Description("Searches the messages a peer could have seen, from anyone, by meaning and by words, best matches first: those of its sessions sent while it was a member, and those it sent itself. A peer_id that does not exist finds nothing, like a search without matches. Message metadata is not included; message_get reads it." + Listing.LongMatches)]
     public async Task<CallToolResult> PeerSearchAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The peer whose sessions are searched.")] string peer_id,

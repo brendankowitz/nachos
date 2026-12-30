@@ -90,7 +90,7 @@ internal sealed class SessionTools(ToolClient client)
 
     [McpServerTool(Name = "session_search", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Session + "/search")]
-    [Description("Searches the messages of one session by meaning and by words, best matches first. Message metadata is not included; message_get reads it." + Listing.LongMatches)]
+    [Description("Searches the messages of one session by meaning and by words, best matches first. A session_id that does not exist finds nothing, like a search without matches. Message metadata is not included; message_get reads it." + Listing.LongMatches)]
     public async Task<CallToolResult> SessionSearchAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The session id.")] string session_id,

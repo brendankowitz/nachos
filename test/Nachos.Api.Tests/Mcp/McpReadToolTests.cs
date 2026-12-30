@@ -246,6 +246,29 @@ public sealed class McpReadToolTests
         model.Requests.ShouldHaveSingleItem().Messages.ShouldContain(message => message.Text.Contains("What does p1 drink?", StringComparison.Ordinal));
     }
 
+    // The two read alike to a caller unless the text tells them apart.
+    [Fact]
+    public async Task AnEmptyAnswer_IsWhatTheDescriptionSays()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        string Description(string name) => host.Tools().Single(tool => tool.ProtocolTool.Name == name).ProtocolTool.Description!;
+
+        var chat = await Call(host, "peer_chat", new() { ["workspace_id"] = "A", ["peer_id"] = "p3", ["query"] = "tea?" });
+        chat.GetProperty("structuredContent").GetProperty("content").ValueKind.ShouldBe(JsonValueKind.Null);
+        Description("peer_chat").ShouldContain("content is null when nothing was found to answer from.");
+
+        foreach (var (name, argument) in new[] { ("peer_search", "peer_id"), ("session_search", "session_id") })
+        {
+            var search = await Call(host, name, new() { ["workspace_id"] = "A", [argument] = "missing", ["query"] = "hello" });
+            Code(search).ShouldBe("ok");
+            search.GetProperty("structuredContent").GetProperty("messages").GetArrayLength().ShouldBe(0);
+            Description(name).ShouldContain($"A {argument} that does not exist finds nothing");
+        }
+
+        Description("peer_search").ShouldContain("and those it sent itself");
+    }
+
     [Fact]
     public async Task CancellingAChat_StopsTheModel()
     {
