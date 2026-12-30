@@ -5,7 +5,6 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Options;
-using Microsoft.ML.Tokenizers;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Core.Configuration;
@@ -139,7 +138,7 @@ public sealed class TokenCounterTests
     [Fact]
     public void TokenizerFactory_ValidResource_IsOrdinaryAfterCallerDisposesStream()
     {
-        TiktokenTokenizer tokenizer;
+        Nachos.Core.Tokens.O200k.O200kTokenizer tokenizer;
         using (var resource = Assembly.Load("Microsoft.ML.Tokenizers.Data.O200kBase")
             .GetManifestResourceStream("o200k_base.tiktoken.deflate"))
         {
