@@ -86,7 +86,8 @@ public sealed class TelemetryTests
         var options = new LlmOptions { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } };
         using var clients = new NachosChatClients(options, _ => new ScriptedChatClient().EnqueueFailure(failure), NullLogger.Instance);
 
-        var thrown = await Should.ThrowAsync<OperationCanceledException>(
+        // Not Should.ThrowAsync: for a cancelled task it hands back an exception of its own.
+        var thrown = await Record.ExceptionAsync(
             () => Call(clients.ForAgent("deriver"), streaming, AgentCallTags.CreateOptions("deriver", workspaceName)));
 
         thrown.ShouldBeSameAs(failure);

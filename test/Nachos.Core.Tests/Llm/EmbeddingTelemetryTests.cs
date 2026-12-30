@@ -51,7 +51,8 @@ public sealed class EmbeddingTelemetryTests
         var failure = new TaskCanceledException("canary-cancellation");
         using var generator = new EmbeddingGeneratorBuilder<string, Embedding<float>>(new Failing(failure)).UseTracing().Build();
 
-        var error = await Should.ThrowAsync<OperationCanceledException>(() => generator.GenerateAsync(["text"]));
+        // Not Should.ThrowAsync: for a cancelled task it hands back an exception of its own.
+        var error = await Record.ExceptionAsync(() => generator.GenerateAsync(["text"]));
 
         error.ShouldBeSameAs(failure);
         var span = spans.Where(s => s.TraceId == parent.TraceId).ShouldHaveSingleItem();
