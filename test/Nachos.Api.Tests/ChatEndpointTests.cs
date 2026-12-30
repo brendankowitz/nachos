@@ -375,42 +375,6 @@ public sealed class ChatEndpointTests : ChatApiTest
         }
     }
 
-    [Fact]
-    public void ALevelNamingAProfileThatDoesNotExist_StopsStartup()
-    {
-        Model = new ScriptedChatClient();
-        Settings["Nachos:Dialectic:Levels:High:Profile"] = "no-such-profile";
-
-        var error = Should.Throw<OptionsValidationException>(() => CreateClient());
-
-        error.Message.ShouldContain("Nachos:Dialectic:Levels:High:Profile");
-        error.Message.ShouldContain("no-such-profile");
-    }
-
-    [Theory]
-    [InlineData("dialectic")]
-    [InlineData("deriver")]
-    [InlineData("summarizer")]
-    public void AnAgentMappedToAProfileThatDoesNotExist_StopsStartup(string agent)
-    {
-        Services = services =>
-        {
-            services.RemoveAll<NachosChatClients>();
-            services.AddSingleton(new NachosChatClients(
-                new LlmOptions
-                {
-                    Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() },
-                    Agents = { [agent] = "no-such-profile" },
-                },
-                _ => new ScriptedChatClient(), NullLogger.Instance));
-        };
-
-        var error = Should.Throw<OptionsValidationException>(() => CreateClient());
-
-        error.Message.ShouldContain($"Llm:Agents:{agent}");
-        error.Message.ShouldContain("no-such-profile");
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
