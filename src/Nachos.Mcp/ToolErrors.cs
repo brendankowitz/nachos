@@ -36,7 +36,7 @@ internal static partial class ToolErrors
                 return result;
             }
 
-            Unexpected(Logger(request.Services!), request.Params.Name, error);
+            Unexpected(Logger(request.Services!), request.Params.Name, Failures.Describe(error));
             return Internal(advice);
         }
     };
@@ -100,6 +100,7 @@ internal static partial class ToolErrors
     [LoggerMessage(Level = LogLevel.Warning, Message = "The MCP tool {Tool} got no answer from Nachos: {Error}, status {Status}.")]
     private static partial void Lost(ILogger logger, string tool, HttpRequestError error, int? status);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "The MCP tool {Tool} failed unexpectedly.")]
-    private static partial void Unexpected(ILogger logger, string tool, Exception exception);
+    // Not the exception: its message can quote what was stored or sent.
+    [LoggerMessage(Level = LogLevel.Error, Message = "The MCP tool {Tool} failed unexpectedly.{Failure}")]
+    private static partial void Unexpected(ILogger logger, string tool, string failure);
 }

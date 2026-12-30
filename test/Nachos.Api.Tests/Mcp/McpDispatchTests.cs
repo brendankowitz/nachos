@@ -326,7 +326,8 @@ public sealed class McpDispatchTests
         var logs = new LogCapture();
         using var host = McpHost.Create(logs: logs);
         // Directly from the client the tools see: the real one replaces the text of a failure itself.
-        host.AnswerToolsWith(() => throw new NotSupportedException(Secret));
+        host.AnswerToolsWith(() => throw new NotSupportedException(Secret, new AggregateException(Secret,
+            new JsonException(Secret, new FormatException(Secret)), new TimeZoneNotFoundException(Secret))));
         await host.SeedAll();
         logs.Entries.Clear();
 
@@ -334,8 +335,16 @@ public sealed class McpDispatchTests
 
         body.ShouldContain("\"code\":\"internal\"");
         body.ShouldNotContain(Secret);
+        logs.Entries.ShouldAllBe(entry => !entry.Text.Contains(Secret, StringComparison.Ordinal));
         var entry = logs.Entries.Where(entry => entry.Level >= LogLevel.Error).ShouldHaveSingleItem();
         entry.Text.ShouldContain("session_get_context");
+        foreach (var type in new[] { typeof(NotSupportedException), typeof(AggregateException), typeof(JsonException), typeof(FormatException), typeof(TimeZoneNotFoundException) })
+        {
+            entry.Text.ShouldContain(type.FullName!);
+        }
+
+        // Where it was thrown.
+        entry.Text.ShouldContain($"at {typeof(McpDispatchTests).FullName}.");
     }
 
     // INV-12, for every tool.

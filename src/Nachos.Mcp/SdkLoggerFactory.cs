@@ -72,7 +72,7 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
 
             if (IsEnabled(logLevel))
             {
-                var message = Template(state) + Describe(exception);
+                var message = Template(state) + Failures.Describe(exception, IsKnown);
                 inner.Log(logLevel, eventId, message, null, static (text, _) => text);
             }
         }
@@ -86,23 +86,8 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
             (state as IEnumerable<KeyValuePair<string, object?>>)?.FirstOrDefault(pair => pair.Key == "{OriginalFormat}").Value as string
             ?? "The MCP SDK logged an event.";
 
-        /// <summary>What failed and where. Exception messages are left out, because they quote the request too.</summary>
-        private static string Describe(Exception? exception)
-        {
-            var text = "";
-            for (; exception is not null; exception = exception.InnerException)
-            {
-                text += " " + exception.GetType().FullName;
-                if (IsCallersMistake(exception) || exception is JsonException or OperationCanceledException)
-                {
-                    // A request that could not be read or served, or was withdrawn: where it was found out does not matter.
-                    break;
-                }
-
-                text += Environment.NewLine + exception.StackTrace;
-            }
-
-            return text;
-        }
+        // Of a request that could not be read or served, or was withdrawn, it does not matter where that was found out.
+        private static bool IsKnown(Exception exception) =>
+            IsCallersMistake(exception) || exception is JsonException or OperationCanceledException;
     }
 }
