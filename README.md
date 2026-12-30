@@ -256,7 +256,7 @@ Register this **instead of** in-process `AddNachos`. Do not embed a key in sourc
 
 ## Command line
 
-The `nachos` CLI is bootstrap tooling. It is run from source (it is not packaged as a .NET tool yet):
+The `nachos` CLI holds the bootstrap tooling and an MCP server for the user's machine. It is run from source (it is not packaged as a .NET tool yet):
 
 ```bash
 dotnet run --project src/Nachos.Cli -- --help
@@ -271,6 +271,7 @@ dotnet run --project src/Nachos.Cli -- --help
 | `grants add --connection <cs> --object-id <id> --role <Nachos.Admin\|Nachos.Workspace> [--workspace <id>]` | Grants a role (idempotent). |
 | `grants remove` (same options as `add`) | Removes a grant (idempotent). |
 | `grants list --connection <cs> [--object-id <id>]` | Prints grants as JSON. |
+| `mcp --server <url> [--enable-deletes] [--enable-dreams]` | Runs an MCP server over standard input and output, for an MCP client to start. Takes the key from `NACHOS_API_KEY`. |
 
 Run `--help` on any command for the full options. The API accepts a minted token when its signing ring contains the same key id and secret.
 
@@ -312,7 +313,7 @@ The [Architecture](https://brendankowitz.github.io/nachos/architecture/) page ha
 | [`Nachos.DataLayer.SqlServer.Database`](src/DataLayer/Nachos.DataLayer.SqlServer.Database) and [`.Sql2025`](src/DataLayer/Nachos.DataLayer.SqlServer.Database.Sql2025) | Database projects that own the DDL and produce the embedded dacpacs. |
 | [`Nachos.Api`](src/Nachos.Api) | ASP.NET Core minimal API for `/v3`, authentication and idempotency. |
 | [`Nachos.Client`](src/Nachos.Client) | HTTP implementation of `INachosClient`. |
-| [`Nachos.Cli`](src/Nachos.Cli) | The `nachos` bootstrap command line. |
+| [`Nachos.Cli`](src/Nachos.Cli) | The `nachos` command line: bootstrap tooling and the stdio MCP server. |
 | [`Nachos.Worker`](src/Nachos.Worker) | Background host for the queue consumer (Deriver, summarizer, deletion jobs) and the reconciler; SQL Server only. |
 | [`Nachos.AppHost`](src/Nachos.AppHost) | Aspire local-development host (SQL Server 2025, the API and the worker). |
 | [`Nachos.ServiceDefaults`](src/Nachos.ServiceDefaults) | OpenTelemetry, health checks, shared service defaults. |

@@ -1108,7 +1108,7 @@ A scope is a named set of sessions with its own observer (an internal peer named
 
 ## 15. MCP server
 
-The MCP server uses `ModelContextProtocol.AspNetCore`, hosted in `Nachos.Api` at `/mcp` (streamable HTTP) with the same auth. A stdio host (`nachos mcp`) runs in-process against `INachosClient`. Tools are authored fresh and cover:
+The MCP server uses `ModelContextProtocol.AspNetCore`, hosted in `Nachos.Api` at `/mcp` (streamable HTTP) with the same auth. A second host, `nachos mcp` (§16), serves the same tools over stdio. Tools are authored fresh and cover:
 
 - workspace: inspect, search, chat, queue status, schedule dream
 - peer: create, list, chat, card, context, representation
@@ -1118,6 +1118,16 @@ The MCP server uses `ModelContextProtocol.AspNetCore`, hosted in `Nachos.Api` at
 - scope: create, list, membership, status
 
 Until M7, the upstream TS MCP server is run against Nachos as a conformance client.
+
+Δ (M7) **The stdio host calls Nachos over HTTP.** `nachos mcp --server <url>` runs on the user's machine and reaches Nachos only through `NachosHttpClient`, with the caller's own key from `NACHOS_API_KEY`. The first design ran it in-process against `INachosClient`, on the data layer. That is dropped for two reasons: a developer's machine must hold no database access, and the REST API must authorize every call. As built:
+
+- **Same tools.** Both hosts register the tools with `AddNachosMcp`, so names, texts, limits and error codes are the same. `--enable-deletes` and `--enable-dreams` stand for `Nachos:Mcp:EnableDeletes` and `EnableDreams`, and are off by default. One difference: `/mcp` lists only the tools that the caller's key type could be allowed, while the stdio host does not read the key and lists them all; the API answers a call that the key does not allow, and the tool result is `unauthorized`.
+- **Limits.** At most 16 MiB of one answer is read, as at `/mcp`, and of the answer to a tool that changes something only the outline, so a change that was made is not reported as an error for its size. At most 4 tool calls run at the same time; further ones wait. A call may take 10 minutes in all, because a chat runs a model.
+- **Failures.** The host starts without contacting the server. A server that cannot be reached, a lost answer, a time limit and `429` are tool results with the code `unavailable`.
+- **Streams.** Standard output carries protocol messages only. Warnings and logs go to standard error, at `Warning` unless `Logging__LogLevel__Default` says otherwise. The process ends with exit code 0 when its input closes or it is told to stop; calls that still run then are cancelled.
+- **Team tools.** Plain `nachos mcp` serves the memory tools of this section. This changes the design for team memory, whose tools will be chosen with `--tools team`; that option is not built yet.
+
+Δ (M7) A `created_at` without an offset in `message_add` is UTC at both hosts, so it does not depend on the time zone of the machine that runs the tools.
 
 ---
 
@@ -1154,7 +1164,7 @@ Until M7, the upstream TS MCP server is run against Nachos as a conformance clie
   These are built and run from source by the azd hooks (`dotnet run --project src/Nachos.Cli`), so a clean-clone deploy needs no published tool.
 - **M7:**
   - `inspect workspace|peer|session|queue`
-  - `mcp` (stdio)
+  - `mcp --server <url> [--enable-deletes] [--enable-dreams]`: the MCP server over stdio. Δ It is a client of the REST API and needs no database; the key comes from `NACHOS_API_KEY` only, because a process's arguments can be read by others on the machine. Reasons and limits in §15.
   - packaging as a NuGet global tool
 
 ---
