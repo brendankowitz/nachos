@@ -9,7 +9,7 @@ using Nachos.Api.Errors;
 namespace Nachos.Api.Mcp;
 
 /// <summary>What a request to <c>/mcp</c> must pass before the MCP server sees it.</summary>
-internal static class McpGate
+internal static partial class McpGate
 {
     internal const string Path = "/mcp";
     internal const int MaxBodyBytes = 2 * 1024 * 1024;
@@ -22,6 +22,7 @@ internal static class McpGate
         // clients that send an Origin can.
         var allowedOrigins = (app.Configuration.GetSection("Nachos:Mcp:AllowedOrigins").Get<string[]>() ?? [])
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(McpGate).FullName!);
         app.Use(async (context, next) =>
         {
             var path = new PathString(Uri.UnescapeDataString(context.Request.Path.Value ?? ""));
@@ -61,11 +62,15 @@ internal static class McpGate
             catch (Exception error) when (!context.Response.HasStarted && IsCallersMistake(error, body))
             {
                 // The SDK reads the parameters of initialize, and what a newer protocol repeats in headers, before it can answer
-                // over MCP.
-                throw new BadHttpRequestException("The MCP request is not valid.", StatusCodes.Status400BadRequest, error);
+                // over MCP. The exception itself goes no further, because its message can quote the request.
+                Refused(logger, error.GetType().FullName!);
+                throw new BadHttpRequestException("The MCP request is not valid.", StatusCodes.Status400BadRequest);
             }
         });
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "An MCP request was refused as not valid after {ExceptionType}.")]
+    private static partial void Refused(ILogger logger, string exceptionType);
 
     // What the SDK needs to read the body at all.
     private static bool IsJson(HttpRequest request) =>

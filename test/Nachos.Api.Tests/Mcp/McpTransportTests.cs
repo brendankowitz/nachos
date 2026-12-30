@@ -380,6 +380,50 @@ public sealed class McpTransportTests
         errors.Entries.ShouldContain(entry => entry.Level >= LogLevel.Error);
     }
 
+    [Theory]
+    [InlineData("initialize", """{"protocolVersion":7}""", nameof(JsonException))]
+    [InlineData("initialize", """{"marker-name":1,"marker-name":2}""", nameof(ArgumentException))]
+    public async Task ARefusedRequest_LeavesOneWarning_WithTheTypeOnly(string method, string parameters, string type)
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        _ = host.Http;
+        logs.Entries.Clear();
+        using var content = Json($$"""{"jsonrpc":"2.0","id":1,"method":"{{method}}","params":{{parameters}}}""");
+
+        (await host.Post(AuthHost.Key("admin"), content)).Status.ShouldBe(HttpStatusCode.BadRequest);
+
+        var entry = logs.Entries.Where(entry => entry.Level >= LogLevel.Warning).ShouldHaveSingleItem();
+        entry.Level.ShouldBe(LogLevel.Warning);
+        entry.Category.ShouldBe(typeof(McpGate).FullName);
+        entry.Text.ShouldContain(type);
+        entry.Text.Length.ShouldBeLessThan(300);
+        logs.Entries.ShouldNotContain(entry => entry.Text.Contains("marker-name"));
+    }
+
+    // Too late for another status, so the fault goes on as it is.
+    [Fact]
+    public async Task AFailureAfterTheResponseHasStarted_IsNotTurnedIntoA400()
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        var services = host.ServicesOverride!;
+        host.ServicesOverride = collection =>
+        {
+            services(collection);
+            collection.PostConfigure<HttpServerTransportOptions>(options => options.ConfigureSessionOptions = async (context, _, ct) =>
+            {
+                await context.Response.StartAsync(ct);
+                throw new JsonException("x");
+            });
+        };
+
+        await Should.ThrowAsync<Exception>(() => host.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/list")));
+
+        logs.Entries.ShouldContain(entry => entry.Level >= LogLevel.Error);
+        logs.Entries.ShouldNotContain(entry => entry.Category == typeof(McpGate).FullName);
+    }
+
     [Fact]
     public async Task OpenApi_DoesNotListTheEndpoint()
     {
