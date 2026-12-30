@@ -438,6 +438,53 @@ function Assert-Policy {
     }
     return $cases.Count
 }
+# The split slices' required checks are their final jobs, so those, not the parts, must be unable to pass by accident.
+function Assert-SplitSliceGates {
+    param($Root)
+    # The gate steps name no shell, so the workflow's default is what runs them.
+    $defaults = Child $Root 'defaults'
+    Assert-KeySet $defaults @('run') 'ci.yml defaults'
+    Assert-ScalarMap (Child $defaults 'run') @{ shell = 'pwsh' } 'ci.yml defaults.run'
+    $Jobs = Child $Root 'jobs'
+    foreach ($split in @(
+        @{ Gate='sql-integration'; Parts='sql-parts'; Slice='Sql' },
+        @{ Gate='schema'; Parts='schema-parts'; Slice='Schema' }
+    )) {
+        $context = "Job $($split.Gate)"
+        $gate = Child $Jobs $split.Gate
+        Assert-KeySet $gate @('name', 'needs', 'if', 'runs-on', 'timeout-minutes', 'steps') $context
+        if ((Scalar $gate 'needs') -cne $split.Parts) { throw "$context must need $($split.Parts)." }
+        if ((Scalar $gate 'if') -cne '${{ always() }}') { throw "$context must run whatever happened to its parts." }
+        $steps = (Child $gate 'steps').Children
+        if ($steps.Count -ne 2 -or -not (Scalar $steps[0] 'uses').StartsWith('actions/checkout@')) {
+            throw "$context must be exactly a checkout and the parts check."
+        }
+        Assert-KeySet $steps[1] @('name', 'env', 'run') "$context check step"
+        Assert-KeySet (Child $steps[1] 'env') @('NEEDS_JSON') "$context check step environment"
+        if ((Scalar (Child $steps[1] 'env') 'NEEDS_JSON') -cne '${{ toJSON(needs) }}' -or
+            (Scalar $steps[1] 'run') -cne "./eng/ci/Assert-CiTestParts.ps1 -Slice $($split.Slice)") {
+            throw "$context must run the parts check over its needs."
+        }
+        $parts = Child $Jobs $split.Parts
+        foreach ($node in @(,$parts) + @((Child $parts 'steps').Children)) {
+            if (HasKey $node 'continue-on-error') { throw "Job $($split.Parts) cannot hide failures." }
+        }
+    }
+    $fts = @((Child (Child $Jobs 'schema-parts') 'steps').Children |
+        Where-Object { (HasKey $_ 'run') -and (Scalar $_ 'run').Contains('test-fts-image.sh') })
+    if ($fts.Count -ne 1 -or (Scalar $fts[0] 'if') -cne '${{ !cancelled() && matrix.part == ''rest'' }}') {
+        throw 'Exactly one schema part must run the FTS image check.'
+    }
+    # The gate counts test methods only, so nothing else notices a step that names the script and does not run it.
+    Assert-KeySet $fts[0] @('name', 'if', 'run') 'FTS image check step'
+    $ftsRun = ". ./eng/ci/Enter-CiEnvironment.ps1`nbash eng/ci/test-fts-image.sh`nif (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }"
+    if ((BlockText $fts[0] 'run') -cne $ftsRun) { throw 'The FTS image check step must run the check and keep its exit code.' }
+}
+# The split gates and their mutations run only over ci.yml, so it must be there under that name.
+function Assert-CiWorkflowPresent {
+    param([string[]] $Names)
+    if ($Names -cnotcontains 'ci.yml') { throw '.github/workflows/ci.yml is missing or renamed; its final-job gates must be checked.' }
+}
 $total = 0
 $mutants = 0
 $variants = 0
@@ -446,6 +493,11 @@ $workflowFiles = @(Get-ChildItem -Path (Join-Path $workflowDirectory '*') -File 
 if ($workflowFiles.Name -cnotcontains $liveWorkflowFile) {
     throw ".github/workflows/$liveWorkflowFile is missing or renamed; the reviewed live-eval profile and its mutations must run."
 }
+Assert-CiWorkflowPresent $workflowFiles.Name
+Assert-Rejects 'ci.yml renamed' 'ci.yml is missing or renamed' {
+    Assert-CiWorkflowPresent @($workflowFiles.Name | ForEach-Object { $_ -creplace '^ci\.yml$', 'build.yml' })
+}
+$mutants++
 foreach ($workflowFile in $workflowFiles) {
     $file = $workflowFile.Name
     $reader = [IO.StringReader]::new((Get-Content -LiteralPath $workflowFile.FullName -Raw))
@@ -458,6 +510,7 @@ foreach ($workflowFile in $workflowFiles) {
     Assert-TopPermissions $root $file
     Assert-JobCredentials $root $file
     Assert-LiveApprovalReserved $root $file
+    if ($file -eq 'ci.yml') { Assert-SplitSliceGates $root }
     if ($file -eq 'docs-site.yml') {
         $jobs = Child $root 'jobs'
         foreach ($entry in $jobs.Children.GetEnumerator()) {
@@ -690,6 +743,37 @@ foreach ($workflowFile in $workflowFiles) {
         }
     }
     finally { [void] $jobs.Children.Remove((New-Scalar $approvalProbeId)) }
+    if ($file -eq 'ci.yml') {
+        $jobs = Child $root 'jobs'
+        $ftsStep = @((Child (Child $jobs 'schema-parts') 'steps').Children |
+            Where-Object { (HasKey $_ 'run') -and (Scalar $_ 'run').Contains('test-fts-image.sh') })[0]
+        $mutations = @(@{ Name = 'FTS check in no part'; Target = $ftsStep; Apply = $setKey; Key = 'if'
+                Value = (New-Scalar '${{ !cancelled() && matrix.part == ''none'' }}'); Expect = 'Exactly one schema part must run the FTS image check' })
+        foreach ($run in @(
+            @{ Name = 'FTS check only named'; Script = "Write-Host 'test-fts-image.sh'" },
+            @{ Name = 'FTS check exit code dropped'; Script = ". ./eng/ci/Enter-CiEnvironment.ps1`nbash eng/ci/test-fts-image.sh`nexit 0" }
+        )) {
+            $mutations += @{ Name = $run.Name; Target = $ftsStep; Apply = $setKey; Key = 'run'
+                Value = (New-Scalar $run.Script); Expect = 'must run the check and keep its exit code' }
+        }
+        foreach ($gate in 'sql-integration', 'schema') {
+            $job = Child $jobs $gate
+            $mutations += @{ Name = "$gate skipped after a failed part"; Target = $job; Apply = $setKey; Key = 'if'
+                Value = (New-Scalar '${{ success() }}'); Expect = "Job $gate must run whatever happened to its parts" }
+            $mutations += @{ Name = "$gate checks nothing"; Target = (Child $job 'steps').Children[1]; Apply = $setKey; Key = 'run'
+                Value = (New-Scalar 'Write-Host ok'); Expect = "Job $gate must run the parts check over its needs" }
+        }
+        foreach ($parts in 'sql-parts', 'schema-parts') {
+            $mutations += @{ Name = "$parts hides failures"; Target = (Child $jobs $parts); Apply = $setKey; Key = 'continue-on-error'
+                Value = (New-Scalar 'true'); Expect = "Job $parts cannot hide failures" }
+        }
+        $mutations += @{ Name = 'gates run by another shell'; Target = (Child (Child $root 'defaults') 'run'); Apply = $setKey
+            Key = 'shell'; Value = (New-Scalar 'true {0}'); Expect = 'ci.yml defaults.run shell must be pwsh' }
+        foreach ($mutation in $mutations) {
+            Test-Mutation $mutation { Assert-SplitSliceGates $root }
+            $mutants++
+        }
+    }
 }
 Write-Host "Parsed workflow policy scenarios: $total passed (local model, not hosted event execution)."
 Write-Host "Parsed-policy mutations rejected and restored: $mutants."
