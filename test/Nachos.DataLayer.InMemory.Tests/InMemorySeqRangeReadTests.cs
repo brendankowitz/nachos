@@ -125,6 +125,35 @@ public sealed class InMemorySeqRangeReadTests
             $"{m.PublicId}|{m.SessionName}|{m.Seq}|{m.PeerName}|{m.Content}|{m.CreatedAt:O}|{m.Metadata.ToJsonString()}";
     }
 
+    [Fact]
+    public async Task ListAsync_SeqRange_ReturnsNothing_WhileTheWorkspaceIsBeingDeleted()
+    {
+        // Seeded inactive, because a workspace with an active session cannot be deleted. The session itself is not being deleted.
+        var store = new InMemoryMemoryStore(TimeProvider.System);
+        store.SeedWorkspace(W, Start, []);
+        store.SeedPeer(W, "alice", Start, []);
+        store.SeedSession(W, "s1", Start, isActive: false, []);
+        store.SeedMember(W, "s1", "alice", active: true);
+        store.SeedMessage(W, "s1", "m1", "alice", "hello", 1, Start, []);
+        MessageSearchScope[] scopes =
+            [new MessageSearchScope.Workspace(), new MessageSearchScope.Session("s1"), new MessageSearchScope.PeerPerspective("alice")];
+
+        foreach (var scope in scopes)
+        {
+            (await ReadAsync(scope)).Count.ShouldBe(1, scope.ToString());
+        }
+
+        await store.Deletion.BeginDeleteWorkspaceAsync(W, Ct);
+
+        foreach (var scope in scopes)
+        {
+            (await ReadAsync(scope)).ShouldBeEmpty(scope.ToString());
+        }
+
+        Task<IReadOnlyList<MessageRecord>> ReadAsync(MessageSearchScope scope) => store.Search.ListAsync(
+            new MessageSearchRequest(W, scope, null), new MessageWindow.SeqRange("s1", 1, 100, NewestFirst: false), 100, Ct);
+    }
+
     /// <summary>The filter's second branch throws on any message its first does not accept, so it shows which were tested.</summary>
     [Fact]
     public async Task ListAsync_SeqRange_TestsNoMessageOutsideTheRange()
