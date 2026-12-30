@@ -307,23 +307,29 @@ public sealed partial class SummarizerService : IWorkHandler
         if (response.FinishReason == ChatFinishReason.Length)
         {
             var option = kind == SummaryKind.Short ? nameof(SummaryOptions.MaxTokensShort) : nameof(SummaryOptions.MaxTokensLong);
-            throw new InvalidOperationException(
-                $"The summarizer model's {summary} was cut off at the output limit. Raise Nachos:Summary:{option} " +
-                $"(now {maxOutputTokens}); the unit will be retried.");
+            throw FailureReasons.With(
+                new InvalidOperationException(
+                    $"The summarizer model's {summary} was cut off at the output limit. Raise Nachos:Summary:{option} " +
+                    $"(now {maxOutputTokens}); the unit will be retried."),
+                kind == SummaryKind.Short ? FailureReasons.CutAtShortSummaryLimit : FailureReasons.CutAtLongSummaryLimit);
         }
 
         if (response.FinishReason == ChatFinishReason.ContentFilter)
         {
-            throw new InvalidOperationException(
-                $"The model provider's content filter cut off the summarizer model's {summary}; the unit will be retried.");
+            throw FailureReasons.With(
+                new InvalidOperationException(
+                    $"The model provider's content filter cut off the summarizer model's {summary}; the unit will be retried."),
+                FailureReasons.ContentFiltered);
         }
 
         var text = response.Text.Trim();
         return text.Length > 0
             ? text
-            : throw new InvalidOperationException(
-                $"The summarizer model's {kind} summary of session '{sessionName}' in workspace '{workspaceName}' is empty " +
-                $"(finish reason: {response.FinishReason?.Value ?? "none"}); the unit will be retried.");
+            : throw FailureReasons.With(
+                new InvalidOperationException(
+                    $"The summarizer model's {kind} summary of session '{sessionName}' in workspace '{workspaceName}' is empty " +
+                    $"(finish reason: {response.FinishReason?.Value ?? "none"}); the unit will be retried."),
+                FailureReasons.EmptySummary);
     }
 
     /// <summary>The resolved general and summary instructions, for the system prompt.</summary>

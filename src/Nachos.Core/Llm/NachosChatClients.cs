@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Nachos.Core.Llm;
 
@@ -104,7 +105,8 @@ public sealed class NachosChatClients : IDisposable
                 : new NachosFallbackChatClient(created[0], created.Skip(1).ToList(), chain.Select(link => link.Name).ToList(), _logger);
             return new ChatClientBuilder(client)
                 .Use(inner => new InvocationChatClient(inner))
-                .UseOpenTelemetry(sourceName: TelemetrySourceName)
+                // Without a logger: it would log a failed call's exception, which the caller logs by type (FailureTypes).
+                .UseOpenTelemetry(NullLoggerFactory.Instance, sourceName: TelemetrySourceName)
                 .Use(inner => new AgentTagChatClient(inner, created.Count == 1 ? chain[0].Name : null))
                 .Build();
         }

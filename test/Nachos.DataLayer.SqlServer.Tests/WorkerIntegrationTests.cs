@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -101,6 +103,76 @@ public sealed class WorkerIntegrationTests(SqlServerFixture fixture)
             .ToList();
         conclusions.Select(c => (c.ObserverName, c.ObservedName, c.Content)).Order().ShouldBe(expected);
         conclusions.ShouldAllBe(c => c.TimesDerived == 1 && c.Level == ConclusionLevel.Explicit);
+    }
+
+    [Fact]
+    public async Task ADatabaseFailureInAHandler_IsLoggedWithItsNumber_NotItsMessage()
+    {
+        var database = await SqlTestDatabase.GetAsync(fixture, "m2-worker-sql");
+        await database.ResetQueueAsync();
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 10, 29, 9, 0, 0, TimeSpan.Zero));
+        var store = database.CreateStore(clock);
+        await using var provider = BuildServices(store, clock);
+        var workspace = $"ws-{Guid.NewGuid():N}";
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(
+            workspace, "S1", null, null, new Dictionary<string, SessionPeerConfig> { ["alice"] = new() }, Ct);
+        await store.Messages.AppendAsync(
+            workspace, "S1", [new NewMessage("alice", "A message.", 5, null, null)], null, [DeriveIntent.Derive], Ct);
+        var handlers = new ServiceCollection().AddScoped<IWorkHandler>(_ => new MissingTableHandler(database.ConnectionString));
+        await using var scopes = handlers.BuildServiceProvider();
+        var logs = new EntryLog();
+        using var consumer = ActivatorUtilities.CreateInstance<QueueConsumerService>(
+            provider, scopes.GetRequiredService<IServiceScopeFactory>(), logs);
+
+        await consumer.StartAsync(Ct);
+        try
+        {
+            var watch = Stopwatch.StartNew();
+            while (!logs.Entries.Any(entry => entry.Text.Contains("failed on attempt", StringComparison.Ordinal)))
+            {
+                watch.Elapsed.ShouldBeLessThan(Timeout, "the unit was not handled");
+                clock.Advance(TimeSpan.FromMilliseconds(100));
+                await Task.Delay(10);
+            }
+        }
+        finally
+        {
+            await consumer.StopAsync(Ct);
+        }
+
+        var (text, exception) = logs.Entries.First(entry => entry.Text.Contains("failed on attempt", StringComparison.Ordinal));
+        text.ShouldContain($"{typeof(SqlException).FullName}; provider status: none; SQL error: 208; reason: none.");
+        text.ShouldNotContain("Invalid object name");
+        exception.ShouldBeNull();
+    }
+
+    private sealed class MissingTableHandler(string connectionString) : IWorkHandler
+    {
+        public WorkTaskType TaskType => WorkTaskType.Representation;
+
+        public WorkBatchPolicy BatchPolicy => WorkBatchPolicy.Immediate;
+
+        public async Task HandleAsync(WorkLease lease, CancellationToken cancellationToken)
+        {
+            await using var connection = new SqlConnection(connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new SqlCommand("SELECT 1 FROM dbo.MissingTable;", connection);
+            await command.ExecuteScalarAsync(cancellationToken);
+        }
+    }
+
+    private sealed class EntryLog : ILogger<QueueConsumerService>
+    {
+        public ConcurrentQueue<(string Text, Exception? Exception)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Entries.Enqueue((formatter(state, exception), exception));
     }
 
     private static ServiceProvider BuildServices(SqlMemoryStore store, TimeProvider clock)

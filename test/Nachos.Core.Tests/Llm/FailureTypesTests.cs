@@ -1,3 +1,5 @@
+using System.Data.Common;
+using System.Net;
 using Nachos.Core.Llm;
 using Shouldly;
 
@@ -14,6 +16,23 @@ public sealed class FailureTypesTests
 
         frames.ShouldContain(nameof(Throw));
         frames.ShouldNotContain("private");
+    }
+
+    [Fact]
+    public void ADescription_HoldsTypesStatusAndDatabaseErrorNumber_AndNoMessage()
+    {
+        var model = FailureTypes.Describe(new InvalidOperationException("private", new HttpRequestException("private", null, HttpStatusCode.BadGateway)));
+        var database = FailureTypes.Describe(new InvalidOperationException("private", new NumberedDbException(1205)));
+
+        model.ShouldStartWith("System.InvalidOperationException <- System.Net.Http.HttpRequestException; provider status: 502; SQL error: none; reason: none.");
+        database.ShouldStartWith($"System.InvalidOperationException <- {typeof(NumberedDbException).FullName}; provider status: none; SQL error: 1205; reason: none.");
+        (model + database).ShouldNotContain("private");
+    }
+
+    /// <summary>Has its number where SqlException has it.</summary>
+    private sealed class NumberedDbException(int number) : DbException("private")
+    {
+        public int Number { get; } = number;
     }
 
     private static void Throw() => throw new TalkativeException();
