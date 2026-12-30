@@ -71,6 +71,49 @@ public sealed class TransportBoundaryTests : ApiTest
     }
 
     [Fact]
+    public async Task UnexpectedFailure_LogsTheFramesOfEveryExceptionAndNoMessage()
+    {
+        static void ThrowsFirst() => throw new FormatException("private first");
+        static void ThrowsSecond() => throw new KeyNotFoundException("private second");
+        static void ThrowsOuter(Exception inner)
+        {
+            var outer = new InvalidOperationException("private outer", inner);
+            outer.Data["private key"] = "private value";
+            throw outer;
+        }
+
+        var aggregate = new AggregateException("private aggregate",
+            Record.Exception(ThrowsFirst)!, Record.Exception(ThrowsSecond)!);
+        var failure = Record.Exception(() => ThrowsOuter(aggregate))!;
+        var service = Substitute.For<INachosClient>();
+        service.ReturnsForAll<Task<Workspace>>(_ => Task.FromException<Workspace>(failure));
+        var logs = new ErrorLog();
+        using var factory = Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton(service);
+            services.AddLogging(logging => logging.AddProvider(logs));
+        }));
+        using var client = factory.CreateClient();
+
+        using var response = await client.PostAsync("/v3/workspaces",
+            new StringContent("""{"id":"w"}""", Encoding.UTF8, "application/json"));
+
+        ((int)response.StatusCode).ShouldBe(500);
+        logs.Exceptions.ShouldBeEmpty();
+        var logged = logs.Messages.ShouldHaveSingleItem();
+        foreach (var expected in new[]
+        {
+            nameof(InvalidOperationException), nameof(AggregateException), nameof(FormatException),
+            nameof(KeyNotFoundException), nameof(ThrowsOuter), nameof(ThrowsFirst), nameof(ThrowsSecond),
+        })
+        {
+            logged.ShouldContain(expected);
+        }
+
+        logged.ShouldNotContain("private");
+    }
+
+    [Fact]
     public async Task CapturedResponse_StoredStatusAndBytesAreWrittenWithoutReserialization()
     {
         await SeedSession();
