@@ -270,6 +270,8 @@ public sealed class McpTransportTests
     [InlineData(null)]
     [InlineData("text/plain")]
     [InlineData("application/json; charset=unknown")]
+    [InlineData("application/json; charset=utf-16")]
+    [InlineData("application/json; charset=\"iso-8859-1\"")]
     public async Task ABodyThatIsNotDeclaredAsJson_IsA415(string? type)
     {
         var errors = new LogCapture();
@@ -422,6 +424,75 @@ public sealed class McpTransportTests
 
         logs.Entries.ShouldContain(entry => entry.Level >= LogLevel.Error);
         logs.Entries.ShouldNotContain(entry => entry.Category == typeof(McpGate).FullName);
+    }
+
+    [Theory]
+    [InlineData("application/json", false)]
+    [InlineData("application/json", true)]
+    [InlineData("application/json; charset=UTF-8", true)]
+    [InlineData("application/json; charset=\"utf-8\"", false)]
+    [InlineData("application/problem+json", false)]
+    public async Task Utf8_IsRead_WithOrWithoutAMark(string type, bool mark)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"),
+            Encoded(await McpHost.CallContext().ReadAsStringAsync(), new UTF8Encoding(mark), type));
+
+        status.ShouldBe(HttpStatusCode.OK, body);
+        body.ShouldContain("hello from p1");
+    }
+
+    [Theory]
+    [InlineData("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"a":1,"a":2}}""")]
+    [InlineData("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":5,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}""")]
+    public async Task AMark_DoesNotHideWhatIsWrong(string json)
+    {
+        var errors = new LogCapture();
+        using var host = McpHost.Create(logs: errors);
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), Encoded(json, new UTF8Encoding(true)),
+            configure: request => { if (json.Contains("tools/call")) LatestHeaders(request, "tools/call", "5"); });
+
+        status.ShouldBe(HttpStatusCode.BadRequest, body);
+        body.ShouldContain("\"detail\"");
+        errors.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
+    }
+
+    // The mark also hides nothing else: a fault of the server stays one.
+    [Fact]
+    public async Task AMark_DoesNotMakeAServerFaultTheCallers()
+    {
+        using var host = McpHost.Create();
+        FailWith(host, new ArgumentException("x"));
+
+        (await host.Post(AuthHost.Key("admin"), Encoded(await McpHost.CallContext().ReadAsStringAsync(), new UTF8Encoding(true))))
+            .Status.ShouldBe(HttpStatusCode.InternalServerError);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task UndeclaredUtf16_IsA400(bool bigEndian, bool mark)
+    {
+        var errors = new LogCapture();
+        using var host = McpHost.Create(logs: errors);
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"),
+            Encoded("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"a":1,"a":2}}""", new UnicodeEncoding(bigEndian, mark)));
+
+        status.ShouldBe(HttpStatusCode.BadRequest, body);
+        errors.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
+    }
+
+    private static ByteArrayContent Encoded(string text, Encoding encoding, string type = "application/json")
+    {
+        var content = new ByteArrayContent([.. encoding.GetPreamble(), .. encoding.GetBytes(text)]);
+        content.Headers.TryAddWithoutValidation("Content-Type", type).ShouldBeTrue();
+        return content;
     }
 
     [Fact]

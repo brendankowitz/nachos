@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Net.Http.Headers;
 using Nachos.Abstractions;
@@ -48,9 +49,16 @@ internal static partial class McpGate
                 return;
             }
 
-            if (HttpMethods.IsPost(request.Method) && !IsJson(request))
+            if (HttpMethods.IsPost(request.Method))
             {
-                throw new BadHttpRequestException("The MCP request body must be application/json.", StatusCodes.Status415UnsupportedMediaType);
+                if (!IsUtf8Json(request))
+                {
+                    throw new BadHttpRequestException("The MCP request body must be application/json in UTF-8.",
+                        StatusCodes.Status415UnsupportedMediaType);
+                }
+
+                // The charset has been checked, and the framework does not know every valid way to write it.
+                request.ContentType = "application/json";
             }
 
             var body = await BufferBodyAsync(context);
@@ -72,10 +80,10 @@ internal static partial class McpGate
     [LoggerMessage(Level = LogLevel.Warning, Message = "An MCP request was refused as not valid after {ExceptionType}.")]
     private static partial void Refused(ILogger logger, string exceptionType);
 
-    // What the SDK needs to read the body at all.
-    private static bool IsJson(HttpRequest request) =>
+    // JSON is exchanged as UTF-8 (RFC 8259, section 8.1), and the checks below read the body as that.
+    private static bool IsUtf8Json(HttpRequest request) =>
         request.HasJsonContentType() && MediaTypeHeaderValue.TryParse(request.ContentType, out var type) &&
-        (!type.Charset.HasValue || type.Encoding is not null);
+        (!type.Charset.HasValue || HeaderUtilities.RemoveQuotes(type.Charset).Equals("utf-8", StringComparison.OrdinalIgnoreCase));
 
     // Server faults have the last two types too, hence the look at the request.
     private static bool IsCallersMistake(Exception error, MemoryStream body) => error switch
@@ -91,7 +99,7 @@ internal static partial class McpGate
     {
         try
         {
-            using var json = JsonDocument.Parse(Written(body), new JsonDocumentOptions { AllowDuplicateProperties = false });
+            using var json = JsonDocument.Parse(Text(body), new JsonDocumentOptions { AllowDuplicateProperties = false });
             return false;
         }
         catch (JsonException)
@@ -100,11 +108,16 @@ internal static partial class McpGate
         }
     }
 
-    private static ReadOnlyMemory<byte> Written(MemoryStream body) => body.GetBuffer().AsMemory(0, (int)body.Length);
+    // Without the byte order mark, which the SDK skips and JsonDocument does not.
+    private static ReadOnlyMemory<byte> Text(MemoryStream body)
+    {
+        var bytes = body.GetBuffer().AsMemory(0, (int)body.Length);
+        return bytes.Span.StartsWith(Encoding.UTF8.Preamble) ? bytes[Encoding.UTF8.Preamble.Length..] : bytes;
+    }
 
     private static bool HasNameThatIsNotText(MemoryStream body)
     {
-        using var json = JsonDocument.Parse(Written(body));
+        using var json = JsonDocument.Parse(Text(body));
         return json.RootElement.ValueKind == JsonValueKind.Object &&
             json.RootElement.TryGetProperty("params", out var parameters) && parameters.ValueKind == JsonValueKind.Object &&
             (IsNotText("name") || IsNotText("uri"));
