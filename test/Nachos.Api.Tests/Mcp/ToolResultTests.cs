@@ -271,8 +271,9 @@ public sealed class ToolResultTests
         json.GetProperty("total_work_units").GetInt64().ShouldBeGreaterThanOrEqualTo(400);
     }
 
-    // Neither is long by the plain text of a new card: a quote takes two characters in the result, and a card stored by another
-    // writer than the API can be larger than the API accepts.
+    // The largest card that the API accepts fits in a result if its text is plain. Two kinds of card do not fit:
+    // "quotes" is as large as the API accepts, but of quotation marks, which take two characters each in the result;
+    // "stored" was written to the store directly and is larger than the API accepts.
     [Theory]
     [InlineData("quotes")]
     [InlineData("stored")]
