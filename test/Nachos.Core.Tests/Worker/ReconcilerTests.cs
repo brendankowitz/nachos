@@ -123,6 +123,8 @@ public sealed class ReconcilerTests
         await using var reconciler = await StartAsync(fixture, fixture.Store, generator: null, chunker: chunker);
         tokenizer.StopWith(() => reconciler.DisposeAsync().AsTask());
         await Pump.UntilAsync(fixture.Clock, () => tokenizer.Stopped is { IsCompleted: true }, Interval);
+        // A stop that failed, or a loop that ended faulted, fails the test.
+        await tokenizer.Stopped!;
 
         tokenizer.Calls.ShouldBe(1);
         (await fixture.Store.Embeddings.ListUnchunkedMessagesAsync(10, Ct)).Count.ShouldBe(2);
