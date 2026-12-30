@@ -91,7 +91,7 @@ dotnet test test/Nachos.Cli.Tests -c Release --filter 'FullyQualifiedName!~.Gran
 - [`Directory.Build.props`](Directory.Build.props): `net10.0`, nullable, warnings as errors, latest recommended analyzers.
 - Package versions live only in [`Directory.Packages.props`](Directory.Packages.props), with transitive pinning. A `Version` on a `PackageReference` fails restore (`NU1008`). There are no NuGet lock files; npm and Python use lock files.
 - The dacpac is the only source of table DDL; the full-text index is created at runtime ([ADR-0001](docs/adr/adr-0001-database-project-owns-the-schema.md)). `NoEfMigrationsTests` rejects EF migrations and schema-creating calls in the SQL Server provider.
-- Tests read the wire manifest: every route in it is mapped, routes that are not built answer `501`, and contract shapes are compared with it. A wire option whose feature is not built yet answers `422` on a built route (`501` for `scopes` on session creation) and is never ignored; some accept their default value.
+- Tests read the wire manifest: every route in it is mapped, routes that are not built answer `501`, and contract shapes are compared with it. A request option whose feature is not built yet answers `422` on a built route (`501` for `scopes` on session creation); some accept their default value. This does not cover stored configuration: some keys, for example `peer_card.use` and `dream.custom_instructions`, are accepted and stored but not used.
 - The CLI and API outputs must carry `THIRD-PARTY-NOTICES.md` and the vendor license files byte for byte (`NoticeTests`). Updating one of those packages means updating the paths too.
 - Workflow guards in `eng/ci` and `Nachos.Infra.Tests` check workflow shape and reject unattended Azure commands.
 
