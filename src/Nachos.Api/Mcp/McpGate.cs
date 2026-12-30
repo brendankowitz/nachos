@@ -58,11 +58,10 @@ internal static class McpGate
             {
                 await next(context);
             }
-            catch (Exception error) when (!context.Response.HasStarted &&
-                (error is JsonException || (error is InvalidOperationException && HasNameThatIsNotText(body))))
+            catch (Exception error) when (!context.Response.HasStarted && IsCallersMistake(error, body))
             {
-                // The SDK reads the parameters of initialize, and the name a newer protocol repeats in a header, before it can
-                // answer over MCP. The second fails with a type that server faults have too, hence the look at the request.
+                // The SDK reads the parameters of initialize, and what a newer protocol repeats in headers, before it can answer
+                // over MCP.
                 throw new BadHttpRequestException("The MCP request is not valid.", StatusCodes.Status400BadRequest, error);
             }
         });
@@ -73,9 +72,34 @@ internal static class McpGate
         request.HasJsonContentType() && MediaTypeHeaderValue.TryParse(request.ContentType, out var type) &&
         (!type.Charset.HasValue || type.Encoding is not null);
 
+    // Server faults have the last two types too, hence the look at the request.
+    private static bool IsCallersMistake(Exception error, MemoryStream body) => error switch
+    {
+        JsonException => true,
+        InvalidOperationException => HasNameThatIsNotText(body),
+        ArgumentException => RepeatsAMember(body),
+        _ => false,
+    };
+
+    // The SDK has read this body as JSON already, so a repeated member is all that can be wrong with it.
+    private static bool RepeatsAMember(MemoryStream body)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(Written(body), new JsonDocumentOptions { AllowDuplicateProperties = false });
+            return false;
+        }
+        catch (JsonException)
+        {
+            return true;
+        }
+    }
+
+    private static ReadOnlyMemory<byte> Written(MemoryStream body) => body.GetBuffer().AsMemory(0, (int)body.Length);
+
     private static bool HasNameThatIsNotText(MemoryStream body)
     {
-        using var json = JsonDocument.Parse(body.GetBuffer().AsMemory(0, (int)body.Length));
+        using var json = JsonDocument.Parse(Written(body));
         return json.RootElement.ValueKind == JsonValueKind.Object &&
             json.RootElement.TryGetProperty("params", out var parameters) && parameters.ValueKind == JsonValueKind.Object &&
             (IsNotText("name") || IsNotText("uri"));

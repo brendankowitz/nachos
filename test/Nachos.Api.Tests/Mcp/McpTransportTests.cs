@@ -17,6 +17,8 @@ namespace Nachos.Api.Tests.Mcp;
 /// <summary>INV-2, INV-5, INV-7 and INV-8 at the <c>/mcp</c> endpoint itself, over raw HTTP.</summary>
 public sealed class McpTransportTests
 {
+    private const string Protocol = "2026-07-28";
+
     private static readonly object Initialize = new
     {
         protocolVersion = "2025-11-25", capabilities = new { }, clientInfo = new { name = "test", version = "1" },
@@ -218,7 +220,6 @@ public sealed class McpTransportTests
     private static Task<(HttpStatusCode Status, HttpResponseHeaders Headers, string Body)> PostLatest(
         AuthHost host, string identity, string method, string name, JsonObject parameters, string? sessionId = null)
     {
-        const string Protocol = "2026-07-28";
         parameters["_meta"] = new JsonObject
         {
             ["io.modelcontextprotocol/protocolVersion"] = Protocol,
@@ -227,11 +228,27 @@ public sealed class McpTransportTests
         };
         return host.Post(AuthHost.Key(identity), McpHost.Rpc(method, parameters), configure: request =>
         {
-            request.Headers.Add("MCP-Protocol-Version", Protocol);
-            request.Headers.Add("Mcp-Method", method);
-            request.Headers.Add("Mcp-Name", name);
+            LatestHeaders(request, method, name);
             if (sessionId is not null) request.Headers.Add("Mcp-Session-Id", sessionId);
         });
+    }
+
+    private static void LatestHeaders(HttpRequestMessage request, string method, string name)
+    {
+        request.Headers.Add("MCP-Protocol-Version", Protocol);
+        request.Headers.Add("Mcp-Method", method);
+        request.Headers.Add("Mcp-Name", name);
+    }
+
+    /// <summary>Makes the SDK fail once it has read the request, as a fault of the server would.</summary>
+    private static void FailWith(AuthHost host, Exception error)
+    {
+        var services = host.ServicesOverride!;
+        host.ServicesOverride = collection =>
+        {
+            services(collection);
+            collection.PostConfigure<HttpServerTransportOptions>(options => options.ConfigureSessionOptions = (_, _, _) => throw error);
+        };
     }
 
     [Theory]
@@ -290,21 +307,74 @@ public sealed class McpTransportTests
         errors.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
     }
 
-    // The same exception type from a request that is in order is the server's fault.
+    public static TheoryData<string, bool> Repeats => new()
+    {
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"MARK":1,"MARK":2}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"MARK":1,"\u006dARK":2}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","MARK":1,"MARK":2}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","_meta":{"MARK":1,"MARK":2}}}""", true },
+    };
+
+    [Theory]
+    [MemberData(nameof(Repeats))]
+    public async Task ARepeatedMember_IsA400_AndItsNameIsNotLogged(string json, bool latestProtocol)
+    {
+        const string Marker = "marker-name";
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        using var content = Json(json.Replace("MARK", Marker + "\\nforged", StringComparison.Ordinal).Replace("ARK", Marker[1..] + "\\nforged", StringComparison.Ordinal));
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), content,
+            configure: request => { if (latestProtocol) LatestHeaders(request, "tools/call", "x"); });
+
+        status.ShouldBe(HttpStatusCode.BadRequest, body);
+        body.ShouldContain("\"detail\"");
+        body.ShouldNotContain(Marker);
+        logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
+        logs.Entries.ShouldNotContain(entry => entry.Text.Contains(Marker) || entry.Text.Contains("forged"));
+    }
+
     [Fact]
-    public async Task AnotherFailureOfTheSameType_IsStillA500()
+    public async Task ARepeatedArgument_StillWorks()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        using var content = Json("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_get_context","arguments":{"workspace_id":"B","workspace_id":"A","session_id":"s1"}}}""");
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), content);
+
+        status.ShouldBe(HttpStatusCode.OK, body);
+        body.ShouldContain("hello from p1");
+    }
+
+    private static StringContent Json(string text) => new(text, Encoding.UTF8, "application/json");
+
+    public static TheoryData<Exception> ServerFaults => [new InvalidOperationException("x"), new ArgumentException("x")];
+
+    // The same exception types from a request that is in order are the server's fault.
+    [Theory]
+    [MemberData(nameof(ServerFaults), DisableDiscoveryEnumeration = true)]
+    public async Task AnotherFailureOfTheSameType_IsStillA500(Exception fault)
     {
         var errors = new LogCapture();
         using var host = McpHost.Create(logs: errors);
-        var services = host.ServicesOverride!;
-        host.ServicesOverride = collection =>
-        {
-            services(collection);
-            collection.PostConfigure<HttpServerTransportOptions>(options =>
-                options.ConfigureSessionOptions = (_, _, _) => throw new InvalidOperationException("x"));
-        };
+        FailWith(host, fault);
 
         var (status, _, body) = await PostLatest(host, "admin", "tools/call", "peer_get_card", new JsonObject { ["name"] = "peer_get_card" });
+
+        status.ShouldBe(HttpStatusCode.InternalServerError, body);
+        errors.Entries.ShouldContain(entry => entry.Level >= LogLevel.Error);
+    }
+
+    // On the classic protocols the SDK gets as far as the fault with such a name.
+    [Fact]
+    public async Task AFailureOfAnotherType_IsA500_WhateverTheNameIs()
+    {
+        var errors = new LogCapture();
+        using var host = McpHost.Create(logs: errors);
+        FailWith(host, new NotSupportedException("x"));
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/call", new { name = 5 }));
 
         status.ShouldBe(HttpStatusCode.InternalServerError, body);
         errors.Entries.ShouldContain(entry => entry.Level >= LogLevel.Error);
