@@ -358,6 +358,72 @@ public sealed class McpTransportTests
 
     private static StringContent Json(string text) => new(text, Encoding.UTF8, "application/json");
 
+    // BYTE stands for a byte that is not UTF-8, META for what the newest protocol wants in _meta.
+    public static TheoryData<string, bool> IllFormedText => new()
+    {
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"x":"marker-name\ud800"}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"x":"\udc00marker-name"}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"marker-name\ud800":1}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"marker-nameBYTE":1}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"z":[{"a":["marker-name\ud800"]}]}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"marker-name\ud800","version":"1"}}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"experimental":{"marker-name\ud800":{}}},"clientInfo":{"name":"a","version":"1"}}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"marker-name\ud800","_meta":{META}}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"marker-nameBYTE","_meta":{META}}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","marker-name\ud800":1,"_meta":{META}}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","_meta":{META},"marker-nameBYTE":1}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","_meta":{"marker-name\ud800":1,META}}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","_meta":{"io.modelcontextprotocol/protocolVersion":"marker-name\ud800"}}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"marker-name\ud800":1,"_meta":{META}}}""", true },
+    };
+
+    [Theory]
+    [MemberData(nameof(IllFormedText))]
+    public async Task TextThatCannotBeRead_IsA400(string json, bool latestProtocol)
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        const string Meta = $$"""
+            "io.modelcontextprotocol/protocolVersion":"{{Protocol}}","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"}
+            """;
+        using var content = new ByteArrayContent(Encoding.Latin1.GetBytes(
+            json.Replace("BYTE", "\u00ff", StringComparison.Ordinal).Replace("META", Meta, StringComparison.Ordinal)));
+        content.Headers.TryAddWithoutValidation("Content-Type", "application/json").ShouldBeTrue();
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), content, configure: request =>
+        {
+            if (latestProtocol) LatestHeaders(request, json.Contains("tools/list") ? "tools/list" : "tools/call", "x");
+        });
+
+        status.ShouldBe(HttpStatusCode.BadRequest, body);
+        body.ShouldContain("\"detail\"");
+        body.ShouldNotContain("marker-name");
+        logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
+        logs.Entries.ShouldNotContain(entry => entry.Text.Contains("marker-name"));
+    }
+
+    public static TheoryData<Exception, string> FaultsOfTheOtherType => new()
+    {
+        { new InvalidOperationException("x"), """{"workspace_id":"B","workspace_id":"A","session_id":"s1"}""" },
+        { new ArgumentException("x"), """{"workspace_id":"A","session_id":"\ud800"}""" },
+    };
+
+    // Each look at the request answers for its own exception type only.
+    [Theory]
+    [MemberData(nameof(FaultsOfTheOtherType), DisableDiscoveryEnumeration = true)]
+    public async Task AFaultOfOneType_OnARequestTheOtherLookWouldRefuse_IsStillA500(Exception fault, string arguments)
+    {
+        var errors = new LogCapture();
+        using var host = McpHost.Create(logs: errors);
+        FailWith(host, fault);
+        using var content = Json("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_get_context","arguments":""" + arguments + "}}");
+
+        var (status, _, body) = await host.Post(AuthHost.Key("admin"), content);
+
+        status.ShouldBe(HttpStatusCode.InternalServerError, body);
+        errors.Entries.ShouldContain(entry => entry.Level >= LogLevel.Error);
+    }
+
     public static TheoryData<Exception> ServerFaults => [new InvalidOperationException("x"), new ArgumentException("x")];
 
     // The same exception types from a request that is in order are the server's fault.
@@ -393,6 +459,7 @@ public sealed class McpTransportTests
     [InlineData("initialize", """{"protocolVersion":7}""", nameof(JsonException))]
     [InlineData("initialize", """{"marker-name":1,"marker-name":2}""", nameof(ArgumentException))]
     [InlineData("initialize", """{"marker-name":1,"marker-name":2,"z":{"\ud800":1}}""", nameof(ArgumentException))]
+    [InlineData("initialize", """{"marker-name\ud800":1}""", nameof(InvalidOperationException))]
     public async Task ARefusedRequest_LeavesOneWarning_WithTheTypeOnly(string method, string parameters, string type)
     {
         var logs = new LogCapture();
@@ -469,11 +536,12 @@ public sealed class McpTransportTests
     }
 
     // The mark also hides nothing else: a fault of the server stays one.
-    [Fact]
-    public async Task AMark_DoesNotMakeAServerFaultTheCallers()
+    [Theory]
+    [MemberData(nameof(ServerFaults), DisableDiscoveryEnumeration = true)]
+    public async Task AMark_DoesNotMakeAServerFaultTheCallers(Exception fault)
     {
         using var host = McpHost.Create();
-        FailWith(host, new ArgumentException("x"));
+        FailWith(host, fault);
 
         (await host.Post(AuthHost.Key("admin"), Encoded(await McpHost.CallContext().ReadAsStringAsync(), new UTF8Encoding(true))))
             .Status.ShouldBe(HttpStatusCode.InternalServerError);

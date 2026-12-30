@@ -94,7 +94,7 @@ internal static partial class McpGate
             return error switch
             {
                 JsonException => true,
-                InvalidOperationException => HasNameThatIsNotText(body),
+                InvalidOperationException => HasNameThatIsNotText(body) || HasTextThatCannotBeRead(body),
                 ArgumentException => RepeatsAMember(body),
                 _ => false,
             };
@@ -135,6 +135,46 @@ internal static partial class McpGate
 
         bool IsNotText(string member) =>
             parameters.TryGetProperty(member, out var value) && value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null);
+    }
+
+    // Text that is not well formed, as an escape or as bytes, passes the parser and fails when it is read.
+    private static bool HasTextThatCannotBeRead(MemoryStream body)
+    {
+        using var json = JsonDocument.Parse(Text(body));
+        try
+        {
+            ReadText(json.RootElement);
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+
+        static void ReadText(JsonElement element)
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.String:
+                    _ = element.GetString();
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var item in element.EnumerateArray())
+                    {
+                        ReadText(item);
+                    }
+
+                    break;
+                case JsonValueKind.Object:
+                    foreach (var member in element.EnumerateObject())
+                    {
+                        _ = member.Name;
+                        ReadText(member.Value);
+                    }
+
+                    break;
+            }
+        }
     }
 
     // The whole value must be a loopback name or address and a port, because the parsers skip what follows a valid start.
