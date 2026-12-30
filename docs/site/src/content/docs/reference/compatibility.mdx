@@ -22,7 +22,8 @@ unmapped by the server.
 `declared-implemented` means 2xx without 501 in the declaration;
 `declared-partial` includes both 2xx and 501; `staged-501` is not implemented.
 Extension counts overlap these statuses. Jobs and admin grants are Nachos
-extensions, not proof of upstream SDK compatibility.
+extensions, not proof of upstream SDK compatibility. The MCP endpoint `/mcp` is not a
+REST route and is not part of this comparison; see [Connect an MCP client](/nachos/guides/mcp/).
 
 <table>
   <thead><tr><th>Method</th><th>Exact template</th><th>Scope</th><th>Status</th><th>Declared responses</th></tr></thead>

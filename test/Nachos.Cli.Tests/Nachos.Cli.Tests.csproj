@@ -7,5 +7,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Nachos.Cli\Nachos.Cli.csproj" />
+    <ProjectReference Include="..\..\src\Nachos.Api\Nachos.Api.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

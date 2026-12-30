@@ -76,7 +76,7 @@ public sealed class DependencyRuleTests
     {
         var references = AllReferences(typeof(Nachos.Core.AssemblyMarker), "Nachos.Core");
 
-        references.Where(n => IsAny(n, "Nachos.DataLayer", "Nachos.Api", "Nachos.Hosting", "Nachos.Client", "Nachos.Cli"))
+        references.Where(n => IsAny(n, "Nachos.DataLayer", "Nachos.Api", "Nachos.Hosting", "Nachos.Client", "Nachos.Cli", "Nachos.Mcp"))
             .ShouldBeEmpty();
     }
 
@@ -85,7 +85,7 @@ public sealed class DependencyRuleTests
     {
         var references = AllReferences(typeof(Nachos.Hosting.AssemblyMarker), "Nachos.Hosting");
 
-        references.Where(n => IsAny(n, "Nachos.Api", "Nachos.Client", "Nachos.Cli")).ShouldBeEmpty();
+        references.Where(n => IsAny(n, "Nachos.Api", "Nachos.Client", "Nachos.Cli", "Nachos.Mcp")).ShouldBeEmpty();
     }
 
     [Fact]
@@ -105,6 +105,44 @@ public sealed class DependencyRuleTests
         references.Where(n => IsAny(n, "Nachos.Core", "Nachos.DataLayer", "Nachos.Api")).ShouldBeEmpty();
     }
 
+    // The tools see only INachosClient, so they cannot read memory around the REST API's authorization, and a host without
+    // ASP.NET (stdio) can use them.
+    [Fact]
+    public void Mcp_DependsOnly_OnAbstractionsAndTheMcpSdk()
+    {
+        var references = AllReferences(typeof(Nachos.Mcp.AssemblyMarker), "Nachos.Mcp");
+
+        references.ShouldContain("Nachos.Abstractions");
+        references.Where(n => !IsAny(n, "Nachos.Abstractions", "ModelContextProtocol", "System", "Microsoft.Extensions"))
+            .ShouldBeEmpty();
+        var packages = XDocument.Load(Path.Combine(RepoRoot(), "src", "Nachos.Mcp", "Nachos.Mcp.csproj")).Descendants()
+            .Where(e => e.Name.LocalName is "PackageReference" or "FrameworkReference").Select(e => (string)e.Attribute("Include")!);
+        packages.ShouldBe(["ModelContextProtocol"]);
+    }
+
+    // The API calls itself through the client for MCP tools, so it may use Client and Mcp; the other hosts stay off limits.
+    [Fact]
+    public void Api_DependsOnNo_OtherHost()
+    {
+        var references = AllReferences(typeof(Nachos.Api.AssemblyMarker), "Nachos.Api");
+
+        references.ShouldContain("Nachos.Client");
+        references.ShouldContain("Nachos.Mcp");
+        references.Where(n => IsAny(n, "Nachos.Cli", "Nachos.Worker", "Nachos.AppHost")).ShouldBeEmpty();
+    }
+
+    // "nachos mcp" serves the tools through the HTTP client, without a host's code. The project does reference the data layer, for
+    // its schema and grant commands; that "nachos mcp" loads no SQL client is tested on the running process.
+    [Fact]
+    public void Cli_ReachesTheApi_OnlyThroughTheClient()
+    {
+        var references = DeclaredNachosReferences("Nachos.Cli");
+
+        references.ShouldContain("Nachos.Client");
+        references.ShouldContain("Nachos.Mcp");
+        references.Where(n => IsAny(n, "Nachos.Api", "Nachos.Worker", "Nachos.AppHost")).ShouldBeEmpty();
+    }
+
     [Fact]
     public void DataLayer_DependsOnNo_Api_Client_Or_Cli()
     {
@@ -114,7 +152,7 @@ public sealed class DependencyRuleTests
         foreach (var project in projects)
         {
             DeclaredNachosReferences(project)
-                .Where(n => IsAny(n, "Nachos.Api", "Nachos.Client", "Nachos.Cli"))
+                .Where(n => IsAny(n, "Nachos.Api", "Nachos.Client", "Nachos.Cli", "Nachos.Mcp"))
                 .ShouldBeEmpty($"{project} references a forbidden project");
         }
     }

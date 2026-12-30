@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Nachos.Abstractions\Nachos.Abstractions.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ModelContextProtocol" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The two hosts, for AnswerOutline. -->
+    <InternalsVisibleTo Include="Nachos.Api" />
+    <InternalsVisibleTo Include="Nachos.Cli" />
+    <InternalsVisibleTo Include="Nachos.Api.Tests" />
+  </ItemGroup>
+</Project>
