@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using ModelContextProtocol.Server;
 using Nachos.Mcp;
 using Shouldly;
@@ -21,6 +23,20 @@ public sealed class McpRegistrationTests
     public void AMarkedMethod_IsFound_InAnyTypeAndOfAnyVisibility() =>
         NachosMcpServiceCollectionExtensions.ToolMethods(typeof(McpRegistrationTests).Assembly).Select(method => method.Name)
             .ShouldBe([nameof(Marked.Open), nameof(Marked.Inner), nameof(Marked.Nested.Fixed), "Hidden"], ignoreOrder: true);
+
+    [Fact]
+    public void ToolsTheHostConfiguredBefore_Stay()
+    {
+        var services = new ServiceCollection().AddLogging();
+        services.Configure<McpServerOptions>(options => options.ToolCollection = [McpServerTool.Create(() => "x", new() { Name = "of_the_host" })]);
+        services.AddNachosMcp();
+        using var provider = services.BuildServiceProvider();
+
+        var names = provider.GetRequiredService<IOptions<McpServerOptions>>().Value.ToolCollection!.Select(tool => tool.ProtocolTool.Name).ToArray();
+
+        names.ShouldContain("of_the_host");
+        names.ShouldContain("message_add");
+    }
 
     private sealed class Marked
     {
