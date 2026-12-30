@@ -5,6 +5,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
+using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
 using Nachos.Mcp;
 using Shouldly;
@@ -33,6 +34,7 @@ public sealed class McpLoggingTests
             @params = new { requestId = Marker + "\nforged", reason = Marker + new string('x', 100_000) },
         },
         ["wrong parameters"] = Rpc("tools/call", new Dictionary<string, object> { [Marker + "\nforged"] = Marker, ["name"] = 5 }),
+        ["refused request"] = Rpc("initialize", new Dictionary<string, object> { [Marker + "\nforged"] = Marker, ["protocolVersion"] = new[] { Marker } }),
         ["memory text"] = Rpc("tools/call", new { name = "session_get_context", arguments = new { workspace_id = "A", session_id = "s1" } }),
     };
 
@@ -61,7 +63,9 @@ public sealed class McpLoggingTests
 
         var entries = logs.Entries.ToArray();
         entries.ShouldContain(entry => entry.Level == LogLevel.Trace || entry.Level == LogLevel.Debug);
-        entries.ShouldContain(entry => entry.Category.StartsWith(Sdk, StringComparison.Ordinal));
+        // The SDK logs nothing about a request it cannot read; the gate does.
+        var source = request == "refused request" ? typeof(McpGate).FullName! : Sdk;
+        entries.ShouldContain(entry => entry.Category.StartsWith(source, StringComparison.Ordinal));
         foreach (var entry in entries)
         {
             (entry.Level < LogLevel.Error).ShouldBeTrue(entry.Text);

@@ -70,15 +70,16 @@ internal static partial class McpGate
             catch (Exception error) when (!context.Response.HasStarted && IsCallersMistake(error, body))
             {
                 // The SDK reads the parameters of initialize, and what a newer protocol repeats in headers, before it can answer
-                // over MCP. The exception itself goes no further, because its message can quote the request.
-                Refused(logger, error.GetType().FullName!);
+                // over MCP. Its type and place are logged; the exception itself goes no further, because its message can quote
+                // the request.
+                Refused(logger, error.GetType().FullName!, error.StackTrace);
                 throw new BadHttpRequestException("The MCP request is not valid.", StatusCodes.Status400BadRequest);
             }
         });
     }
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "An MCP request was refused as not valid after {ExceptionType}.")]
-    private static partial void Refused(ILogger logger, string exceptionType);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "An MCP request was refused as not valid after {ExceptionType}.\n{StackTrace}")]
+    private static partial void Refused(ILogger logger, string exceptionType, string? stackTrace);
 
     // JSON is exchanged as UTF-8 (RFC 8259, section 8.1), and the checks below read the body as that.
     private static bool IsUtf8Json(HttpRequest request) =>

@@ -460,7 +460,7 @@ public sealed class McpTransportTests
     [InlineData("initialize", """{"marker-name":1,"marker-name":2}""", nameof(ArgumentException))]
     [InlineData("initialize", """{"marker-name":1,"marker-name":2,"z":{"\ud800":1}}""", nameof(ArgumentException))]
     [InlineData("initialize", """{"marker-name\ud800":1}""", nameof(InvalidOperationException))]
-    public async Task ARefusedRequest_LeavesOneWarning_WithTheTypeOnly(string method, string parameters, string type)
+    public async Task ARefusedRequest_LeavesOneWarning_WithTheTypeAndThePlace(string method, string parameters, string type)
     {
         var logs = new LogCapture();
         using var host = McpHost.Create(logs: logs);
@@ -474,8 +474,25 @@ public sealed class McpTransportTests
         entry.Level.ShouldBe(LogLevel.Warning);
         entry.Category.ShouldBe(typeof(McpGate).FullName);
         entry.Text.ShouldContain(type);
-        entry.Text.Length.ShouldBeLessThan(300);
+        entry.Text.ShouldContain("   at ModelContextProtocol.");
         logs.Entries.ShouldNotContain(entry => entry.Text.Contains("marker-name"));
+    }
+
+    // Whatever the message says, and in an inner exception too.
+    [Fact]
+    public async Task TheWarningForARefusedRequest_NeverHasTheMessage()
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        FailWith(host, new JsonException("text-of-an-exception", new InvalidOperationException("text-of-its-cause")));
+
+        (await host.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/list"))).Status.ShouldBe(HttpStatusCode.BadRequest);
+
+        var entry = logs.Entries.Where(entry => entry.Category == typeof(McpGate).FullName).ShouldHaveSingleItem();
+        entry.Level.ShouldBe(LogLevel.Warning);
+        entry.Text.ShouldContain(nameof(JsonException));
+        entry.Text.ShouldContain(nameof(FailWith));
+        logs.Entries.ShouldNotContain(entry => entry.Text.Contains("text-of-"));
     }
 
     // Too late for another status, so the fault goes on as it is.
