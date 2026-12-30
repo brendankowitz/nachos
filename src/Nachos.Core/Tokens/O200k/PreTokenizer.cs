@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text;
 
 namespace Nachos.Core.Tokens.O200k;
@@ -178,23 +177,13 @@ internal static class PreTokenizer
         return Classify(rune);
     }
 
-    // Categories are the runtime's, which is Unicode 16.0 on .NET 10; the scalar vectors fail if that changes.
+    // Unicode 16.0.0, pinned in the generated table rather than taken from the runtime, so that a runtime update cannot
+    // change counts. The class of a scalar is that of the last run starting at or before it.
     private static Class Classify(Rune rune)
     {
-        if (Rune.IsWhiteSpace(rune))
-        {
-            return rune.Value is '\r' or '\n' ? Class.Space | Class.NewLine : Class.Space;
-        }
-
-        return Rune.GetUnicodeCategory(rune) switch
-        {
-            UnicodeCategory.UppercaseLetter or UnicodeCategory.TitlecaseLetter => Class.Head | Class.Letter,
-            UnicodeCategory.LowercaseLetter => Class.Tail | Class.Letter,
-            UnicodeCategory.ModifierLetter or UnicodeCategory.OtherLetter => Class.Head | Class.Tail | Class.Letter,
-            UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark =>
-                Class.Head | Class.Tail,
-            UnicodeCategory.DecimalDigitNumber or UnicodeCategory.LetterNumber or UnicodeCategory.OtherNumber => Class.Number,
-            _ => Class.Other,
-        };
+        var runs = UnicodeClasses.Runs;
+        // No class is 0xFF, so the search misses and lands just after the run that holds the scalar.
+        var after = ~runs.BinarySearch(((uint)rune.Value << 8) | 0xFF);
+        return (Class)(byte)runs[after - 1];
     }
 }
