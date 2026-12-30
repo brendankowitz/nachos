@@ -7,7 +7,8 @@ namespace Nachos.Api.Mcp;
 internal sealed class ResponseBudget
 {
     /// <summary>
-    /// The least that always lets a single response of the largest size through. It is no more than that, to bound memory.
+    /// The least that always lets a single response of the largest size through, and no more. It counts the bytes of inner
+    /// responses and nothing else.
     /// </summary>
     internal const int TotalBytes = InProcessHandler.MaxResponseBytes;
 
