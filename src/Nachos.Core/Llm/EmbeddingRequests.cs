@@ -20,9 +20,11 @@ internal static class EmbeddingRequests
         var embeddings = await generator.GenerateAsync(texts, cancellationToken: ct).ConfigureAwait(false);
         if (embeddings.Count != texts.Count || embeddings.Any(e => e.Vector.Length != VectorSpace.Dimensions))
         {
-            throw new EmbeddingShapeException(
-                $"The embedding generator returned {embeddings.Count} vectors for {texts.Count} texts, or vectors " +
-                $"that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration.");
+            throw FailureReasons.With(
+                new EmbeddingShapeException(
+                    $"The embedding generator returned {embeddings.Count} vectors for {texts.Count} texts, or vectors " +
+                    $"that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration."),
+                FailureReasons.WrongVectors);
         }
 
         return [.. embeddings.Select(e => e.Vector)];

@@ -101,10 +101,11 @@ public sealed class SummarizerTests : IDisposable
     }
 
     [Theory]
-    [InlineData("length", SummaryKind.Short, "Nachos:Summary:MaxTokensShort (now 1000)")]
-    [InlineData("length", SummaryKind.Long, "Nachos:Summary:MaxTokensLong (now 4000)")]
-    [InlineData("content_filter", SummaryKind.Short, "content filter")]
-    public async Task ACutAnswer_SavesNothing_AndSaysWhatToDo(string reason, SummaryKind cut, string advice)
+    [InlineData("length", SummaryKind.Short, "Nachos:Summary:MaxTokensShort (now 1000)", FailureReasons.CutAtShortSummaryLimit)]
+    [InlineData("length", SummaryKind.Long, "Nachos:Summary:MaxTokensLong (now 4000)", FailureReasons.CutAtLongSummaryLimit)]
+    [InlineData("content_filter", SummaryKind.Short, "content filter", FailureReasons.ContentFiltered)]
+    [InlineData("content_filter", SummaryKind.Long, "content filter", FailureReasons.ContentFiltered)]
+    public async Task ACutAnswer_SavesNothing_AndSaysWhatToDo(string reason, SummaryKind cut, string advice, string code)
     {
         await _fixture.SeedAsync();
         await _fixture.SayAsync(8, longEvery: 8);
@@ -119,8 +120,22 @@ public sealed class SummarizerTests : IDisposable
 
         error.Message.ShouldContain(advice);
         error.Message.ShouldNotContain("Alice said");
+        FailureReasons.Of(error).ShouldBe(code);
         (await _fixture.Store.Summaries.ListAsync(WorkspaceId, SessionId, Ct)).ShouldBeEmpty();
         (await _fixture.QueueAsync()).Completed.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task AnEmptySummary_FailsWithItsReason()
+    {
+        await _fixture.SeedAsync();
+        await _fixture.SayAsync(4);
+        _fixture.Chat.EnqueueText(" ");
+        var lease = await _fixture.AcquireAsync();
+
+        var error = await Should.ThrowAsync<InvalidOperationException>(() => _fixture.HandleAsync(lease));
+
+        FailureReasons.Of(error).ShouldBe(FailureReasons.EmptySummary);
     }
 
     [Theory]

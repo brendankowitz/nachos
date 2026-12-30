@@ -31,25 +31,30 @@ internal static class FailureTypes
         void Append(Exception current)
         {
             frames.AppendLine(current.GetType().FullName).AppendLine(new StackTrace(current, fNeedFileInfo: true).ToString().TrimEnd());
-            IEnumerable<Exception> inner = current is AggregateException aggregate ? aggregate.InnerExceptions
-                : current.InnerException is { } single ? [single]
-                : [];
-            foreach (var next in inner)
+            foreach (var next in InnerOf(current))
             {
                 Append(next);
             }
         }
     }
 
+    /// <summary>The exceptions directly inside <paramref name="exception"/>: all of an aggregate's, or the one inner exception.</summary>
+    public static IEnumerable<Exception> InnerOf(Exception exception) =>
+        exception is AggregateException aggregate ? aggregate.InnerExceptions
+            : exception.InnerException is { } single ? [single]
+            : [];
+
     /// <summary>The model provider's HTTP status, or "none".</summary>
     public static string StatusOf(Exception exception) =>
         ProviderFailure.StatusOf(exception)?.ToString(CultureInfo.InvariantCulture) ?? "none";
 
     /// <summary>
-    /// Everything above, and the database's error number, for an entry that sees the failures of a model or a store.
+    /// Everything above, the database's error number and the reason of a failed check (<see cref="FailureReasons"/>), for an
+    /// entry that sees the failures of a model or a store.
     /// </summary>
     public static string Describe(Exception exception) =>
-        $"{Of(exception)}; provider status: {StatusOf(exception)}; SQL error: {SqlErrorOf(exception)}.\n{FramesOf(exception)}";
+        $"{Of(exception)}; provider status: {StatusOf(exception)}; SQL error: {SqlErrorOf(exception)}; " +
+        $"reason: {FailureReasons.Of(exception)}.\n{FramesOf(exception)}";
 
     /// <summary>The number of the first database error in the chain that has one, or "none".</summary>
     private static string SqlErrorOf(Exception exception)

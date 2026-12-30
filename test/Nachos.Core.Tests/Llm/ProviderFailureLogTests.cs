@@ -54,6 +54,51 @@ public sealed class ProviderFailureLogTests : IDisposable
         await Pump.UntilAsync(fixture.Clock, () => _logs.Entries.Any(entry => entry.Text.Contains(last)), Step);
 
         ShouldNameTypeAndStatus<QueueConsumerService>(status, "Work unit ", last);
+        _logs.Entries.Where(entry => entry.Category == typeof(QueueConsumerService).FullName && entry.Text.Contains("Failure: "))
+            .ShouldAllBe(entry => entry.Text.Contains("; reason: none."), "a provider's data is no reason");
+    }
+
+    [Theory]
+    [InlineData("length", FailureReasons.CutAtProfileLimit)]
+    [InlineData("content_filter", FailureReasons.ContentFiltered)]
+    [InlineData("not JSON", FailureReasons.InvalidJson)]
+    [InlineData("vectors", FailureReasons.WrongVectors)]
+    public async Task TheQueueConsumer_NamesTheReasonOfAFailedCheck(string failing, string reason)
+    {
+        using var transcripts = new TranscriptChatClient(transcript => [new ExtractedFact("Alice likes tea.", [transcript.TargetIds[0]])]);
+        using var chat = new HookedChat(transcripts)
+        {
+            AfterCall = (_, response) => failing switch
+            {
+                "length" or "content_filter" => new ChatResponse(response.Messages) { FinishReason = new ChatFinishReason(failing) },
+                "not JSON" => new ChatResponse(new ChatMessage(ChatRole.Assistant, Marker)),
+                _ => response,
+            },
+        };
+        await using var fixture = Fixture(chat, new WrongSize(), builder => builder.AddNachosWorker());
+        await fixture.SeedAsync();
+        await fixture.SayAsync("A message.");
+
+        await fixture.StartConsumerAsync();
+        await Pump.UntilAsync(fixture.Clock, () => _logs.Entries.Any(entry => entry.Text.Contains("dead-lettering them")), Step);
+
+        ShouldNameReason<QueueConsumerService>(reason, "retrying in", "dead-lettering them");
+    }
+
+    [Fact]
+    public async Task TheReconciler_NamesTheReasonOfWrongVectors()
+    {
+        using var chat = new TranscriptChatClient(_ => []);
+        await using var fixture = Fixture(chat, new WrongSize());
+        await fixture.SeedAsync();
+        await fixture.Store.Conclusions.InsertAsync(
+            WorkerFixture.WorkspaceId,
+            [new NewConclusion("alice", "alice", null, ConclusionLevel.Explicit, "a fact", null, [], null)],
+            CancellationToken.None);
+
+        await RunReconcilerAsync(fixture, () => _logs.Entries.Any(entry => entry.Text.Contains("reconciler ticks in a row")));
+
+        ShouldNameReason<ReconcilerService>(FailureReasons.WrongVectors, "Embedding Conclusion", "not transiently");
     }
 
     [Theory]
@@ -151,7 +196,7 @@ public sealed class ProviderFailureLogTests : IDisposable
         _logs.Entries.ShouldAllBe(entry => !entry.Text.Contains(Marker));
         var entry = _logs.Entries.Single(entry => entry.Category == typeof(OmniDream).FullName && entry.Text.Contains("its phase commits nothing"));
         entry.HasException.ShouldBeFalse();
-        entry.Text.ShouldContain($"Reason: {named}.");
+        entry.Text.ShouldContain($"; reason: {named}.");
         entry.Text.ShouldContain($"Failure: {typeof(DreamSpecialistException).FullName}; provider status: none");
         entry.Text.ShouldContain($"at {typeof(OmniDream).FullName}.{nameof(OmniDream.RunAsync)}");
     }
@@ -194,8 +239,19 @@ public sealed class ProviderFailureLogTests : IDisposable
         }
     }
 
+    private void ShouldNameReason<TService>(string reason, params string[] messages)
+    {
+        _logs.Entries.ShouldAllBe(entry => !entry.Text.Contains(Marker));
+        foreach (var message in messages)
+        {
+            var entries = _logs.Entries.Where(entry => entry.Category == typeof(TService).FullName && entry.Text.Contains(message)).ToList();
+            entries.ShouldNotBeEmpty(message);
+            entries.ShouldAllBe(entry => entry.Text.Contains($"; reason: {reason}."), message);
+        }
+    }
+
     private static HttpRequestException Failure(HttpStatusCode status) =>
-        new($"cannot process '{Marker}'", new FormatException($"near '{Marker}'"), status) { Data = { ["body"] = Marker } };
+        new($"cannot process '{Marker}'", new FormatException($"near '{Marker}'"), status) { Data = { ["body"] = Marker, ["nachos.failure_reason"] = Marker } };
 
     private WorkerFixture Fixture(IChatClient chat, IEmbeddingGenerator<string, Embedding<float>> embeddings, Action<NachosBuilder>? configure = null) =>
         new(
@@ -254,6 +310,20 @@ public sealed class ProviderFailureLogTests : IDisposable
         public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
             IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default) =>
             Task.FromException<GeneratedEmbeddings<Embedding<float>>>(failure());
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    /// <summary>One vector of the wrong size for each text.</summary>
+    private sealed class WrongSize : IEmbeddingGenerator<string, Embedding<float>>
+    {
+        public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
+            IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new GeneratedEmbeddings<Embedding<float>>(values.Select(_ => new Embedding<float>(new float[3]))));
 
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
 

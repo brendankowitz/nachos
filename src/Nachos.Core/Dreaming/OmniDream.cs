@@ -82,7 +82,7 @@ public sealed partial class OmniDream : IDreamRun
             catch (DreamSpecialistException ex)
             {
                 LogSpecialistFailed(
-                    phase, request.WorkspaceName, request.ObserverName, request.ObservedName, ReasonOf(ex), FailureTypes.Describe(ex));
+                    phase, request.WorkspaceName, request.ObserverName, request.ObservedName, FailureTypes.Describe(ex));
                 failures.Add(ex);
                 reasons.Add(phase == DreamPhase.Deduction ? DreamPartialReason.DeductionFailed : DreamPartialReason.InductionFailed);
                 if (ex.Reason is { } reason)
@@ -133,13 +133,6 @@ public sealed partial class OmniDream : IDreamRun
     private Task<DreamStagedChanges> RunSpecialistAsync(DreamPhase phase, DreamAgentContext context, CancellationToken ct) =>
         phase == DreamPhase.Deduction ? _deduction.RunAsync(context, ct) : _induction.RunAsync(context, ct);
 
-    /// <summary>The failure's reason for the log, from fixed codes only: the message itself is never logged.</summary>
-    private static string ReasonOf(DreamSpecialistException failure) =>
-        failure.Reason?.ToString()
-        ?? (failure.Message.StartsWith(DreamSpecialistException.FinalAnswerIncomplete, StringComparison.Ordinal)
-            ? DreamSpecialistException.FinalAnswerIncomplete
-            : "none");
-
     /// <exception cref="InvalidOperationException">The store broke its contract: a completing commit reported no outcome.</exception>
     private static DreamOutcome Terminal(DreamCommitResult completion) =>
         completion.Terminal ?? throw new InvalidOperationException("The dream store completed a dream without reporting its outcome.");
@@ -147,7 +140,7 @@ public sealed partial class OmniDream : IDreamRun
     [LoggerMessage(Level = LogLevel.Warning, Message = "The {Phase} specialist of the omni dream of {Workspace} ({Observer}, {Observed}) ran out of Dream:MaxInputTokens before it was done.")]
     private partial void LogInputExhausted(DreamPhase phase, string workspace, string observer, string observed);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "The {Phase} specialist of the omni dream of {Workspace} ({Observer}, {Observed}) failed; its phase commits nothing. Reason: {Reason}. Failure: {Failure}")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The {Phase} specialist of the omni dream of {Workspace} ({Observer}, {Observed}) failed; its phase commits nothing. Failure: {Failure}")]
     private partial void LogSpecialistFailed(
-        DreamPhase phase, string workspace, string observer, string observed, string reason, string failure);
+        DreamPhase phase, string workspace, string observer, string observed, string failure);
 }

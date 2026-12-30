@@ -204,8 +204,10 @@ public sealed partial class DeriverService : IWorkHandler
         var target = targets[0].PeerName;
         if (targets.Any(message => !string.Equals(message.PeerName, target, StringComparison.Ordinal)))
         {
-            throw new InvalidOperationException(
-                $"Work unit '{workUnitKey}' holds messages from more than one sender; a representation unit has one.");
+            throw FailureReasons.With(
+                new InvalidOperationException(
+                    $"Work unit '{workUnitKey}' holds messages from more than one sender; a representation unit has one."),
+                FailureReasons.MalformedWorkItem);
         }
 
         var system = Prompt.Render(new Dictionary<string, string>
@@ -415,16 +417,20 @@ public sealed partial class DeriverService : IWorkHandler
         // Checked before the JSON: a filtered or cut answer can still parse, but facts are missing from it or changed.
         if (response.FinishReason is { } reason && (reason == ChatFinishReason.ContentFilter || reason == ChatFinishReason.Length))
         {
-            throw new ModelAnswerException(
-                $"The deriver model's answer for work unit '{workUnitKey}' is incomplete (finish reason: {reason.Value}); " +
-                "the unit will be retried.");
+            throw FailureReasons.With(
+                new ModelAnswerException(
+                    $"The deriver model's answer for work unit '{workUnitKey}' is incomplete (finish reason: {reason.Value}); " +
+                    "the unit will be retried."),
+                reason == ChatFinishReason.Length ? FailureReasons.CutAtProfileLimit : FailureReasons.ContentFiltered);
         }
 
         return response.TryGetResult(out var result)
             ? result
-            : throw new InvalidOperationException(
-                $"The deriver model's answer for work unit '{workUnitKey}' is not a valid ExtractionResult JSON object " +
-                $"(finish reason: {response.FinishReason?.Value ?? "none"}); the unit will be retried.");
+            : throw FailureReasons.With(
+                new InvalidOperationException(
+                    $"The deriver model's answer for work unit '{workUnitKey}' is not a valid ExtractionResult JSON object " +
+                    $"(finish reason: {response.FinishReason?.Value ?? "none"}); the unit will be retried."),
+                FailureReasons.InvalidJson);
     }
 
     /// <summary>
@@ -532,9 +538,11 @@ public sealed partial class DeriverService : IWorkHandler
         var embeddings = await _embeddings.GenerateAsync(contents, cancellationToken: ct).ConfigureAwait(false);
         if (embeddings.Count != contents.Length || embeddings.Any(e => e.Vector.Length != VectorSpace.Dimensions))
         {
-            throw new InvalidOperationException(
-                $"The embedding generator returned {embeddings.Count} vectors for {contents.Length} facts of work unit " +
-                $"'{workUnitKey}', or vectors that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration.");
+            throw FailureReasons.With(
+                new InvalidOperationException(
+                    $"The embedding generator returned {embeddings.Count} vectors for {contents.Length} facts of work unit " +
+                    $"'{workUnitKey}', or vectors that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration."),
+                FailureReasons.WrongVectors);
         }
 
         return [.. embeddings.Select(embedding => embedding.Vector)];

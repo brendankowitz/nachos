@@ -97,6 +97,25 @@ public sealed class DeriverAnswerTests : IDisposable
         (await _fixture.ConclusionsAsync("alice")).ShouldBeEmpty();
     }
 
+    [Fact]
+    public async Task AUnitWithTwoSenders_FailsWithItsReason()
+    {
+        await _fixture.SeedAsync();
+        var other = await _fixture.SayAsync("bob", "Hello.");
+        await _fixture.SayAsync("alice", "Hi.");
+        var lease = await _fixture.AcquireAsync();
+        while (lease.Items.Any(item => item.MessageId == other.PublicId))
+        {
+            lease = await _fixture.AcquireAsync();
+        }
+
+        var mixed = lease with { Items = [.. lease.Items, lease.Items[0] with { MessageId = other.PublicId }] };
+
+        var failure = await Should.ThrowAsync<InvalidOperationException>(() => _fixture.HandleAsync(mixed));
+
+        FailureReasons.Of(failure).ShouldBe(FailureReasons.MalformedWorkItem);
+    }
+
     private static string Facts(string content, string source) =>
         System.Text.Json.JsonSerializer.Serialize(
             new ExtractionResult([new ExtractedFact(content, [source])]), AIJsonUtilities.DefaultOptions);

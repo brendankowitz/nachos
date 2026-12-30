@@ -24,8 +24,8 @@ public sealed class FailureTypesTests
         var model = FailureTypes.Describe(new InvalidOperationException("private", new HttpRequestException("private", null, HttpStatusCode.BadGateway)));
         var database = FailureTypes.Describe(new InvalidOperationException("private", new NumberedDbException(1205)));
 
-        model.ShouldStartWith("System.InvalidOperationException <- System.Net.Http.HttpRequestException; provider status: 502; SQL error: none.");
-        database.ShouldStartWith($"System.InvalidOperationException <- {typeof(NumberedDbException).FullName}; provider status: none; SQL error: 1205.");
+        model.ShouldStartWith("System.InvalidOperationException <- System.Net.Http.HttpRequestException; provider status: 502; SQL error: none; reason: none.");
+        database.ShouldStartWith($"System.InvalidOperationException <- {typeof(NumberedDbException).FullName}; provider status: none; SQL error: 1205; reason: none.");
         (model + database).ShouldNotContain("private");
     }
 
