@@ -34,15 +34,20 @@ public static class NachosMcpServiceCollectionExtensions
                 };
                 options.ServerInstructions = Instructions;
             })
-            .WithTools(typeof(NachosTools).GetMethods()
-                .Where(method => method.IsDefined(typeof(McpServerToolAttribute), inherit: false)).Select(CreateTool))
+            .WithTools(ToolMethods(typeof(AssemblyMarker).Assembly).Select(CreateTool))
             // The first filter is the outermost, so the result of the second one's refusal comes from the first.
             .WithRequestFilters(filters => filters.AddCallToolFilter(ToolErrors.Filter).AddCallToolFilter(ToolArguments.Filter));
     }
 
+    /// <summary>Every method marked as a tool, in any type and of any visibility, so that none is left out silently.</summary>
+    internal static IEnumerable<MethodInfo> ToolMethods(Assembly assembly) =>
+        assembly.GetTypes().SelectMany(type => type.GetMethods(BindingFlags.DeclaredOnly |
+                BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+            .Where(method => method.IsDefined(typeof(McpServerToolAttribute), inherit: false));
+
     private static McpServerTool CreateTool(MethodInfo method)
     {
-        var tool = McpServerTool.Create(method, request => new NachosTools(request.Services!.GetRequiredService<ToolClient>()));
+        var tool = McpServerTool.Create(method, request => ActivatorUtilities.CreateInstance(request.Services!, method.DeclaringType!));
         // Set here and not through the SDK's schema options, which would also close the objects inside an argument.
         var schema = JsonObject.Create(tool.ProtocolTool.InputSchema)!;
         schema["additionalProperties"] = false;
