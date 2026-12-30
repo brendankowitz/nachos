@@ -68,6 +68,9 @@ public sealed class MessageChunker
             _tokenizer.GetIndexByTokenCount(content, int.MaxValue, out normalized, out tokenCount);
         }
 
+        // A host's tokenizer cannot be stopped, so what was cancelled meanwhile is seen after each of its counts.
+        ct.ThrowIfCancellationRequested();
+
         if (tokenCount <= _chunkTokens)
         {
             return [content];
@@ -126,7 +129,7 @@ public sealed class MessageChunker
         {
             ct.ThrowIfCancellationRequested();
             var last = Math.Min(first + _chunkTokens, tokens.Count);
-            var chunk = Fit(text, tokens, first, ref last);
+            var chunk = Fit(text, tokens, first, ref last, ct);
             if (!string.IsNullOrWhiteSpace(chunk))
             {
                 chunks.Add(chunk);
@@ -161,7 +164,7 @@ public sealed class MessageChunker
         while (start < content.Length)
         {
             ct.ThrowIfCancellationRequested();
-            var end = LongestFit(content, start);
+            var end = LongestFit(content, start, ct);
             if (end < content.Length)
             {
                 end = BackToWhiteSpace(content, start, end);
@@ -190,9 +193,14 @@ public sealed class MessageChunker
     }
 
     /// <summary>The largest end after <paramref name="start"/> whose piece counts within the limit; at least one character (or surrogate pair).</summary>
-    private int LongestFit(string content, int start)
+    private int LongestFit(string content, int start, CancellationToken ct)
     {
-        bool Fits(int end) => _tokenizer.CountTokens(content.AsSpan(start, end - start)) <= _chunkTokens;
+        bool Fits(int end)
+        {
+            var fits = _tokenizer.CountTokens(content.AsSpan(start, end - start)) <= _chunkTokens;
+            ct.ThrowIfCancellationRequested();
+            return fits;
+        }
 
         var good = NextBoundary(content, start);
         if (good >= content.Length || !Fits(good))
@@ -323,13 +331,16 @@ public sealed class MessageChunker
     }
 
     /// <summary>The text of tokens <c>[first, last)</c>, with <paramref name="last"/> lowered until it re-tokenizes within the limit.</summary>
-    private string Fit(string text, IReadOnlyList<EncodedToken> tokens, int first, ref int last)
+    private string Fit(string text, IReadOnlyList<EncodedToken> tokens, int first, ref int last, CancellationToken ct)
     {
         var start = tokens[first].Offset.Start.Value;
         while (true)
         {
             var chunk = Slice(text, start, tokens[last - 1].Offset.End.Value);
-            if (last - first == 1 || _tokenizer.CountTokens(chunk) <= _chunkTokens)
+            var fits = last - first == 1
+                || (_tokenizer is Cl100kBaseTokenizer cl100k ? cl100k.Count(chunk, NewWork(ct)) : _tokenizer.CountTokens(chunk)) <= _chunkTokens;
+            ct.ThrowIfCancellationRequested();
+            if (fits)
             {
                 return chunk;
             }
