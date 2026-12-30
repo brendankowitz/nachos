@@ -32,6 +32,14 @@ public sealed partial class McpMatrixTests
         ["session_get_context"] = (rest, args) => Join(Pick(args, "workspace_id"),
             Pick(rest[0], "summary", "peer_representation", "peer_card"),
             new() { ["session_id"] = rest[0].GetProperty("id").GetString(), ["messages"] = Each(rest[0].GetProperty("messages"), MessageFields) }),
+        ["workspace_inspect"] = (rest, args) => Join(Pick(args, "workspace_id"), new()
+        {
+            ["total_peers"] = rest[0].GetProperty("total").GetInt64(),
+            ["total_sessions"] = rest[1].GetProperty("total").GetInt64(),
+            ["total_conclusions"] = rest[2].GetProperty("total").GetInt64(),
+        }, Pick(rest[3], "total_work_units", "completed_work_units", "in_progress_work_units", "pending_work_units")),
+        ["workspace_search"] = (rest, args) => Join(Pick(args, "workspace_id"),
+            new() { ["messages"] = Each(rest[0], [.. MessageFields, "session_id"]) }),
     };
 
     private static readonly Call[] Calls =
@@ -41,6 +49,21 @@ public sealed partial class McpMatrixTests
             """{"workspace_id":"A","session_id":"s1","sender_id":"p1","observer_id":"p1"}"""),
         new("workspace_queue_status", No, new Rest("GET", "/v3/workspaces/missing/queue/status"), """{"workspace_id":"missing"}"""),
         new("workspace_queue_status", No, new Rest("GET", "/v3/workspaces/not%20an%20id/queue/status"), """{"workspace_id":"not an id"}"""),
+
+        new("workspace_inspect", Workspace, Inspect("A"), """{"workspace_id":"A"}"""),
+        new("workspace_inspect", No, Inspect("missing"), """{"workspace_id":"missing"}"""),
+
+        new("workspace_search", Workspace, new Rest("POST", A + "/search", """{"query":"hello","limit":10}"""),
+            """{"workspace_id":"A","query":"hello"}"""),
+        new("workspace_search", Workspace, new Rest("POST", A + "/search", """{"query":"hello","limit":1,"filters":{"peer_id":"p2"}}"""),
+            """{"workspace_id":"A","query":"hello","limit":1,"filters":{"peer_id":"p2"}}"""),
+        new("workspace_search", Workspace, new Rest("POST", A + "/search", """{"query":" "}"""), """{"workspace_id":"A","query":" "}"""),
+        new("workspace_search", No, new Rest("POST", A + "/search", """{"query":"hello","limit":0}"""),
+            """{"workspace_id":"A","query":"hello","limit":0}"""),
+        new("workspace_search", No, new Rest("POST", A + "/search", """{"query":"hello","filters":{"peer_id":{"gt":1}}}"""),
+            """{"workspace_id":"A","query":"hello","filters":{"peer_id":{"gt":1}}}"""),
+        new("workspace_search", No, new Rest("POST", "/v3/workspaces/missing/search", """{"query":"hello"}"""),
+            """{"workspace_id":"missing","query":"hello"}"""),
 
         new("peer_get_card", P1, new Rest("GET", A + "/peers/p1/card"), """{"workspace_id":"A","peer_id":"p1"}"""),
         new("peer_get_card", P1, new Rest("GET", A + "/peers/p1/card?target=p2"), """{"workspace_id":"A","peer_id":"p1","target":"p2"}"""),
@@ -63,6 +86,14 @@ public sealed partial class McpMatrixTests
             """{"workspace_id":"A","session_id":"s1","peer_target":"p2"}"""),
         new("session_get_context", S1, new Rest("GET", A + "/sessions/s1/context?tokens=4000&peer_target=p1&limit_to_session=true"),
             """{"workspace_id":"A","session_id":"s1","peer_target":"p1","limit_to_session":true}"""),
+    ];
+
+    private static Rest[] Inspect(string workspace) =>
+    [
+        new("POST", $"/v3/workspaces/{workspace}/peers/list?size=1", "{}"),
+        new("POST", $"/v3/workspaces/{workspace}/sessions/list?size=1", "{}"),
+        new("POST", $"/v3/workspaces/{workspace}/conclusions/list?size=1", "{}"),
+        new("GET", $"/v3/workspaces/{workspace}/queue/status"),
     ];
 
     private static JsonObject Pick(JsonElement source, params string[] names) =>

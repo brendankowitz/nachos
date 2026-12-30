@@ -1,0 +1,155 @@
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Server;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Api.Tests.Auth;
+using Shouldly;
+
+namespace Nachos.Api.Tests.Mcp;
+
+/// <summary>What the read tools promise beyond the outcome of their REST requests, which <see cref="McpMatrixTests"/> compares.</summary>
+public sealed class McpReadToolTests
+{
+    private static async Task<JsonElement> Call(AuthHost host, string tool, JsonObject arguments)
+    {
+        var (_, _, body) = await host.Post(AuthHost.Key("admin"),
+            McpHost.Rpc("tools/call", new JsonObject { ["name"] = tool, ["arguments"] = arguments.DeepClone() }));
+        return JsonElement.Parse(body[body.IndexOf('{', StringComparison.Ordinal)..]).GetProperty("result");
+    }
+
+    private static string Code(JsonElement result)
+    {
+        if (!result.TryGetProperty("isError", out var error) || !error.GetBoolean()) return "ok";
+        var content = result.GetProperty("structuredContent");
+        return $"{content.GetProperty("code")}: {content.GetProperty("detail")}";
+    }
+
+    private static JsonElement Argument(McpServerTool tool, string name) =>
+        tool.ProtocolTool.InputSchema.GetProperty("properties").TryGetProperty(name, out var schema) ? schema : default;
+
+    private static McpServerTool[] With(AuthHost host, string argument)
+    {
+        McpServerTool[] tools = [.. host.Tools().Where(tool => Argument(tool, argument).ValueKind != JsonValueKind.Undefined)];
+        tools.ShouldNotBeEmpty();
+        return tools;
+    }
+
+    [Theory]
+    [InlineData("limit", 10)]
+    public async Task ASizeOverTheLimit_IsRefusedByEveryListAndSearch_BeforeAnyRoute(string argument, int byDefault)
+    {
+        var reached = 0;
+        using var host = McpHost.Create(_ =>
+        {
+            Interlocked.Increment(ref reached);
+            return Task.CompletedTask;
+        });
+        var seeded = await host.SeedAll();
+        foreach (var tool in With(host, argument))
+        {
+            var name = tool.ProtocolTool.Name;
+            var schema = Argument(tool, argument);
+            (schema.GetProperty("default").GetInt32(), schema.GetProperty("minimum").GetInt32(), schema.GetProperty("maximum").GetInt32())
+                .ShouldBe((byDefault, 1, 50), name);
+            var arguments = McpHost.Required(tool, seeded);
+            arguments[argument] = 50;
+            Code(await Call(host, name, arguments)).ShouldBe("ok", name);
+            Volatile.Write(ref reached, 0);
+            arguments[argument] = 51;
+            Code(await Call(host, name, arguments)).ShouldBe($"invalid: {argument} must be at most 50.", name);
+            reached.ShouldBe(0, name);
+        }
+    }
+
+    // The object is the caller's own filter: REST judges what is in it, and only the object itself is ours to refuse.
+    [Fact]
+    public async Task Filters_ReachRestAsTheyAre()
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        var seeded = await host.SeedAll();
+        logs.Entries.Clear();
+        foreach (var tool in With(host, "filters"))
+        {
+            var name = tool.ProtocolTool.Name;
+            foreach (var (filters, code) in new[]
+            {
+                ("""{"no_such_field":{"any":[1,{"nested":null}]}}""", "ok"), ("{}", "ok"), ("null", "ok"),
+                ("""{"id":{"gt":1}}""", "invalid: Operator 'gt'"), ("""{"AND":{"id":"x"}}""", "invalid: "),
+                ("""{"id":"a","id":"b"}""", "invalid: "), ("""["id"]""", "invalid: "), ("\"id\"", "invalid: "),
+            })
+            {
+                // As text, because a JsonObject cannot hold a repeated member.
+                var arguments = McpHost.Required(tool, seeded).ToJsonString();
+                var request = """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":""" + arguments[..^1] +
+                    ",\"filters\":" + filters + "},\"name\":\"" + name + "\"}}";
+                using var content = new StringContent(request, Encoding.UTF8, "application/json");
+                var (_, _, body) = await host.Post(AuthHost.Key("admin"), content);
+                Code(JsonElement.Parse(body[body.IndexOf('{', StringComparison.Ordinal)..]).GetProperty("result"))
+                    .ShouldStartWith(code, Case.Sensitive, $"{name} {filters}");
+            }
+
+            Argument(tool, "filters").GetProperty("type").ToString().ShouldContain("object");
+            Argument(tool, "filters").TryGetProperty("additionalProperties", out _).ShouldBeFalse(name);
+        }
+
+        logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
+    }
+
+    [Fact]
+    public void ListsAndSearches_SayWhatTheyLeaveOut()
+    {
+        using var host = McpHost.Create();
+        foreach (var tool in With(host, "limit"))
+        {
+            tool.ProtocolTool.Description.ShouldNotBeNull().ShouldContain("not included", Case.Sensitive, tool.ProtocolTool.Name);
+            tool.ProtocolTool.Description.ShouldContain("omitted says how many", Case.Sensitive, tool.ProtocolTool.Name);
+        }
+    }
+
+    [Fact]
+    public async Task TheOverview_GivesEachNumberItsOwnName()
+    {
+        using var host = McpHost.Create();
+        host.AnswerToolsWith(method => method switch
+        {
+            nameof(INachosClient.ListPeersAsync) => Task.FromResult(new Page<Peer>([], 1, 1, 1, 1)),
+            nameof(INachosClient.ListSessionsAsync) => Task.FromResult(new Page<Session>([], 2, 1, 1, 2)),
+            nameof(INachosClient.ListConclusionsAsync) => Task.FromResult(new Page<Conclusion>([], 3, 1, 1, 3)),
+            nameof(INachosClient.GetQueueStatusAsync) => Task.FromResult(new QueueStatus(15, 4, 5, 6, null)),
+            _ => throw new NotSupportedException(method),
+        });
+
+        (await Call(host, "workspace_inspect", new() { ["workspace_id"] = "A" })).GetProperty("structuredContent").GetRawText().ShouldBe(
+            """{"workspace_id":"A","total_peers":1,"total_sessions":2,"total_conclusions":3,"total_work_units":15,"completed_work_units":4,"in_progress_work_units":5,"pending_work_units":6}""");
+    }
+
+    [Theory]
+    [InlineData("/v3/workspaces/A/peers/list")]
+    [InlineData("/v3/workspaces/A/sessions/list")]
+    [InlineData("/v3/workspaces/A/conclusions/list")]
+    [InlineData("/v3/workspaces/A/queue/status")]
+    public async Task AnOverviewWithAFailedPart_IsThatFailure(string failing)
+    {
+        var paths = new ConcurrentQueue<string>();
+        var measuring = false;
+        using var host = McpHost.Create(context =>
+        {
+            if (!measuring) return Task.CompletedTask;
+            paths.Enqueue(context.Request.Path);
+            return context.Request.Path == failing ? throw new ServiceUnavailableException("down") : Task.CompletedTask;
+        });
+        await host.SeedAll();
+        measuring = true;
+
+        var result = await Call(host, "workspace_inspect", new() { ["workspace_id"] = "A" });
+
+        Code(result).ShouldStartWith("unavailable: ");
+        result.GetProperty("structuredContent").EnumerateObject().Select(member => member.Name).ShouldBe(["code", "detail"]);
+        paths.Last().ShouldBe(failing);
+    }
+}

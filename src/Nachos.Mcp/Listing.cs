@@ -1,0 +1,78 @@
+using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+
+namespace Nachos.Mcp;
+
+/// <summary>What the list and search tools share: their limits, their texts and the shape of an entry.</summary>
+internal static class Listing
+{
+    public const int DefaultSize = 20;
+    public const int MaxSize = 50;
+    public const int DefaultLimit = 10;
+
+    public const string PageText = "The page to read, from 1.";
+    public const string SizeText = "The most entries on a page.";
+    public const string ReverseText = "Whether to list the newest first instead of the oldest.";
+    public const string LimitText = "The most entries to return.";
+    public const string LongPage = " When the page is too long for one result, its last entries are left out and omitted says how many; ask with a smaller size to read them all.";
+    public const string LongMatches = " When the result is too long, the weakest matches are left out first and omitted says how many.";
+    // An ignored field widens the answer, so a caller must know.
+    public const string FilterRules = " Any other field is ignored. A field takes a value, or operators: ne and in for all, contains and icontains for text, gt, gte, lt and lte for numbers and times. AND, OR and NOT take lists of filters.";
+    public const string MessageFilters = "A filter object. Fields: id, peer_id, session_id, content, token_count, created_at, metadata." + FilterRules + " Example: {\"peer_id\": \"alice\", \"created_at\": {\"gte\": \"2026-01-01\"}}.";
+    public const string ConclusionFilters = "A filter object. Fields: id, observer_id, observed_id, session_id, level, times_derived, created_at." + FilterRules + " Example: {\"observer_id\": \"alice\", \"level\": {\"in\": [\"explicit\", \"deductive\"]}}.";
+
+    public static PageRequest Page(int page, int size, bool reverse = false) => new(page, AtMost(MaxSize, size, "size"), reverse);
+
+    /// <summary>Holds for the result of one call; what REST itself refuses is left to it.</summary>
+    public static int AtMost(int most, int value, string name) =>
+        value <= most ? value : throw new NachosValidationException($"{name} must be at most {most}.");
+
+    public static CallToolResult Paged<T>(JsonObject ids, string name, Page<T> page, Func<T, JsonObject> entry)
+    {
+        ids["page"] = page.PageNumber;
+        ids["size"] = page.Size;
+        ids["total"] = page.Total;
+        ids["pages"] = page.Pages;
+        return Entries(ids, name, page.Items, entry);
+    }
+
+    public static CallToolResult Entries<T>(JsonObject data, string name, IEnumerable<T> items, Func<T, JsonObject> entry)
+    {
+        data[name] = new JsonArray([.. items.Select(entry)]);
+        return ToolResult.Success(data, name);
+    }
+
+    public static JsonObject Peer(Peer peer) => new() { ["id"] = peer.Id, ["created_at"] = peer.CreatedAt };
+
+    /// <summary>A message where the result already names its session.</summary>
+    public static JsonObject Message(Message message) => new()
+    {
+        ["id"] = message.Id,
+        ["peer_id"] = message.PeerId,
+        ["created_at"] = message.CreatedAt,
+        ["token_count"] = message.TokenCount,
+        ["content"] = message.Content,
+    };
+
+    public static JsonObject MessageOfAnySession(Message message)
+    {
+        var entry = Message(message);
+        entry.Insert(1, "session_id", message.SessionId);
+        return entry;
+    }
+
+    /// <summary>Without its sources, which conclusion_get gives.</summary>
+    public static JsonObject Conclusion(Conclusion conclusion) => new()
+    {
+        ["id"] = conclusion.Id,
+        ["observer_id"] = conclusion.ObserverId,
+        ["observed_id"] = conclusion.ObservedId,
+        ["session_id"] = conclusion.SessionId,
+        ["level"] = conclusion.Level,
+        ["times_derived"] = conclusion.TimesDerived,
+        ["created_at"] = conclusion.CreatedAt,
+        ["content"] = conclusion.Content,
+    };
+}

@@ -4,7 +4,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
-using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 
 namespace Nachos.Mcp;
@@ -29,12 +28,7 @@ internal sealed class SessionTools(ToolClient client)
         [Description("Whether the facts about peer_target come from this session only.")] bool? limit_to_session = null,
         CancellationToken cancellationToken = default)
     {
-        if (tokens > MaxContextTokens)
-        {
-            throw new NachosValidationException($"tokens must be at most {MaxContextTokens}.");
-        }
-
-        var query = new SessionContextQuery(tokens, summary, search_query, peer_target, peer_perspective, LimitToSession: limit_to_session);
+        var query = new SessionContextQuery(Listing.AtMost(MaxContextTokens, tokens, "tokens"), summary, search_query, peer_target, peer_perspective, LimitToSession: limit_to_session);
         var context = await client.CallAsync(c => c.GetSessionContextAsync(workspace_id, session_id, query, cancellationToken))
             .ConfigureAwait(false);
         return ToolResult.Success(new JsonObject

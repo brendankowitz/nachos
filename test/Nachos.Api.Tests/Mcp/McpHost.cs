@@ -39,7 +39,10 @@ internal static class McpHost
     };
 
     /// <summary>Gives the tools a client whose every call has this outcome, whatever the store holds.</summary>
-    internal static void AnswerToolsWith(this AuthHost host, Func<Task> outcome)
+    internal static void AnswerToolsWith(this AuthHost host, Func<Task> outcome) => host.AnswerToolsWith(_ => outcome());
+
+    /// <summary>The same, with an outcome for each method of the client.</summary>
+    internal static void AnswerToolsWith(this AuthHost host, Func<string, Task> outcome)
     {
         var services = host.ServicesOverride!;
         host.ServicesOverride = collection =>
@@ -64,7 +67,7 @@ internal static class McpHost
     }
 
     /// <summary>
-    /// A: s1 (p1, one message) and s2 (p2). B exists too. p1 has a card, a view of p2 and two conclusions. Everything that can
+    /// A: s1 (p1, one message) and s2 (p2). B exists too. p1 has a card, a view of p2 and conclusions. Everything that can
     /// have metadata has some.
     /// </summary>
     internal static async Task<Seeded> SeedAll(this AuthHost host)
@@ -77,7 +80,10 @@ internal static class McpHost
         var first = await admin.CreateMessagesAsync("A", "s1", [new MessageCreate("hello from p1", "p1", Metadata())]);
         var second = await admin.CreateMessagesAsync("A", "s2", [new MessageCreate("hello from p2", "p2", Metadata())]);
         var conclusions = await admin.CreateConclusionsAsync("A",
-            [new ConclusionCreate("p1 likes tea", "p1", "p1", "s1"), new ConclusionCreate("p2 likes coffee", "p1", "p2")]);
+            [new ConclusionCreate("p1 likes tea", "p1", "p1", "s1"), new ConclusionCreate("p2 likes coffee", "p1", "p2"),
+                new ConclusionCreate("p1 works at night", "p2", "p1"), new ConclusionCreate("p1 speaks Danish", "p1", "p1")]);
+        // So that there are three peers, two sessions and four conclusions: no count can stand in for another.
+        await admin.GetOrCreatePeerAsync("A", "p3");
         await admin.SetPeerCardAsync("A", "p1", ["likes tea"]);
         await admin.SetPeerCardAsync("A", "p1", ["p2 likes coffee"], "p2");
         return new(first[0].Id, second[0].Id, conclusions[0].Id, conclusions[1].Id);
@@ -199,9 +205,9 @@ internal static class McpHost
     internal class FixedClient : DispatchProxy
 #pragma warning restore CA1852
     {
-        internal Func<Task> Outcome { get; set; } = null!;
+        internal Func<string, Task> Outcome { get; set; } = null!;
 
-        protected override object Invoke(MethodInfo? targetMethod, object?[]? args) => Outcome();
+        protected override object Invoke(MethodInfo? targetMethod, object?[]? args) => Outcome(targetMethod!.Name);
     }
 
     // Runs inside the pipeline, for every /v3 request that reaches authorization, and decides nothing.
