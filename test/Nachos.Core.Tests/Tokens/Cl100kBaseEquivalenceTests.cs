@@ -159,6 +159,26 @@ public sealed class Cl100kBaseEquivalenceTests
         Cl100kBaseTokenizer.Instance.Decode(Cl100kBaseTokenizer.Instance.EncodeToIds("tokens 漢 🎉"))
             .ShouldBe("tokens 漢 🎉");
 
+    // The package's tokenizer holds the vocabulary a second time, and only Decode needs it.
+    [Fact]
+    public void LoadsThePackagesTokenizerOnlyToDecode()
+    {
+        using var resource = Assembly.Load("Microsoft.ML.Tokenizers.Data.Cl100kBase")
+            .GetManifestResourceStream("cl100k_base.tiktoken.deflate");
+        var tokenizer = Cl100kBaseTokenizer.Create(resource);
+        var decoder = (Lazy<TiktokenTokenizer>)typeof(Cl100kBaseTokenizer)
+            .GetField("_decoder", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(tokenizer)!;
+
+        var ids = tokenizer.EncodeToIds("tokens");
+        tokenizer.CountTokens("tokens").ShouldBe(ids.Count);
+        tokenizer.GetIndexByTokenCount("tokens", 1, out _, out _).ShouldBeGreaterThan(0);
+        new MessageChunker(new EmbeddingChunking(tokenizer, 4), 4).Chunk("one two three four five six").Count.ShouldBeGreaterThan(1);
+        decoder.IsValueCreated.ShouldBeFalse();
+
+        tokenizer.Decode(ids).ShouldBe("tokens");
+        decoder.IsValueCreated.ShouldBeTrue();
+    }
+
     private static void ShouldMatch(string text, int limit)
     {
         var ours = Cl100kBaseTokenizer.Instance;

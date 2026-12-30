@@ -77,12 +77,10 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
             new Regex(Pattern, RegexOptions.CultureInvariant), RankTable.Load(vocabulary, VocabularySize));
     }
 
-    // Tokenizer's own members take no cancellation token; these do, and look for it between and inside pieces.
-    internal int Count(ReadOnlySpan<char> text, CancellationToken cancellationToken) =>
-        Encode(text, considerPreTokenization: true, tokens: null, new TokenizerWork(cancellationToken));
-
-    internal IReadOnlyList<EncodedToken> Tokens(string text, CancellationToken cancellationToken) =>
-        Tokens(text, new TokenizerWork(cancellationToken));
+    // Tokenizer's own members take no cancellation token; the work these are given does, and is looked at between and
+    // inside pieces.
+    internal int Count(ReadOnlySpan<char> text, TokenizerWork work) =>
+        Encode(text, considerPreTokenization: true, tokens: null, work);
 
     internal IReadOnlyList<EncodedToken> Tokens(string text, TokenizerWork work)
     {

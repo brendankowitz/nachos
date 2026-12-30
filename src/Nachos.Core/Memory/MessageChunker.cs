@@ -1,6 +1,7 @@
 using Microsoft.ML.Tokenizers;
 using Nachos.Core.Llm;
 using Nachos.Core.Tokens;
+using Nachos.Core.Tokens.O200k;
 using Nachos.Core.Validation;
 
 namespace Nachos.Core.Memory;
@@ -17,6 +18,9 @@ public sealed class MessageChunker
     private readonly Tokenizer _tokenizer;
     private readonly int _chunkTokens;
     private readonly int _stepTokens;
+
+    /// <summary>What a cl100k_base call counts its work with, so a test can cancel part way through one.</summary>
+    internal Func<CancellationToken, TokenizerWork> NewWork { get; init; } = static ct => new TokenizerWork(ct);
 
     /// <param name="chunking">The active embedding model's tokenizer and limit.</param>
     /// <param name="chunkTokens">The configured <c>Embeddings:ChunkTokens</c>; the model's limit caps it.</param>
@@ -56,7 +60,7 @@ public sealed class MessageChunker
         int tokenCount;
         if (cl100k is not null)
         {
-            tokenCount = cl100k.Count(content, ct);
+            tokenCount = cl100k.Count(content, NewWork(ct));
         }
         // One pass counts every token and reports the normalized text (2.0.0 has no CountTokens overload that returns it).
         else
@@ -72,7 +76,7 @@ public sealed class MessageChunker
         // A normalizing tokenizer (BERT lower-cases, strips accents, spaces out CJK) reports offsets into its normalized
         // text, whose length can differ from the original, so its offsets cannot locate a cut in the original.
         return normalized is null || string.Equals(normalized, content, StringComparison.Ordinal)
-            ? ChunkByTokenOffsets(content, cl100k?.Tokens(content, ct) ?? _tokenizer.EncodeToTokens(content, out _), firstOnly, out cut, ct)
+            ? ChunkByTokenOffsets(content, cl100k?.Tokens(content, NewWork(ct)) ?? _tokenizer.EncodeToTokens(content, out _), firstOnly, out cut, ct)
             : ChunkByMeasuring(content, firstOnly, out cut, ct);
     }
 

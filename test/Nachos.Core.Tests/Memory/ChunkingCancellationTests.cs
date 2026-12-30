@@ -32,6 +32,54 @@ public sealed class ChunkingCancellationTests
         work.Steps.ShouldBeLessThan(10_000);
     }
 
+    // The first tokenizing call of Chunk counts the content, the second reads its tokens.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Chunk_CancelledInsideATokenizingCall_StopsInThatCall(int call)
+    {
+        var content = string.Concat(Enumerable.Repeat("tea ", 5_000));
+        var chunking = new EmbeddingChunking(Cl100kBaseTokenizer.Instance, 512);
+        var whole = new List<TokenizerWork>();
+        new MessageChunker(chunking, 512) { NewWork = ct => Keep(whole, new TokenizerWork(ct)) }.Chunk(content);
+        using var cancel = new CancellationTokenSource();
+        var works = new List<TokenizerWork>();
+        var chunker = new MessageChunker(chunking, 512)
+        {
+            NewWork = ct =>
+            {
+                var (number, checks) = (works.Count + 1, 0);
+                return Keep(works, new TokenizerWork(ct)
+                {
+                    Checkpoint = () => { if (number == call && ++checks == 3) cancel.Cancel(); },
+                });
+            },
+        };
+
+        Should.Throw<OperationCanceledException>(() => chunker.Chunk(content, cancel.Token));
+
+        works.Count.ShouldBe(call);
+        works[^1].Steps.ShouldBeLessThan(whole[call - 1].Steps / 2);
+
+        static TokenizerWork Keep(List<TokenizerWork> list, TokenizerWork work)
+        {
+            list.Add(work);
+            return work;
+        }
+    }
+
+    [Fact]
+    public void Chunk_CancelledBetweenChunks_CutsNoMore()
+    {
+        using var cancel = new CancellationTokenSource();
+        var tokenizer = new LetterTokenizer { WhenCounting = cancel.Cancel };
+        var chunker = new MessageChunker(new EmbeddingChunking(tokenizer, 10), 10);
+
+        Should.Throw<OperationCanceledException>(() => chunker.Chunk(new string('a', 100), cancel.Token));
+
+        tokenizer.Counts.ShouldBe(1);
+    }
+
     [Fact]
     public void Chunk_WithACancelledToken_DoesNotTokenize()
     {
@@ -71,6 +119,44 @@ public sealed class ChunkingCancellationTests
 
         tokenizer.Calls.ShouldBe(0);
         (await store.Messages.ListAsync("W", "S", null, new PageRequest(1, 10), default)).Items.ShouldBeEmpty();
+    }
+
+    // One token a character; counting a piece, as the chunker does for each chunk it cuts, runs the hook.
+    private sealed class LetterTokenizer : Tokenizer
+    {
+        public required Action WhenCounting { get; init; }
+
+        public int Counts { get; private set; }
+
+        protected override EncodeResults<EncodedToken> EncodeToTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings)
+        {
+            var source = text ?? textSpan.ToString();
+            return new EncodeResults<EncodedToken>
+            {
+                Tokens = [.. source.Select((c, i) => new EncodedToken(c, c.ToString(), new Range(i, i + 1)))],
+                NormalizedText = null,
+                CharsConsumed = source.Length,
+            };
+        }
+
+        protected override int CountTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings)
+        {
+            Counts++;
+            WhenCounting();
+            return text?.Length ?? textSpan.Length;
+        }
+
+        protected override int GetIndexByTokenCount(
+            string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings, bool fromEnd, out string? normalizedText,
+            out int tokenCount)
+        {
+            normalizedText = null;
+            tokenCount = text?.Length ?? textSpan.Length;
+            return tokenCount;
+        }
+
+        public override OperationStatus Decode(IEnumerable<int> ids, Span<char> destination, out int idsConsumed, out int charsWritten) =>
+            throw new NotSupportedException();
     }
 
     private sealed class SpyTokenizer : Tokenizer
