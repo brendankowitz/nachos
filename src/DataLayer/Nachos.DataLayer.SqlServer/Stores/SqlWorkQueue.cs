@@ -42,8 +42,9 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// (<see cref="WriteAdmission.AdmitWorkerAsync"/>: the workspace row, then session rows in <c>Id</c> order); then work
 /// items, then collections or summaries, then conclusions. Deletion acceptance takes parent rows but never a lease row, so
 /// it cannot close a cycle with a commit. A deletion job step (<see cref="SqlDeletionStore"/>) takes its own lease row and
-/// every lease row it fences before any parent row, so it never waits for a lease while holding a parent. A claim takes an item before the lease row but never waits for the
-/// lease row, so the two orders cannot form a cycle. Every item read and update seeks (<c>FORCESEEK</c>): a scan would
+/// every lease row it fences before any parent row, so it never waits for a lease while holding a parent. A claim takes an item before the lease row and skips a locked lease row;
+/// its insert can still wait for another claimer's uncommitted insert of the same key, and a deadlock that leads to is
+/// skipped like a lost race. Every item read and update seeks (<c>FORCESEEK</c>): a scan would
 /// lock other units' rows and deadlock with their claimers. A deadlock victim of anything else is skipped like a lost race.
 /// </para>
 /// </remarks>

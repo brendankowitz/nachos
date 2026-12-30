@@ -95,6 +95,24 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
     }
 
     [Fact]
+    public async Task ARowLeftByAnEarlierBuild_GetsATokenAboveItsOwnCount()
+    {
+        var database = await DatabaseAsync();
+        var store = database.CreateStore(TimeProvider.System);
+        var key = Unique("unit");
+        const long Counted = 1_000_000_000;
+        await CountAsync(database, $"""
+            INSERT dbo.WorkUnitLeases (WorkUnitKey, Owner, ExpiresAt, FencingToken)
+            VALUES (@value, N'old', '2000-01-01', {Counted});
+            SELECT @@ROWCOUNT;
+            """, key);
+
+        var lease = (await store.WorkQueue.TryLeaseAsync(key, "w", TimeSpan.FromMinutes(5), Ct)).ShouldNotBeNull();
+
+        lease.FencingToken.ShouldBeGreaterThan(Counted);
+    }
+
+    [Fact]
     public async Task ADeletedSession_LeavesNoLeaseRowWithItsName()
     {
         var database = await DatabaseAsync();

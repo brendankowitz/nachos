@@ -113,7 +113,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
 
     /// <remarks>
     /// One transaction, in the lock order of every lease writer: the job's own lease row (the fence); then, by snapshot
-    /// reads, the target's keys and the units of its open items; then each of those units' lease rows, bumped one at a
+    /// reads, the target's keys and the units of its open items; then each of those units' lease rows, deleted one at a
     /// time (other deletion units first, then the rest, each in ordinal order, so two jobs whose sets overlap take them in
     /// the same order); only then the parent rows (<see cref="WriteAdmission.AdmitDeletionJobAsync"/>), and last the items.
     /// The step never waits for a lease row while it holds a parent row.
