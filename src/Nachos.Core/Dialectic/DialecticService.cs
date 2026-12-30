@@ -822,8 +822,8 @@ public sealed partial class DialecticService
     ];
 
     /// <summary>
-    /// The tokens of a stored instruction. Its characters are checked first, as a write checks them: counting a very long
-    /// text stored before that limit, or by another writer, can take time that grows with the square of its length.
+    /// The tokens of a stored instruction. Its characters are checked first, as a write checks them: a text stored before that
+    /// limit, or by another writer, can be far longer than any that is accepted now.
     /// </summary>
     private int CountInstruction(string setting, string source, string text)
     {
