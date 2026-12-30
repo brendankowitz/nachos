@@ -324,6 +324,28 @@ public sealed class ReconcilerTests
     }
 
     [Fact]
+    public async Task AnItemThatIsEmbedded_StartsItsFailuresAgain()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings { Erroring = { "flaky" } };
+        await InsertAsync(fixture.Store, "alice likes tea", "flaky");
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingMaxAttempts = 2);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 2, Interval);
+        generator.Erroring.Clear();
+        await Pump.UntilAsync(fixture.Clock, async () => (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Count == 0, Interval);
+
+        // Both are pending again, and the item fails once more beside one that embeds, so the failure counts.
+        generator.Erroring.Add("flaky");
+        var space = new EmbeddingSpace("another", VectorSpace.Dimensions);
+        await fixture.Store.Embeddings.ResetSpaceAsync(space, 100, Ct);
+        var ticks = fixture.Store.Ticks;
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= ticks + 4, Interval);
+
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Single().Content.ShouldBe("flaky");
+    }
+
+    [Fact]
     public async Task PurgesOldTombstonesOnly()
     {
         await using var fixture = new WorkerFixture(handlerType: null);

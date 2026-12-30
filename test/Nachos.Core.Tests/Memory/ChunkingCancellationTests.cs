@@ -91,6 +91,22 @@ public sealed class ChunkingCancellationTests
         Should.Throw<OperationCanceledException>(() => chunker.Chunk("tea", cancel.Token));
     }
 
+    // A host's tokenizer that normalizes is cut by measuring pieces, several to a chunk; one that counts more than the
+    // text's tokens is measured again with a token fewer until it fits.
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public void Chunk_CancelledWhileAHostsTokenizerCountsAPiece_CountsNoMore(bool normalizes, int extra)
+    {
+        using var cancel = new CancellationTokenSource();
+        var tokenizer = new LetterTokenizer { WhenCounting = cancel.Cancel, Normalizes = normalizes, Extra = extra };
+        var chunker = new MessageChunker(new EmbeddingChunking(tokenizer, 10), 10);
+
+        Should.Throw<OperationCanceledException>(() => chunker.Chunk(new string('a', 100), cancel.Token));
+
+        tokenizer.Counts.ShouldBe(1);
+    }
+
     // The third piece of work is the first chunk's own count, after the whole text's count and tokens.
     [Fact]
     public void Chunk_CancelledWhileAChunkIsCounted_CutsNothing()
@@ -185,6 +201,11 @@ public sealed class ChunkingCancellationTests
         // Runs when the whole text is counted.
         public Action? WhenMeasuring { get; init; }
 
+        public bool Normalizes { get; init; }
+
+        // What counting a piece reports beyond its tokens.
+        public int Extra { get; init; }
+
         protected override EncodeResults<EncodedToken> EncodeToTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings)
         {
             var source = text ?? textSpan.ToString();
@@ -200,7 +221,7 @@ public sealed class ChunkingCancellationTests
         {
             Counts++;
             WhenCounting();
-            return text?.Length ?? textSpan.Length;
+            return (text?.Length ?? textSpan.Length) + Extra;
         }
 
         protected override int GetIndexByTokenCount(
@@ -208,7 +229,7 @@ public sealed class ChunkingCancellationTests
             out int tokenCount)
         {
             WhenMeasuring?.Invoke();
-            normalizedText = null;
+            normalizedText = Normalizes ? (text ?? textSpan.ToString()).ToUpperInvariant() : null;
             tokenCount = text?.Length ?? textSpan.Length;
             return tokenCount;
         }
