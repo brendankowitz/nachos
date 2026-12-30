@@ -89,6 +89,8 @@ internal sealed class SqlSummaryStore(SqlStoreRuntime runtime) : ISummaryStore
             return;
         }
 
+        // Before the lookups: a cancelled unit is a lost lease, not a missing message.
+        await SqlWorkQueue.CompleteResultItemsAsync(db, lease, now, ct);
         var session = await Lookups.RequireSessionAsync(db, workspaceName, sessionName, ct);
         var throughIds = new List<long>(summaries.Count);
         foreach (var summary in summaries)
@@ -98,7 +100,6 @@ internal sealed class SqlSummaryStore(SqlStoreRuntime runtime) : ISummaryStore
                     $"Message '{summary.CoversThroughMessageId}' with seq {summary.CoversThroughSeq} not found in session '{sessionName}'."));
         }
 
-        await SqlWorkQueue.CompleteItemsAsync(db, lease, now, error: null, ct);
         foreach (var (summary, throughId) in summaries.Zip(throughIds).OrderBy(pair => pair.First.Kind))
         {
             await ReplaceIfNewerAsync(db, session.SessionId, summary, throughId, now, ct);

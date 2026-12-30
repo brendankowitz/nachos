@@ -9,7 +9,12 @@ namespace Nachos.DataLayer.SqlServer.Schema;
 /// <param name="Status">Where the database stands against the embedded schema.</param>
 /// <param name="DatabaseName">The server's own name for the database (<c>DB_NAME()</c>), whatever the connection string spelled.</param>
 /// <param name="UntrustedConstraints">Enabled constraints whose existing rows were never validated.</param>
-internal sealed record Observed(DacpacTarget Target, SchemaStatus Status, string DatabaseName, IReadOnlyList<string> UntrustedConstraints);
+internal sealed record Observed(
+    DacpacTarget Target,
+    SchemaStatus Status,
+    string DatabaseName,
+    IReadOnlyList<string> UntrustedConstraints,
+    IReadOnlyList<(string Table, string Index)> UniqueIndexes);
 
 /// <summary>Reads the facts a schema decision is made from. Writes nothing.</summary>
 internal static class SchemaProbe
@@ -38,6 +43,16 @@ internal static class SchemaProbe
         UNION ALL
         SELECT QUOTENAME(OBJECT_SCHEMA_NAME(parent_object_id)) + N'.' + QUOTENAME(OBJECT_NAME(parent_object_id)) + N'.' + QUOTENAME(name)
         FROM sys.foreign_keys WHERE is_not_trusted = 1 AND is_disabled = 0 AND is_ms_shipped = 0
+        """;
+
+    // Unique indexes that back no constraint. A constraint the schema lacks still shows in the deploy report as a drop; an
+    // index does not, because the deploy leaves indexes it does not know (DropIndexesNotInSource is off).
+    private const string UniqueIndexesSql = """
+        SELECT t.name, i.name
+        FROM sys.indexes AS i
+        JOIN sys.tables AS t ON t.object_id = i.object_id
+        WHERE t.schema_id = SCHEMA_ID(N'dbo') AND t.is_ms_shipped = 0
+          AND i.is_unique = 1 AND i.is_primary_key = 0 AND i.is_unique_constraint = 0
         """;
 
     /// <summary>
@@ -147,6 +162,18 @@ internal static class SchemaProbe
             }
         }
 
-        return new Observed(target, new SchemaStatus(target.Platform, deployed, SchemaInfo.CurrentVersion, state), databaseName, untrusted);
+        var uniqueIndexes = new List<(string Table, string Index)>();
+        if (hasObjects)
+        {
+            await using var command = new SqlCommand(UniqueIndexesSql, connection);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                uniqueIndexes.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        return new Observed(
+            target, new SchemaStatus(target.Platform, deployed, SchemaInfo.CurrentVersion, state), databaseName, untrusted, uniqueIndexes);
     }
 }

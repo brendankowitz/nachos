@@ -20,7 +20,8 @@ namespace Nachos.Core.Worker;
 /// While a handler runs its lease is renewed every third of <see cref="DeriverOptions.LeaseDuration"/>. A handler that
 /// returns has completed the unit. One that throws has its exception logged here, once, and the lease failed with an
 /// exponential, jittered retry delay; items on their <see cref="DeriverOptions.MaxAttempts"/>th attempt are dead-lettered.
-/// A lost lease (<see cref="LeaseLostException"/>) ends the unit without failing it, since it has a new owner.
+/// A lost lease (<see cref="LeaseLostException"/>) ends the unit without failing it: it has a new owner, or items it
+/// claimed are gone and its lease is left to expire.
 /// </para>
 /// <para>
 /// A transient failure is not the unit's fault, so it consumes no attempt: the unit is released

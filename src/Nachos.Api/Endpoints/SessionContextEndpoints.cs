@@ -2,6 +2,7 @@ using Microsoft.OpenApi;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Json;
+using Nachos.Core.Validation;
 
 namespace Nachos.Api.Endpoints;
 
@@ -15,7 +16,7 @@ internal static class SessionContextEndpoints
             TypedResults.Ok(await client.GetSessionContextAsync(workspace_id, session_id, ReadQuery(http.Request), http.RequestAborted)))
             .Produces<SessionContext>().WithQuery(
             new("tokens", JsonSchemaType.Integer, "1", "100000"), new("summary", JsonSchemaType.Boolean),
-            new("search_query", JsonSchemaType.String), new("peer_target", JsonSchemaType.String),
+            new("search_query", JsonSchemaType.String, MaxLength: InputLimits.MaxQueryCharacters), new("peer_target", JsonSchemaType.String),
             new("peer_perspective", JsonSchemaType.String), new("scope", JsonSchemaType.String),
             new("sessions", JsonSchemaType.Array, Items: JsonSchemaType.String, MaxItems: MaxSessions), new("limit_to_session", JsonSchemaType.Boolean),
             new("search_top_k", JsonSchemaType.Integer, "1", "100"), new("search_max_distance", JsonSchemaType.Number, "0", "1"),

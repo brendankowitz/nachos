@@ -345,7 +345,7 @@ Embedding dimensions: default 1536 (`text-embedding-3-small`). `VECTOR` float32 
 
 - **Deployment defaults** are `IOptions<NachosOptions>`, bound from `appsettings`, environment variables, and Azure App Configuration (optional). Sections: `Database`, `Llm` (model profiles), `Embeddings`, `Deriver`, `Summary`, `Dialectic` (custom instructions, levels and the model-input bounds below), `Dream`, `Webhooks`, `Auth`, `Limits`, `Telemetry`.
 - **Resource configuration** follows the Honcho v3 shape so SDKs work: `reasoning`, `peer_card`, `summary`, `dream`, `dialectic`, `custom_instructions`. It can be set on Workspace and Session. Message-level config supports `reasoning` only. Peer and session-peer configs carry `observe_me` and `observe_others`.
-- `IConfigurationResolver.Resolve(workspace, session?, message?)` returns `ResolvedConfiguration`, applying precedence message > session > workspace > global. Custom-instruction text is capped (`Deriver.MaxCustomInstructionsTokens`, default 2000).
+- `IConfigurationResolver.Resolve(workspace, session?, message?)` returns `ResolvedConfiguration`, applying precedence message > session > workspace > global. Custom-instruction text is capped (`Deriver.MaxCustomInstructionsTokens`, default 2000). Δ (M3 review) Character limits are checked before any counting, because counting long awkward text is slow: at most 8 characters per configured token for one text (16,000 by default), and at most 100,000 characters over the distinct texts of one request, each of which is counted once. These are Nachos limits; Honcho documents only the token limit.
   - **Validation happens at admission, not on read (Δ, recorded on PR #6).**
     - **Wire schema constraints** are checked when a create or update request is admitted, and fail as array-shaped `HTTPValidationError` with the full `loc` (for example `["body","configuration","summary","messages_per_short_summary"]`). This covers `summary` minimums and the other manifest-declared ranges.
     - **Deployment-tunable budgets** are also admission-only: `Deriver.MaxCustomInstructionsTokens` and other token budgets, which fail as a domain `NachosValidationException`.
@@ -371,6 +371,8 @@ Key defaults (parity values):
 | Δ (M4) Dialectic model input per model call | 32,000 tokens (`Dialectic:MaxInputTokens`) |
 | Δ (M4) Dialectic session history | 4,000 tokens (`Dialectic:SessionHistoryTokens`) |
 | Δ (M4) Dialectic tool rounds, `minimal` / `low` / `medium` / `high` / `max` | 1 / 5 / 2 / 4 / 10 |
+| Search query length | ≤ 10,000 chars |
+| `PUT` card entries / per entry / total | 100 / 2,000 chars / 40,000 chars |
 | Lease timeout | 5 min |
 
 Δ (M4) **`Nachos:Dialectic`** as built (it binds with `NachosOptions`, so in-process hosts get it too; every violation below fails startup and is named):
@@ -904,7 +906,7 @@ Its tools are the same as the peer dialectic's, parameterized by pair.
 
 **`card_refresh`:** the CardRefreshSpecialist can only search and update the card. `rebuild = true` starts from an empty card.
 
-**Peer card policy:** at most 40 entries. Each entry is prefixed with a category: `IDENTITY`, `ATTRIBUTE`, `RELATIONSHIP`, or `INSTRUCTION`. Cards hold only durable identity facts and stated standing instructions, never inferred traits or transient events. Δ (M2, Q4) The cap and the prefixes bind **agent-written** cards (dreams, M5). `PUT P/card` stores the entries the caller sends, with no cap or prefix check (the wire has no bound).
+**Peer card policy:** at most 40 entries. Each entry is prefixed with a category: `IDENTITY`, `ATTRIBUTE`, `RELATIONSHIP`, or `INSTRUCTION`. Cards hold only durable identity facts and stated standing instructions, never inferred traits or transient events. Δ (M2, Q4) The cap and the prefixes bind **agent-written** cards (dreams, M5). `PUT P/card` stores the entries the caller sends, with no cap or prefix check (the wire has no bound). Δ (M3 review) `PUT P/card` is bounded by size, because card entries are tokenized when a context is assembled: at most 100 entries, 2,000 characters per entry and 40,000 in all, else `422`. Session context uses only the leading entries of a stored card that are within those limits. Search queries (message search, conclusion query and every `search_query`) are at most 10,000 characters, as chat queries are, else `422`. These are Nachos limits: Honcho's public documentation gives no query length limit and limits cards to 40 facts.
 
 All mutation tools validate their inputs server-side (source existence, collection ownership, level rules) and write with fencing tokens. Dream outcomes are recorded as `Succeeded` or `PartiallySucceeded`.
 

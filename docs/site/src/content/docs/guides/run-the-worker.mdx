@@ -115,6 +115,10 @@ which is written but commented out until a run proves it works with the managed 
   only as those errors.
 - When embedding fails with nothing embedded for `Reconciler:FailedEmbeddingTicksBeforeError`
   (20) reconciler ticks in a row, each further such tick is logged as an error.
+- An item the embedding model rejects (HTTP 400) does not hold back the items behind it. It
+  is marked failed after `Reconciler:EmbeddingMaxAttempts` ticks in which the model worked: it
+  embedded another item, or a short probe text. If the probe fails too, the cause is taken to be
+  configuration or an outage and nothing is counted. Throttling and timeouts never count.
 - Telemetry: the worker exports traces from the `Nachos.Llm` source and metrics from the
   `Nachos.Worker` and `Nachos.Llm` meters, through the same OpenTelemetry settings as the API.
   The backlog gauges `nachos.queue.eligible_units`, `nachos.queue.oldest_age` (seconds),

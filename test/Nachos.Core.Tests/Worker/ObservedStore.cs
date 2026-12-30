@@ -160,8 +160,8 @@ internal sealed class ObservedStore(IMemoryStore inner) : IMemoryStore, IWorkQue
         return purged;
     }
 
-    public Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, CancellationToken ct) =>
-        inner.Embeddings.ListPendingAsync(limit, ct);
+    public Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, int skip, CancellationToken ct) =>
+        inner.Embeddings.ListPendingAsync(limit, skip, ct);
 
     public Task<long> CountPendingAsync(CancellationToken ct) => inner.Embeddings.CountPendingAsync(ct);
 
