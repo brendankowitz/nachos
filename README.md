@@ -26,7 +26,7 @@
 
 The same `INachosClient` surface is implemented in-process and over HTTP. Storage is either a non-durable in-memory provider or SQL Server, with the schema owned by a database project. Authentication fails closed unless you explicitly disable it for local development.
 
-A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. Workspace chat, webhooks, scopes and MCP answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
+A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. Workspace chat, webhooks and scopes answer `501 Not Implemented`. There is no MCP server yet. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
 
 ## ✨ What works today
 
@@ -127,10 +127,10 @@ The conclusion filter field `times_derived` is a Nachos extension: Honcho's publ
 
 ```bash
 dotnet build Nachos.slnx -c Release
-dotnet test Nachos.slnx -c Release
+NACHOS_DOCSGEN_TEST_ROOT="$PWD" dotnet test Nachos.slnx -c Release
 ```
 
-SQL Server tests start containers, so Docker must be running. Infrastructure tests that compile Bicep need a Bicep CLI of 0.48.1 or later on `PATH`.
+The full test run needs `NACHOS_DOCSGEN_TEST_ROOT` set to the repository root. In PowerShell, set `$env:NACHOS_DOCSGEN_TEST_ROOT = $PWD.Path` first and run `dotnet test` without the prefix. SQL Server tests start containers, so Docker must be running. Infrastructure tests that compile Bicep need a Bicep CLI of 0.48.1 or later on `PATH`.
 
 ### Run the memory evals
 
