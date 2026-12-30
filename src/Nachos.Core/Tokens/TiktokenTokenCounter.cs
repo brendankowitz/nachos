@@ -1,23 +1,17 @@
 using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
-using System.Text.RegularExpressions;
-using Microsoft.ML.Tokenizers;
+using Nachos.Core.Tokens.O200k;
 
 namespace Nachos.Core.Tokens;
 
+/// <summary>Counts o200k_base tokens as tiktoken does, in time close to linear in the length of the text.</summary>
 public sealed class TiktokenTokenCounter : ITokenCounter
 {
-    // Pattern and vocabulary provenance: research/token-feasibility and THIRD-PARTY-NOTICES.md.
-    private const string O200kPattern =
-        @"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?" +
-        @"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?" +
-        @"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-
     private const string VocabularyResource = "o200k_base.tiktoken.deflate";
     private const string VocabularySha256 = "88B2A54DCEDC68D39B1AF4B8DC744ADBA8ECA01310B7D07A687F1ADD3BE75524";
 
-    private static readonly TiktokenTokenizer Tokenizer = CreateTokenizer();
+    private static readonly O200kTokenizer Tokenizer = CreateTokenizer();
 
     public int Count(string text)
     {
@@ -25,7 +19,13 @@ public sealed class TiktokenTokenCounter : ITokenCounter
         return Tokenizer.CountTokens(text);
     }
 
-    private static TiktokenTokenizer CreateTokenizer()
+    public int Count(string text, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return Tokenizer.CountTokens(text, cancellationToken);
+    }
+
+    private static O200kTokenizer CreateTokenizer()
     {
         using var resource = Assembly.Load("Microsoft.ML.Tokenizers.Data.O200kBase")
             .GetManifestResourceStream(VocabularyResource);
@@ -33,7 +33,7 @@ public sealed class TiktokenTokenCounter : ITokenCounter
     }
 
     // The caller owns the compressed stream, positioned at its start; the tokenizer retains no stream.
-    internal static TiktokenTokenizer CreateTokenizer(Stream? resource)
+    internal static O200kTokenizer CreateTokenizer(Stream? resource)
     {
         // The embedded resource name/format is not a public contract; reject changed bytes, never fall back.
         if (resource is null)
@@ -47,9 +47,6 @@ public sealed class TiktokenTokenCounter : ITokenCounter
 
         resource.Position = 0;
         using var vocabulary = new DeflateStream(resource, CompressionMode.Decompress, leaveOpen: true);
-        // Ordinary IDs alone are insufficient: special-aware pretokens also alter adjacent spellings.
-        var preTokenizer = new RegexPreTokenizer(
-            new Regex(O200kPattern, RegexOptions.CultureInvariant), specialTokens: null);
-        return TiktokenTokenizer.Create(vocabulary, preTokenizer, normalizer: null, specialTokens: null);
+        return new O200kTokenizer(RankTable.Load(vocabulary));
     }
 }

@@ -36,7 +36,8 @@ internal sealed class DeriverFixture : IDisposable
         Action<NachosBuilder>? configureAi = null,
         Action<NachosOptions>? configureOptions = null,
         Func<IMemoryStore, IMemoryStore>? decorateStore = null,
-        IChatClient? chat = null)
+        IChatClient? chat = null,
+        Nachos.Core.Tokens.ITokenCounter? counter = null)
     {
         Store = new InMemoryMemoryStore(Clock);
         var services = new ServiceCollection();
@@ -45,6 +46,11 @@ internal sealed class DeriverFixture : IDisposable
         services.AddSingleton<IConfiguration>(new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { ["Llm:Profiles:default:Model"] = "scripted" })
             .Build());
+        if (counter is not null)
+        {
+            services.AddSingleton(counter);
+        }
+
         services.AddNachos(builder =>
         {
             builder.UseInMemory();
@@ -82,10 +88,10 @@ internal sealed class DeriverFixture : IDisposable
     private static CancellationToken Ct => CancellationToken.None;
 
     /// <summary>Runs the registered representation handler in a scope of its own, as a worker would.</summary>
-    public async Task HandleAsync(WorkLease lease)
+    public async Task HandleAsync(WorkLease lease, CancellationToken ct = default)
     {
         using var scope = _provider.CreateScope();
-        await Handler(scope.ServiceProvider).HandleAsync(lease, Ct);
+        await Handler(scope.ServiceProvider).HandleAsync(lease, ct);
     }
 
     /// <summary>The handler, from a scope that lives as long as the fixture.</summary>
@@ -182,6 +188,8 @@ internal sealed class FlakyEmbeddingGenerator : IEmbeddingGenerator<string, Embe
 
     public int Calls { get; private set; }
 
+    public List<string> Inputs { get; } = [];
+
     public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
         IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -193,6 +201,7 @@ internal sealed class FlakyEmbeddingGenerator : IEmbeddingGenerator<string, Embe
         }
 
         var texts = values.ToList();
+        Inputs.AddRange(texts);
         var generated = new GeneratedEmbeddings<Embedding<float>>();
         foreach (var text in texts)
         {

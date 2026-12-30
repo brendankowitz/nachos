@@ -202,7 +202,7 @@ public sealed partial class DeriverService : IWorkHandler
         var facts = new List<ExtractedStatement>();
         foreach (var extraction in await PlanAsync(batch, targets, ct).ConfigureAwait(false))
         {
-            var transcript = BuildTranscript(extraction, target, MessageInstructions(batch, extraction.Targets), system);
+            var transcript = BuildTranscript(extraction, target, MessageInstructions(batch, extraction.Targets), system, ct);
             var answer = await ExtractAsync(workUnitKey, batch.WorkspaceName, system, transcript, ct).ConfigureAwait(false);
             facts.AddRange(Validate(workUnitKey, answer, extraction.Targets).Select(fact => new ExtractedStatement(
                 fact.Content,
@@ -308,18 +308,19 @@ public sealed partial class DeriverService : IWorkHandler
     /// included, even over budget, because they are the subject of the request; context stops at the first message that
     /// does not fit. The result is ordered by Seq but not necessarily contiguous.
     /// </summary>
-    private string BuildTranscript(Extraction extraction, string target, IReadOnlyList<string> instructions, string system)
+    private string BuildTranscript(
+        Extraction extraction, string target, IReadOnlyList<string> instructions, string system, CancellationToken ct)
     {
         var remaining = _options.MaxInputTokens
-            - _tokenCounter.Count(system)
-            - _tokenCounter.Count(Transcript(target, instructions, []));
+            - _tokenCounter.Count(system, ct)
+            - _tokenCounter.Count(Transcript(target, instructions, []), ct);
         var included = extraction.Targets.Select(message => (message.Seq, Entry: Entry(message, isTarget: true))).ToList();
-        remaining -= included.Sum(e => Cost(e.Entry));
+        remaining -= included.Sum(e => Cost(e.Entry, ct));
 
         foreach (var message in extraction.Context.OrderByDescending(message => message.Seq))
         {
             var entry = Entry(message, isTarget: false);
-            var cost = Cost(entry);
+            var cost = Cost(entry, ct);
             if (cost > remaining)
             {
                 break;
@@ -347,7 +348,7 @@ public sealed partial class DeriverService : IWorkHandler
         return entry;
     }
 
-    private int Cost(JsonObject entry) => _tokenCounter.Count(entry.ToJsonString(TranscriptJson));
+    private int Cost(JsonObject entry, CancellationToken ct) => _tokenCounter.Count(entry.ToJsonString(TranscriptJson), ct);
 
     /// <summary>
     /// The user message's JSON. Message-level instructions arrive with each message, from whoever posts it, so they travel
