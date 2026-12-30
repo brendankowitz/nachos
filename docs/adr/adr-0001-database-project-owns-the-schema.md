@@ -33,7 +33,7 @@ The spec does not record a separate reason for rejecting EF Core migrations.
   Search. `FullTextIndexMaintenance` creates that index at runtime instead. `M3SchemaNoFtsTests` deploys the dacpac to a
   server without Full-Text Search.
 - A deployment leaves an index that the schema does not define in place (`DropIndexesNotInSource` is off in `SchemaDeployer`).
-  Otherwise it would drop the full-text index.
+  Otherwise it would drop the full-text index. `SchemaDeployerTests` covers this.
 
 ## Consequences
 
@@ -50,4 +50,5 @@ upgrade that must remove an old index needs an explicit script.
   [`NachosDbContext`](../../src/DataLayer/Nachos.DataLayer.SqlServer/NachosDbContext.cs), [`FullTextIndexMaintenance`](../../src/DataLayer/Nachos.DataLayer.SqlServer/Search/FullTextIndexMaintenance.cs).
 - Tests: [`NoEfMigrationsTests`](../../test/Nachos.DataLayer.SqlServer.Tests/NoEfMigrationsTests.cs),
   [`SchemaGateTests`](../../test/Nachos.DataLayer.SqlServer.Tests/SchemaGateTests.cs),
+  [`SchemaDeployerTests`](../../test/Nachos.DataLayer.SqlServer.Tests/SchemaDeployerFullTextTests.cs),
   [`M3SchemaNoFtsTests`](../../test/Nachos.DataLayer.SqlServer.Tests/Schema/M3SchemaNoFtsTests.cs).

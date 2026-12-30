@@ -19,8 +19,9 @@ Metadata, configuration, work item payloads and peer card entries are stored as 
 
 `PeerCards.EntrySources`, beside `Entries`, is the one exception. It holds a JSON object that maps the exact text of an entry to the
 ids of the conclusions the entry rests on. `NULL`, or an entry that the object does not name, means that no source is
-recorded, as for an entry written through the API. The column has no `ISJSON` check, because a constraint added to an existing
-table makes the upgrade need review. Without it, adding the nullable column is an automatic, safe change.
+recorded, as for an entry that the API added or changed. An API write keeps the sources of the entries it leaves unchanged.
+The column has no `ISJSON` check, because a constraint added to an existing table makes the upgrade need review. Without
+it, adding the nullable column is an automatic, safe change.
 
 The native `json` type was rejected. The spec records the reason: SQL Server 2025 rounds numbers with an exponent through floating
 point, and limits numbers to 38 digits with 10 decimal places. That would silently change stored metadata.
