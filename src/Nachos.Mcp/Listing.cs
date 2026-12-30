@@ -20,6 +20,7 @@ internal static class Listing
     public const string LongMatches = " When the result is too long, the weakest matches are left out first and omitted says how many.";
     // An ignored field widens the answer, so a caller must know.
     public const string FilterRules = " Any other field is ignored. A field takes a value, or operators: ne and in for all, contains and icontains for text, gt, gte, lt and lte for numbers and times. AND, OR and NOT take lists of filters.";
+    public const string PeerFilters = "A filter object. Fields: id, created_at, metadata." + FilterRules + " Example: {\"metadata\": {\"team\": \"support\"}}.";
     public const string MessageFilters = "A filter object. Fields: id, peer_id, session_id, content, token_count, created_at, metadata." + FilterRules + " Example: {\"peer_id\": \"alice\", \"created_at\": {\"gte\": \"2026-01-01\"}}.";
     public const string ConclusionFilters = "A filter object. Fields: id, observer_id, observed_id, session_id, level, times_derived, created_at." + FilterRules + " Example: {\"observer_id\": \"alice\", \"level\": {\"in\": [\"explicit\", \"deductive\"]}}.";
 

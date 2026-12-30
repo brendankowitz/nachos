@@ -1,8 +1,10 @@
 using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
+using Nachos.Abstractions.Contracts;
 
 namespace Nachos.Mcp;
 
@@ -27,5 +29,112 @@ internal sealed class PeerTools(ToolClient client)
             ["target"] = target ?? peer_id,
             ["peer_card"] = JsonSerializer.SerializeToNode(response.PeerCard),
         }, "peer_card");
+    }
+
+    [McpServerTool(Name = "peer_list", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("POST", Routes.Workspace + "/peers/list")]
+    [Description("Lists the peers (people and agents) of a workspace, one page at a time, in the order they were created. Metadata and configuration are not included." + Listing.LongPage)]
+    public async Task<CallToolResult> PeerListAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description(Listing.PageText)] int page = 1,
+        [Description(Listing.SizeText), Range(1, Listing.MaxSize)] int size = Listing.DefaultSize,
+        [Description(Listing.ReverseText)] bool reverse = false,
+        [Description(Listing.PeerFilters)] JsonObject? filters = null,
+        CancellationToken cancellationToken = default)
+    {
+        var request = Listing.Page(page, size, reverse);
+        var peers = await client.CallAsync(c => c.ListPeersAsync(workspace_id, null, filters, request, cancellationToken))
+            .ConfigureAwait(false);
+        return Listing.Paged(new() { ["workspace_id"] = workspace_id }, "peers", peers, Listing.Peer);
+    }
+
+    [McpServerTool(Name = "peer_chat", ReadOnly = true, Destructive = false, Idempotent = false, OpenWorld = false)]
+    [RestRoute("POST", Routes.Peer + "/chat")]
+    [Description("Asks a question and answers it from what a peer knows. This runs a language model on the server: it costs tokens, takes longer than the other tools and may word the answer differently each time. To only read what is stored, use peer_get_context or peer_search. content is null when nothing relevant is known.")]
+    public async Task<CallToolResult> PeerChatAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The peer whose knowledge answers.")] string peer_id,
+        [Description("The question, at most 10,000 characters.")] string query,
+        [Description("The peer the question is about; peer_id itself when omitted.")] string? target = null,
+        [Description("Use only what was said in this session.")] string? session_id = null,
+        [Description("How much work goes into the answer: minimal, low, medium, high or max. More costs more tokens and time.")] string reasoning_level = "low",
+        CancellationToken cancellationToken = default)
+    {
+        var options = new DialecticOptions(query, reasoning_level, SessionId: session_id, Target: target);
+        var answer = await client.CallAsync(c => c.ChatAsync(workspace_id, peer_id, options, cancellationToken)).ConfigureAwait(false);
+        return ToolResult.Success(new JsonObject
+        {
+            ["workspace_id"] = workspace_id,
+            ["peer_id"] = peer_id,
+            ["target"] = target ?? peer_id,
+            ["session_id"] = session_id,
+            ["content"] = answer.Content,
+        }, "content");
+    }
+
+    [McpServerTool(Name = "peer_get_context", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("GET", Routes.Peer + "/context")]
+    [Description("Reads what a peer knows in one call: its representation (the conclusions drawn so far, as text) and its card (a short list of lasting facts). By default this is what the peer knows about itself; set target for what it knows about another peer.")]
+    public async Task<CallToolResult> PeerGetContextAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The peer whose view is read.")] string peer_id,
+        [Description("The peer the knowledge is about; peer_id itself when omitted.")] string? target = null,
+        [Description("Adds the conclusions closest to this text.")] string? search_query = null,
+        [Description("The most conclusions in the representation."), Range(1, 100)] int? max_conclusions = null,
+        CancellationToken cancellationToken = default)
+    {
+        var query = new PeerContextQuery(target, search_query, MaxConclusions: max_conclusions);
+        var context = await client.CallAsync(c => c.GetPeerContextAsync(workspace_id, peer_id, query, cancellationToken))
+            .ConfigureAwait(false);
+        return ToolResult.Success(new JsonObject
+        {
+            ["workspace_id"] = workspace_id,
+            ["peer_id"] = context.PeerId,
+            ["target"] = context.TargetId,
+            ["representation"] = context.Representation,
+            ["peer_card"] = JsonSerializer.SerializeToNode(context.PeerCard),
+        }, "representation", "peer_card");
+    }
+
+    [McpServerTool(Name = "peer_get_representation", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("POST", Routes.Peer + "/representation")]
+    [Description("Reads a peer's representation: the conclusions it holds about itself, or about target, as text. Unlike peer_get_context it can be narrowed to one session or by a filter, and it has no card. representation is empty when there are no conclusions.")]
+    public async Task<CallToolResult> PeerGetRepresentationAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The peer whose view is read.")] string peer_id,
+        [Description("The peer the conclusions are about; peer_id itself when omitted.")] string? target = null,
+        [Description("Use only what was stated in this session.")] string? session_id = null,
+        [Description("Adds the conclusions closest to this text.")] string? search_query = null,
+        [Description("The most conclusions in the representation."), Range(1, 100)] int? max_conclusions = null,
+        [Description(Listing.ConclusionFilters)] JsonObject? filters = null,
+        CancellationToken cancellationToken = default)
+    {
+        var request = new PeerRepresentationGet(session_id, target, search_query, MaxConclusions: max_conclusions, Filters: filters);
+        var response = await client.CallAsync(c => c.GetRepresentationAsync(workspace_id, peer_id, request, cancellationToken))
+            .ConfigureAwait(false);
+        return ToolResult.Success(new JsonObject
+        {
+            ["workspace_id"] = workspace_id,
+            ["peer_id"] = peer_id,
+            ["target"] = target ?? peer_id,
+            ["session_id"] = session_id,
+            ["representation"] = response.Representation,
+        }, "representation");
+    }
+
+    [McpServerTool(Name = "peer_search", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("POST", Routes.Peer + "/search")]
+    [Description("Searches the messages a peer could have seen, from anyone, by meaning and by words, best matches first: those of its sessions sent while it was a member. Message metadata is not included; message_get reads it." + Listing.LongMatches)]
+    public async Task<CallToolResult> PeerSearchAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The peer whose sessions are searched.")] string peer_id,
+        [Description("The text to search for.")] string query,
+        [Description(Listing.LimitText), Range(1, Listing.MaxSize)] int limit = Listing.DefaultLimit,
+        [Description(Listing.MessageFilters)] JsonObject? filters = null,
+        CancellationToken cancellationToken = default)
+    {
+        var options = new MessageSearchOptions(query, Listing.AtMost(Listing.MaxSize, limit, "limit"), filters);
+        var found = await client.CallAsync(c => c.SearchPeerAsync(workspace_id, peer_id, options, cancellationToken)).ConfigureAwait(false);
+        return Listing.Entries(new() { ["workspace_id"] = workspace_id, ["peer_id"] = peer_id }, "messages", found, Listing.MessageOfAnySession);
     }
 }

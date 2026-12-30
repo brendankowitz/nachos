@@ -7,6 +7,7 @@ using ModelContextProtocol.Server;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Tests.Auth;
+using Nachos.Testing;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
@@ -39,6 +40,7 @@ public sealed class McpReadToolTests
     }
 
     [Theory]
+    [InlineData("size", 20)]
     [InlineData("limit", 10)]
     public async Task ASizeOverTheLimit_IsRefusedByEveryListAndSearch_BeforeAnyRoute(string argument, int byDefault)
     {
@@ -104,11 +106,65 @@ public sealed class McpReadToolTests
     public void ListsAndSearches_SayWhatTheyLeaveOut()
     {
         using var host = McpHost.Create();
-        foreach (var tool in With(host, "limit"))
+        foreach (var tool in With(host, "size").Concat(With(host, "limit")))
         {
             tool.ProtocolTool.Description.ShouldNotBeNull().ShouldContain("not included", Case.Sensitive, tool.ProtocolTool.Name);
             tool.ProtocolTool.Description.ShouldContain("omitted says how many", Case.Sensitive, tool.ProtocolTool.Name);
         }
+
+        foreach (var tool in With(host, "size"))
+        {
+            tool.ProtocolTool.Description.ShouldNotBeNull().ShouldContain("ask with a smaller size", Case.Sensitive, tool.ProtocolTool.Name);
+        }
+    }
+
+    private static AuthHost WithModel(ScriptedChatClient model)
+    {
+        var host = McpHost.Create();
+        var services = host.ServicesOverride!;
+        host.ServicesOverride = collection =>
+        {
+            services(collection);
+            ChatApiTest.UseChatClient(collection, model);
+        };
+        return host;
+    }
+
+    [Fact]
+    public async Task Chat_GivesTheModelsAnswer()
+    {
+        var model = new ScriptedChatClient().EnqueueText("p1 likes tea.");
+        using var host = WithModel(model);
+        await host.SeedAll();
+
+        var result = await Call(host, "peer_chat", new() { ["workspace_id"] = "A", ["peer_id"] = "p1", ["query"] = "What does p1 drink?" });
+
+        result.GetProperty("structuredContent").GetRawText().ShouldBe(
+            """{"workspace_id":"A","peer_id":"p1","target":"p1","session_id":null,"content":"p1 likes tea."}""");
+        model.Requests.ShouldHaveSingleItem().Messages.ShouldContain(message => message.Text.Contains("What does p1 drink?", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task CancellingAChat_StopsTheModel()
+    {
+        var model = new ScriptedChatClient().EnqueueBlockUntilCancelled();
+        using var host = WithModel(model);
+        await host.SeedAll();
+        using var caller = new CancellationTokenSource();
+
+        var call = host.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/call", new
+        {
+            name = "peer_chat", arguments = new { workspace_id = "A", peer_id = "p1", query = "tea?" },
+        }), ct: caller.Token);
+        while (model.Requests.Count == 0)
+        {
+            call.IsCompleted.ShouldBeFalse();
+            await Task.Delay(10);
+        }
+
+        await caller.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(call);
+        await model.CancellationObserved.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Fact]
