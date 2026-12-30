@@ -24,7 +24,7 @@ internal sealed class SessionTools(ToolClient client)
         [Description("Whether to include the summary; included when omitted.")] bool? summary = null,
         [Description("The peer to describe alongside the messages.")] string? peer_target = null,
         [Description("The peer whose view of peer_target is used; peer_target itself when omitted. Needs peer_target.")] string? peer_perspective = null,
-        [Description("Puts the conclusions about peer_target closest to this text before the newest ones.")] string? search_query = null,
+        [Description("Puts up to 10 of the conclusions about peer_target closest to this text before the newest ones.")] string? search_query = null,
         [Description("Whether the conclusions about peer_target come from this session only.")] bool? limit_to_session = null,
         CancellationToken cancellationToken = default)
     {

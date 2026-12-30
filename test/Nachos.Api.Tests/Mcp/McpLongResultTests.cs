@@ -205,7 +205,7 @@ public sealed class McpLongResultTests
 
         json.TryGetProperty("omitted", out _).ShouldBeFalse();
         logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Warning);
-        mcp.ServerInstructions.ShouldNotBeNull().ShouldContain("\"depth\"");
+        mcp.ServerInstructions.ShouldNotBeNull().ShouldContain("\"depth\": the part nests too deeply to be sent, so it is null, and only the REST API can read it");
     }
 
     [Fact]

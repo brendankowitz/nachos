@@ -344,6 +344,21 @@ public sealed class McpReadToolTests
         await using var mcp = await host.Connect(AuthHost.Key("admin"));
         mcp.ServerInstructions.ShouldNotBeNull().ShouldNotContain("nothing was left out");
         mcp.ServerInstructions.ShouldContain("the limits of the call still apply: size, limit, tokens and max_conclusions");
+
+        // With a search_query, that many of the closest come before the newest.
+        const int Closest = RepresentationQuery.DefaultSearchTopK;
+        arguments["search_query"] = "fact";
+        var mine = new JsonObject { ["observer_id"] = "p1", ["observed_id"] = "p1" };
+        var closest = await host.Rest(AuthHost.Key("admin")).QueryConclusionsAsync("A", new ConclusionQuery("fact", Closest, Filters: mine));
+        var newest = (await host.Rest(AuthHost.Key("admin")).ListConclusionsAsync("A", mine, new(Size: 100, Reverse: true))).Items;
+        string[] expected = [.. closest.Concat(newest).Select(conclusion => conclusion.Content).Distinct().Take(Default)];
+
+        var searched = (await Call(host, name, arguments)).GetProperty("structuredContent").GetProperty(member).GetString()!.Split('\n');
+
+        searched.Count(line => line.StartsWith("- ", StringComparison.Ordinal)).ShouldBe(Default);
+        foreach (var content in expected) searched.ShouldContain(line => line.EndsWith(content, StringComparison.Ordinal));
+        expected.ShouldContain(content => !lines.Any(line => line.EndsWith(content, StringComparison.Ordinal)), "the search must matter");
+        Argument(tool, "search_query").GetProperty("description").GetString()!.ShouldMatch($@"\bup to {Closest} of the conclusions\b.* before the newest ones");
     }
 
     [Fact]

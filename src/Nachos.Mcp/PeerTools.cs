@@ -11,9 +11,9 @@ namespace Nachos.Mcp;
 /// <summary>The tools about one peer and what it knows.</summary>
 internal sealed class PeerTools(ToolClient client)
 {
-    // REST's own default, which a test compares.
+    // REST's own defaults, which a test compares.
     private const string MaxConclusionsText = "The most conclusions in the representation; 25 when omitted.";
-    private const string SearchText = "Puts the conclusions closest to this text before the newest ones; both count towards max_conclusions.";
+    private const string SearchText = "Puts up to 10 of the conclusions closest to this text before the newest ones; both count towards max_conclusions.";
 
     [McpServerTool(Name = "peer_get_card", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("GET", Routes.Peer + "/card")]
