@@ -77,16 +77,30 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
             new Regex(Pattern, RegexOptions.CultureInvariant), RankTable.Load(vocabulary, VocabularySize));
     }
 
+    // Tokenizer's own members take no cancellation token; these do, and look for it between and inside pieces.
+    internal int Count(ReadOnlySpan<char> text, CancellationToken cancellationToken) =>
+        Encode(text, considerPreTokenization: true, tokens: null, new TokenizerWork(cancellationToken));
+
+    internal IReadOnlyList<EncodedToken> Tokens(string text, CancellationToken cancellationToken) =>
+        Tokens(text, new TokenizerWork(cancellationToken));
+
+    internal IReadOnlyList<EncodedToken> Tokens(string text, TokenizerWork work)
+    {
+        var tokens = new List<EncodedToken>();
+        Encode(text, considerPreTokenization: true, tokens, work);
+        return tokens;
+    }
+
     protected override EncodeResults<EncodedToken> EncodeToTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings)
     {
         var source = text is null ? textSpan : text.AsSpan();
         var tokens = new List<EncodedToken>();
-        Encode(source, settings, tokens);
+        Encode(source, settings.ConsiderPreTokenization, tokens, new TokenizerWork());
         return new EncodeResults<EncodedToken> { Tokens = tokens, NormalizedText = null, CharsConsumed = source.Length };
     }
 
     protected override int CountTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings) =>
-        Encode(text is null ? textSpan : text.AsSpan(), settings, tokens: null);
+        Encode(text is null ? textSpan : text.AsSpan(), settings.ConsiderPreTokenization, tokens: null, new TokenizerWork());
 
     // The longest run of tokens, from one end, that is within the limit and splits no character. The package also answers
     // with a cut inside a character in some texts; the chunker asks only for the count of a whole text.
@@ -96,7 +110,7 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
     {
         var source = text is null ? textSpan : text.AsSpan();
         var tokens = new List<EncodedToken>();
-        Encode(source, settings, tokens);
+        Encode(source, settings.ConsiderPreTokenization, tokens, new TokenizerWork());
         normalizedText = null;
         var index = fromEnd ? source.Length : 0;
         tokenCount = 0;
@@ -121,10 +135,11 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
         _decoder.Value.Decode(ids, destination, out idsConsumed, out charsWritten);
 
     /// <summary>The number of tokens of <paramref name="text"/>; they are added to <paramref name="tokens"/> when given.</summary>
-    private int Encode(ReadOnlySpan<char> text, EncodeSettings settings, List<EncodedToken>? tokens)
+    private int Encode(ReadOnlySpan<char> text, bool considerPreTokenization, List<EncodedToken>? tokens, TokenizerWork work)
     {
-        var merger = new BytePairMerger(_ranks, new TokenizerWork());
-        if (!settings.ConsiderPreTokenization)
+        work.ThrowIfCancelled();
+        var merger = new BytePairMerger(_ranks, work);
+        if (!considerPreTokenization)
         {
             return text.IsEmpty ? 0 : EncodePiece(text, 0, merger, tokens);
         }
@@ -132,6 +147,7 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
         var count = 0;
         foreach (var piece in _pieces.EnumerateMatches(text))
         {
+            work.Step();
             count += EncodePiece(text.Slice(piece.Index, piece.Length), piece.Index, merger, tokens);
         }
 

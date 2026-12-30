@@ -1,9 +1,11 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using System.Net;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.ML.Tokenizers;
 using Microsoft.Extensions.Options;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
@@ -107,6 +109,42 @@ public sealed class ReconcilerTests
 
         Gauge(fixture.Metrics, "nachos.queue.eligible_units").ShouldNotBeEmpty();
         fixture.Logs.At(LogLevel.Error).ShouldContain(m => m.StartsWith("Chunking unchunked messages failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Stopping_EndsTheBackfillBeforeItsNextMessageIsTokenized()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        await AppendUnchunkedAsync(fixture.Store, "one", "two");
+        var tokenizer = new StoppingTokenizer();
+        var chunker = new MessageChunker(new EmbeddingChunking(tokenizer, 512), 512);
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator: null, chunker: chunker);
+        tokenizer.Stop = () => reconciler.DisposeAsync().AsTask();
+        await Pump.UntilAsync(fixture.Clock, () => tokenizer.Stopped is { IsCompleted: true }, Interval);
+
+        tokenizer.Calls.ShouldBe(1);
+        (await fixture.Store.Embeddings.ListUnchunkedMessagesAsync(10, Ct)).Count.ShouldBe(2);
+    }
+
+    private sealed class StoppingTokenizer : Tokenizer
+    {
+        public Func<Task>? Stop { get; set; }
+
+        public Task? Stopped { get; private set; }
+
+        public int Calls { get; private set; }
+
+        protected override EncodeResults<EncodedToken> EncodeToTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings)
+        {
+            Calls++;
+            Stopped ??= Stop?.Invoke();
+            return new EncodeResults<EncodedToken> { Tokens = [], NormalizedText = null, CharsConsumed = 0 };
+        }
+
+        public override OperationStatus Decode(IEnumerable<int> ids, Span<char> destination, out int idsConsumed, out int charsWritten) =>
+            throw new NotSupportedException();
     }
 
     [Fact]

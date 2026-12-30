@@ -75,6 +75,70 @@ public sealed class Cl100kBaseEquivalenceTests
         }
     }
 
+    // The merger rescans a piece of up to 99 bytes and keeps a heap from 100 on: pieces of one to four bytes a character
+    // around that size, as they are and behind the space that joins a word's piece.
+    [Theory]
+    [InlineData("a", 97)]
+    [InlineData("é", 48)]
+    [InlineData("漢", 31)]
+    [InlineData("!", 97)]
+    [InlineData("🎉", 23)]
+    public void GivesThePackagesIdsAroundTheMergersThreshold(string atom, int from)
+    {
+        for (var times = from; times <= from + 5; times++)
+        {
+            var piece = string.Concat(Enumerable.Repeat(atom, times));
+            ShouldMatch(piece, 11);
+            ShouldMatch("x " + piece + " x", 11);
+        }
+    }
+
+    [Theory]
+    [InlineData("\r\n")]
+    [InlineData(" \r\n")]
+    [InlineData(" ")]
+    [InlineData("\t \u00A0")]
+    [InlineData("\n\n ")]
+    public void GivesThePackagesIdsOnLongWhiteSpace_WithAndWithoutAFollowingWord(string space)
+    {
+        foreach (var times in new[] { 1, 2, 50, 700 })
+        {
+            var run = string.Concat(Enumerable.Repeat(space, times));
+            ShouldMatch(run, 5);
+            ShouldMatch(run + "word", 5);
+            ShouldMatch("word" + run + "!", 5);
+        }
+    }
+
+    // Small chunk sizes cut inside a piece, and inside the tokens of one character.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(7)]
+    [InlineData(100)]
+    [InlineData(512)]
+    public void ChunksAsThePackagesTokenizerDoes_AtEverySize(int size)
+    {
+        var random = new Random(20260103);
+        var ours = new MessageChunker(EmbeddingChunking.Cl100kBase(), size);
+        var stock = new MessageChunker(new EmbeddingChunking(Stock.Value, 512), size);
+        var bytes = new byte[1_500];
+        random.NextBytes(bytes);
+        foreach (var text in new[]
+        {
+            new string('a', 1_300),
+            string.Concat(Enumerable.Range(0, 1_500).Select(_ => (char)('a' + random.Next(26)))),
+            Convert.ToBase64String(bytes),
+            string.Concat(Enumerable.Range(0, 600).Select(_ => (char)(0x4E00 + random.Next(3_000)))),
+            string.Concat(Enumerable.Repeat("👩‍💻🎉𝔘", 120)),
+            "word " + new string(' ', 900) + "word\r\n\r\n" + new string('!', 900),
+        })
+        {
+            ours.Chunk(text).ShouldBe(stock.Chunk(text), $"size {size}, text starting {text[..10]}");
+        }
+    }
+
     // The package's merge takes minutes over one piece of this length; the bound is far above what ours takes on a slow host.
     [Theory]
     [InlineData('a')]
