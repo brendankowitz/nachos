@@ -122,10 +122,10 @@ public sealed class MessageServiceTests
     public async Task Replay_DoesNotRecomputeTokensForAnAlreadyCapturedBatch()
     {
         var counter = Substitute.For<ITokenCounter>();
-        counter.Count("hello world").Returns(2);
+        counter.Count("hello world", Arg.Any<CancellationToken>()).Returns(2);
         var f = new Fixture(counter);
         var first = await f.Service.CreateMessagesResponseAsync("W", "S", Json(Body), "key", default);
-        counter.Count("hello world").Returns(_ => throw new InvalidOperationException("tokenizer unavailable"));
+        counter.Count("hello world", Arg.Any<CancellationToken>()).Returns(_ => throw new InvalidOperationException("tokenizer unavailable"));
 
         var replay = await f.Service.CreateMessagesResponseAsync("W", "S", Json(Body), "key", default);
 
