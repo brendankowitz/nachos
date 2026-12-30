@@ -85,16 +85,27 @@ internal static partial class McpGate
         request.HasJsonContentType() && MediaTypeHeaderValue.TryParse(request.ContentType, out var type) &&
         (!type.Charset.HasValue || HeaderUtilities.RemoveQuotes(type.Charset).Equals("utf-8", StringComparison.OrdinalIgnoreCase));
 
-    // Server faults have the last two types too, hence the look at the request.
-    private static bool IsCallersMistake(Exception error, MemoryStream body) => error switch
+    // Server faults have the last two types too, hence the look at the request. A look that fails has met a body it cannot
+    // read, which is the caller's mistake as well. It must not fail in the filter above, where a failure counts as "no".
+    private static bool IsCallersMistake(Exception error, MemoryStream body)
     {
-        JsonException => true,
-        InvalidOperationException => HasNameThatIsNotText(body),
-        ArgumentException => RepeatsAMember(body),
-        _ => false,
-    };
+        try
+        {
+            return error switch
+            {
+                JsonException => true,
+                InvalidOperationException => HasNameThatIsNotText(body),
+                ArgumentException => RepeatsAMember(body),
+                _ => false,
+            };
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+    }
 
-    // The SDK has read this body as JSON already, so a repeated member is all that can be wrong with it.
+    // The SDK has read this body as JSON already, so a repeated member is all that can make it invalid here.
     private static bool RepeatsAMember(MemoryStream body)
     {
         try

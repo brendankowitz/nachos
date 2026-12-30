@@ -315,6 +315,13 @@ public sealed class McpTransportTests
         { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"MARK":1,"\u006dARK":2}}""", false },
         { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","MARK":1,"MARK":2}}""", true },
         { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","_meta":{"MARK":1,"MARK":2}}}""", true },
+        // With a name that is not text as well, after and before the repeat.
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"MARK":1,"MARK":2,"z":{"\ud800":1}}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"z":{"\ud800":1},"MARK":1,"MARK":2}}""", false },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","MARK":1,"MARK":2,"z":{"\ud800":1}}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","z":{"\ud800":1},"MARK":1,"MARK":2}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","_meta":{"MARK":1,"MARK":2,"z":{"\ud800":1}}}}""", true },
+        { """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","_meta":{"z":{"\ud800":1},"MARK":1,"MARK":2}}}""", true },
     };
 
     [Theory]
@@ -385,6 +392,7 @@ public sealed class McpTransportTests
     [Theory]
     [InlineData("initialize", """{"protocolVersion":7}""", nameof(JsonException))]
     [InlineData("initialize", """{"marker-name":1,"marker-name":2}""", nameof(ArgumentException))]
+    [InlineData("initialize", """{"marker-name":1,"marker-name":2,"z":{"\ud800":1}}""", nameof(ArgumentException))]
     public async Task ARefusedRequest_LeavesOneWarning_WithTheTypeOnly(string method, string parameters, string type)
     {
         var logs = new LogCapture();
