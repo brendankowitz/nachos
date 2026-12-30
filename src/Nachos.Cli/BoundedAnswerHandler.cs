@@ -40,28 +40,20 @@ internal sealed class BoundedAnswerHandler(IOptions<McpServerOptions> server) : 
             Stream target = outlined ? new AnswerOutline(kept) : kept;
             var chunk = new byte[64 * 1024];
             var total = 0L;
-            try
+            using var body = await answer.ReadAsStreamAsync(cancellationToken);
+            int read;
+            while ((read = await body.ReadAsync(chunk, cancellationToken)) > 0)
             {
-                using var body = await answer.ReadAsStreamAsync(cancellationToken);
-                int read;
-                while ((read = await body.ReadAsync(chunk, cancellationToken)) > 0)
+                target.Write(chunk, 0, read);
+                total += kept.Length;
+                if (total > ToolClient.MaxResponseBytes)
                 {
-                    target.Write(chunk, 0, read);
-                    total += kept.Length;
-                    if (total > ToolClient.MaxResponseBytes)
-                    {
-                        // As HttpClient reports its own limit, so it is not tried again and the tools know it.
-                        throw new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "The response is too large.");
-                    }
-
-                    await stream.WriteAsync(kept.GetBuffer().AsMemory(0, (int)kept.Length), cancellationToken);
-                    kept.SetLength(0);
+                    // As HttpClient reports its own limit, so it is not tried again and the tools know it.
+                    throw new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "The response is too large.");
                 }
-            }
-            catch (IOException)
-            {
-                // With a reason of its own, by which the tools tell a lost body from a refusal that the server explained.
-                throw new HttpRequestException(HttpRequestError.ResponseEnded, "The response ended early.");
+
+                await stream.WriteAsync(kept.GetBuffer().AsMemory(0, (int)kept.Length), cancellationToken);
+                kept.SetLength(0);
             }
         }
 
