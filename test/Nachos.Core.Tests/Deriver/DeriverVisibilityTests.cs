@@ -1,9 +1,11 @@
+using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Deriver;
 using Nachos.Core.Llm;
+using Nachos.Core.Tests.Dialectic;
 using Nachos.Core.Tests.Worker;
 using Nachos.Core.Tokens;
 using Nachos.Core.Worker;
@@ -262,6 +264,53 @@ public sealed class DeriverVisibilityTests
         model.Transcripts.ShouldHaveSingleItem().Messages.Count.ShouldBeInRange(3, 11);
         var counter = fixture.Services.GetRequiredService<ITokenCounter>();
         recorder.Requests.ShouldHaveSingleItem().Sum(counter.Count).ShouldBeInRange(Budget - 400, Budget);
+    }
+
+    /// <summary>
+    /// With one token per character, the oldest context message fits exactly when the budget holds the whole request, commas
+    /// included, so a budget one token below its rendered size must leave that message out, and one just above must not.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(0, 5)]
+    [InlineData(1, 1)]
+    [InlineData(2, 2)]
+    [InlineData(40, 40)]
+    public async Task TheRequest_IsNeverCountedBelowItsRenderedSize(int instructions, int targets)
+    {
+        var rendered = await SendAsync(100_000);
+        using var user = JsonDocument.Parse(rendered[1]);
+        user.RootElement.GetProperty("messages").GetArrayLength().ShouldBe(targets + 3);
+        user.RootElement.TryGetProperty("message_instructions", out var sent).ShouldBe(instructions > 0);
+        (instructions > 0 ? sent.GetArrayLength() : 0).ShouldBe(instructions);
+        var size = rendered.Sum(text => text.Length);
+
+        var below = await SendAsync(size - 1);
+        below[1].ShouldNotContain("context line 0");
+        below[1].ShouldContain("context line 1");
+        // The estimate may hold the quotes of one empty instruction more than is sent.
+        (await SendAsync(size + (instructions > 0 ? 2 : 0)))[1].ShouldContain("context line 0");
+
+        async Task<IReadOnlyList<string>> SendAsync(int budget)
+        {
+            using var model = LisbonModel();
+            using var recorder = new RequestRecorder(model);
+            using var fixture = new DeriverFixture(
+                configureOptions: o => o.Deriver.MaxInputTokens = budget, chat: recorder, counter: new CharTokenCounter());
+            await fixture.SeedAsync();
+            for (var i = 0; i < 3; i++)
+            {
+                await fixture.SayAsync("bob", $"context line {i}");
+            }
+
+            for (var i = 0; i < targets; i++)
+            {
+                await fixture.SayAsync("alice", Assent, new DeriveIntent(true, null, i < instructions ? $"note \"{i}\"" : null));
+            }
+
+            await DeriveAsync(fixture);
+            return recorder.Requests.ShouldHaveSingleItem();
+        }
     }
 
     /// <summary>

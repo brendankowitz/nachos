@@ -1,16 +1,20 @@
 using System.Diagnostics;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Nachos.Core.Llm;
 
-/// <summary>Adds the OpenTelemetry client to an embedding pipeline, keeping exception messages out of its spans.</summary>
+/// <summary>
+/// Adds the OpenTelemetry client to an embedding pipeline, keeping exception messages out of its spans. It logs nothing: it
+/// would log the exception of a failed call, which its caller logs by type (<see cref="FailureTypes"/>).
+/// </summary>
 internal static class EmbeddingTelemetry
 {
     public static EmbeddingGeneratorBuilder<string, Embedding<float>> UseTracing(
         this EmbeddingGeneratorBuilder<string, Embedding<float>> pipeline) =>
         pipeline
             .Use(inner => new Restoring(inner))
-            .UseOpenTelemetry(sourceName: NachosChatClients.TelemetrySourceName)
+            .UseOpenTelemetry(NullLoggerFactory.Instance, sourceName: NachosChatClients.TelemetrySourceName)
             .Use(inner => new Hiding(inner));
 
     private sealed class Hiding(IEmbeddingGenerator<string, Embedding<float>> inner)
