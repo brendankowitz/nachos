@@ -725,38 +725,26 @@ foreach ($workflowFile in $workflowFiles) {
     }
     finally { [void] $jobs.Children.Remove((New-Scalar $approvalProbeId)) }
     if ($file -eq 'ci.yml') {
-        $allJobs = Child $root 'jobs'
-        $key = { param($name) [YamlDotNet.RepresentationModel.YamlScalarNode]::new($name) }
-        $value = { param($text) [YamlDotNet.RepresentationModel.YamlScalarNode]::new($text) }
-        $ftsStep = @((Child (Child $allJobs 'schema-parts') 'steps').Children |
+        $jobs = Child $root 'jobs'
+        $ftsStep = @((Child (Child $jobs 'schema-parts') 'steps').Children |
             Where-Object { (HasKey $_ 'run') -and (Scalar $_ 'run').Contains('test-fts-image.sh') })[0]
-        $changes = @(@{ Node=$ftsStep; Key='if'; Value='${{ !cancelled() && matrix.part == ''none'' }}'; Name='FTS check in no part' })
+        $mutations = @(@{ Name = 'FTS check in no part'; Target = $ftsStep; Apply = $setKey; Key = 'if'
+                Value = (New-Scalar '${{ !cancelled() && matrix.part == ''none'' }}'); Expect = 'Exactly one schema part must run the FTS image check' })
         foreach ($gate in 'sql-integration', 'schema') {
-            $job = Child $allJobs $gate
-            $changes += @{ Node=$job; Key='if'; Value=$null; Name="$gate skipped after a failed part" }
-            $changes += @{ Node=(Child $job 'steps').Children[1]; Key='run'; Value='Write-Host ok'; Name="$gate checks nothing" }
+            $job = Child $jobs $gate
+            $mutations += @{ Name = "$gate skipped after a failed part"; Target = $job; Apply = $setKey; Key = 'if'
+                Value = (New-Scalar '${{ success() }}'); Expect = "Job $gate must run whatever happened to its parts" }
+            $mutations += @{ Name = "$gate checks nothing"; Target = (Child $job 'steps').Children[1]; Apply = $setKey; Key = 'run'
+                Value = (New-Scalar 'Write-Host ok'); Expect = "Job $gate must run the parts check over its needs" }
         }
         foreach ($parts in 'sql-parts', 'schema-parts') {
-            $changes += @{ Node=(Child $allJobs $parts); Key='continue-on-error'; Value='true'; Name="$parts hides failures" }
+            $mutations += @{ Name = "$parts hides failures"; Target = (Child $jobs $parts); Apply = $setKey; Key = 'continue-on-error'
+                Value = (New-Scalar 'true'); Expect = "Job $parts cannot hide failures" }
         }
-        foreach ($change in $changes) {
-            $node = $change.Node
-            $name = & $key $change.Key
-            $saved = if ($node.Children.ContainsKey($name)) { $node.Children[$name] } else { $null }
-            $rejected = $false
-            try {
-                if ($null -eq $change.Value) { [void] $node.Children.Remove($name) }
-                else { $node.Children[$name] = & $value $change.Value }
-                try { Assert-SplitSliceGates $allJobs } catch { $rejected = $true }
-            }
-            finally {
-                if ($null -eq $saved) { [void] $node.Children.Remove($name) }
-                else { $node.Children[$name] = $saved }
-            }
-            if (-not $rejected) { throw "Policy guard missed: $($change.Name)." }
+        foreach ($mutation in $mutations) {
+            Test-Mutation $mutation { Assert-SplitSliceGates $jobs }
             $mutants++
         }
-        Assert-SplitSliceGates $allJobs
     }
 }
 Write-Host "Parsed workflow policy scenarios: $total passed (local model, not hosted event execution)."
