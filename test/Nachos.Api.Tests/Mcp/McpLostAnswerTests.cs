@@ -144,6 +144,9 @@ public sealed class McpLostAnswerTests
     public static TheoryData<string, string> Failures => new()
     {
         { "busy", "unavailable" }, { "too large", "too_large" }, { "503", "unavailable" }, { "502", "unavailable" }, { "service", "unavailable" },
+        { "429", "unavailable" }, { "408", "unavailable" }, { "504", "unavailable" }, { "attempt timeout", "unavailable" }, { "call timeout", "unavailable" },
+        { "timeout after a status", "unavailable" }, { "no connection", "unavailable" }, { "broken after a status", "unavailable" },
+        { "redirect", "unavailable" }, { "refusal without its reason", "unavailable" },
         { "500", "internal" }, { "unreadable", "internal" }, { "unexpected", "internal" },
     };
 
@@ -154,6 +157,16 @@ public sealed class McpLostAnswerTests
         "503" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.ServiceUnavailable),
         "502" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.BadGateway),
         "service" => new ServiceUnavailableException("secret"),
+        "429" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.TooManyRequests),
+        "408" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.RequestTimeout),
+        "504" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.GatewayTimeout),
+        "attempt timeout" => new HttpRequestException(HttpRequestError.Unknown, "secret", new TimeoutException("secret")),
+        "call timeout" => new TaskCanceledException("secret", new TimeoutException("secret")),
+        "timeout after a status" => new HttpRequestException(HttpRequestError.Unknown, "secret", new TimeoutException("secret"), System.Net.HttpStatusCode.OK),
+        "no connection" => new HttpRequestException(HttpRequestError.ConnectionError, "secret"),
+        "broken after a status" => new HttpRequestException(HttpRequestError.ResponseEnded, "secret", statusCode: System.Net.HttpStatusCode.OK),
+        "redirect" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.MovedPermanently),
+        "refusal without its reason" => new HttpRequestException(HttpRequestError.ResponseEnded, "secret", statusCode: System.Net.HttpStatusCode.NotFound),
         "500" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.InternalServerError),
         "unreadable" => new JsonException("secret"),
         _ => new InvalidOperationException("secret"),

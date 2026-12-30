@@ -101,7 +101,7 @@ public sealed class McpWriteToolTests
     [InlineData("message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}],"idempotency_key":""}""", "invalid: idempotency_key must contain")]
     [InlineData("message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}],"idempotency_key":" "}""", "invalid: idempotency_key must contain")]
     [InlineData("message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}],"idempotency_key":"a\nb"}""", "invalid: idempotency_key must contain")]
-    [InlineData("message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}],"idempotency_key":"\u00e6"}""", "invalid: Idempotency-Key must contain")]
+    [InlineData("message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}],"idempotency_key":"\u00e6"}""", "invalid: idempotency_key must contain")]
     [InlineData("conclusion_create", """{"workspace_id":"A","conclusions":[null]}""", "invalid: conclusions must not hold null.")]
     [InlineData("conclusion_create", """{"workspace_id":"A","conclusions":[{"content":"x","observer_id":"p1"}]}""", "invalid: observed_id must be")]
     [InlineData("conclusion_create", """{"workspace_id":"A","conclusions":[{"content":"x","observer_id":"p1","observed_id":null}]}""", "invalid: ")]

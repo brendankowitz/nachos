@@ -58,7 +58,8 @@ internal sealed class MessageTools(ToolClient client)
         CancellationToken cancellationToken = default)
     {
         // Such a text cannot be a header, which is how REST takes the key. The other rules are REST's to apply.
-        if (idempotency_key is not null && (string.IsNullOrWhiteSpace(idempotency_key) || idempotency_key.Any(char.IsControl)))
+        if (idempotency_key is not null && (string.IsNullOrWhiteSpace(idempotency_key) ||
+            idempotency_key.Any(character => char.IsControl(character) || !char.IsAscii(character))))
         {
             throw new NachosValidationException("idempotency_key must contain 1 to 255 ASCII characters, not only spaces and no control characters.");
         }

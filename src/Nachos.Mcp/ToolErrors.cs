@@ -23,17 +23,24 @@ internal static partial class ToolErrors
         {
             // The caller is gone or withdrew the call: there is no one to give a result to.
             cancellationToken.ThrowIfCancellationRequested();
+            if (error is HttpRequestException { HttpRequestError: not HttpRequestError.ConfigurationLimitExceeded, StatusCode: null or < HttpStatusCode.BadRequest } lost)
+            {
+                Lost(Logger(request.Services!), request.Params.Name, lost.HttpRequestError, (int?)lost.StatusCode);
+            }
+
             var advice = (request.MatchedPrimitive as McpServerTool)?.Metadata.OfType<IfUnansweredAttribute>().SingleOrDefault()?.Advice;
             if (Map(error, advice) is { } result)
             {
                 return result;
             }
 
-            Unexpected(request.Services!.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(ToolErrors).FullName!),
-                request.Params.Name, error);
+            Unexpected(Logger(request.Services!), request.Params.Name, error);
             return Internal(advice);
         }
     };
+
+    private static ILogger Logger(IServiceProvider services) =>
+        services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(ToolErrors).FullName!);
 
     /// <summary>The result for an expected failure, or null for one that must be logged and hidden.</summary>
     /// <param name="error">The failure.</param>
@@ -53,12 +60,22 @@ internal static partial class ToolErrors
         // The server's own text stays out of every 5xx.
         ServiceUnavailableException or HttpRequestException { StatusCode: HttpStatusCode.ServiceUnavailable } =>
             Unanswered("unavailable", "A service this call depends on is unavailable.", "Try again later.", advice),
-        // Only a model's reply that is no answer: blank or filtered.
-        HttpRequestException { StatusCode: HttpStatusCode.BadGateway } =>
-            Unanswered("unavailable", "The model gave no usable answer.", "Try again, or word the request differently.", advice),
-        HttpRequestException { StatusCode: >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError } =>
+        // From Nachos only for a model's reply that is no answer: blank or filtered.
+        HttpRequestException { StatusCode: HttpStatusCode.BadGateway } => Unanswered("unavailable",
+            "The model gave no usable answer, or a gateway got none from Nachos.", "Try again, or word a question to the model differently.", advice),
+        // Refused, but an attempt before this one may have got through.
+        HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } =>
+            Unanswered("unavailable", "There are too many requests.", "Try again later.", advice),
+        // The attempt's time limit, that of the whole call, and what the server or a gateway says of its own.
+        HttpRequestException { InnerException: TimeoutException } or OperationCanceledException { InnerException: TimeoutException }
+            or HttpRequestException { StatusCode: HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout } =>
+            Unanswered("unavailable", "The answer did not come in time.", "Try again later.", advice),
+        // With another HttpRequestError the reason of the refusal was lost, and the message is the client's own.
+        HttpRequestException { StatusCode: >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError, HttpRequestError: HttpRequestError.Unknown } =>
             ToolResult.Error("invalid", error.Message),
         HttpRequestException { StatusCode: >= HttpStatusCode.InternalServerError } => Internal(advice),
+        // No connection, one that broke, or a redirect, which is not followed.
+        HttpRequestException => Unanswered("unavailable", "Nachos could not be reached, or its answer was lost.", "Try again later.", advice),
         // Thrown while binding: a missing argument or one of the wrong type (see ToolClient for response bodies).
         ArgumentException or JsonException =>
             ToolResult.Error("invalid", "An argument is missing or has the wrong form. Check the tool's input schema."),
@@ -73,6 +90,10 @@ internal static partial class ToolErrors
     /// </summary>
     private static CallToolResult Unanswered(string code, string failure, string? whenReading, string? advice) => ToolResult.Error(code,
         string.Join(' ', new[] { failure, advice is null ? whenReading : $"The change may have been made all the same. {advice}" }.OfType<string>()));
+
+    // Names of our own and numbers only: the exception's text can name the server.
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The MCP tool {Tool} got no answer from Nachos: {Error}, status {Status}.")]
+    private static partial void Lost(ILogger logger, string tool, HttpRequestError error, int? status);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "The MCP tool {Tool} failed unexpectedly.")]
     private static partial void Unexpected(ILogger logger, string tool, Exception exception);
