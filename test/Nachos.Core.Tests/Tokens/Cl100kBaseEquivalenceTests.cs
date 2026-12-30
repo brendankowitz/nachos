@@ -56,6 +56,21 @@ public sealed class Cl100kBaseEquivalenceTests
         }
     }
 
+    // Here one token spans the end of a character and the start of the next, and the package stops inside the second
+    // while counting it as consumed. A cut here stops after the last whole character.
+    [Fact]
+    public void ACappedEncode_EndsAfterTheLastWholeCharacter()
+    {
+        var text = "\u4726\u37C4\u00A3\u0C77\uD2FC\u6C19\u1984\u5688\uB3E4\uD029\u5F07";
+        var all = Cl100kBaseTokenizer.Instance.EncodeToIds(text);
+
+        var ids = Cl100kBaseTokenizer.Instance.EncodeToIds(text, 22, out _, out var consumed);
+
+        (ids.Count, consumed).ShouldBe((20, 8));
+        ids.ShouldBe(all.Take(20));
+        Cl100kBaseTokenizer.Instance.Decode(ids).ShouldBe(text[..8]);
+    }
+
     [Fact]
     public void ChunksAsThePackagesTokenizerDoes()
     {

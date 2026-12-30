@@ -120,7 +120,8 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
     }
 
     // The longest run of tokens, from one end, that is within the limit and splits no character, and where it ends in the
-    // text. The package cuts there too in well-formed text; with a lone surrogate it can answer differently.
+    // text: the longest such prefix (or suffix) of the full token list. The package usually cuts there too, but not when
+    // one token spans the end of a character and the start of the next, or around a lone surrogate.
     private static (int Index, int Count) Cut(List<EncodedToken> tokens, int limit, bool fromEnd, int length)
     {
         var (index, count) = (fromEnd ? length : 0, 0);
