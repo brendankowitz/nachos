@@ -1,6 +1,8 @@
+using System.Reflection;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
 using Nachos.Testing;
 using Shouldly;
 
@@ -92,6 +94,79 @@ public sealed class ScopeReadTests
             .Single(c => c.GetProperty("content").GetString() == "held inside").GetProperty("id").GetString();
         await host.Send("DELETE", $"{A}/conclusions/{source}", null, key, 204);
         Contents(await host.Send("POST", A + "/conclusions/list", Named, key, 200)).ShouldBe(["held outside"]);
+    }
+
+    // Session create is not one transaction with its scope joins: repeating it is the repair, and the client retries it.
+    [Fact]
+    public async Task RepeatingASessionCreateThatFailedBeforeItsJoin_FinishesIt()
+    {
+        var fail = new FailOnce();
+        using var host = new AuthHost
+        {
+            ServicesOverride = services =>
+            {
+                var descriptor = services.Single(service => service.ServiceType == typeof(IMemoryStore));
+                var create = descriptor.ImplementationFactory.ShouldNotBeNull();
+                services.Remove(descriptor);
+                services.AddSingleton(provider => Around<IMemoryStore>((IMemoryStore)create(provider), (method, result) =>
+                    method == "get_Scopes" ? Around<IScopeStore>((IScopeStore)result!, (called, inner) =>
+                        called == nameof(IScopeStore.AddSessionsAsync) && fail.Now() ? throw new InvalidOperationException() : inner) : result));
+            },
+        };
+        await host.Seed();
+        var key = AuthHost.Key("admin");
+        const string Create = """{"id":"joined","scopes":["team"]}""";
+
+        fail.Armed = true;
+        await host.Send("POST", A + "/sessions", Create, key, 500);
+        await host.Send("POST", A + "/sessions", Create, key, 200);
+
+        var members = await host.Send("POST", A + "/scopes/team/sessions/list", "{}", key, 200);
+        members.GetProperty("items").EnumerateArray().Select(s => s.GetProperty("id").GetString()).ShouldBe(["joined"]);
+    }
+
+    private static T Around<T>(T inner, Func<string, object?, object?> then)
+        where T : class
+    {
+        var proxy = DispatchProxy.Create<T, Forwarding<T>>();
+        ((Forwarding<T>)(object)proxy).Start(inner, then);
+        return proxy;
+    }
+
+    private sealed class FailOnce
+    {
+        public bool Armed { get; set; }
+
+        public bool Now()
+        {
+            var now = Armed;
+            Armed = false;
+            return now;
+        }
+    }
+
+    /// <summary>Forwards an interface, letting a test see each call's result or fail it before it is made.</summary>
+    public class Forwarding<T> : DispatchProxy
+        where T : class
+    {
+        private T _inner = null!;
+        private Func<string, object?, object?> _then = null!;
+        private bool _before;
+
+        internal void Start(T inner, Func<string, object?, object?> then) =>
+            (_inner, _then, _before) = (inner, then, typeof(T) == typeof(IScopeStore));
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            ArgumentNullException.ThrowIfNull(targetMethod);
+            if (_before)
+            {
+                _then(targetMethod.Name, null);
+            }
+
+            var result = targetMethod.Invoke(_inner, BindingFlags.DoNotWrapExceptions, null, args, null);
+            return _before ? result : _then(targetMethod.Name, result);
+        }
     }
 
     private static string[] Contents(JsonElement page) =>

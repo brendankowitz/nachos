@@ -126,6 +126,24 @@ public abstract class ScopeStoreContractTests : M3ContractTestBase
         queued.ShouldAllBe(item => item.Scope == "team" && item.Generation == 1);
     }
 
+    // What the client's retry of either call relies on.
+    [Fact]
+    public async Task RepeatingAnAddOrARemoval_QueuesNothingMore()
+    {
+        var (store, _) = await NewStoreAsync();
+        var workspace = await NewWorkspaceAsync(store);
+        var session = await AddSessionAsync(store, workspace);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        (await QueuedAsync(store, WorkTaskType.ScopeBackfill)).Count.ShouldBe(1);
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+        (await QueuedAsync(store, WorkTaskType.ScopeRemoval)).Count.ShouldBe(1);
+        (await MembersAsync(store, workspace)).ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task Members_AreListedByHowLongTheyHaveBeenOne()
     {

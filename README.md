@@ -26,7 +26,7 @@
 
 The same `INachosClient` surface is implemented in-process and over HTTP. Storage is either a non-durable in-memory provider or SQL Server, with the schema owned by a database project. Authentication fails closed unless you explicitly disable it for local development.
 
-A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. Workspace chat, webhooks, scopes and MCP answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
+A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. Workspace chat, webhooks and MCP answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
 
 ## ✨ What works today
 
@@ -53,6 +53,7 @@ See [Memory formation](https://brendankowitz.github.io/nachos/concepts/memory-fo
 - **Hybrid search.** `POST .../search` on a workspace, a session or a peer (the messages the peer could have seen while it was a member). Vector and lexical results are fused with reciprocal rank fusion. A message is chunked when it is stored and embedded by the worker's reconciler; until then it is still found by its words. On SQL Server the lexical half uses a full-text index that Nachos creates at runtime where Full-Text Search is installed, and falls back to `LIKE` where it is not. Without an embedding model, search is lexical only. Vector distances are exact, but a workspace search compares at most `Nachos:Search:MaxVectorCandidates` chunks (100,000 by default), the most recently stored first, so a very large workspace can miss old messages in its vector half (session and peer searches are not capped); the [M3 benchmark](research/m3-search-benchmark.md) records the cost at scale and the reason for the cap.
 - **Summaries.** The worker keeps a short summary every 20 messages and a long one every 60 per session, cumulatively. `GET .../sessions/{id}/summaries` reads them.
 - **Session context within a hard budget.** `GET .../sessions/{id}/context` returns the newest messages, the best summary that fits and, with `peer_target`, the peer's representation and card, and **never exceeds `tokens`** (1 to 100,000, counted as content tokens).
+- **Scopes.** A named set of sessions with its own memory: add and remove sessions, then read one scope, or restrict a peer to several. Naming one needs a workspace or admin key. See [Scopes](https://brendankowitz.github.io/nachos/concepts/observation-model/#scopes).
 - **Deletion as background jobs.** `DELETE` on a session or workspace answers `202`, blocks writes at once (`409` while it runs), and a resumable job removes the data. `GET .../jobs` (a Nachos extension) lists the jobs with their status and error.
 
 See [Search](https://brendankowitz.github.io/nachos/concepts/search/), [Session context](https://brendankowitz.github.io/nachos/concepts/session-context/) and [Delete sessions and workspaces](https://brendankowitz.github.io/nachos/guides/delete-data/).
@@ -105,14 +106,13 @@ These are specified and, where a route exists, return **501**:
 | Area | Staged surface |
 | --- | --- |
 | Reasoning | workspace chat (`POST /v3/workspaces/{id}/chat`) |
-| Sessions | clone, `messages/upload`; a create with nonempty `scopes` |
-| Scopes | create, list, get, status, and scope-session link, list, delete, remove |
+| Sessions | clone, `messages/upload` |
 | Webhooks | list, create, test, delete |
 | Workspace ops | dream runs (list, get) |
 
 The exact method and path pairs live in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs).
 
-Options on implemented routes that need a staged feature return **422** "... is not supported in this Nachos version" rather than being ignored: `cursor` pagination on every list route (including `jobs`), `scope_id` on `POST /v3/keys`, `include_scopes`, `scope` and `in_no_scope` on the session list, and the conclusion filter fields `source_ids` and `source_message_ids`. A request that omits them, or sends `include_scopes=false`, `"scope": null` or `"in_no_scope": false`, is accepted. A `scope` on workspace search, session context, peer representation or peer chat needs a workspace or admin key.
+Options on implemented routes that need a staged feature return **422** "... is not supported in this Nachos version" rather than being ignored: `cursor` pagination on every list route (including `jobs`), `scope_id` on `POST /v3/keys`, and the conclusion filter fields `source_ids` and `source_message_ids`. A request that omits them is accepted. A `scope` on the session list, workspace search, session context, peer representation or peer chat needs a workspace or admin key.
 
 The conclusion filter field `times_derived` is a Nachos extension: Honcho's public filter documentation does not list it.
 
