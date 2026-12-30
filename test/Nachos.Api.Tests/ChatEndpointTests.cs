@@ -276,6 +276,105 @@ public sealed class ChatEndpointTests : ChatApiTest
         response.Text.ShouldNotContain("tool exploded");
     }
 
+    [Theory]
+    [InlineData("unreachable", false, 503, "30")]
+    [InlineData("unreachable", true, 503, "30")]
+    [InlineData("filtered", false, 502, null)]
+    [InlineData("filtered", true, 502, null)]
+    [InlineData("refused", false, 500, null)]
+    [InlineData("refused", true, 500, null)]
+    public async Task ModelFailure_Status(string failure, bool stream, int status, string? retryAfter)
+    {
+        Model = new ScriptedChatClient();
+        if (failure == "filtered")
+        {
+            Model.EnqueueResponse(new ChatResponse(new ChatMessage(ChatRole.Assistant, ""))
+            {
+                FinishReason = ChatFinishReason.ContentFilter,
+            });
+        }
+        else
+        {
+            Model.EnqueueFailure(new HttpRequestException(
+                "canary", null, failure == "refused" ? HttpStatusCode.BadRequest : null));
+        }
+
+        await SeedPeers();
+        await Conclude("Alice likes tea");
+        using var request = new HttpRequestMessage(HttpMethod.Post, Chat)
+        {
+            Content = new StringContent($$"""{"query":"q","stream":{{(stream ? "true" : "false")}}}""", Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await Client.SendAsync(request);
+
+        ((int)response.StatusCode).ShouldBe(status);
+        (response.Headers.TryGetValues("Retry-After", out var values) ? values.Single() : null).ShouldBe(retryAfter);
+        response.Content.Headers.ContentType?.MediaType.ShouldBe("application/json");
+        var text = await response.Content.ReadAsStringAsync();
+        text.ShouldNotContain("canary");
+        if (status == 502)
+        {
+            JsonNode.Parse(text)!["detail"]!.GetValue<string>().ShouldBe("The model returned no usable answer.");
+        }
+    }
+
+    [Theory]
+    [InlineData("unreachable")]
+    [InlineData("filtered")]
+    public async Task ModelFailureAfterTheFirstFrame_AbortsWithoutATerminalFrame(string failure)
+    {
+        Services = services => UseChatClient(services, new FailsMidStream(failure));
+        await SeedPeers();
+        await Conclude("Alice likes tea");
+        using var request = new HttpRequestMessage(HttpMethod.Post, Chat)
+        {
+            Content = new StringContent("""{"query":"q","stream":true,"reasoning_level":"minimal"}""", Encoding.UTF8, "application/json"),
+        };
+        using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using var body = await response.Content.ReadAsStreamAsync();
+        using var read = new MemoryStream();
+
+        var error = await Record.ExceptionAsync(() => body.CopyToAsync(read));
+
+        error.ShouldNotBeNull("a stream that failed must never end cleanly");
+        var text = Encoding.UTF8.GetString(read.ToArray());
+        text.ShouldNotContain("\"done\":true");
+        text.ShouldNotContain("canary");
+    }
+
+    /// <summary>Streams one piece of an answer, then fails: the connection drops, or the provider filters the rest.</summary>
+    private sealed class FailsMidStream(string failure) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            // The one tool round of this level; the answer is then streamed.
+            Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
+                [new FunctionCallContent("call-1", "search_messages", new Dictionary<string, object?> { ["query"] = "tea" })])));
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "part");
+            // Lets the first frame reach the client before the failure.
+            await Task.Delay(200, cancellationToken);
+            if (failure == "unreachable")
+            {
+                throw new HttpRequestException("canary");
+            }
+
+            yield return new ChatResponseUpdate { FinishReason = ChatFinishReason.ContentFilter };
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+
     [Fact]
     public void ALevelNamingAProfileThatDoesNotExist_StopsStartup()
     {

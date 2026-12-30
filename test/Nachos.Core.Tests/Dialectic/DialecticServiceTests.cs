@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -268,16 +269,16 @@ public sealed class DialecticServiceTests
         return f;
     }
 
-    private static async Task<string> AnswerByAsync(DialecticFixture f, string path)
+    private static async Task<string> AnswerByAsync(DialecticFixture f, string path, CancellationToken ct = default)
     {
         if (path == "stream")
         {
-            var frames = await f.StreamAsync();
+            var frames = await f.StreamAsync(ct: ct);
             return string.Concat(frames.Select(frame => frame.Delta?.Content));
         }
 
         var ask = DialecticFixture.Ask(responseFormat: path == "structured" ? DialecticFixture.DrinkSchema() : null);
-        return (await f.AnswerAsync(ask)).Content!;
+        return (await f.AnswerAsync(ask, ct)).Content!;
     }
 
     [Theory]
@@ -300,7 +301,7 @@ public sealed class DialecticServiceTests
     {
         using var f = await ModelAnsweringAsync(path, Ending(text, reason));
 
-        var error = await Should.ThrowAsync<InvalidOperationException>(() => AnswerByAsync(f, path));
+        var error = await Should.ThrowAsync<ModelAnswerException>(() => AnswerByAsync(f, path));
 
         error.Message.ShouldStartWith("The model returned no usable answer");
         f.Chat.Requests.ShouldHaveSingleItem("a model failure is not retried as an invalid structured answer");
@@ -313,7 +314,7 @@ public sealed class DialecticServiceTests
     {
         using var f = await ModelAnsweringAsync("structured", Ending("""{"drink":1}""", first), Ending("""{"drink":"tea"}""", second));
 
-        await Should.ThrowAsync<InvalidOperationException>(() => AnswerByAsync(f, "structured"));
+        await Should.ThrowAsync<ModelAnswerException>(() => AnswerByAsync(f, "structured"));
     }
 
     [Fact]
@@ -325,7 +326,82 @@ public sealed class DialecticServiceTests
             FinishReason = ChatFinishReason.ContentFilter,
         });
 
-        await Should.ThrowAsync<InvalidOperationException>(() => AnswerByAsync(f, "early"));
+        await Should.ThrowAsync<ModelAnswerException>(() => AnswerByAsync(f, "early"));
+    }
+
+    public static TheoryData<string, string> TransientModelFailures()
+    {
+        var data = new TheoryData<string, string>();
+        foreach (var path in new[] { "answer", "stream", "early", "structured" })
+        {
+            foreach (var failure in new[] { "unreachable", "throttled", "timeout", "attempt canceled" })
+            {
+                data.Add(path, failure);
+            }
+        }
+
+        return data;
+    }
+
+    private static Exception ModelError(string failure) => failure switch
+    {
+        "unreachable" => new HttpRequestException("canary: no route"),
+        "throttled" => new HttpRequestException("canary", null, HttpStatusCode.TooManyRequests),
+        "timeout" => new TimeoutException("canary"),
+        "attempt canceled" => new TaskCanceledException("canary"),
+        _ => new HttpRequestException("canary", null, HttpStatusCode.BadRequest),
+    };
+
+    private static async Task<DialecticFixture> ModelFailingAsync(string path, Exception error)
+    {
+        var f = await ModelAnsweringAsync(path);
+        f.Chat.EnqueueFailure(error);
+        return f;
+    }
+
+    [Theory]
+    [MemberData(nameof(TransientModelFailures))]
+    public async Task ATransientModelFailure_IsServiceUnavailable(string path, string failure)
+    {
+        var error = ModelError(failure);
+        using var f = await ModelFailingAsync(path, error);
+
+        var thrown = await Should.ThrowAsync<ServiceUnavailableException>(() => AnswerByAsync(f, path));
+
+        thrown.RetryAfter.ShouldNotBeNull();
+        thrown.InnerException.ShouldBeSameAs(error);
+        thrown.Message.ShouldNotContain("canary");
+    }
+
+    [Theory]
+    [InlineData("answer")]
+    [InlineData("stream")]
+    [InlineData("early")]
+    [InlineData("structured")]
+    public async Task APermanentModelFailure_IsThrownAsItIs(string path)
+    {
+        var error = ModelError("bad request");
+        using var f = await ModelFailingAsync(path, error);
+
+        (await Should.ThrowAsync<HttpRequestException>(() => AnswerByAsync(f, path))).ShouldBeSameAs(error);
+    }
+
+    [Theory]
+    [InlineData("answer")]
+    [InlineData("stream")]
+    [InlineData("early")]
+    [InlineData("structured")]
+    public async Task ACancellationByTheCaller_IsNotAnUnavailableModel(string path)
+    {
+        using var cancel = new CancellationTokenSource();
+        using var f = await ModelAnsweringAsync(path);
+        f.Chat.EnqueueFailure(() =>
+        {
+            cancel.Cancel();
+            return new TaskCanceledException();
+        });
+
+        await Should.ThrowAsync<OperationCanceledException>(() => AnswerByAsync(f, path, cancel.Token));
     }
 
     [Theory]

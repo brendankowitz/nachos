@@ -329,7 +329,8 @@ public sealed partial class DialecticService
         var options = AgentCallTags.CreateOptions(AgentName, request.WorkspaceName, Prompt);
         options.AdditionalProperties![FallbackPin.PropertyKey] = new FallbackPin();
         options.MaxOutputTokens = level.MaxOutputTokens;
-        var pipeline = level.Profile is { } profile ? chatClients.ForProfile(profile) : chatClients.ForAgent(AgentName);
+        IChatClient pipeline = new UnavailableModelChatClient(
+            level.Profile is { } profile ? chatClients.ForProfile(profile) : chatClients.ForAgent(AgentName));
         ChatResponse? earlyAnswer = null;
         if (tools.Count > 0)
         {
@@ -714,7 +715,7 @@ public sealed partial class DialecticService
     /// Sets the outcome of a text answer by how the model ended it. A missing reason is accepted.
     /// <paramref name="text"/> is null when text that is not blank has already been sent.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The provider filtered the answer, or it is empty or blank.</exception>
+    /// <exception cref="ModelAnswerException">The provider filtered the answer, or it is empty or blank.</exception>
     private void Complete(DialecticTelemetry.ChatScope chat, ReasoningLevel level, ChatFinishReason? reason, string? text)
     {
         if (reason == ChatFinishReason.ContentFilter || (text is not null && string.IsNullOrWhiteSpace(text)))
@@ -732,8 +733,8 @@ public sealed partial class DialecticService
         chat.Outcome = DialecticTelemetry.Answered;
     }
 
-    /// <summary>The same failure to a caller as a provider error: 500, or a stream that ends without its terminal frame.</summary>
-    private static InvalidOperationException ModelFailure(ChatFinishReason? reason) =>
+    /// <summary>A reply that is no answer: 502, or a stream that ends without its terminal frame.</summary>
+    private static ModelAnswerException ModelFailure(ChatFinishReason? reason) =>
         new($"The model returned no usable answer (finish reason: {reason?.Value ?? "none"}).");
 
     /// <summary>

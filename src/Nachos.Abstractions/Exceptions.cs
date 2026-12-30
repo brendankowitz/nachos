@@ -89,6 +89,18 @@ public sealed class ServiceUnavailableException : NachosException
 }
 
 /// <summary>
+/// The model replied, but not with an answer that can be returned: filtered, blank, or a structured answer cut short (502).
+/// The message holds no model text.
+/// </summary>
+public sealed class ModelAnswerException : NachosException
+{
+    public ModelAnswerException(string message, Exception? innerException = null)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
 /// An Idempotency-Key was reused with a different request (422). Its problem <c>type</c> is
 /// <see cref="ProblemTypes.IdempotencyKeyReused"/>.
 /// </summary>

@@ -1,3 +1,4 @@
+using Nachos.Abstractions;
 using System.Net;
 using System.Text.Json.Nodes;
 using Nachos.Core.Dialectic.Tools;
@@ -76,7 +77,7 @@ public sealed class DialecticPinTests
         primary.EnqueueToolCall(DialecticToolNames.SearchMessages, Tea).EnqueueStream();
 
         // The link answered, with nothing: a failure of the request, not one to fall back from.
-        await Should.ThrowAsync<InvalidOperationException>(() => f.StreamAsync(DialecticFixture.Ask(level: "minimal")));
+        await Should.ThrowAsync<ModelAnswerException>(() => f.StreamAsync(DialecticFixture.Ask(level: "minimal")));
 
         primary.Requests.Count.ShouldBe(2);
         fallback.Requests.ShouldBeEmpty();

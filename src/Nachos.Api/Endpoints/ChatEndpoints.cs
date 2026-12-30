@@ -61,6 +61,8 @@ internal static partial class ChatEndpoints
                 "A non-null scope is a 422 until scopes land (M6); explicit null is accepted. Under a peer-scoped key, the key's peer must be peer_id " +
                 "and an active member of session_id and of every session in the filters allowlist; otherwise the answer is " +
                 "401. A session-scoped key is 401. Unlike Honcho, a body member this operation does not define is a 422. " +
+                "A model that is throttled, unreachable or too slow is a 503 with Retry-After; a reply that is no answer " +
+                "(filtered, blank, or a structured answer cut short) is a 502. " +
                 "Not retried by the Nachos client.");
     }
 
