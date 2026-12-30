@@ -37,4 +37,17 @@ public sealed record DreamCommit(
 /// live when the commit applies it. <paramref name="ExpectedContent"/> is the target's content when the deletion was staged:
 /// a target whose content has changed since (a derivation enriched it) is kept.
 /// </summary>
-public sealed record DreamTombstone(string ConclusionId, string ReplacedById, string ExpectedContent);
+public sealed record DreamTombstone(string ConclusionId, string ReplacedById, string ExpectedContent)
+{
+    /// <summary>Why the dream deletes it, recorded with the deletion; null when the caller gave no reason.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// The value is not one a dream gives: <see cref="DreamDeleteCause.Unsupported"/> is set only by the support cascade.
+    /// </exception>
+    public DreamDeleteCause? Reason
+    {
+        get;
+        init => field = value is null or DreamDeleteCause.Outdated or DreamDeleteCause.Superseded
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "A dream deletes a conclusion as outdated or superseded.");
+    }
+}
