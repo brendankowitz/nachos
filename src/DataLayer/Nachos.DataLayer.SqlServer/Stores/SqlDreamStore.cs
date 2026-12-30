@@ -939,6 +939,10 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     /// Completes the lease's dream item with exactly <paramref name="error"/> (null clears an earlier attempt's) and, when
     /// given, its final <paramref name="payload"/>; frees the lease and commits.
     /// </summary>
+    /// <exception cref="LeaseLostException">
+    /// The row written is not the lease's claimed item (it is gone or closed), so the caller's transaction rolls back (the
+    /// rule of <see cref="SqlWorkQueue.CompleteResultItemsAsync"/>).
+    /// </exception>
     private static async Task CompleteAsync(
         NachosDbContext db,
         IDbContextTransaction transaction,
@@ -949,7 +953,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         DateTimeOffset now,
         CancellationToken ct)
     {
-        await db.Database.ExecuteSqlRawAsync(
+        var completed = await db.Database.ExecuteSqlRawAsync(
             """
             UPDATE i SET Status = 2, CompletedAt = @now, Error = @error, Payload = COALESCE(@payload, i.Payload)
             FROM dbo.WorkItems AS i WITH (FORCESEEK)
@@ -962,6 +966,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 SqlParameters.Long("@id", itemId),
             ],
             ct);
+        if (completed != lease.Items.Count)
+        {
+            throw new LeaseLostException(lease.WorkUnitKey);
+        }
+
         await SqlWorkQueue.FreeLeaseAsync(db, lease, ct);
         await transaction.CommitAsync(ct);
     }

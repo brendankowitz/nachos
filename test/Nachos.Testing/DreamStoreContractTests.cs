@@ -798,9 +798,12 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     public async Task CommitOfItemPurgedUnderHeldLeaseThrowsLeaseLost()
     {
         var (store, workspace, session, lease) = await PurgedUnderHeldLeaseAsync();
+        var commit = new DreamCommit([], [], ["IDENTITY: card"], null, DreamPhase.Induction, [], Complete: true);
 
         await Should.ThrowAsync<LeaseLostException>(
-            () => store.Dreams.CommitAsync(lease, Omni(workspace, session: session), Finish(DreamPhase.Induction), Ct));
+            () => store.Dreams.CommitAsync(lease, Omni(workspace, session: session), commit, Ct));
+
+        (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldBeNull();
     }
 
     [Fact]
