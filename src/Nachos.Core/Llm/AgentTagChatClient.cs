@@ -5,7 +5,7 @@ namespace Nachos.Core.Llm;
 
 /// <summary>
 /// Copies <see cref="AgentCallTags"/> onto the OpenTelemetry chat span; it sits inside the OpenTelemetry client so the usage span carries them,
-/// and writes nothing when no such span exists (see <see cref="AgentCallTags.ChatActivity"/>).
+/// and writes nothing when no such span exists (see <see cref="AgentCallTags.InvocationSpan"/>).
 /// <paramref name="profileName"/> is the profile of a single-profile chain, which has no fallback client to tag it.
 /// </summary>
 internal sealed class AgentTagChatClient(IChatClient inner, string? profileName = null) : DelegatingChatClient(inner)

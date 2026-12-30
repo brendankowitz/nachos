@@ -12,7 +12,7 @@ namespace Nachos.Core.Llm;
 /// back after that; the pin belongs to one request, whose calls run one at a time, and to this chain.
 /// The profile name of the link that answered is tagged on the OpenTelemetry chat span as <see cref="AgentCallTags.ProfileTag"/>,
 /// and each fallback is recorded on it as an event; outside a <see cref="NachosChatClients"/> pipeline there is no such span
-/// (see <see cref="AgentCallTags.ChatActivity"/>).
+/// (see <see cref="AgentCallTags.InvocationSpan"/>).
 /// </summary>
 public sealed partial class NachosFallbackChatClient : DelegatingChatClient
 {
