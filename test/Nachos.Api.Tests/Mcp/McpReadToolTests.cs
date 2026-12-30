@@ -168,6 +168,27 @@ public sealed class McpReadToolTests
     }
 
     [Fact]
+    public async Task AMessageWithoutText_IsShownLikeAnyOther()
+    {
+        using var host = McpHost.Create();
+        var seeded = await host.SeedAll();
+        var id = (await host.Rest(AuthHost.Key("admin")).CreateMessagesAsync("A", "s1", [new MessageCreate("", "p1")])).Single().Id;
+        JsonObject arguments = new() { ["workspace_id"] = "A", ["session_id"] = "s1" };
+
+        var listed = (await Call(host, "message_list", arguments)).GetProperty("structuredContent").GetProperty("messages");
+        listed.EnumerateArray().Select(message => message.GetProperty("id").GetString()).ShouldBe([seeded.Message1, id]);
+        listed[1].GetProperty("content").GetString().ShouldBe("");
+        var context = (await Call(host, "session_get_context", arguments)).GetProperty("structuredContent").GetProperty("messages");
+        context.EnumerateArray().Last().GetProperty("content").GetString().ShouldBe("");
+
+        arguments["message_id"] = id;
+        var read = (await Call(host, "message_get", arguments)).GetProperty("structuredContent");
+        read.GetProperty("content").GetString().ShouldBe("");
+        read.GetProperty("metadata").EnumerateObject().ShouldBeEmpty();
+        read.TryGetProperty("truncated", out _).ShouldBeFalse();
+    }
+
+    [Fact]
     public async Task TheOverview_GivesEachNumberItsOwnName()
     {
         using var host = McpHost.Create();

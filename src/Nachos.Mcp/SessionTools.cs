@@ -49,4 +49,59 @@ internal sealed class SessionTools(ToolClient client)
             // Oldest first, and the newest matter most for going on with the session.
         }, new("messages", KeepsEnd: true), "peer_representation", "summary", "peer_card");
     }
+
+    [McpServerTool(Name = "session_list", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("POST", Routes.Workspace + "/sessions/list")]
+    [Description("Lists the sessions of a workspace, one page at a time, in the order they were created. is_active is false once a session is being deleted. Metadata and configuration are not included." + Listing.LongPage)]
+    public async Task<CallToolResult> SessionListAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description(Listing.PageText)] int page = 1,
+        [Description(Listing.SizeText), Range(1, Listing.MaxSize)] int size = Listing.DefaultSize,
+        [Description(Listing.ReverseText)] bool reverse = false,
+        [Description(Listing.SessionFilters)] JsonObject? filters = null,
+        CancellationToken cancellationToken = default)
+    {
+        var request = Listing.Page(page, size, reverse);
+        var sessions = await client.CallAsync(c => c.ListSessionsAsync(workspace_id, filters, request, cancellationToken))
+            .ConfigureAwait(false);
+        return Listing.Paged(new() { ["workspace_id"] = workspace_id }, "sessions", sessions, session => new()
+        {
+            ["id"] = session.Id,
+            ["is_active"] = session.IsActive,
+            ["created_at"] = session.CreatedAt,
+        });
+    }
+
+    [McpServerTool(Name = "session_list_peers", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("GET", Routes.Session + "/peers")]
+    [Description("Lists the peers that are members of a session now, one page at a time, in the order the peers were created. Metadata and configuration are not included." + Listing.LongPage)]
+    public async Task<CallToolResult> SessionListPeersAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The session id.")] string session_id,
+        [Description(Listing.PageText)] int page = 1,
+        [Description(Listing.SizeText), Range(1, Listing.MaxSize)] int size = Listing.DefaultSize,
+        CancellationToken cancellationToken = default)
+    {
+        var request = Listing.Page(page, size);
+        var peers = await client.CallAsync(c => c.ListSessionPeersAsync(workspace_id, session_id, request, cancellationToken))
+            .ConfigureAwait(false);
+        return Listing.Paged(new() { ["workspace_id"] = workspace_id, ["session_id"] = session_id }, "peers", peers, Listing.Peer);
+    }
+
+    [McpServerTool(Name = "session_search", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("POST", Routes.Session + "/search")]
+    [Description("Searches the messages of one session by meaning and by words, best matches first. Message metadata is not included; message_get reads it." + Listing.LongMatches)]
+    public async Task<CallToolResult> SessionSearchAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The session id.")] string session_id,
+        [Description("The text to search for.")] string query,
+        [Description(Listing.LimitText), Range(1, Listing.MaxSize)] int limit = Listing.DefaultLimit,
+        [Description(Listing.MessageFilters)] JsonObject? filters = null,
+        CancellationToken cancellationToken = default)
+    {
+        var options = new MessageSearchOptions(query, Listing.AtMost(Listing.MaxSize, limit, "limit"), filters);
+        var found = await client.CallAsync(c => c.SearchSessionAsync(workspace_id, session_id, options, cancellationToken))
+            .ConfigureAwait(false);
+        return Listing.Entries(new() { ["workspace_id"] = workspace_id, ["session_id"] = session_id }, "messages", found, Listing.Message);
+    }
 }
