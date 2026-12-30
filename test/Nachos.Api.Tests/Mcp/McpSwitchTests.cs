@@ -1,8 +1,12 @@
 using System.Net;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol.Server;
 using Nachos.Abstractions;
+using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
 using Nachos.Mcp;
 using Shouldly;
@@ -84,12 +88,24 @@ public sealed class McpSwitchTests
     [InlineData("EnableDeletes", "1")]
     [InlineData("EnableDreams", "")]
     [InlineData("EnableDreams", "on")]
-    public void AValueThatIsNotABoolean_StopsTheStart(string name, string value)
+    [InlineData("EnableDreams", "true")]
+    public async Task OnlyABoolean_LetsTheHostStart(string name, string value)
     {
-        using var host = name == "EnableDeletes" ? Host(value, null) : Host(null, value);
-        var error = Should.Throw<InvalidOperationException>(() => host.CreateClient());
-        // The test host sometimes finds the application gone before it is told why.
-        if (error is not ObjectDisposedException) error.Message.ShouldContain("Nachos:Mcp:" + name);
+        // The services of the real endpoint, in a host the test starts itself: a test client can find the host gone before it learns why.
+        var builder = WebApplication.CreateEmptyBuilder(new());
+        builder.WebHost.UseTestServer();
+        builder.Services.AddLogging();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Nachos:Mcp:" + name] = value });
+        builder.Services.AddMcpEndpoint();
+        await using var app = builder.Build();
+
+        if (value == "true")
+        {
+            await app.StartAsync();
+            return;
+        }
+
+        (await Should.ThrowAsync<InvalidOperationException>(() => app.StartAsync())).Message.ShouldContain("Nachos:Mcp:" + name);
     }
 
     // As a host without configuration does.
