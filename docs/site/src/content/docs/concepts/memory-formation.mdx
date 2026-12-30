@@ -192,6 +192,13 @@ A semantic read (`conclusions/query`, or a representation or context with `searc
 answers `503` when the host has no embedding generator or the embedding service is
 unavailable; retry it later.
 
+A conclusion you create through the API can hold up to 65,535 characters. That can be more
+than a hosted embedding model accepts. Such a conclusion is stored, but after
+`Reconciler:EmbeddingMaxAttempts` failed attempts (5 by default) the reconciler stops trying to
+embed it. It then has no vector, so a semantic read does not find it. You can still read it by
+its id, with `conclusions/list`, and in a representation without `search_query`. The local
+embedding models do not refuse long text: they embed only its beginning.
+
 ## Where the loops run
 
 | Provider | Where the worker runs |
