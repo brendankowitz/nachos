@@ -41,9 +41,12 @@ internal static class ToolResult
     /// <param name="data">The result.</param>
     /// <param name="trimmable">
     /// The members to shorten when the result is over <see cref="MaxCharacters"/>, the most expendable first. Each keeps an
-    /// equal share, so that one huge member does not empty the others. Everything else must be small (ids and counts), so
-    /// that shortening these always makes it fit.
+    /// equal share, so that one huge member does not empty the others. Everything else should be small (ids and counts), so
+    /// that shortening these makes it fit.
     /// </param>
+    /// <exception cref="HttpRequestException">
+    /// The result is too long all the same. It is the failure of an answer that is too large, which <see cref="ToolErrors"/> maps.
+    /// </exception>
     public static CallToolResult Success(JsonObject data, params Part[] trimmable) => Create(data, trimmable, isError: false);
 
     public static CallToolResult Error(string code, string detail) =>
@@ -91,6 +94,12 @@ internal static class ToolResult
 
             Report("cut", cut);
             Report("omitted", omitted);
+        }
+
+        // What may not be shortened comes from the server too, which can send ids of any length.
+        if (Length(data) > MaxCharacters)
+        {
+            throw new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "The result is too large.");
         }
 
         // Only now, so that what was left out is never written.

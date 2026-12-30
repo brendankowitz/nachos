@@ -1,4 +1,5 @@
 using System.CommandLine;
+using System.Net;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -78,6 +79,14 @@ internal static class McpCommands
             ? address
             : null;
 
+    /// <summary>
+    /// Whether requests to the address stay on this machine: its host is <c>localhost</c>, which is also what .NET makes of the
+    /// host <c>loopback</c>, or a loopback address, of which Uri.IsLoopback does not know every IPv4 one written as IPv6.
+    /// </summary>
+    private static bool IsThisMachine(Uri address) =>
+        address.Host == "localhost" ||
+        (IPAddress.TryParse(address.Host, out var ip) && IPAddress.IsLoopback(ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip));
+
     private static async Task<int> RunAsync(Uri address, Action<NachosMcpOptions> switches, TextWriter error, CancellationToken ct)
     {
         var level = LogLevel.Warning;
@@ -111,7 +120,7 @@ internal static class McpCommands
             await error.WriteLineAsync($"warning: {KeyVariable} is not set, so requests carry no key. Only a server without authentication accepts them.");
         }
 
-        if (address.Scheme == Uri.UriSchemeHttp && !address.IsLoopback)
+        if (address.Scheme == Uri.UriSchemeHttp && !IsThisMachine(address))
         {
             await error.WriteLineAsync("warning: --server is an http URL of another machine, so the key and all data travel unencrypted. Use https.");
         }
@@ -135,7 +144,7 @@ internal static class McpCommands
             .UseSocketsHttpHandler((handler, _) =>
             {
                 // A proxy that the environment names is for other machines.
-                handler.UseProxy = !address.IsLoopback;
+                handler.UseProxy = !IsThisMachine(address);
                 // A slow answer is waited for, a server that cannot be reached is not.
                 handler.ConnectTimeout = ConnectTimeout;
                 // Each request has a connection of its own, which is closed after the answer. One that is kept can die unnoticed, as
