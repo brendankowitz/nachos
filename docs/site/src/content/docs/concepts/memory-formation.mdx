@@ -30,10 +30,10 @@ sequenceDiagram
   A->>S: One transaction: messages, memberships, work items, chunks
   A->>C: 201 with the stored messages
   Note over S,W: The unit is due at 512 tokens or after 30 minutes
-  W->>S: Claim the unit: take its lease, fencing token + 1
+  W->>S: Claim the unit: take its lease with a new fencing token
   S->>W: The unit's items, attempts + 1
-  W->>S: Read configuration, target messages, recent context
-  W->>L: Extract facts about the sender
+  W->>S: Read configuration, targets, recent context, who could read it
+  W->>L: Extract facts about the sender, per distinct view
   L->>W: Facts, each citing its source messages
   W->>E: Embed the facts
   W->>S: Per observer: exact, then nearest existing conclusion
@@ -52,10 +52,10 @@ The numbered arrows follow these steps:
    (`representation:{workspace}:{session}:{sender}`). A unit becomes due when its pending messages
    reach `Nachos:Deriver:EligibilityTokens` (512 by default) or its oldest message is
    `Nachos:Deriver:MaxAge` old (30 minutes by default).
-3. **Lease (4 and 5).** A consumer loop claims a due unit by taking its lease row and raising the
-   row's **fencing token**, and keeps renewing the lease while it works. A unit is held by one
+3. **Lease (4 and 5).** A consumer loop claims a due unit by taking its lease row with a new,
+   higher **fencing token**, and keeps renewing the lease while it works. A unit is held by one
    lease at a time and runs oldest item first; different units run in parallel. If the worker
-   dies, the lease expires, and the next claimer raises the token again, so the old worker can no
+   dies, the lease expires, and the next claimer takes a higher token, so the old worker can no
    longer commit.
 4. **Deriver (6 to 8).** The worker sends the sender's messages, marked as targets, with recent
    messages of the session as context. The chat model returns facts about the sender, each naming
@@ -64,6 +64,19 @@ The numbered arrows follow these steps:
    batch that mixes enabled and disabled messages, the disabled ones are sent as context and only
    the enabled ones are targets; a batch where every message is disabled is completed without
    calling a model.
+
+   An answer that the provider marks as filtered (`content_filter`) or cut off at the output limit
+   (`length`) is never stored, not even in part: the whole batch is tried again, and each try uses
+   up an attempt.
+
+   Each observer gets facts only from a request whose messages it could read. An observer that
+   joined late, or was away for a while, does not receive a detail from a message outside its
+   [membership windows](/nachos/concepts/observation-model/#membership-windows), even when the
+   sender agrees with that message later. Observers that could read the same messages share one
+   model call, so a batch that everyone could read makes one. Otherwise each distinct view gets its
+   own call, up to four, or up to the number of target messages when that is larger. Beyond that,
+   each target gets one call that shows only what all of its observers could read, so some context
+   can be missing. Conclusions stored before this rule was added are not checked again.
 5. **Deduplication (9 and 10).** Each fact is embedded, then compared, for each observer, with
    that observer's conclusions about the sender from the same session: an exact match first, then
    the nearest by embedding. A fact within `Nachos:Deriver:DedupMaxDistance` (cosine, 0.05 by
@@ -72,6 +85,15 @@ The numbered arrows follow these steps:
    `times_derived` is a Nachos extension). When the new fact is richer than the stored one, it
    replaces the conclusion's content. Existing conclusions are compared after extraction; they are
    not sent to the model.
+
+   A fact that the embedding model refuses (HTTP 400, 413 or 422, for example because it is too
+   long) is stored without a vector, for every observer, and costs the other facts of the batch
+   nothing. Lists and representations without a `search_query` include it, but semantic reads do
+   not, and only the same text is recognised as a duplicate of it. The reconciler tries to embed it
+   a few more times (`Reconciler:EmbeddingMaxAttempts`) and then leaves it as it is. To find
+   the refused facts, the worker first checks that the model still embeds a short test text, then
+   halves the refused request until each of them stands alone. If the model refuses the test text
+   too, or fails in any other way, nothing is stored and the batch is tried again.
 6. **Commit (11).** One transaction checks the fencing token, checks that the workspace and session
    are not being deleted, completes the work items, and writes the new conclusions, corroborations
    and replacements. A crash leaves either all of it or none of it, and a worker that lost its
@@ -109,7 +131,8 @@ sequenceDiagram
 ```
 
 A **reconciler** runs alongside the consumer. It embeds conclusions that were created
-without a vector (for example through the API while a model was unavailable) and message
+without a vector (for example through the API while a model was unavailable, or from a fact the
+model refused) and message
 chunks for [search](/nachos/concepts/search/), chunks messages stored before chunking existed, purges
 tombstoned conclusions, old completed queue items and expired idempotency keys after
 their retention period, reports the queue backlog gauges, and runs as a singleton
@@ -121,6 +144,13 @@ not block the rest of the queue. A model that is down, throttling or timing out,
 transient SQL failure (such as a deadlock or failover) and a model authorization failure
 do not use up attempts: the unit is released and retries for as long as the outage lasts. [Run the
 worker](/nachos/guides/run-the-worker/) shows how to redrive dead-lettered work.
+
+A summary the model did not finish (it hit its output limit, or the content filter cut it) is not
+saved: the unit fails and is retried like any other, and the earlier summary stays. For the output
+limit, the error names the setting to raise, `Nachos:Summary:MaxTokensShort` or
+`Nachos:Summary:MaxTokensLong`.
+A short and a long summary that fall due together are saved together: if one is cut on every attempt, the
+other is not saved either, and the next summary that falls due catches up.
 
 ## Dreaming
 
@@ -191,7 +221,8 @@ metadata also names the model that embedded it (`embedding_model`).
 
 A semantic read (`conclusions/query`, or a representation or context with `search_query`)
 answers `503` when the host has no embedding generator or the embedding service is
-unavailable; retry it later.
+unavailable; retry it later. While the host starts, until the embedding model has been checked against the database, it
+answers `503` "The embedding model has not yet been checked against the database; retry shortly." with `Retry-After: 5`.
 
 A conclusion you create through the API can hold up to 65,535 characters. That can be more
 than a hosted embedding model accepts. Such a conclusion is stored, but after

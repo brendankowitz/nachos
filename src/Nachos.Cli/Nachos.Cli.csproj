@@ -18,6 +18,8 @@
   <ItemGroup>
     <ProjectReference Include="..\Nachos.Core\Nachos.Core.csproj" />
     <ProjectReference Include="..\Nachos.Abstractions\Nachos.Abstractions.csproj" />
+    <ProjectReference Include="..\Nachos.Client\Nachos.Client.csproj" />
+    <ProjectReference Include="..\Nachos.Mcp\Nachos.Mcp.csproj" />
     <ProjectReference Include="..\DataLayer\Nachos.DataLayer.SqlServer\Nachos.DataLayer.SqlServer.csproj" />
   </ItemGroup>
 

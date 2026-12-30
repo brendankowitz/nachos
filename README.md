@@ -26,7 +26,7 @@
 
 The same `INachosClient` surface is implemented in-process and over HTTP. Storage is either a non-durable in-memory provider or SQL Server, with the schema owned by a database project. Authentication fails closed unless you explicitly disable it for local development.
 
-A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. Workspace chat, webhooks and scopes answer `501 Not Implemented`. There is no MCP server yet. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
+A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. MCP clients can use the same memory through tools, at `/mcp` on the API or through `nachos mcp`. Workspace chat, webhooks and scopes answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
 
 ## ✨ What works today
 
@@ -75,6 +75,13 @@ See [Dialectic chat and reasoning levels](https://brendankowitz.github.io/nachos
 - **Evidence.** The offline eval comparison is wiring evidence only: it measures no model quality and does not compare with M4. The live M4-versus-M5 comparison is **outstanding** and is a release prerequisite: a controlled comparison on matched scenarios with the same models and settings, which the current harness and the default live workflow and settings do not produce (a default live run does not schedule a dream) and which needs an owner-decided scenario set and procedure outside M5. Nothing here claims that dreaming improves answers.
 
 See [Dreaming](https://brendankowitz.github.io/nachos/concepts/dreaming/).
+
+### 🔧 MCP server
+
+- **Memory as tools.** An MCP client can use the same memory at `/mcp` on the API, or through `nachos mcp` on your machine. The API authorizes every call with the caller's own key.
+- **Deletes and dreams are off** until you turn them on.
+
+See [Connect an MCP client](https://brendankowitz.github.io/nachos/guides/mcp/).
 
 ### 🧩 Embeddable .NET library
 
@@ -256,7 +263,7 @@ Register this **instead of** in-process `AddNachos`. Do not embed a key in sourc
 
 ## Command line
 
-The `nachos` CLI is bootstrap tooling. It is run from source (it is not packaged as a .NET tool yet):
+The `nachos` CLI holds the bootstrap tooling and an MCP server for the user's machine. It is run from source (it is not packaged as a .NET tool yet):
 
 ```bash
 dotnet run --project src/Nachos.Cli -- --help
@@ -273,6 +280,9 @@ dotnet run --project src/Nachos.Cli -- --help
 | `grants list --connection <cs> [--object-id <id>]` | Prints grants as JSON. |
 | `embeddings reset --connection <cs> --model <id> [--batch-size <n>]` | Records another embedding model for the database and clears the stored vectors, so that the reconciler embeds again. Stop every API and worker first. |
 | `models fetch <model> [--dir <directory>]` | Downloads a local embedding model and checks its files against pinned hashes. |
+| `mcp --server <url> [--enable-deletes] [--enable-dreams]` | Runs an MCP server over standard input and output, for an MCP client to start. Takes the key from `NACHOS_API_KEY`. Logs go to standard error, at `Warning` unless `Logging__LogLevel__Default` names another level. |
+
+To connect an MCP client, through `nachos mcp` or to `/mcp` on the API, see [Connect an MCP client](https://brendankowitz.github.io/nachos/guides/mcp/).
 
 Run `--help` on any command for the full options. The API accepts a minted token when its signing ring contains the same key id and secret.
 
@@ -313,8 +323,9 @@ The [Architecture](https://brendankowitz.github.io/nachos/architecture/) page ha
 | [`Nachos.DataLayer.SqlServer`](src/DataLayer/Nachos.DataLayer.SqlServer) | SQL Server provider and the `SchemaDeployer`. |
 | [`Nachos.DataLayer.SqlServer.Database`](src/DataLayer/Nachos.DataLayer.SqlServer.Database) and [`.Sql2025`](src/DataLayer/Nachos.DataLayer.SqlServer.Database.Sql2025) | Database projects that own the DDL and produce the embedded dacpacs. |
 | [`Nachos.Api`](src/Nachos.Api) | ASP.NET Core minimal API for `/v3`, authentication and idempotency. |
+| [`Nachos.Mcp`](src/Nachos.Mcp) | The MCP tools, served by the API at `/mcp` and by the CLI over stdio. |
 | [`Nachos.Client`](src/Nachos.Client) | HTTP implementation of `INachosClient`. |
-| [`Nachos.Cli`](src/Nachos.Cli) | The `nachos` bootstrap command line. |
+| [`Nachos.Cli`](src/Nachos.Cli) | The `nachos` command line: bootstrap tooling and the stdio MCP server. |
 | [`Nachos.Worker`](src/Nachos.Worker) | Background host for the queue consumer (Deriver, summarizer, dreams, deletion jobs), the dream scheduler and the reconciler; SQL Server only. |
 | [`Nachos.AppHost`](src/Nachos.AppHost) | Aspire local-development host (SQL Server 2025, the API and the worker). |
 | [`Nachos.ServiceDefaults`](src/Nachos.ServiceDefaults) | OpenTelemetry, health checks, shared service defaults. |
@@ -334,7 +345,7 @@ A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScr
 
 ## Third-party licenses
 
-[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime, `Microsoft.SqlServer.Types`, the tokenizer and its Unicode 16.0.0 data. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime, `Microsoft.SqlServer.Types`, the tokenizer and its Unicode 16.0.0 data, and the MCP C# SDK with its license text. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
 
 ## Roadmap
 

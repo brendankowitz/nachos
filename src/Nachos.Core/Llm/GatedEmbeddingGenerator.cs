@@ -9,6 +9,9 @@ internal sealed class GatedEmbeddingGenerator(IEmbeddingGenerator<string, Embedd
     /// <summary>The generator behind the gate, for the startup probe, which must never wait on the gate it decides about.</summary>
     public IEmbeddingGenerator<string, Embedding<float>> Ungated => InnerGenerator;
 
+    /// <summary>False while a request would wait. A request checks this, because it must answer rather than wait.</summary>
+    public bool IsOpen => gate.IsOpen;
+
     public override async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
         IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
     {

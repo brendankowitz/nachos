@@ -162,7 +162,8 @@ offer none. At `minimal`, the list may name only `search_conclusions` and `searc
 Tool argument errors are returned to the model so it can correct the call.
 Unexpected tool exceptions fail the request with `500`, except transient embedding failures
 in semantic reads, which return `503` with `Retry-After: 30`. That same `503` applies to a
-transient embedding failure during prefetch.
+transient embedding failure during prefetch. While the host starts, until the embedding model has been checked against
+the database, both answer `503` with `Retry-After: 5`.
 
 ## Streaming
 
@@ -274,7 +275,7 @@ policy hid. A conclusion listed with its full `content` may have been given to t
 | `422` | The body is invalid, a field is unsupported, the schema is rejected, the fixed input cannot fit the budget, or a structured answer is invalid and the retry fails validation or cannot fit. Also a prompt the provider's content filter refused. |
 | `500` | An unexpected failure (including a permanent error from the model provider, or an unexpected tool exception), or stored custom instructions over their limit. |
 | `502` | The model replied without a usable answer: filtered, blank, or a structured answer cut at the output limit. |
-| `503` | The service is running without a chat model, or the chat model or an embedding call failed transiently (throttled, unavailable, unreachable or timed out). The transient failures send `Retry-After: 30`. |
+| `503` | The service is running without a chat model, or the chat model or an embedding call failed transiently (throttled, unavailable, unreachable or timed out). The transient failures send `Retry-After: 30`. It also answers `503` while the host starts, until the embedding model has been checked against the database, with `Retry-After: 5`. |
 
 These statuses apply until a stream sends its first frame. After it, every failure closes
 the connection without the terminal `done` frame, so a failed stream never ends like a

@@ -14,8 +14,10 @@ namespace Nachos.Core.Deriver;
 /// <remarks>
 /// A fact is a duplicate when its normalized content equals an existing conclusion's, or when its embedding is within
 /// <see cref="DeriverOptions.DedupMaxDistance"/> of one. A duplicate corroborates the conclusion, or replaces its content
-/// when the fact is richer (see <see cref="IsRicher"/>). Facts of the batch are also checked against each other, so
-/// duplicates within one batch insert once. Reads only; nothing is written until the caller commits the result.
+/// when the fact is richer (see <see cref="IsRicher"/>). A fact without an embedding, or a conclusion still without one, only
+/// matches by content. Facts of the batch are also checked against each other, so duplicates within one batch insert once.
+/// Reads only; nothing is written until the caller commits the result. The store is therefore asked once for each distinct
+/// content, while every statement of a repeated one is still weighed in its place.
 /// </remarks>
 public sealed partial class ConclusionDeduplicator
 {
@@ -40,6 +42,7 @@ public sealed partial class ConclusionDeduplicator
     /// <summary>
     /// Deduplicates <paramref name="facts"/> against the collection of <paramref name="observerName"/> about
     /// <paramref name="observedName"/>, restricted to <paramref name="sessionName"/>.
+    /// The facts come in the order they were stated, and those with the same content have the same embedding.
     /// </summary>
     public async Task<DeduplicationResult> DeduplicateAsync(
         string workspaceName,
@@ -56,10 +59,17 @@ public sealed partial class ConclusionDeduplicator
         var matchedOrder = new List<string>();
         var matchedSources = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
 
+        var lookups = new Dictionary<string, ConclusionRecord?>(StringComparer.Ordinal);
+
         foreach (var fact in facts)
         {
-            var existing = await FindExistingAsync(workspaceName, observerName, observedName, sessionName, fact, ct)
-                .ConfigureAwait(false);
+            if (!lookups.TryGetValue(fact.Content, out var existing))
+            {
+                existing = await FindExistingAsync(workspaceName, observerName, observedName, sessionName, fact, ct)
+                    .ConfigureAwait(false);
+                lookups.Add(fact.Content, existing);
+            }
+
             if (existing is not null)
             {
                 if (!matched.TryGetValue(existing.PublicId, out var replacement))
@@ -108,20 +118,20 @@ public sealed partial class ConclusionDeduplicator
         var exact = await _store.Conclusions.FindExactAsync(
             workspaceName, observerName, observedName, ConclusionLevel.Explicit, fact.Content, sessionName, ct)
             .ConfigureAwait(false);
-        if (exact is not null)
+        if (exact is not null || fact.Embedding is not { } embedding)
         {
             return exact;
         }
 
         var nearest = await _store.Conclusions.FindNearestAsync(
-            workspaceName, observerName, observedName, ConclusionLevel.Explicit, fact.Embedding, _maxDistance, sessionName, ct)
+            workspaceName, observerName, observedName, ConclusionLevel.Explicit, embedding, _maxDistance, sessionName, ct)
             .ConfigureAwait(false);
         return nearest?.Conclusion;
     }
 
     private bool IsSameFact(DerivedFact a, DerivedFact b) =>
         string.Equals(a.Content, b.Content, StringComparison.Ordinal)
-        || CosineDistance(a.Embedding.Span, b.Embedding.Span) <= _maxDistance;
+        || (a.Embedding is { } x && b.Embedding is { } y && CosineDistance(x.Span, y.Span) <= _maxDistance);
 
     /// <summary>
     /// A fact is richer than another when it is longer and keeps every word of it, so replacing loses nothing.

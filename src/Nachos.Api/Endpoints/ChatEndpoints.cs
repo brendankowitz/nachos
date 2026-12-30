@@ -13,6 +13,7 @@ using Nachos.Api.Json;
 using Nachos.Core;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.StructuredOutput;
+using Nachos.Core.Llm;
 
 namespace Nachos.Api.Endpoints;
 

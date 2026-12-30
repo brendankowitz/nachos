@@ -77,10 +77,7 @@ internal sealed class WorkQueueState
         Remove(others.Where(item => item.IsOpen).ToHashSet());
         foreach (var workUnitKey in fenced)
         {
-            if (_leases.TryGetValue(workUnitKey, out var lease))
-            {
-                _leases[workUnitKey] = lease with { FencingToken = ++_lastFencingToken };
-            }
+            _leases.Remove(workUnitKey);
         }
     }
 
