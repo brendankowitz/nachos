@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
+using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 
 namespace Nachos.Mcp;
@@ -41,8 +42,19 @@ internal sealed class ConclusionTools(ToolClient client)
         CancellationToken cancellationToken = default)
     {
         var request = new ConclusionQuery(query, Listing.AtMost(Listing.MaxSize, limit, "limit"), Filters: filters);
-        var found = await client.CallAsync(c => c.QueryConclusionsAsync(workspace_id, request, cancellationToken)).ConfigureAwait(false);
-        return Listing.Entries(new() { ["workspace_id"] = workspace_id }, "conclusions", found, Listing.Conclusion);
+        try
+        {
+            var found = await client.CallAsync(c => c.QueryConclusionsAsync(workspace_id, request, cancellationToken)).ConfigureAwait(false);
+            return Listing.Entries(new() { ["workspace_id"] = workspace_id }, "conclusions", found, Listing.Conclusion);
+        }
+        catch (RequestValidationException error)
+        {
+            throw new RequestValidationException([.. error.Errors.Select(NamedAsHere)], error);
+        }
+
+        // REST calls the limit top_k, a name the caller of this tool has never seen.
+        static ValidationError NamedAsHere(ValidationError error) =>
+            error.Loc is ["body", "top_k"] ? error with { Loc = ["body", "limit"] } : error;
     }
 
     [McpServerTool(Name = "conclusion_get", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]

@@ -70,6 +70,21 @@ public sealed class McpReadToolTests
         }
     }
 
+    // REST refuses it, after authorization, and its error must name an argument the tool has.
+    [Fact]
+    public async Task ALimitBelowOne_IsRefusedUnderTheNameOfTheArgument()
+    {
+        using var host = McpHost.Create();
+        var seeded = await host.SeedAll();
+        foreach (var tool in With(host, "limit"))
+        {
+            var arguments = McpHost.Required(tool, seeded);
+            arguments["limit"] = 0;
+            Code(await Call(host, tool.ProtocolTool.Name, arguments))
+                .ShouldBe("invalid: body.limit: Input should be greater than or equal to 1", tool.ProtocolTool.Name);
+        }
+    }
+
     // The object is the caller's own filter: REST judges what is in it, and only the object itself is ours to refuse.
     [Fact]
     public async Task Filters_ReachRestAsTheyAre()
