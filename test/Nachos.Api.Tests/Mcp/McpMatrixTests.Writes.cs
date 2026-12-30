@@ -177,6 +177,64 @@ public sealed partial class McpMatrixTests
         await sides.Dreams();
     }
 
+    /// <summary>
+    /// The calls that change something on a host with the usual data, for the tools that say a repeated call changes nothing
+    /// more. Every optional argument is given.
+    /// </summary>
+    private static readonly Dictionary<string, string> Repeatable = new()
+    {
+        ["peer_create"] = """{"workspace_id":"A","peer_id":"new","metadata":{"a":1}}""",
+        ["peer_set_card"] = """{"workspace_id":"A","peer_id":"p1","peer_card":["new"],"target":"p2"}""",
+        ["session_create"] = """{"workspace_id":"A","session_id":"new","metadata":{"a":1},"peers":[{"peer_id":"p1","observe_me":false,"observe_others":true},{"peer_id":"new"}]}""",
+        ["session_add_peers"] = """{"workspace_id":"A","session_id":"s1","peers":[{"peer_id":"p1","observe_me":false,"observe_others":true},{"peer_id":"new"}]}""",
+        ["session_remove_peers"] = """{"workspace_id":"A","session_id":"s1","peer_ids":["p1"]}""",
+        ["session_delete"] = """{"workspace_id":"A","session_id":"s1"}""",
+        ["conclusion_delete"] = """{"workspace_id":"A","conclusion_id":"{c1}"}""",
+    };
+
+    [Fact]
+    public async Task ATool_ThatSaysItIsIdempotent_ChangesNothingMoreTheSecondTime()
+    {
+        string[] idempotent;
+        using (var any = McpHost.Create())
+        {
+            idempotent = [.. any.Tools().Where(tool => tool.ProtocolTool.Annotations!.IdempotentHint == true).Select(tool => tool.ProtocolTool.Name)];
+        }
+
+        idempotent.ShouldNotBeEmpty();
+        foreach (var name in idempotent)
+        {
+            using var host = McpHost.Create();
+            var seeded = await host.SeedAll();
+            var tool = host.Tools().Single(tool => tool.ProtocolTool.Name == name);
+            var reads = tool.ProtocolTool.Annotations!.ReadOnlyHint == true;
+            var arguments = reads ? McpHost.Required(tool, seeded) : JsonNode.Parse(seeded.Fill(Repeatable[name]))!.AsObject();
+            if (!reads)
+            {
+                tool.ProtocolTool.InputSchema.GetProperty("properties").EnumerateObject().Select(argument => argument.Name)
+                    .ShouldBe(arguments.Select(argument => argument.Key), ignoreOrder: true, name);
+            }
+
+            await using var mcp = await host.Connect(AuthHost.Key("admin"));
+            var before = await Everything();
+            var first = await Result();
+            var once = await Everything();
+            var second = await Result();
+
+            (await Everything()).ShouldBe(once, name);
+            second.ShouldBe(first, name);
+            (once == before).ShouldBe(reads, name + ": the first call must change something, or the second proves nothing");
+
+            async Task<string> Everything() => (await Sides.Stored(host)).ToJsonString();
+            async Task<string> Result()
+            {
+                var result = await mcp.CallToolAsync(name, arguments.ToDictionary(argument => argument.Key, argument => (object?)argument.Value));
+                (result.IsError == true).ShouldBeFalse($"{name}: {result.StructuredContent}");
+                return result.StructuredContent!.Value.GetRawText();
+            }
+        }
+    }
+
     /// <summary>An optional argument that changes what is stored, over REST and through the tool, when the call is made twice.</summary>
     private static readonly (string Argument, Call Without, Call With)[] OptionalWrites =
     [
@@ -357,7 +415,7 @@ public sealed partial class McpMatrixTests
             _ => node.DeepClone(),
         };
 
-        private static async Task<JsonObject> Stored(AuthHost host)
+        internal static async Task<JsonObject> Stored(AuthHost host)
         {
             var state = new JsonObject();
             var peers = await Read("POST", "/peers/list?size=100");
