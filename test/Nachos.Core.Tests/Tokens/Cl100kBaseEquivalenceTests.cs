@@ -198,6 +198,18 @@ public sealed class Cl100kBaseEquivalenceTests
         var cuts = Enumerable.Range(0, tokens.Count + 1)
             .Where(n => n == 0 || n == tokens.Count || tokens[n - 1].Offset.End.Value <= tokens[n].Offset.Start.Value)
             .ToList();
+        // The capped encode, and both capped cuts, are the package's.
+        var ids = ours.EncodeToIds(text, limit, out var normalized, out var consumed);
+        ids.ShouldBe(stock.EncodeToIds(text, limit, out var stockNormalized, out var stockConsumed), because);
+        (normalized, consumed).ShouldBe((stockNormalized, stockConsumed), because);
+        ours.EncodeToTokens(text, out _).Count.ShouldBe(tokens.Count, because);
+        ours.GetIndexByTokenCount(text, limit, out _, out var fromStart)
+            .ShouldBe(stock.GetIndexByTokenCount(text, limit, out _, out var stockFromStart), because);
+        fromStart.ShouldBe(stockFromStart, because);
+        ours.GetIndexByTokenCountFromEnd(text, limit, out _, out var fromEnd)
+            .ShouldBe(stock.GetIndexByTokenCountFromEnd(text, limit, out _, out var stockFromEnd), because);
+        fromEnd.ShouldBe(stockFromEnd, because);
+
         var first = cuts.Last(n => n <= limit);
         ours.GetIndexByTokenCount(text, limit, out _, out var count)
             .ShouldBe(first == 0 ? 0 : tokens[first - 1].Offset.End.Value, because);
