@@ -82,7 +82,7 @@ public sealed class MessageChunker
     /// the rest of a long one is never tokenized.
     /// </summary>
     /// <remarks>
-    /// It is usually the first of <see cref="Chunk(string)"/>. It need not be: a normalizing (BERT) tokenizer can cut a
+    /// It is usually the first of <see cref="Chunk(string, CancellationToken)"/>. It need not be: a normalizing (BERT) tokenizer can cut a
     /// prefix differently from the whole text, and content past the cap is not read. An embedding query needs no exact
     /// boundary.
     /// </remarks>
