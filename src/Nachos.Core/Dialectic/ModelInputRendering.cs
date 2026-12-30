@@ -20,19 +20,20 @@ public static class ModelInputRendering
     /// <paramref name="messages"/> (each role, then each content's text, call ids, names, arguments and results as JSON).
     /// </summary>
     /// <exception cref="NotSupportedException">A content or tool kind cannot be measured.</exception>
-    public static int Count(ITokenCounter counter, IEnumerable<ChatMessage> messages, IEnumerable<AITool>? tools)
+    public static int Count(
+        ITokenCounter counter, IEnumerable<ChatMessage> messages, IEnumerable<AITool>? tools, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(counter);
         ArgumentNullException.ThrowIfNull(messages);
         var total = 0;
         foreach (var tool in tools ?? [])
         {
-            total += Sum(counter, DeclarationOf(tool));
+            total += Sum(counter, DeclarationOf(tool), cancellationToken);
         }
 
         foreach (var message in messages)
         {
-            total += Sum(counter, Parts(message));
+            total += Sum(counter, Parts(message), cancellationToken);
         }
 
         return total;
@@ -51,7 +52,8 @@ public static class ModelInputRendering
     public static string ResultJson(object? result) =>
         result as string ?? JsonSerializer.Serialize(result, AIJsonUtilities.DefaultOptions);
 
-    private static int Sum(ITokenCounter counter, IEnumerable<string> parts) => parts.Sum(counter.Count);
+    private static int Sum(ITokenCounter counter, IEnumerable<string> parts, CancellationToken cancellationToken) =>
+        parts.Sum(part => counter.Count(part, cancellationToken));
 
     private static IReadOnlyList<string> DeclarationOf(AITool tool) => tool is AIFunctionDeclaration declaration
         ? Declaration(declaration.Name, declaration.Description, declaration.JsonSchema)

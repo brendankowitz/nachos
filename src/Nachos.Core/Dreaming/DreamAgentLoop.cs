@@ -123,7 +123,7 @@ public sealed class DreamAgentLoop
             new(ChatRole.System, systemPrompt.Render(new Dictionary<string, string>())),
             new(ChatRole.User, userContext.ToUserMessage()),
         ];
-        if (!budget.TryCharge(Count(transcript, toolset)))
+        if (!budget.TryCharge(Count(transcript, toolset, ct)))
         {
             throw new DreamSpecialistException(
                 $"The {agent} prompt, context and tool declarations do not fit Dream:MaxInputTokens.", reason: null);
@@ -220,7 +220,7 @@ public sealed class DreamAgentLoop
         CancellationToken ct)
     {
         // A call that may run is held at the longest answer it can get without sending a row, so that answer always fits.
-        var mayRun = BoundDialecticTool.LongestResultWithoutRows(_tokenCounter);
+        var mayRun = BoundDialecticTool.LongestResultWithoutRows(_tokenCounter, ct);
         var planned = calls.Select((call, index) =>
         {
             // A call that will not run is answered with a fixed error; one that may run is held until it does.
@@ -233,7 +233,7 @@ public sealed class DreamAgentLoop
             return (Call: call, Tool: tool, Held: held);
         }).ToList();
         var reserve = new ChatMessage(ChatRole.Tool, [.. planned.Select(p => new FunctionResultContent(p.Call.CallId, p.Held))]);
-        if (!budget.TryCharge(Count([reply, reserve])))
+        if (!budget.TryCharge(Count([reply, reserve], ct: ct)))
         {
             return null;
         }
@@ -254,16 +254,16 @@ public sealed class DreamAgentLoop
                 {
                     // No longer than what the call was held at.
                     result = BoundDialecticTool.NotRunResult;
-                    budget.Refund(_tokenCounter.Count(held) - _tokenCounter.Count(result));
+                    budget.Refund(_tokenCounter.Count(held, ct) - _tokenCounter.Count(result, ct));
                 }
                 else if (tool is not null)
                 {
-                    budget.Refund(_tokenCounter.Count(held));
+                    budget.Refund(_tokenCounter.Count(held, ct));
                     result = ModelInputRendering.ResultJson(
                         await tool.InvokeAsync(new AIFunctionArguments(call.Arguments), ct).ConfigureAwait(false));
                     // A read tool charged its normal result on its exact text; an error, or any other tool's result, is charged here.
                     var charged = tool is BoundDialecticTool && !IsError(result);
-                    if (!charged && !budget.TryCharge(_tokenCounter.Count(result)))
+                    if (!charged && !budget.TryCharge(_tokenCounter.Count(result, ct)))
                     {
                         throw new DreamSpecialistException(
                             $"The {call.Name} result did not fit Dream:MaxInputTokens after the tool ran.", reason: null);
@@ -293,8 +293,8 @@ public sealed class DreamAgentLoop
 
     private static bool IsError(string result) => JsonNode.Parse(result) is JsonObject json && json.ContainsKey("error");
 
-    private int Count(IEnumerable<ChatMessage> messages, IEnumerable<AITool>? tools = null) =>
-        ModelInputRendering.Count(_tokenCounter, messages, tools);
+    private int Count(IEnumerable<ChatMessage> messages, IEnumerable<AITool>? tools = null, CancellationToken ct = default) =>
+        ModelInputRendering.Count(_tokenCounter, messages, tools, ct);
 
     private static PromptTemplate Load(string file) =>
         PromptTemplate.LoadEmbedded(typeof(DreamAgentLoop).Assembly, PromptPrefix + file);

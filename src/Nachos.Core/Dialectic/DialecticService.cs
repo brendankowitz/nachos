@@ -165,7 +165,7 @@ public sealed partial class DialecticService
             var answer = gathered.EarlyAnswer;
             if (answer is null)
             {
-                RequireFits(synthesis);
+                RequireFits(synthesis, ct);
                 answer = await synthesis.Pipeline.GetResponseAsync(synthesis.Input, synthesis.Options, ct).ConfigureAwait(false);
             }
 
@@ -207,7 +207,7 @@ public sealed partial class DialecticService
         }
         else
         {
-            RequireFits(synthesis);
+            RequireFits(synthesis, ct);
             // Blank text is held back until text that is not blank follows, so a blank answer fails before the first frame.
             var held = new StringBuilder();
             var sent = false;
@@ -306,16 +306,16 @@ public sealed partial class DialecticService
         var level = _settings.Levels.For(request.Level);
         var tools = _toolset.For(ToolNames(request.Level, level), context);
 
-        var instructions = Instructions(configuration);
+        var instructions = Instructions(configuration, ct);
         var system = SystemMessage(instructions.Select(i => i.Text));
         var document = new InputDocument(
             request.Query, request.ObserverName, request.ObservedName, request.Level, request.SessionName);
         var synthesisInstruction = SynthesisInstruction(format);
-        var documentTokens = ChargeFixedPart(budget, system, document, synthesisInstruction, tools, instructions, format);
+        var documentTokens = ChargeFixedPart(budget, system, document, synthesisInstruction, tools, instructions, format, ct);
 
         var entryTokens = await PrefetchAsync(request, context, document, documentTokens, ct).ConfigureAwait(false);
         var historyTokens = await AddSessionHistoryAsync(request, budget, document, ct).ConfigureAwait(false);
-        List<ChatMessage> transcript = [system, CountWhole(budget, document, documentTokens + entryTokens + historyTokens)];
+        List<ChatMessage> transcript = [system, CountWhole(budget, document, documentTokens + entryTokens + historyTokens, ct)];
         evidence.RecordConclusions([.. document.Explicit, .. document.HigherLevel]);
         evidence.RecordMessages(document.History);
         if (document.Card is not null)
@@ -353,20 +353,21 @@ public sealed partial class DialecticService
         ChatMessage synthesisInstruction,
         IReadOnlyList<AIFunction> tools,
         IReadOnlyList<Instruction> instructions,
-        ResponseFormatSchema? format)
+        ResponseFormatSchema? format,
+        CancellationToken ct)
     {
         var emptyDocument = new ChatMessage(ChatRole.User, document.Render());
-        var fixedTokens = Count([system, emptyDocument, synthesisInstruction], tools);
+        var fixedTokens = Count([system, emptyDocument, synthesisInstruction], ct, tools);
         if (budget.TryCharge(fixedTokens))
         {
-            return Count([emptyDocument]);
+            return Count([emptyDocument], ct);
         }
 
         var limit = _settings.MaxInputTokens;
         var capped = fixedTokens - instructions.Sum(i => Math.Max(0, i.Tokens - _maxInstructionTokens));
         if (capped > limit)
         {
-            var schemaTokens = format is null ? 0 : Count([synthesisInstruction]) - Count([SynthesisInstruction(null)]);
+            var schemaTokens = format is null ? 0 : Count([synthesisInstruction], ct) - Count([SynthesisInstruction(null)], ct);
             var (location, field) = format is not null && capped - schemaTokens <= limit
                 ? (new object[] { "body", "response_format" }, "The response_format schema")
                 : (new object[] { "body", "query" }, "The query");
@@ -411,8 +412,11 @@ public sealed partial class DialecticService
     {
         var take = request.Level == ReasoningLevel.Minimal ? MinimalPrefetch : Prefetch;
         // Without a generator the reads are newest first; with one, the query's first chunk ranks them, as in S/context.
-        // It is embedded once, whatever the number of reads that rank by it.
-        var search = _embeddings is null ? null : _chunker?.Chunk(request.Query) is [var first, ..] ? first : request.Query;
+        // Its first chunk is embedded once, whatever the number of reads that rank by it. A blank query has nothing to
+        // search for.
+        var search = _embeddings is null || string.IsNullOrWhiteSpace(request.Query)
+            ? null
+            : _chunker?.FirstChunk(request.Query, ct) ?? request.Query;
         ReadOnlyMemory<float>? vector = search is null ? null : await QueryEmbedding.EmbedAsync(_embeddings, search, ct).ConfigureAwait(false);
         var explicitRows = await RankAsync(request, LevelIs(ConclusionLevelNames.Explicit), take, search, vector, ct).ConfigureAwait(false);
         IReadOnlyList<ConclusionRecord> higherRows = [];
@@ -450,7 +454,7 @@ public sealed partial class DialecticService
         var charged = 0;
         bool Admit(string json)
         {
-            var tokens = _tokenCounter.Count(json);
+            var tokens = _tokenCounter.Count(json, ct);
             if (tokens > share || !budget.TryCharge(tokens))
             {
                 return false;
@@ -483,7 +487,7 @@ public sealed partial class DialecticService
         }
 
         // With every entry removed the rendered share is zero, so this ends.
-        int Rendered() => Count([new ChatMessage(ChatRole.User, document.Render())]) - emptyDocumentTokens;
+        int Rendered() => Count([new ChatMessage(ChatRole.User, document.Render())], ct) - emptyDocumentTokens;
         var rendered = Rendered();
         while (rendered > halfShare)
         {
@@ -540,13 +544,13 @@ public sealed partial class DialecticService
     /// to that count, removing the last-admitted entry (the oldest history message, then the worst-ranked row, then the
     /// card) while it does not fit. With every entry removed it is the fixed part's document, which fits.
     /// </summary>
-    private ChatMessage CountWhole(InputBudget budget, InputDocument document, int charged)
+    private ChatMessage CountWhole(InputBudget budget, InputDocument document, int charged, CancellationToken ct)
     {
         budget.Refund(charged);
         while (true)
         {
             var message = new ChatMessage(ChatRole.User, document.Render());
-            if (budget.TryCharge(Count([message])))
+            if (budget.TryCharge(Count([message], ct)))
             {
                 return message;
             }
@@ -576,7 +580,7 @@ public sealed partial class DialecticService
             if (calls.Count == 0)
             {
                 // An answer that does not fit is not sent to a synthesis; without a schema it still answers.
-                if (context.Budget.TryCharge(Count([reply])))
+                if (context.Budget.TryCharge(Count([reply], ct)))
                 {
                     transcript.Add(reply);
                 }
@@ -623,7 +627,7 @@ public sealed partial class DialecticService
         var before = budget.Remaining;
         var limit = _settings.MaxToolCallsPerRound;
         // A call that may run is reserved at the longest answer it can get without sending a row.
-        var mayRun = BoundDialecticTool.LongestResultWithoutRows(_tokenCounter);
+        var mayRun = BoundDialecticTool.LongestResultWithoutRows(_tokenCounter, ct);
         var planned = calls.Select((call, index) =>
         {
             // A call that will not run is answered with a fixed error; one that may run is held until it does.
@@ -636,7 +640,7 @@ public sealed partial class DialecticService
             return (Call: call, Tool: tool, Held: held);
         }).ToList();
         var reserve = new ChatMessage(ChatRole.Tool, [.. planned.Select(p => new FunctionResultContent(p.Call.CallId, p.Held))]);
-        if (!budget.TryCharge(Count([reply, reserve])))
+        if (!budget.TryCharge(Count([reply, reserve], ct)))
         {
             return null;
         }
@@ -654,11 +658,11 @@ public sealed partial class DialecticService
             }
             else if (tool is not null)
             {
-                budget.Refund(_tokenCounter.Count(held));
+                budget.Refund(_tokenCounter.Count(held, ct));
                 result = ModelInputRendering.ResultJson(
                     await tool.InvokeAsync(new AIFunctionArguments(call.Arguments), ct).ConfigureAwait(false));
                 // A normal result was charged by the tool on its exact text; an argument error is the loop's to charge.
-                if (IsError(result) && !budget.TryCharge(_tokenCounter.Count(result)))
+                if (IsError(result) && !budget.TryCharge(_tokenCounter.Count(result, ct)))
                 {
                     return Drop(budget, before, context.Evidence);
                 }
@@ -668,7 +672,7 @@ public sealed partial class DialecticService
         }
 
         var toolMessage = new ChatMessage(ChatRole.Tool, results);
-        var roundTokens = Count([reply, toolMessage]);
+        var roundTokens = Count([reply, toolMessage], ct);
         if (roundTokens > before)
         {
             return Drop(budget, before, context.Evidence);
@@ -693,7 +697,7 @@ public sealed partial class DialecticService
     private async Task<string> SynthesizeStructuredAsync(
         Synthesis synthesis, ResponseFormatSchema format, DialecticTelemetry.ChatScope chat, CancellationToken ct)
     {
-        RequireFits(synthesis);
+        RequireFits(synthesis, ct);
         var answer = await StructuredAttemptAsync(synthesis, synthesis.Input, ct).ConfigureAwait(false);
         var verdict = format.Validate(answer);
         if (verdict is StructuredOutputResult.Invalid invalid)
@@ -704,7 +708,7 @@ public sealed partial class DialecticService
                 new ChatMessage(ChatRole.Assistant, answer),
                 new ChatMessage(ChatRole.User, Render(SynthesisPrompts.Retry, "validation_error", invalid.Reason)),
             ];
-            if (Fits(retry, out _))
+            if (Fits(retry, ct, out _))
             {
                 answer = await StructuredAttemptAsync(synthesis, retry, ct).ConfigureAwait(false);
                 verdict = format.Validate(answer);
@@ -762,9 +766,9 @@ public sealed partial class DialecticService
     /// Budget item 5: the synthesis and its retry offer no tools, so each is decided by recounting the complete request
     /// it sends, never by the running balance, which still holds the declarations' charge.
     /// </summary>
-    private bool Fits(IReadOnlyList<ChatMessage> request, out int tokens)
+    private bool Fits(IReadOnlyList<ChatMessage> request, CancellationToken ct, out int tokens)
     {
-        tokens = Count(request);
+        tokens = Count(request, ct);
         return tokens <= _settings.MaxInputTokens;
     }
 
@@ -773,9 +777,9 @@ public sealed partial class DialecticService
     /// no longer sends; one that does not is a broken invariant, logged and failed before any synthesis call.
     /// </summary>
     /// <exception cref="InvalidOperationException">The synthesis request is over the budget.</exception>
-    private void RequireFits(Synthesis synthesis)
+    private void RequireFits(Synthesis synthesis, CancellationToken ct)
     {
-        if (Fits(synthesis.Input, out var tokens))
+        if (Fits(synthesis.Input, ct, out var tokens))
         {
             return;
         }
@@ -838,7 +842,7 @@ public sealed partial class DialecticService
     }
 
     /// <summary>The general and the dialectic custom instructions that are set, each its own part of the system message.</summary>
-    private List<Instruction> Instructions(ResolvedConfiguration configuration) =>
+    private List<Instruction> Instructions(ResolvedConfiguration configuration, CancellationToken ct) =>
     [
         .. new[]
             {
@@ -847,19 +851,19 @@ public sealed partial class DialecticService
             }
             .Where(instruction => !string.IsNullOrWhiteSpace(instruction.Value.Value))
             .Select(instruction => new Instruction(instruction.Setting, instruction.Value.Source, instruction.Value.Value!,
-                CountInstruction(instruction.Setting, instruction.Value.Source, instruction.Value.Value!))),
+                CountInstruction(instruction.Setting, instruction.Value.Source, instruction.Value.Value!, ct))),
     ];
 
     /// <summary>
-    /// The tokens of a stored instruction. Its characters are checked first, as a write checks them: counting a very long
-    /// text stored before that limit, or by another writer, can take time that grows with the square of its length.
+    /// The tokens of a stored instruction. Its characters are checked first, as a write checks them: a text stored before that
+    /// limit, or by another writer, can be far longer than any that is accepted now.
     /// </summary>
-    private int CountInstruction(string setting, string source, string text)
+    private int CountInstruction(string setting, string source, string text, CancellationToken ct)
     {
         var maxCharacters = (long)_maxInstructionTokens * InputLimits.MaxInstructionCharactersPerToken;
         if (!InputLimits.Exceeds(text, (int)Math.Min(maxCharacters, int.MaxValue)))
         {
-            return _tokenCounter.Count(text);
+            return _tokenCounter.Count(text, ct);
         }
 
         LogStoredInstructionTooLong(setting, source, maxCharacters);
@@ -913,8 +917,8 @@ public sealed partial class DialecticService
 
     private static DialecticStreamFrame Terminal(EvidenceCollector evidence) => new(Done: true, Evidence: evidence.ToEvidence());
 
-    private int Count(IEnumerable<ChatMessage> messages, IEnumerable<AITool>? tools = null) =>
-        ModelInputRendering.Count(_tokenCounter, messages, tools);
+    private int Count(IEnumerable<ChatMessage> messages, CancellationToken ct, IEnumerable<AITool>? tools = null) =>
+        ModelInputRendering.Count(_tokenCounter, messages, tools, ct);
 
     private static string Tag(PromptTemplate template) => $"{template.Id}@{template.Version}";
 

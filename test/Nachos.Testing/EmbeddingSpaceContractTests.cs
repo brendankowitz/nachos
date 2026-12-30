@@ -38,6 +38,24 @@ public abstract class EmbeddingSpaceContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task ListPending_WithASkip_ReturnsThatPartOfTheWholeList()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice", "bob"), Ct);
+        await store.Conclusions.InsertAsync(
+            workspace,
+            [.. Enumerable.Range(0, 4).Select(i =>
+                new NewConclusion("alice", "bob", session, ConclusionLevel.Explicit, $"pending {i}", null, [], null))],
+            Ct);
+        var all = await store.Embeddings.ListPendingAsync(100_000, 0, Ct);
+
+        var page = await store.Embeddings.ListPendingAsync(1, 2, Ct);
+
+        page.ShouldBe(all.Skip(2).Take(1));
+    }
+
+    [Fact]
     public async Task EmbeddingSpace_Unstamped_IsNull_AndTheFirstStampWins()
     {
         var (store, _) = await NewStoreAsync();

@@ -186,6 +186,21 @@ public sealed class BoundDialecticToolTests
         ((string)result!).Length.ShouldBeLessThanOrEqualTo(BoundDialecticTool.MaxResultTokens);
     }
 
+    /// <summary>
+    /// With a counter that charges little per character the token budget does not stop the rows, so only the running total
+    /// of characters already counted does.
+    /// </summary>
+    [Fact]
+    public async Task TheBoundOnCountedCharacters_IsATotalOverTheWholeCall()
+    {
+        var counter = new EighthCounter();
+
+        var result = await InvokeAsync(LongRows(25, 49_000), ToolKit.Context(), counter);
+
+        counter.Characters.ShouldBeLessThanOrEqualTo(BoundDialecticTool.MaxCountedCharacters);
+        ToolKit.Ids(result, "messages").ShouldHaveSingleItem();
+    }
+
     [Fact]
     public async Task ARowIsCountedOnce_ThoughTheRowsAreChosenTwice()
     {
@@ -303,6 +318,17 @@ public sealed class BoundDialecticToolTests
         var result = await new BoundDialecticTool(tool, context, counter).InvokeAsync(new AIFunctionArguments());
         context.Evidence.CommitRound();
         return result;
+    }
+
+    private sealed class EighthCounter : ITokenCounter
+    {
+        public long Characters { get; private set; }
+
+        public int Count(string text)
+        {
+            Characters += text.Length;
+            return (text.Length + 7) / 8;
+        }
     }
 
     private sealed class CharacterCounter : ITokenCounter

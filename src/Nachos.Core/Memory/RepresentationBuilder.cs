@@ -23,7 +23,8 @@ namespace Nachos.Core.Memory;
 /// </remarks>
 public sealed class RepresentationBuilder(
     IMemoryStore store,
-    IEmbeddingGenerator<string, Embedding<float>>? embeddings = null)
+    IEmbeddingGenerator<string, Embedding<float>>? embeddings = null,
+    MessageChunker? chunker = null)
 {
     /// <summary>The Markdown representation <paramref name="observerName"/> holds of <paramref name="observedName"/>.</summary>
     public async Task<string> BuildAsync(
@@ -40,7 +41,8 @@ public sealed class RepresentationBuilder(
 
     /// <summary>
     /// The conclusions <see cref="BuildAsync"/> would render, best-ranked first, so a caller can render fewer of them
-    /// without reading again.
+    /// without reading again. A long search query is embedded as its first chunk alone, because the model rejects a longer
+    /// input as a client error, which no retry can fix.
     /// </summary>
     public async Task<RankedRepresentation> RankAsync(
         string workspaceName,
@@ -54,9 +56,11 @@ public sealed class RepresentationBuilder(
         ArgumentNullException.ThrowIfNull(query);
         var filter = policy.Restrict(ConclusionCollection.Filter(observerName, observedName, query.Filter));
         var sources = new List<IReadOnlyList<ConclusionRecord>>(3);
-        if (query.SearchQuery is not null)
+        // A blank query has nothing to search for: the read goes on as if none had been given.
+        if (!string.IsNullOrWhiteSpace(query.SearchQuery))
         {
-            var vector = query.SearchVector ?? await QueryEmbedding.EmbedAsync(embeddings, query.SearchQuery, ct).ConfigureAwait(false);
+            var vector = query.SearchVector ?? await QueryEmbedding.EmbedAsync(
+                embeddings, chunker?.FirstChunk(query.SearchQuery, ct) ?? query.SearchQuery, ct).ConfigureAwait(false);
             var matches = await store.Conclusions.QueryAsync(
                 workspaceName, vector, query.SearchTopK, query.SearchMaxDistance, filter, ct).ConfigureAwait(false);
             sources.Add([.. matches.Select(m => m.Conclusion)]);
