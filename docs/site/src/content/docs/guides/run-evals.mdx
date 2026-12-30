@@ -96,6 +96,13 @@ Each successful console run writes `<out>/<run-id>.json` and `<out>/<run-id>.md`
 Markdown summary is rendered from the same record; neither file is overwritten. The JSON
 uses `snake_case` and includes:
 
+A failed model call is recorded, not fatal: the answer's verdict is `failed` with a `failure`
+category and no provider text, and a conclusion the judge cannot be asked about is counted in
+`conclusion_precision.failed`. Neither counts as wrong. The console exits `1` when more than 10%
+of the answers, or of the conclusion judgments, failed, and still writes the results. A run that
+stops early leaves `<out>/<run-id>.partial.json` with the answers it had; the workflow uploads
+whatever was written, also after a failure or timeout.
+
 | Field | What it records |
 | --- | --- |
 | Run metadata | ID, mode, Git SHA, timestamps, corpus IDs and versions, reasoning levels and prompt versions. `model_deployments` is null offline; live it records the guarded chat default and embedding deployment, not necessarily every model used. |

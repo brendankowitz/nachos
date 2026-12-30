@@ -86,6 +86,14 @@ service (the worker or the reconciler) whose work faults, or is cancelled other 
 poll or when the services stop, and reported by name once every service has stopped; no results are written. Then it asks every
 question at every level through `NachosService.ChatAsync` with `include_evidence: true`.
 
+Once the memory is built, a model call that fails does not end the run. The answer gets the verdict `failed` with a
+`failure` category (`provider-unavailable`, `provider-error`, `authentication`, `unusable-answer` or
+`unreadable-judge-reply`), never the provider's text. A conclusion the judge cannot be asked about is counted in
+`conclusion_precision.failed`. Failed ones are left out of accuracy and precision, not counted as wrong. The run exits
+`1` only when more than 10% of the answers, or of the conclusion judgments, failed, because the figures left no longer
+measure the run; the results are written either way. After each answer the run rewrites `<run-id>.partial.json`, so a
+run that stops early keeps what it paid for; a finished run removes it.
+
 ## Running live (owner only)
 
 Live mode uses Azure OpenAI through `UseAzureOpenAI` and `DefaultAzureCredential`, and `LlmJudge` (prompt

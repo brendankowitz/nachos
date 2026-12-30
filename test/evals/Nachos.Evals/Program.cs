@@ -87,7 +87,7 @@ internal static class Program
                     ? await ReportAsync(options, output, error, ct).ConfigureAwait(false)
                     : await RunEvalAsync(options, liveApproval, configuration, liveAI, addServices, output, error, ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (IsFailure(ex) || IsProviderTimeout(ex, ct))
+        catch (Exception ex) when (IsFailure(ex) || EvalFailure.IsProviderTimeout(ex, ct))
         {
             await error.WriteLineAsync($"error: {ex.Message}").ConfigureAwait(false);
             return Failed;
@@ -102,33 +102,7 @@ internal static class Program
     private static bool IsFailure(Exception ex) =>
         ex is InvalidDataException or IOException or UnauthorizedAccessException or TimeoutException or InvalidOperationException
             or NachosException or ArgumentException or ClientResultException or RequestFailedException or HttpRequestException
-        || IsAzureAuthenticationFailure(ex);
-
-    /// <summary>
-    /// A cancellation the run did not ask for: how HttpClient, under the SDKs' pipelines, reports a provider call that timed
-    /// out (a <see cref="TaskCanceledException"/>, not a <see cref="TimeoutException"/>). One the caller asked for is not a
-    /// failure, and propagates.
-    /// </summary>
-    private static bool IsProviderTimeout(Exception ex, CancellationToken ct) =>
-        ex is OperationCanceledException && !ct.IsCancellationRequested;
-
-    /// <summary>
-    /// <c>Azure.Identity.AuthenticationFailedException</c>, or <c>CredentialUnavailableException</c> derived from it.
-    /// Azure.Identity and newer Azure.Core each define the type, and a credential throws its own assembly's, so it is
-    /// matched by name.
-    /// </summary>
-    private static bool IsAzureAuthenticationFailure(Exception ex)
-    {
-        for (var type = ex.GetType(); type is not null; type = type.BaseType)
-        {
-            if (type.FullName == "Azure.Identity.AuthenticationFailedException")
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+        || EvalFailure.IsAzureAuthenticationFailure(ex);
 
     private static async Task<int> RunEvalAsync(Dictionary<string, string> options, string? liveApproval,
         IConfiguration configuration, Func<LiveSettings, Action<NachosBuilder>> liveAI, Action<IServiceCollection>? addServices,
@@ -199,20 +173,51 @@ internal static class Program
 
         var pricing = options.TryGetValue("--pricing", out var pricingPath) ? PricingFile.Load(pricingPath) : null;
         var settings = new EvalRunSettings(live, corpora, levels, pricing, GitSha(configuration));
-        var results = await EvalRunner.RunAsync(settings, configuration, liveAI, ct, addServices).ConfigureAwait(false);
-        var (jsonPath, markdownPath) = await results.WriteAsync(options["--out"], ct).ConfigureAwait(false);
+        var directory = options["--out"];
+        var results = await EvalRunner.RunAsync(settings, configuration, liveAI, ct, addServices,
+            (sofar, token) => sofar.WritePartialAsync(directory, token)).ConfigureAwait(false);
+        var (jsonPath, markdownPath) = await results.WriteAsync(directory, ct).ConfigureAwait(false);
+        results.DeletePartial(directory);
 
         await output.WriteLineAsync($"Run {results.RunId} ({EvalJson.Name(results.Mode)}): {results.Questions.Count} answers.")
             .ConfigureAwait(false);
         foreach (var row in results.Metrics.Accuracy.ByLevel)
         {
             await output.WriteLineAsync(string.Create(CultureInfo.InvariantCulture,
-                $"  {row.Key}: {row.Correct}/{row.Total} correct ({row.Accuracy * 100:0.0}%)")).ConfigureAwait(false);
+                $"  {row.Key}: {row.Correct}/{row.Total} correct ({(row.Accuracy is { } share ? $"{share * 100:0.0}%" : "none scored")}), {row.Failed} failed"))
+                .ConfigureAwait(false);
         }
 
         await output.WriteLineAsync($"Wrote {jsonPath}").ConfigureAwait(false);
         await output.WriteLineAsync($"Wrote {markdownPath}").ConfigureAwait(false);
-        return Succeeded;
+        return await ExitCodeAsync(results, error).ConfigureAwait(false);
+    }
+
+    /// <summary>Failed only when so many calls failed that the run's figures mean nothing (<see cref="EvalFailure.MaxFailedShare"/>).</summary>
+    private static async Task<int> ExitCodeAsync(EvalResults results, TextWriter error)
+    {
+        var failed = results.Questions.Where(question => question.Verdict == AnswerVerdict.Failed).ToList();
+        var precision = results.Metrics.ConclusionPrecision;
+        foreach (var group in failed.GroupBy(question => question.Failure).OrderBy(group => group.Key, StringComparer.Ordinal))
+        {
+            await error.WriteLineAsync($"{group.Count()} of {results.Questions.Count} answers failed: {group.Key}.").ConfigureAwait(false);
+        }
+
+        if (precision is { Failed: > 0 })
+        {
+            await error.WriteLineAsync($"{precision.Failed} of {precision.Total + precision.Failed} conclusions could not be judged.")
+                .ConfigureAwait(false);
+        }
+
+        if (!EvalFailure.TooMany(failed.Count, results.Questions.Count)
+            && (precision is null || !EvalFailure.TooMany(precision.Failed, precision.Total + precision.Failed)))
+        {
+            return Succeeded;
+        }
+
+        await error.WriteLineAsync(string.Create(CultureInfo.InvariantCulture,
+            $"error: more than {EvalFailure.MaxFailedShare * 100:0}% failed, so the run's figures are not usable. The results are written.")).ConfigureAwait(false);
+        return Failed;
     }
 
     private static async Task<int> ReportAsync(Dictionary<string, string> options, TextWriter output, TextWriter error, CancellationToken ct)

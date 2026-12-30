@@ -39,12 +39,16 @@ internal static class EvalRunner
 
     /// <param name="liveAI">Selects a live run's AI from its approved settings, such as <see cref="EvalHost.AzureOpenAI"/>.</param>
     /// <param name="addServices">Adds to the services of the run's host once its AI is selected; for tests only.</param>
+    /// <param name="checkpoint">Given the results so far after each answer.</param>
+    /// <remarks>
+    /// A model call that fails while asking or judging (<see cref="EvalFailure"/>) is recorded against that answer or
+    /// conclusion, and the run goes on. Building the memory has no such allowance: the worker retries, then the run fails.
+    /// </remarks>
     /// <exception cref="TimeoutException">The memory was not built in time (<see cref="QueueTimeout"/>).</exception>
     /// <exception cref="InvalidOperationException">A work item was dead-lettered, an embedding given up on, or the host failed.</exception>
-    /// <exception cref="InvalidDataException">The judge's reply could not be read.</exception>
     public static async Task<EvalResults> RunAsync(
         EvalRunSettings settings, IConfiguration configuration, Func<LiveSettings, Action<NachosBuilder>> liveAI, CancellationToken ct,
-        Action<IServiceCollection>? addServices = null)
+        Action<IServiceCollection>? addServices = null, Func<EvalResults, CancellationToken, Task>? checkpoint = null)
     {
         var started = DateTimeOffset.UtcNow;
         var runId = NewRunId(started);
@@ -76,6 +80,10 @@ internal static class EvalRunner
                 foreach (var level in settings.Levels)
                 {
                     questions.Add(await AskAsync(host, recorder, judge, corpus, question, level, ct).ConfigureAwait(false));
+                    if (checkpoint is not null)
+                    {
+                        await checkpoint(Results(null), ct).ConfigureAwait(false);
+                    }
                 }
             }
         }
@@ -83,23 +91,28 @@ internal static class EvalRunner
         var precision = judge is null
             ? null
             : AnswerScorer.Precision(await JudgeConclusionsAsync(host, judge, settings.Corpora, ct).ConfigureAwait(false));
-        var workspaces = settings.Corpora.Select(host.Workspace).ToHashSet(StringComparer.Ordinal);
-        // Embedding calls carry no workspace; the recorder kept only this host's, so all of them are this run's spend.
-        var usage = UsageTotals.Of(recorder.Calls.Where(call => call.Operation == UsageOperation.Embeddings
-                || (call.Workspace is { } workspace && workspaces.Contains(workspace))))
-            .Rows(settings.Pricing);
-        return new EvalResults(
-            runId,
-            settings.Mode,
-            settings.GitSha,
-            started,
-            DateTimeOffset.UtcNow,
-            [.. settings.Corpora.Select(corpus => new CorpusVersion(corpus.Id, corpus.Version))],
-            settings.Levels,
-            deployments,
-            new EvalMetrics(AnswerScorer.Accuracy(questions), precision, recorder.DedupRatioMean),
-            usage,
-            questions);
+        return Results(precision);
+
+        EvalResults Results(PrecisionMetric? judged)
+        {
+            var workspaces = settings.Corpora.Select(host.Workspace).ToHashSet(StringComparer.Ordinal);
+            // Embedding calls carry no workspace; the recorder kept only this host's, so all of them are this run's spend.
+            var usage = UsageTotals.Of(recorder.Calls.Where(call => call.Operation == UsageOperation.Embeddings
+                    || (call.Workspace is { } workspace && workspaces.Contains(workspace))))
+                .Rows(settings.Pricing);
+            return new EvalResults(
+                runId,
+                settings.Mode,
+                settings.GitSha,
+                started,
+                DateTimeOffset.UtcNow,
+                [.. settings.Corpora.Select(corpus => new CorpusVersion(corpus.Id, corpus.Version))],
+                settings.Levels,
+                deployments,
+                new EvalMetrics(AnswerScorer.Accuracy(questions), judged, recorder.DedupRatioMean),
+                usage,
+                [.. questions]);
+        }
     }
 
     private static async Task<QuestionResult> AskAsync(
@@ -107,39 +120,46 @@ internal static class EvalRunner
     {
         var workspace = host.Workspace(corpus);
         var before = recorder.Calls.Count;
-        DialecticResponse? response;
+        DialecticResponse? response = null;
+        AnswerVerdict? verdict = null;
+        string? failure = null;
         try
         {
             response = await host.AskAsync(corpus, question, level, ct).ConfigureAwait(false);
+            verdict = response.Content is { } content && judge is not null
+                ? await judge.GradeAnswerAsync(workspace, question, content, ct).ConfigureAwait(false)
+                : AnswerScorer.Score(question, response.Content);
         }
         catch (NachosValidationException) when (question.ResponseFormat is not null)
         {
             // The answer did not match response_format even after the retry (the API's 422): the question was answered wrongly.
-            response = null;
+            verdict = AnswerVerdict.Incorrect;
+        }
+        catch (InvalidDataException) when (response is not null)
+        {
+            failure = EvalFailure.UnreadableJudgeReply;
+        }
+        catch (Exception ex) when (EvalFailure.Category(ex, ct) is { } category)
+        {
+            failure = category;
         }
 
         // Questions are asked one at a time and the worker has stopped, so every dialectic call since `before` is this question's.
         var calls = recorder.Calls.Skip(before)
             .Where(call => call.Workspace == workspace && call.Agent == DialecticService.AgentName)
             .ToList();
-        var verdict = response switch
-        {
-            null => AnswerVerdict.Incorrect,
-            { Content: { } content } when judge is not null =>
-                await judge.GradeAnswerAsync(workspace, question, content, ct).ConfigureAwait(false),
-            _ => AnswerScorer.Score(question, response.Content),
-        };
         var evidence = response?.Evidence;
         return new QuestionResult(
             corpus.Id,
             question.Id,
             question.Kind,
             level,
-            verdict,
+            verdict ?? AnswerVerdict.Failed,
             response?.Content,
             new EvidenceCounts(evidence?.Conclusions.Count ?? 0, evidence?.Messages.Count ?? 0, evidence?.ToolCalls.Count ?? 0),
             Total(calls.Select(call => call.InputTokens)),
-            Total(calls.Select(call => call.OutputTokens)));
+            Total(calls.Select(call => call.OutputTokens)),
+            failure);
     }
 
     /// <summary>The sum, or null when any count is unknown: a partial sum would understate the question's tokens.</summary>
@@ -161,8 +181,16 @@ internal static class EvalRunner
                 var facts = corpus.Facts
                     .Where(fact => fact.Observer == conclusion.ObserverId && fact.Observed == conclusion.ObservedId)
                     .ToList();
-                var supported = await judge.IsSupportedAsync(host.Workspace(corpus), conclusion.ObserverId, conclusion.ObservedId,
-                    conclusion.Content, facts, ct).ConfigureAwait(false);
+                bool? supported = null;
+                try
+                {
+                    supported = await judge.IsSupportedAsync(host.Workspace(corpus), conclusion.ObserverId, conclusion.ObservedId,
+                        conclusion.Content, facts, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is InvalidDataException || EvalFailure.Category(ex, ct) is not null)
+                {
+                    // Left null: counted as not judged, apart from the unsupported ones.
+                }
                 verdicts.Add(new ConclusionVerdict(corpus.Id, conclusion.Content, supported));
             }
         }

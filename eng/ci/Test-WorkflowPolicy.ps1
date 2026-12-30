@@ -117,6 +117,9 @@ $evalsRefCheckRun = @(
     '  exit 1',
     'fi'
 ) -join "`n"
+# The one condition with a status function: the upload keeps what a failed, cancelled or timed-out run had already
+# written. It uploads nothing when the run wrote nothing, so a refused ref or a failed login still ends the job there.
+$evalsUploadCondition = '${{ always() && hashFiles(''artifacts/evals/**'') != '''' }}'
 $evalsRunCommand = @(
     'corpus=()',
     'if [ "$CORPORA" != ''all'' ]; then corpus=(--corpus "$CORPORA"); fi',
@@ -292,7 +295,11 @@ function Assert-EvalsLivePolicy {
         if (HasKey $step 'if') {
             if ($index -eq 0) { throw 'The first evals-live step (the ref check) cannot have an if: condition.' }
             $condition = Child $step 'if'
-            if ($condition -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or (Test-StatusFunction $condition.Value)) {
+            # By action, not position, so a reordered job still reports what is wrong with its order.
+            $reviewedUpload = (HasKey $step 'uses') -and (Scalar $step 'uses') -clike 'actions/upload-artifact@*' -and $condition -is [YamlDotNet.RepresentationModel.YamlScalarNode] -and
+                $condition.Value -ceq $evalsUploadCondition
+            if (-not $reviewedUpload -and
+                ($condition -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or (Test-StatusFunction $condition.Value))) {
                 throw "evals-live step $($index + 1) cannot run after a failure: no status function in its if: condition."
             }
         }
@@ -328,11 +335,12 @@ function Assert-EvalsLivePolicy {
     $command = BlockText $run 'run'
     if (-not $command.Contains('--levels "$LEVELS"')) { throw 'The evals-live run step must pass --levels "$LEVELS".' }
     if ($command -cne $evalsRunCommand) { throw 'The evals-live run step must run exactly the reviewed command.' }
-    Assert-PinnedStep $steps[5] 'actions/upload-artifact' @('name', 'uses', 'with') @{
+    Assert-PinnedStep $steps[5] 'actions/upload-artifact' @('name', 'if', 'uses', 'with') @{
         'name' = 'evals-live-results'
         'path' = 'artifacts/evals'
         'if-no-files-found' = 'error'
     } 'evals-live step 6'
+    if ((Scalar $steps[5] 'if') -cne $evalsUploadCondition) { throw "evals-live step 6 must upload under exactly if: $evalsUploadCondition" }
 }
 function Assert-JobCredentials {
     param($Document, [string] $File)
@@ -596,6 +604,11 @@ foreach ($workflowFile in $workflowFiles) {
                 @{ Name = "if: $($status.If) on step $($status.Index + 1)"; Target = $steps.Children[$status.Index]; Apply = $setKey; Key = 'if'
                     Value = (New-Scalar $status.If); Expect = "step $($status.Index + 1) cannot run after a failure" }
             }
+            @{ Name = 'the upload condition on the run step'; Target = $runStep; Apply = $setKey; Key = 'if'
+                Value = (New-Scalar $evalsUploadCondition); Expect = 'step 5 cannot run after a failure' }
+            @{ Name = 'a bare always() on the upload'; Target = $steps.Children[5]; Apply = $setKey; Key = 'if'
+                Value = (New-Scalar '${{ always() }}'); Expect = 'step 6 cannot run after a failure' }
+            @{ Name = 'an upload that skips a failed run'; Target = $steps.Children[5]; Apply = $removeKey; Key = 'if'; Expect = 'evals-live step 6' }
             @{ Name = 'a run step without --levels "$LEVELS"'; Target = $runStep; Apply = $setKey; Key = 'run'
                 Value = (New-Scalar ((Scalar $runStep 'run').Replace('--levels "$LEVELS"', '--levels low'))); Expect = 'must pass --levels "$LEVELS"' }
             @{ Name = 'an input expanded inside run:'; Target = $runStep; Apply = $setKey; Key = 'run'
