@@ -50,8 +50,10 @@ public sealed class BoundDialecticTool : AIFunction
     /// The longest answer a call can get without sending a row, which the tool loop reserves for each call before it runs:
     /// <see cref="NotRunResult"/>, or the note that every row was left out.
     /// </summary>
-    internal static string LongestResultWithoutRows(ITokenCounter counter) =>
-        counter.Count(NotRunResult) > counter.Count(LeftOutResult(9_999)) ? NotRunResult : LeftOutResult(9_999);
+    internal static string LongestResultWithoutRows(ITokenCounter counter, CancellationToken cancellationToken = default) =>
+        counter.Count(NotRunResult, cancellationToken) > counter.Count(LeftOutResult(9_999), cancellationToken)
+            ? NotRunResult
+            : LeftOutResult(9_999);
 
     /// <summary>
     /// The result that tells the model why its call failed: <c>{"error": message}</c> as compact JSON text. The tool
@@ -293,7 +295,7 @@ public sealed class BoundDialecticTool : AIFunction
         {
             ThrowIfCancelled();
             _counted += text.Length;
-            return counter.Count(text);
+            return counter.Count(text, cancellationToken);
         }
 
         public bool TryCount(string text, out int tokens)

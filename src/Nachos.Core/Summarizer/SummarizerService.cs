@@ -203,7 +203,7 @@ public sealed partial class SummarizerService : IWorkHandler
         var content = await CompleteAsync(workspaceName, sessionName, kind, system, Input(kind, prior, messages), maxOutputTokens, ct)
             .ConfigureAwait(false);
         var last = messages[^1];
-        return new NewSummary(kind, content, last.PublicId, last.Seq, _tokenCounter.Count(content));
+        return new NewSummary(kind, content, last.PublicId, last.Seq, _tokenCounter.Count(content, ct));
     }
 
     /// <summary>
@@ -221,7 +221,7 @@ public sealed partial class SummarizerService : IWorkHandler
         string system,
         CancellationToken ct)
     {
-        var remaining = _options.MaxInputTokens - _tokenCounter.Count(system) - _tokenCounter.Count(Input(kind, prior, []));
+        var remaining = _options.MaxInputTokens - _tokenCounter.Count(system, ct) - _tokenCounter.Count(Input(kind, prior, []), ct);
         var kept = new List<MessageRecord>();
         for (var high = throughSeq; high >= fromSeq; high -= ReadWindow)
         {
@@ -229,7 +229,7 @@ public sealed partial class SummarizerService : IWorkHandler
                 workspaceName, sessionName, Math.Max(fromSeq, high - ReadWindow + 1), high, ct).ConfigureAwait(false);
             foreach (var message in window.Where(m => !string.IsNullOrWhiteSpace(m.Content)).OrderByDescending(m => m.Seq))
             {
-                var cost = _tokenCounter.Count(Entry(message).ToJsonString(InputJson));
+                var cost = _tokenCounter.Count(Entry(message).ToJsonString(InputJson), ct);
                 if (cost > remaining)
                 {
                     if (kept.Count > 0)
@@ -240,7 +240,7 @@ public sealed partial class SummarizerService : IWorkHandler
                     }
 
                     // The newest message anchors the summary's coverage, so it stays, cut down to what is left of the budget.
-                    kept.Add(message with { Content = Truncate(message, Math.Max(0, remaining)) });
+                    kept.Add(message with { Content = Truncate(message, Math.Max(0, remaining), ct) });
                     LogInputBounded(workspaceName, sessionName, kind, 1, truncated: true);
                     return kept;
                 }
@@ -255,14 +255,14 @@ public sealed partial class SummarizerService : IWorkHandler
     }
 
     /// <summary>The longest prefix of the message's content whose entry costs at most <paramref name="budget"/> tokens.</summary>
-    private string Truncate(MessageRecord message, int budget)
+    private string Truncate(MessageRecord message, int budget, CancellationToken ct)
     {
         var low = 0;
         var high = message.Content.Length;
         while (low < high)
         {
             var middle = (low + high + 1) / 2;
-            if (_tokenCounter.Count(Entry(message with { Content = message.Content[..middle] }).ToJsonString(InputJson)) <= budget)
+            if (_tokenCounter.Count(Entry(message with { Content = message.Content[..middle] }).ToJsonString(InputJson), ct) <= budget)
             {
                 low = middle;
             }
