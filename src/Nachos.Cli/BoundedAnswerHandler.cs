@@ -28,36 +28,21 @@ internal sealed class BoundedAnswerHandler(IOptions<McpServerOptions> server) : 
         return response;
     }
 
-    private sealed class BoundedContent : HttpContent
+    /// <summary>The body only: the client reads no header of an answer's content.</summary>
+    private sealed class BoundedContent(HttpContent answer, bool outlined) : HttpContent
     {
-        private readonly HttpContent _answer;
-        private readonly bool _outlined;
-
-        public BoundedContent(HttpContent answer, bool outlined)
-        {
-            (_answer, _outlined) = (answer, outlined);
-            foreach (var (name, values) in answer.Headers.NonValidated)
-            {
-                // The length of what is kept can be another one.
-                if (!name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
-                {
-                    Headers.TryAddWithoutValidation(name, values);
-                }
-            }
-        }
-
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
             SerializeToStreamAsync(stream, context, CancellationToken.None);
 
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
         {
             using var kept = new MemoryStream();
-            Stream target = _outlined ? new AnswerOutline(kept) : kept;
+            Stream target = outlined ? new AnswerOutline(kept) : kept;
             var chunk = new byte[64 * 1024];
             var total = 0L;
             try
             {
-                using var body = await _answer.ReadAsStreamAsync(cancellationToken);
+                using var body = await answer.ReadAsStreamAsync(cancellationToken);
                 int read;
                 while ((read = await body.ReadAsync(chunk, cancellationToken)) > 0)
                 {
@@ -90,7 +75,7 @@ internal sealed class BoundedAnswerHandler(IOptions<McpServerOptions> server) : 
         {
             if (disposing)
             {
-                _answer.Dispose();
+                answer.Dispose();
             }
 
             base.Dispose(disposing);

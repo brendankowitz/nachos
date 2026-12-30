@@ -29,6 +29,7 @@ public sealed class McpStdioAnswerTests
     [Theory]
     [InlineData("redirect", "unavailable", "Nachos could not be reached, or its answer was lost.")]
     [InlineData("lost", "unavailable", "Nachos could not be reached, or its answer was lost.")]
+    [InlineData("lost refusal", "unavailable", "Nachos could not be reached, or its answer was lost.")]
     [InlineData("busy", "unavailable", "There are too many requests.")]
     [InlineData("502", "unavailable", "Nachos, or a service behind it, gave no usable answer.")]
     [InlineData("504", "unavailable", "The answer did not come in time.")]
@@ -46,7 +47,8 @@ public sealed class McpStdioAnswerTests
                 case "redirect":
                     response.Redirect($"/{Foreign}");
                     return;
-                case "lost":
+                case "lost" or "lost refusal":
+                    if (answer == "lost refusal") response.StatusCode = StatusCodes.Status404NotFound;
                     response.ContentLength = 100;
                     await response.WriteAsync("[");
                     await response.Body.FlushAsync();
@@ -80,6 +82,29 @@ public sealed class McpStdioAnswerTests
         {
             (server.Output + server.Error).ShouldNotContain(text);
         }
+    }
+
+    // The reader of an answer names the place of a mistake in it, and there a session id is a name.
+    [Fact]
+    public async Task AnAnswerThatCannotBeRead_IsLogged_WithoutTheTextInIt()
+    {
+        var (nachos, url) = await Answering(async context =>
+        {
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync($$"""{"sessions":{"{{Foreign}}":{"total_work_units":"x"} } }""");
+        });
+        await using var _ = nachos;
+        await using var server = StdioServer.Start(url, "a-good-key", "Trace");
+        await server.Initialize();
+
+        var error = (await server.Call("workspace_queue_status", new() { ["workspace_id"] = "A" })).GetProperty("structuredContent");
+        server.CloseInput();
+        (await server.Exit()).ShouldBe(0);
+
+        error.GetProperty("code").GetString().ShouldBe("internal");
+        server.Error.ShouldContain("Error: Nachos.Mcp.ToolErrors: The MCP tool workspace_queue_status failed unexpectedly.");
+        server.Error.ShouldContain("System.Text.Json.JsonException");
+        (server.Output + server.Error).ShouldNotContain(Foreign);
     }
 
     // The change is made by then, so its result must not become an error.
