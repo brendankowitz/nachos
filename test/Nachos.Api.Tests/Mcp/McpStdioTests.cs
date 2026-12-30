@@ -198,6 +198,8 @@ public sealed class McpStdioTests
     [Theory]
     [InlineData("127.0.0.1")]
     [InlineData("localhost")]
+    // Which .NET takes for localhost, so the request never leaves this machine.
+    [InlineData("loopback")]
     public async Task AServerOnThisMachine_IsReachedWithoutAProxy(string name)
     {
         var (host, _) = await Listen();
@@ -360,8 +362,18 @@ public sealed class McpStdioTests
     [Theory]
     [InlineData("http://nachos.example", true)]
     [InlineData("https://nachos.example", false)]
+    [InlineData("http://loopback.example", true)]
+    [InlineData("http://localhost.example", true)]
+    [InlineData("http://128.0.0.1", true)]
+    [InlineData("http://[::ffff:128.0.0.1]", true)]
     [InlineData("http://localhost:9", false)]
+    [InlineData("http://loopback:9", false)]
+    [InlineData("http://LocalHost:9", false)]
+    [InlineData("http://127.0.0.1:9", false)]
+    [InlineData("http://127.255.255.254:9", false)]
     [InlineData("http://[::1]:9", false)]
+    [InlineData("http://[::ffff:127.0.0.1]:9", false)]
+    [InlineData("http://[::ffff:127.1.2.3]:9", false)]
     public async Task OnlyPlainHttpToAnotherMachine_IsWarnedOf_AndNothingIsContactedAtTheStart(string url, bool warned)
     {
         await using var server = StdioServer.Start(url, "a-good-key");
