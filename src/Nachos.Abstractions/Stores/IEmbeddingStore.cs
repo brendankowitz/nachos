@@ -13,7 +13,14 @@ public interface IEmbeddingStore
     /// Up to <paramref name="limit"/> pending live conclusions and message chunks, oldest first. Chunks of a workspace or
     /// session being deleted are left out, so data about to be deleted is never embedded.
     /// </summary>
-    Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, CancellationToken ct);
+    Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, CancellationToken ct) =>
+        ListPendingAsync(limit, 0, ct);
+
+    /// <summary>
+    /// As <see cref="ListPendingAsync(int, CancellationToken)"/>, after leaving out the oldest <paramref name="skip"/>
+    /// pending items, so a caller can read past items it could not embed.
+    /// </summary>
+    Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, int skip, CancellationToken ct);
 
     /// <summary>How many of the items <see cref="ListPendingAsync"/> lists are pending, in every workspace.</summary>
     Task<long> CountPendingAsync(CancellationToken ct);

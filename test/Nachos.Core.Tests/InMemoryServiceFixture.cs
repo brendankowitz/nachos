@@ -18,7 +18,8 @@ internal sealed class InMemoryServiceFixture : IDisposable
     public IMemoryStore Store { get; }
     public NachosService Service { get; }
 
-    public InMemoryServiceFixture(ITokenCounter? counter = null, bool withEmbeddings = false)
+    public InMemoryServiceFixture(ITokenCounter? counter = null, bool withEmbeddings = false,
+        Microsoft.Extensions.AI.IEmbeddingGenerator<string, Microsoft.Extensions.AI.Embedding<float>>? generator = null)
     {
         var services = new ServiceCollection();
         services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
@@ -34,7 +35,7 @@ internal sealed class InMemoryServiceFixture : IDisposable
             builder.UseInMemory();
             if (withEmbeddings)
             {
-                builder.UseEmbeddingGenerator(_ => new Nachos.Core.Llm.DeterministicEmbeddingGenerator(), _ => Nachos.Core.Llm.EmbeddingChunking.Cl100kBase());
+                builder.UseEmbeddingGenerator(_ => generator ?? new Nachos.Core.Llm.DeterministicEmbeddingGenerator(), _ => Nachos.Core.Llm.EmbeddingChunking.Cl100kBase());
             }
         });
         Provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });

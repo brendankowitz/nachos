@@ -22,7 +22,10 @@ namespace Nachos.DataLayer.SqlServer.Storage;
 /// with S. The one writer that closes it, a workspace job's cancel step superseding it, takes every lease row it bumps
 /// before the item, so it does not wait for a lease row after it, as long as the unit's lease row existed when the step
 /// read its units. On a unit's first claim there is a narrow window in which the lease row is inserted after that read; a
-/// deadlock is then possible, and its victim is retried as a transient failure. Acceptance never touches lease rows.
+/// deadlock is then possible, and its victim is retried as a transient failure. In the same window a lease taken on the
+/// unit is not fenced, so its token stays current after the step removes its items. A commit of results therefore also
+/// checks that every leased item still exists, and fails as a lost lease if not
+/// (<c>SqlWorkQueue.CompleteResultItemsAsync</c>). Acceptance never touches lease rows.
 /// </para>
 /// <para>
 /// Shared locks come from <c>WITH (REPEATABLEREAD)</c> alone, which locks even under read committed snapshot, never

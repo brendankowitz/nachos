@@ -35,3 +35,24 @@ extensions, not proof of upstream SDK compatibility.
 See the <a href={`${import.meta.env.BASE_URL.replace(/\/$/, '')}/reference/rest-api/`}>REST declarations</a>, [CLI help](/nachos/reference/cli/)
 and [configuration defaults](/nachos/reference/options/). These references are
 generated before every supported site build; producer failure blocks the build.
+
+## Size limits
+
+Text that is tokenized or searched is bounded before any of it is read. Longer
+input answers `422`. These are Nachos limits; Honcho's public documentation gives
+no query length limit and limits peer cards to 40 facts.
+
+| Input | Limit |
+|---|---|
+| Search query: message search, conclusion query and `search_query` | 10,000 characters |
+| Peer card set with `PUT` | 100 entries, 2,000 characters each, 40,000 in all |
+| One custom-instruction text | 8 characters per token of the configured token limit: 16,000 at the default of 2,000 tokens |
+| All distinct custom-instruction texts of one request | 100,000 characters |
+
+A custom-instruction text must also be within the token limit
+(`Nachos:Deriver:MaxCustomInstructionsTokens`), as in Honcho. The character limits
+are checked first and can refuse unusual text, such as a long run of spaces, that
+is within the token limit.
+
+Session context uses only the leading entries of a stored card that are within
+those limits.
