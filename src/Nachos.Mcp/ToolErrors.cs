@@ -60,9 +60,9 @@ internal static partial class ToolErrors
         // The server's own text stays out of every 5xx.
         ServiceUnavailableException or HttpRequestException { StatusCode: HttpStatusCode.ServiceUnavailable } =>
             Unanswered("unavailable", "A service this call depends on is unavailable.", "Try again later.", advice),
-        // From Nachos only for a model's reply that is no answer: blank or filtered.
+        // From Nachos when a model's reply is no answer (blank or filtered); from a gateway when Nachos gave it none.
         HttpRequestException { StatusCode: HttpStatusCode.BadGateway } => Unanswered("unavailable",
-            "The model gave no usable answer, or a gateway got none from Nachos.", "Try again, or word a question to the model differently.", advice),
+            "Nachos, or a service behind it, gave no usable answer.", "Try again; if the call asks a model a question, other words can help.", advice),
         // Refused, but an attempt before this one may have got through.
         HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } =>
             Unanswered("unavailable", "There are too many requests.", "Try again later.", advice),

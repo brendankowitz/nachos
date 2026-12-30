@@ -30,7 +30,7 @@ public sealed class McpStdioAnswerTests
     [InlineData("redirect", "unavailable", "Nachos could not be reached, or its answer was lost.")]
     [InlineData("lost", "unavailable", "Nachos could not be reached, or its answer was lost.")]
     [InlineData("busy", "unavailable", "There are too many requests.")]
-    [InlineData("502", "unavailable", "The model gave no usable answer, or a gateway got none from Nachos.")]
+    [InlineData("502", "unavailable", "Nachos, or a service behind it, gave no usable answer.")]
     [InlineData("504", "unavailable", "The answer did not come in time.")]
     [InlineData("401", "unauthorized", "")]
     [InlineData("404", "not_found", "")]

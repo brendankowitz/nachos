@@ -250,8 +250,8 @@ public sealed class McpReadToolTests
     }
 
     [Theory]
-    [InlineData("blank", 502, "unavailable: The model gave no usable answer, or a gateway got none from Nachos. Try again, or word a question to the model differently.")]
-    [InlineData("filtered", 502, "unavailable: The model gave no usable answer, or a gateway got none from Nachos. Try again, or word a question to the model differently.")]
+    [InlineData("blank", 502, "unavailable: Nachos, or a service behind it, gave no usable answer. Try again; if the call asks a model a question, other words can help.")]
+    [InlineData("filtered", 502, "unavailable: Nachos, or a service behind it, gave no usable answer. Try again; if the call asks a model a question, other words can help.")]
     [InlineData("unreachable", 503, "unavailable: A service this call depends on is unavailable. Try again later.")]
     [InlineData("refused", 422, "invalid: The model provider's content filter refused this request.")]
     [InlineData("broken", 500, "internal: The call failed unexpectedly.")]
