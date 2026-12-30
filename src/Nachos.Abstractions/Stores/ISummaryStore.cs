@@ -34,7 +34,9 @@ public interface ISummaryStore
     /// <exception cref="ArgumentException">
     /// <paramref name="summaries"/> has two of one kind, or <paramref name="lease"/> is not on the session's summary unit.
     /// </exception>
-    /// <exception cref="LeaseLostException">The lease is no longer held.</exception>
+    /// <exception cref="LeaseLostException">
+    /// The lease is no longer held, or an item it claimed has been cancelled since.
+    /// </exception>
     /// <exception cref="NotFoundException">
     /// A summary's <see cref="NewSummary.CoversThroughMessageId"/> names no message of the session with that
     /// <see cref="NewSummary.CoversThroughSeq"/>.

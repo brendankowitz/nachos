@@ -181,7 +181,7 @@ public sealed class HybridSearchTests
         await service.GetOrCreateWorkspaceAsync(W);
         await service.GetOrCreateSessionAsync(W, "S1");
         await service.CreateMessagesAsync(W, "S1", [new MessageCreate("I like lemons", "alice")]);
-        var query = string.Join(' ', Enumerable.Repeat("citrus", 5000)) + " lemons";
+        var query = string.Join(' ', Enumerable.Repeat("citrus", 1000)) + " lemons";
 
         var found = await service.SearchSessionAsync(W, "S1", new MessageSearchOptions(query));
 

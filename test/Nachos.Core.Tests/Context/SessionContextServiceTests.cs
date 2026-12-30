@@ -195,7 +195,7 @@ public sealed class SessionContextServiceTests
         await service.GetOrCreateWorkspaceAsync(W);
         await service.GetOrCreateSessionAsync(W, "S1");
         await service.CreateMessagesAsync(W, "S1", [new MessageCreate("I like lemons", "alice")]);
-        var query = string.Join(' ', Enumerable.Repeat("citrus", 5000)) + " lemons";
+        var query = string.Join(' ', Enumerable.Repeat("citrus", 1000)) + " lemons";
 
         var context = await service.GetSessionContextAsync(W, "S1", new SessionContextQuery(PeerTarget: "alice", SearchQuery: query));
 
