@@ -79,8 +79,9 @@ The numbered arrows follow these steps:
    items complete.
 
 The same consumer runs the other queued work: the session **summarizer** (see
-[Session context](/nachos/concepts/session-context/)) and **deletion jobs** (see
-[Delete sessions and workspaces](/nachos/guides/delete-data/)). The summarizer reads the
+[Session context](/nachos/concepts/session-context/)), **deletion jobs** (see
+[Delete sessions and workspaces](/nachos/guides/delete-data/)) and **dreams** (see
+[Dreaming](#dreaming)). The summarizer reads the
 previous summary of each kind and the messages after it; when both kinds are due it asks for them
 at the same time, and saves both, with the completion of its items, in one fenced commit.
 
