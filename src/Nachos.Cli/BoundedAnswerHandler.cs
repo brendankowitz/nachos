@@ -40,20 +40,29 @@ internal sealed class BoundedAnswerHandler(IOptions<McpServerOptions> server) : 
             Stream target = outlined ? new AnswerOutline(kept) : kept;
             var chunk = new byte[64 * 1024];
             var total = 0L;
-            using var body = await answer.ReadAsStreamAsync(cancellationToken);
-            int read;
-            while ((read = await body.ReadAsync(chunk, cancellationToken)) > 0)
+            try
             {
-                target.Write(chunk, 0, read);
-                total += kept.Length;
-                if (total > ToolClient.MaxResponseBytes)
+                using var body = await answer.ReadAsStreamAsync(cancellationToken);
+                int read;
+                while ((read = await body.ReadAsync(chunk, cancellationToken)) > 0)
                 {
-                    // As HttpClient reports its own limit, so it is not tried again and the tools know it.
-                    throw new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "The response is too large.");
-                }
+                    target.Write(chunk, 0, read);
+                    total += kept.Length;
+                    if (total > ToolClient.MaxResponseBytes)
+                    {
+                        // As HttpClient reports its own limit, so it is not tried again and the tools know it.
+                        throw new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "The response is too large.");
+                    }
 
-                await stream.WriteAsync(kept.GetBuffer().AsMemory(0, (int)kept.Length), cancellationToken);
-                kept.SetLength(0);
+                    await stream.WriteAsync(kept.GetBuffer().AsMemory(0, (int)kept.Length), cancellationToken);
+                    kept.SetLength(0);
+                }
+            }
+            catch (IOException)
+            {
+                // A reset connection has no HttpRequestError, unlike one that is closed. The tools need one, to tell a refusal
+                // whose reason was lost from one that the server explained.
+                throw new HttpRequestException(HttpRequestError.ResponseEnded, "The response ended early.");
             }
         }
 
