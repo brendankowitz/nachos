@@ -145,7 +145,12 @@ public sealed class UpdatePeerCardTool : AIFunction
         var current = _context.CardEntries ?? [];
         var newlySupported = entries
             .Where(entry => entry.Sources.Length > 0 && (lost.Contains(entry.Text) || !current.Contains(entry.Text, StringComparer.Ordinal)))
-            .ToDictionary(entry => entry.Text, entry => (IReadOnlyList<string>)entry.Sources, StringComparer.Ordinal);
+            // A card may hold a text twice, so its ids are those of every copy.
+            .GroupBy(entry => entry.Text, StringComparer.Ordinal)
+            .ToDictionary(
+                copies => copies.Key,
+                copies => (IReadOnlyList<string>)[.. copies.SelectMany(entry => entry.Sources).Distinct(StringComparer.Ordinal)],
+                StringComparer.Ordinal);
         var cited = newlySupported.Values.SelectMany(ids => ids).Concat(removed.SelectMany(entry => entry.Sources))
             .Distinct(StringComparer.Ordinal).ToList();
         _staged.SetCard(texts, cited, _context.CardEntries, newlySupported);

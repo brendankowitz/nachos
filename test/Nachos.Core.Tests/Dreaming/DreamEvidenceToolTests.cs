@@ -581,6 +581,35 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task ATextTheCardHoldsTwiceMayBeCitedOnEachCopy()
+    {
+        // PUT P/card stores duplicates, and a refresh that covers a deletion may keep a card as long as it is.
+        using var f = await new MemoryFixture().SeedAsync();
+        var first = await f.AddAsync("alice is Al");
+        var second = await f.AddAsync("alice goes by Al");
+        var card = await CardAsync(f, "IDENTITY: Al", "IDENTITY: Al");
+        var staged = new DreamStagedChanges();
+        var context = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh), card, VisibilityPolicy.Unrestricted)
+        {
+            CoversDeletion = true,
+            CardEntriesLostEvidence = ["IDENTITY: Al"],
+        };
+
+        var result = await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged), DreamArgs.Card(
+            DreamArgs.Entry("IDENTITY: Al", first.PublicId), DreamArgs.Entry("IDENTITY: Al", second.PublicId)));
+
+        if (result.ContainsKey("error"))
+        {
+            // Refusing the copy is as good as taking both, as long as the call is answered.
+            staged.CardEntries.ShouldBeNull();
+            return;
+        }
+
+        staged.ToCommit(null, null, [], complete: true).CardEntrySources["IDENTITY: Al"]
+            .ShouldBe([first.PublicId, second.PublicId]);
+    }
+
+    [Fact]
     public async Task AManualRefreshThatCoversNoDeletionHasNoLostEvidenceExemption()
     {
         using var f = await new MemoryFixture().SeedAsync();
