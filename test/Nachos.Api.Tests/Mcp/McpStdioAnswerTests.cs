@@ -153,6 +153,33 @@ public sealed class McpStdioAnswerTests
         result.GetProperty("structuredContent").GetProperty("messages")[0].GetProperty("id").GetString().ShouldBe("m1");
     }
 
+    // Its answer has nowhere to go by then, but the server must not be left with half a request.
+    [Fact]
+    public async Task ARequestThatRunsWhenTheInputCloses_HasTimeToFinishOnTheServer()
+    {
+        var arrived = new TaskCompletionSource();
+        var closed = new TaskCompletionSource();
+        var finished = new TaskCompletionSource<bool>();
+        var (nachos, url) = await Answering(async context =>
+        {
+            arrived.SetResult();
+            await closed.Task;
+            await Task.Delay(TimeSpan.FromSeconds(0.7));
+            finished.SetResult(!context.RequestAborted.IsCancellationRequested);
+        });
+        await using var _ = nachos;
+        await using var server = StdioServer.Start(url, "a-good-key");
+        await server.Initialize();
+        await server.Line("""{"jsonrpc":"2.0","id":900,"method":"tools/call","params":{"name":"peer_create","arguments":{"workspace_id":"A","peer_id":"p1"}}}""");
+        await arrived.Task.WaitAsync(TimeSpan.FromMinutes(1));
+
+        server.CloseInput();
+        closed.SetResult();
+
+        (await finished.Task.WaitAsync(TimeSpan.FromMinutes(1))).ShouldBeTrue();
+        (await server.Exit()).ShouldBe(0);
+    }
+
     [Fact]
     public async Task NoMoreThanFourCalls_RunAtTheSameTime_AndTheOthersWaitTheirTurn()
     {

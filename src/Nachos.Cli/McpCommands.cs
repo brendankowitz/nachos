@@ -34,7 +34,10 @@ internal static class McpCommands
     /// </summary>
     private static readonly TimeSpan CallTimeout = TimeSpan.FromMinutes(10);
 
-    /// <summary>How long the calls that run when the input closes have to end, so that an answer being written is not cut off.</summary>
+    /// <summary>
+    /// How long the calls that run when the input closes have to end: an answer that is being written gets out whole, and a
+    /// request that Nachos is working on can finish there. An answer that is ready only after the input has closed is not sent.
+    /// </summary>
     private static readonly TimeSpan ClosingTime = TimeSpan.FromSeconds(2);
 
     /// <summary>How long cancelled calls and the server have to end. Shorter than what a signal leaves the process, two seconds.</summary>
