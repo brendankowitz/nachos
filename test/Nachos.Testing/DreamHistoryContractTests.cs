@@ -292,6 +292,32 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
         (await OpenAsync(w)).Select(item => item.WorkUnitKey).ShouldBe([RefreshKey(w, Alice), RefreshKey(w, Carol)], ignoreOrder: true);
     }
 
+    /// <summary>
+    /// Only what the user removes is compared by text: a conclusion that falls with it because it lost its last source is not, so
+    /// one a dream deleted with that text, resting on sources of its own, stays restorable.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheTextOfAConclusionThatFallsWithADeletedSourceIsNotCompared(bool purged)
+    {
+        const string Text = "likes tea";
+        var w = await ArrangeAsync();
+        var source = await TellAsync(w, "source");
+        var kept = await TellAsync(w, "kept", session: null);
+        var old = await TellAsync(w, Text, ConclusionLevel.Deductive, sources: [kept]);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, kept, Text)] });
+        var falls = await TellAsync(w, Text, ConclusionLevel.Deductive, sources: [source]);
+        var before = await RowAsync(w, old);
+        before.RestorableUntil.ShouldNotBeNull();
+
+        await RemoveAsync(w, source, purged);
+
+        (await RowAsync(w, falls)).DeletedAt.ShouldNotBeNull();
+        (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([kept]);
+        (await RowAsync(w, old)).ShouldBe(before);
+    }
+
     /// <summary>The first phase of a run deletes one copy of a text, the user deletes the other, and the second phase commits.</summary>
     [Fact]
     public async Task ADeletionBetweenTwoPhasesRevokesTheSameTextTheFirstDeleted()
