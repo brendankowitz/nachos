@@ -52,6 +52,29 @@ public sealed class TelemetryTests
         span.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBe(workspaceName);
     }
 
+    [Theory]
+    [InlineData("deriver", false)]
+    [InlineData("summarizer", false)]
+    [InlineData("summarizer", true)]
+    public async Task AFailedModelCall_PutsNoProviderTextOnItsSpan(string agent, bool streaming)
+    {
+        var workspaceName = $"ws-{Guid.NewGuid():N}";
+        using var spans = Listen();
+        var failure = new HttpRequestException("canary-provider-exception");
+        var options = new LlmOptions { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } };
+        using var clients = new NachosChatClients(options, _ => new ScriptedChatClient().EnqueueFailure(failure), NullLogger.Instance);
+
+        var thrown = await Should.ThrowAsync<HttpRequestException>(
+            () => Call(clients.ForAgent(agent), streaming, AgentCallTags.CreateOptions(agent, workspaceName)));
+
+        thrown.ShouldBeSameAs(failure);
+        var span = SpanOf(spans, workspaceName);
+        span.Status.ShouldBe(ActivityStatusCode.Error);
+        span.TagObjects.Concat(span.Events.SelectMany(e => e.Tags)).Select(tag => $"{tag.Key}={tag.Value}")
+            .Concat(span.Events.Select(e => e.Name)).Append(span.StatusDescription ?? "")
+            .ShouldAllBe(text => !text.Contains("canary", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task SingleProfile_TaggedOnSpan()
     {
