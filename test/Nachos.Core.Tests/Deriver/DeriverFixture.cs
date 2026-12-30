@@ -179,6 +179,8 @@ internal sealed class FlakyEmbeddingGenerator : IEmbeddingGenerator<string, Embe
 
     public int Calls { get; private set; }
 
+    public List<string> Inputs { get; } = [];
+
     public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
         IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -190,6 +192,7 @@ internal sealed class FlakyEmbeddingGenerator : IEmbeddingGenerator<string, Embe
         }
 
         var texts = values.ToList();
+        Inputs.AddRange(texts);
         var generated = new GeneratedEmbeddings<Embedding<float>>();
         foreach (var text in texts)
         {

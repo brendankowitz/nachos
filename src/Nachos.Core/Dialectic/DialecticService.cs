@@ -404,7 +404,7 @@ public sealed partial class DialecticService
     {
         var take = request.Level == ReasoningLevel.Minimal ? MinimalPrefetch : Prefetch;
         // Without a generator the reads are newest first; with one, the query's first chunk ranks them, as in S/context.
-        var search = _embeddings is null ? null : _chunker?.Chunk(request.Query) is [var first, ..] ? first : request.Query;
+        var search = _embeddings is null ? null : _chunker?.FirstChunk(request.Query, ct) ?? request.Query;
         var explicitRows = await RankAsync(request, LevelIs(ConclusionLevelNames.Explicit), take, search, ct).ConfigureAwait(false);
         IReadOnlyList<ConclusionRecord> higherRows = request.Policy.SessionAllowlist is null
             ? await RankAsync(request, LevelIn(ConclusionLevelNames.Deductive, ConclusionLevelNames.Inductive,

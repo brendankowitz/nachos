@@ -83,6 +83,22 @@ public sealed class DialecticServiceTests
     }
 
     [Fact]
+    public async Task Prefetch_ALongQuery_IsEmbeddedAsItsFirstChunk()
+    {
+        var chunker = new MessageChunker(EmbeddingChunking.Cl100kBase(), 50);
+        var query = string.Join(' ', Enumerable.Repeat("What does alice drink?", 100));
+        using var f = await new DialecticFixture { Chunker = chunker }.SeedAsync();
+        f.Chat.EnqueueText("answer");
+
+        await f.AnswerAsync(DialecticFixture.Ask(query));
+
+        var first = chunker.FirstChunk(query).ShouldNotBeNull();
+        first.Length.ShouldBeLessThan(query.Length);
+        f.Memory.Embeddings.Inputs.ShouldNotBeEmpty();
+        f.Memory.Embeddings.Inputs.ShouldAllBe(input => input == first);
+    }
+
+    [Fact]
     public async Task LevelProfile_UsesForProfile()
     {
         using var f = await new DialecticFixture().SeedAsync();
@@ -587,6 +603,8 @@ internal sealed class DialecticFixture : IDisposable
 
     public bool WithEmbeddings { get; init; } = true;
 
+    public MessageChunker? Chunker { get; init; }
+
     public bool WithChat { get; init; } = true;
 
     /// <summary>Wraps the store every service of the fixture reads through, for tests that observe the reads.</summary>
@@ -645,7 +663,7 @@ internal sealed class DialecticFixture : IDisposable
             new ConclusionService(store, null, embeddings), new DialecticToolset(Tools, Counter, embeddings),
             new ConfigurationResolver(options, Counter), options,
             new SessionHistoryReader(store, new HybridSearchService(store, options, embeddings), options, Counter),
-            new RecordingLogger<DialecticService>(Memory.Logs), _chatClients, embeddings);
+            new RecordingLogger<DialecticService>(Memory.Logs), _chatClients, embeddings, Chunker);
     }
 
     public NachosService CreateNachosService() => NachosServiceFactory.Create(Memory.Store, Counter,

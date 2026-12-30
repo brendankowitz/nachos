@@ -22,7 +22,8 @@ namespace Nachos.Core.Memory;
 public sealed partial class ConclusionService(
     IMemoryStore store,
     ILogger<ConclusionService>? logger = null,
-    IEmbeddingGenerator<string, Embedding<float>>? embeddings = null)
+    IEmbeddingGenerator<string, Embedding<float>>? embeddings = null,
+    MessageChunker? chunker = null)
 {
     private readonly ILogger _logger = logger ?? NullLogger<ConclusionService>.Instance;
 
@@ -57,7 +58,7 @@ public sealed partial class ConclusionService(
 
     /// <summary>
     /// The <paramref name="topK"/> visible conclusions nearest to <paramref name="query"/>, nearest first, none farther
-    /// than <paramref name="maxDistance"/> when it is set.
+    /// than <paramref name="maxDistance"/> when it is set. A long query is embedded as its first chunk alone.
     /// </summary>
     public async Task<IReadOnlyList<ConclusionRecord>> QueryAsync(
         string workspaceName,
@@ -69,7 +70,8 @@ public sealed partial class ConclusionService(
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(policy);
-        var vector = await QueryEmbedding.EmbedAsync(embeddings, query, ct).ConfigureAwait(false);
+        var text = chunker?.FirstChunk(query, ct) ?? query;
+        var vector = await QueryEmbedding.EmbedAsync(embeddings, text, ct).ConfigureAwait(false);
         var matches = await store.Conclusions.QueryAsync(workspaceName, vector, topK, maxDistance, policy.Restrict(filter), ct)
             .ConfigureAwait(false);
         return [.. matches.Select(m => m.Conclusion).Where(policy.Allows)];
