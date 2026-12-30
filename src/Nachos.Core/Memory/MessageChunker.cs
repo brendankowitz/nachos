@@ -32,9 +32,13 @@ public sealed class MessageChunker
     /// a piece of <paramref name="content"/> itself, never the tokenizer's normalized form, and re-tokenizes to at most the
     /// chunk size, even where a cut changes how the tokenizer merges the text around it.
     /// </summary>
-    public IReadOnlyList<string> Chunk(string content)
+    public IReadOnlyList<string> Chunk(string content) => Chunk(content, firstOnly: false, out _);
+
+    // cut: with firstOnly, whether the chunk returned ends before the content does.
+    private List<string> Chunk(string content, bool firstOnly, out bool cut)
     {
         ArgumentNullException.ThrowIfNull(content);
+        cut = false;
         if (string.IsNullOrWhiteSpace(content))
         {
             return [];
@@ -50,12 +54,34 @@ public sealed class MessageChunker
         // A normalizing tokenizer (BERT lower-cases, strips accents, spaces out CJK) reports offsets into its normalized
         // text, whose length can differ from the original, so its offsets cannot locate a cut in the original.
         return normalized is null || string.Equals(normalized, content, StringComparison.Ordinal)
-            ? ChunkByTokenOffsets(content, _tokenizer.EncodeToTokens(content, out _))
-            : ChunkByMeasuring(content);
+            ? ChunkByTokenOffsets(content, _tokenizer.EncodeToTokens(content, out _), firstOnly, out cut)
+            : ChunkByMeasuring(content, firstOnly, out cut);
     }
 
-    private List<string> ChunkByTokenOffsets(string text, IReadOnlyList<EncodedToken> tokens)
+    /// <summary>
+    /// The first chunk of <paramref name="content"/>, or null when it is blank, reading only as far into it as that chunk
+    /// needs. A query is embedded as its first chunk alone, so the rest of a long one is never tokenized.
+    /// </summary>
+    public string? FirstChunk(string content) => FirstChunk(content, out _);
+
+    internal string? FirstChunk(string content, out int charactersRead)
     {
+        ArgumentNullException.ThrowIfNull(content);
+        // A chunk the token limit cut would be cut the same way with more text after it; until then, take twice as much.
+        for (var length = (int)Math.Min(content.Length, _chunkTokens * 8L); ; length = (int)Math.Min(content.Length, length * 2L))
+        {
+            charactersRead = length < content.Length && char.IsHighSurrogate(content[length - 1]) ? length - 1 : length;
+            var chunks = Chunk(content[..charactersRead], firstOnly: true, out var cut);
+            if (cut || length == content.Length)
+            {
+                return chunks.Count == 0 ? null : chunks[0];
+            }
+        }
+    }
+
+    private List<string> ChunkByTokenOffsets(string text, IReadOnlyList<EncodedToken> tokens, bool firstOnly, out bool cut)
+    {
+        cut = false;
         var chunks = new List<string>();
         var first = 0;
         while (true)
@@ -65,6 +91,11 @@ public sealed class MessageChunker
             if (!string.IsNullOrWhiteSpace(chunk))
             {
                 chunks.Add(chunk);
+                if (firstOnly)
+                {
+                    cut = last < tokens.Count;
+                    return chunks;
+                }
             }
 
             if (last >= tokens.Count)
@@ -82,8 +113,9 @@ public sealed class MessageChunker
     /// keeps about 20% of the chunk size as overlap. It needs no offsets: it counts candidate pieces, a logarithmic number
     /// of them per chunk.
     /// </summary>
-    private List<string> ChunkByMeasuring(string content)
+    private List<string> ChunkByMeasuring(string content, bool firstOnly, out bool cut)
     {
+        cut = false;
         var overlapTokens = _chunkTokens - _stepTokens;
         var chunks = new List<string>();
         var start = SkipWhiteSpace(content, 0);
@@ -99,6 +131,11 @@ public sealed class MessageChunker
             if (!string.IsNullOrWhiteSpace(chunk))
             {
                 chunks.Add(chunk);
+                if (firstOnly)
+                {
+                    cut = end < content.Length;
+                    return chunks;
+                }
             }
 
             if (end >= content.Length)

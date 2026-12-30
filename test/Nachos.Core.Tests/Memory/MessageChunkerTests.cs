@@ -31,6 +31,34 @@ public sealed class MessageChunkerTests
     }
 
     [Theory]
+    [InlineData("word ", 3_200)]
+    [InlineData("a", 3_200)]
+    // A token holds far more spaces than letters, so a chunk of them reaches further into the text.
+    [InlineData(" ", 12_800)]
+    [InlineData("\u4e2d", 3_200)]
+    [InlineData("\U0001F600", 3_200)]
+    public void FirstChunk_IsThatOfTheWholeContent_ReadingOnlyItsStart(string unit, int atMost)
+    {
+        var chunker = new MessageChunker(Chunking, 50);
+        var content = "Start here. " + string.Concat(Enumerable.Repeat(unit, 20_000 / unit.Length)) + " and end.";
+
+        var first = chunker.FirstChunk(content, out var charactersRead);
+
+        first.ShouldBe(chunker.Chunk(content)[0]);
+        charactersRead.ShouldBeLessThanOrEqualTo(atMost);
+    }
+
+    [Fact]
+    public void FirstChunk_OfShortOrBlankContent()
+    {
+        var chunker = new MessageChunker(Chunking, 50);
+
+        chunker.FirstChunk("hello there").ShouldBe("hello there");
+        chunker.FirstChunk("  \n ").ShouldBeNull();
+        chunker.FirstChunk(new string(' ', 5_000) + "late").ShouldBe(chunker.Chunk(new string(' ', 5_000) + "late")[0]);
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("   \n\t ")]
     public void Blank_NoChunks(string content)

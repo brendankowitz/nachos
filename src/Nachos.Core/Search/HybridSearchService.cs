@@ -71,7 +71,7 @@ public sealed class HybridSearchService(
                 return [];
             }
 
-            var text = chunker is null ? query : chunker.Chunk(query)[0];
+            var text = chunker?.FirstChunk(query) ?? query;
             var embedded = await QueryEmbedding.EmbedAsync(embeddings, text, ct).ConfigureAwait(false);
             return await store.Search.VectorAsync(visible, embedded, take, vectorCap, ct)
                 .ConfigureAwait(false);

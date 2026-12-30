@@ -153,7 +153,7 @@ public sealed partial class SessionContextService(
     /// the model rejects a longer input as a client error, which no retry can fix.
     /// </summary>
     private string? EmbeddableText(string? searchQuery) =>
-        searchQuery is not null && chunker?.Chunk(searchQuery) is [var first, ..] ? first : searchQuery;
+        searchQuery is null ? null : chunker?.FirstChunk(searchQuery) ?? searchQuery;
 
     private async Task<SummaryRecord?> ReserveSummaryAsync(
         string workspaceName, string sessionName, VisibilityPolicy policy, ContextBudget budget, CancellationToken ct)
