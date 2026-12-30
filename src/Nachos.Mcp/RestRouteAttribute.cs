@@ -1,10 +1,10 @@
 namespace Nachos.Mcp;
 
 /// <summary>
-/// The REST route a tool calls. An HTTP host reads it from the tool's metadata to decide whether a caller's key type could
-/// ever be allowed the call, so no authorization rule is repeated here.
+/// A REST route a tool calls; a tool declares every one it uses. An HTTP host reads them from the tool's metadata to decide
+/// whether a caller's key type could ever be allowed the call, so no authorization rule is repeated here.
 /// </summary>
-[AttributeUsage(AttributeTargets.Method)]
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = true)]
 public sealed class RestRouteAttribute(string method, string template) : Attribute
 {
     public string Method { get; } = method;

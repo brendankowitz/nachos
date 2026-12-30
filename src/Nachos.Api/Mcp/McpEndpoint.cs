@@ -60,11 +60,19 @@ internal static class McpEndpoint
     {
         foreach (var tool in tools.ToArray())
         {
-            var route = tool.Metadata.OfType<RestRouteAttribute>().Single();
-            if (!RouteVisibility.CouldAllow(principal, route.Method, route.Template))
+            if (!CouldAllow(principal, tool))
             {
                 tools.Remove(tool);
             }
         }
+    }
+
+    /// <summary>Whether every route of the tool could be allowed: one that never is would fail each call of the tool.</summary>
+    internal static bool CouldAllow(NachosPrincipal principal, McpServerTool tool)
+    {
+        RestRouteAttribute[] routes = [.. tool.Metadata.OfType<RestRouteAttribute>()];
+        return routes.Length > 0
+            ? routes.All(route => RouteVisibility.CouldAllow(principal, route.Method, route.Template))
+            : throw new InvalidOperationException($"The tool {tool.ProtocolTool.Name} declares no REST route.");
     }
 }

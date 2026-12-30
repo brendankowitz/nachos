@@ -9,6 +9,7 @@ using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Api.Auth;
+using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
 using Nachos.Core.Keys;
 using Nachos.Mcp;
@@ -302,6 +303,38 @@ public sealed class McpMatrixTests
             Visible(peer).ShouldBe(route.Level is "peer" or "member", name);
             Visible(session).ShouldBe(route.Level is "session" or "member", name);
         }
+    }
+
+    [Theory]
+    [InlineData("SessionThenWorkspace", true, false, false)]
+    [InlineData("WorkspaceThenSession", true, false, false)]
+    [InlineData("TwoSessionRoutes", true, true, true)]
+    public void AToolWithSeveralRoutes_IsOfferedOnlyWhenEachCouldBeAllowed(string method, bool workspace, bool peer, bool session)
+    {
+        var tool = McpServerTool.Create(typeof(SeveralRoutes).GetMethod(method)!, (object?)null);
+
+        McpEndpoint.CouldAllow(new("t", true, []), tool).ShouldBeTrue();
+        McpEndpoint.CouldAllow(new("t", false, ["A"]), tool).ShouldBe(workspace);
+        McpEndpoint.CouldAllow(new("t", false, ["A"], peer: "p1"), tool).ShouldBe(peer);
+        McpEndpoint.CouldAllow(new("t", false, ["A"], session: "s1"), tool).ShouldBe(session);
+    }
+
+    [Fact]
+    public void AToolWithoutARoute_IsAFailure() => Should.Throw<InvalidOperationException>(() =>
+        McpEndpoint.CouldAllow(new("t", true, []), McpServerTool.Create(typeof(SeveralRoutes).GetMethod("None")!, (object?)null)));
+
+    private static class SeveralRoutes
+    {
+        [RestRoute("POST", ScopeMatrixTests.M + "/list"), RestRoute("POST", ScopeMatrixTests.W + "/peers/list")]
+        public static void SessionThenWorkspace() { }
+
+        [RestRoute("POST", ScopeMatrixTests.W + "/peers/list"), RestRoute("POST", ScopeMatrixTests.M + "/list")]
+        public static void WorkspaceThenSession() { }
+
+        [RestRoute("POST", ScopeMatrixTests.M + "/list"), RestRoute("GET", ScopeMatrixTests.S + "/peers")]
+        public static void TwoSessionRoutes() { }
+
+        public static void None() { }
     }
 
     [Fact]
