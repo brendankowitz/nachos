@@ -217,7 +217,8 @@ internal sealed partial class SqlScopeStore(SqlStoreRuntime runtime) : IScopeSto
         var scope = await FindAsync(db, workspaceId, name, ct) ?? throw NotFound(workspaceName, name);
         var rows = await db.Database
             .SqlQueryRaw<BackfillRow>(
-                "SELECT s.Name AS SessionName, m.BackfillState AS State, m.BackfillUpdatedAt AS UpdatedAt, m.DocsCopied, m.Generation FROM dbo.ScopeSessions AS m JOIN dbo.Sessions AS s ON s.Id = m.SessionId WHERE m.ScopeId = @scope AND m.RemovedAt IS NULL AND s.LifecycleState <> 2",
+                "SELECT TOP (@limit) s.Name AS SessionName, m.BackfillState AS State, m.BackfillUpdatedAt AS UpdatedAt, m.DocsCopied, m.Generation FROM dbo.ScopeSessions AS m JOIN dbo.Sessions AS s ON s.Id = m.SessionId WHERE m.ScopeId = @scope AND m.RemovedAt IS NULL AND s.LifecycleState <> 2 ORDER BY CASE WHEN m.BackfillState = 1 THEN 1 ELSE 0 END, s.Name",
+                SqlParameters.Int("@limit", ScopeRecord.MaxBackfillsListed),
                 SqlParameters.Long("@scope", scope.Id))
             .ToListAsync(ct);
         var failed = rows.Any(row => row.State == (byte)ScopeBackfillState.Pending)

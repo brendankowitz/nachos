@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
@@ -21,11 +22,15 @@ public sealed record ScopeCreation(Scope Scope, bool Created);
 
 public sealed record ScopeGet([property: JsonPropertyName("filters")] JsonObject? Filters = null);
 
-public sealed record ScopeSessionsAdd([property: JsonPropertyName("session_ids")] IReadOnlyList<string> SessionIds);
+public sealed record ScopeSessionsAdd(
+    [property: JsonPropertyName("session_ids"), MinLength(1), MaxLength(100)] IReadOnlyList<string> SessionIds);
 
-public sealed record ScopeSessionsRemove([property: JsonPropertyName("session_ids")] IReadOnlyList<string> SessionIds);
+public sealed record ScopeSessionsRemove(
+    [property: JsonPropertyName("session_ids"), MinLength(1), MaxLength(100)] IReadOnlyList<string> SessionIds);
 
-/// <summary>The backfill of each current member session, by session id.</summary>
+/// <summary>
+/// The backfill of current member sessions, by session id: at most 1000 of them, those not yet completed first.
+/// </summary>
 public sealed record ScopeStatus(
     [property: JsonPropertyName("backfill_status")] IReadOnlyDictionary<string, ScopeBackfill> BackfillStatus);
 

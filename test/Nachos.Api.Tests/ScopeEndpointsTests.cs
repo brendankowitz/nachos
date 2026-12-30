@@ -90,6 +90,30 @@ public sealed class ScopeEndpointsTests : ApiTest
     }
 
     [Fact]
+    public async Task AnEmptyScopeName_IsRefusedByTheIdRule()
+    {
+        await SeedSession();
+        await Post(W + "/scopes", """{"id":"team"}""", 201);
+        await Post(W + "/scopes", """{"id":""}""", 422);
+        await Post(W + "/sessions", """{"id":"other","scopes":[""]}""", 422);
+
+        Ids(await Post(W + "/scopes/list")).ShouldBe(["team"]);
+        Ids(await Post(W + "/sessions/list")).ShouldBe(["s"]);
+    }
+
+    [Theory]
+    [InlineData("ScopeSessionsAdd")]
+    [InlineData("ScopeSessionsRemove")]
+    public async Task MembershipBodies_DocumentTheirBounds(string schema)
+    {
+        var ids = (await Send(HttpMethod.Get, "/openapi/v1.json")).GetProperty("components").GetProperty("schemas").GetProperty(schema)
+            .GetProperty("properties").GetProperty("session_ids");
+
+        ids.GetProperty("minItems").GetInt32().ShouldBe(1);
+        ids.GetProperty("maxItems").GetInt32().ShouldBe(100);
+    }
+
+    [Fact]
     public async Task SessionList_ReadsScopeMembership()
     {
         await SeedSession();

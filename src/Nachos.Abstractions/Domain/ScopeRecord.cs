@@ -16,6 +16,9 @@ public sealed record ScopeRecord(
     /// <summary>The most scopes a session is in at once: each adds a collection write to every derivation of it.</summary>
     public const int MaxScopesPerSession = 100;
 
+    /// <summary>The most backfills one listing returns.</summary>
+    public const int MaxBackfillsListed = 1000;
+
     /// <summary>The prefix of a scope's observer peer. A peer id on the wire cannot hold '.', so no request names one.</summary>
     public const string ObserverPrefix = "scope.";
 

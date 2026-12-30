@@ -190,6 +190,9 @@ internal sealed partial class InMemoryScopeStore(InMemoryState state) : IScopeSt
                     return
                     [
                         .. Current(workspace, Require(workspace, name))
+                            .OrderBy(member => member.Membership.Backfill == ScopeBackfillState.Completed)
+                            .ThenBy(member => member.Session.Record.Name, StringComparer.Ordinal)
+                            .Take(ScopeRecord.MaxBackfillsListed)
                             .OrderBy(member => member.Session.Record.Name, StringComparer.Ordinal)
                             .Select(member => new ScopeBackfillStatus(
                                 member.Session.Record.Name,

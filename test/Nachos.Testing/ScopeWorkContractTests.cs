@@ -312,6 +312,33 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         (await store.Scopes.ListBackfillsAsync(workspace, "team", Ct)).ShouldHaveSingleItem().State.ShouldBe(ScopeBackfillState.Failed);
     }
 
+    [Fact]
+    public async Task BackfillListing_IsCapped_KeepingTheUnfinished()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, _) = await SeedAsync(store);
+        var sessions = new List<string>();
+        for (var index = 0; index <= ScopeRecord.MaxBackfillsListed; index++)
+        {
+            sessions.Add($"m{index:D4}");
+            await store.Sessions.GetOrCreateAsync(workspace, sessions[^1], null, null, null, Ct);
+        }
+
+        foreach (var batch in sessions.Chunk(100))
+        {
+            await store.Scopes.AddSessionsAsync(workspace, "team", batch, Ct);
+        }
+
+        // One membership finishes: it is the one left out.
+        (await RunAsync(store, WorkTaskType.ScopeBackfill)).ShouldBe(ScopeStep.Done);
+
+        var listed = await store.Scopes.ListBackfillsAsync(workspace, "team", Ct);
+
+        listed.Count.ShouldBe(ScopeRecord.MaxBackfillsListed);
+        listed.ShouldAllBe(backfill => backfill.State == ScopeBackfillState.Pending);
+        listed.Select(backfill => backfill.SessionName).ShouldBe(listed.Select(b => b.SessionName).Order(StringComparer.Ordinal));
+    }
+
     /// <summary>The scope's count of removals, and the last whose copies are gone: what no read of the store returns yet.</summary>
     protected abstract Task<(long RemovalRevision, long PurgedRevision)> ReadRevisionsAsync(
         IMemoryStore store, string workspace, string scope);

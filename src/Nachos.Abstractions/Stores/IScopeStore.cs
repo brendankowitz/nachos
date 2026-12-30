@@ -84,7 +84,10 @@ public interface IScopeStore
     /// <exception cref="LeaseLostException">The lease is no longer held; nothing was written.</exception>
     Task<ScopeStep> PurgeRemovedAsync(WorkLease lease, int batchSize, CancellationToken ct);
 
-    /// <summary>The backfill of each current member, without sessions being deleted, by session name, ordinally.</summary>
+    /// <summary>
+    /// The backfill of each current member, without sessions being deleted, by session name, ordinally. At most
+    /// <see cref="ScopeRecord.MaxBackfillsListed"/>: past that, members not yet completed are kept before completed ones.
+    /// </summary>
     /// <exception cref="NotFoundException">The scope does not exist.</exception>
     Task<IReadOnlyList<ScopeBackfillStatus>> ListBackfillsAsync(string workspaceName, string name, CancellationToken ct);
 }
