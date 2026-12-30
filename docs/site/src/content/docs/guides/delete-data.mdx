@@ -85,8 +85,8 @@ and answers `204`, then queues a delayed card refresh for its pair like the sess
 answers `404` for an unknown workspace and `409` while the workspace is being deleted. A
 conclusion that does not exist, or that is already tombstoned, is not an error: the answer is
 `204` and nothing changes, so no refresh is queued. The exception is a conclusion a dream deleted
-that is [still kept](#what-a-deletion-does-to-dream-history): the call ends the keeping and queues
-the refresh. A delayed refresh counts as `Pending` in the
+that is [still kept](#what-a-deletion-does-to-dream-history), or one that an entry of the peer card
+still rests on: the call then removes what is left of it and queues the refresh. A delayed refresh counts as `Pending` in the
 worker's queue status from the moment it is queued until a worker leases its unit, even after its due
 time has passed.
 
@@ -101,7 +101,8 @@ workspace.
 | You | Kept conclusions that stop being kept | Card copies removed from dream runs |
 | --- | --- | --- |
 | Delete a live conclusion | Every one derived from it | All runs of its pair and of each pair where something was hidden or stopped being kept |
-| Delete a conclusion a dream had already deleted | It and every one derived from it | The same |
+| Delete a conclusion a dream had already deleted, still kept | It and every one derived from it | The same |
+| Delete a conclusion already deleted and not kept | None: nothing derived from it is kept | All runs of its pair, when the pair's card or one of these copies still has an entry that rests on it. Otherwise nothing changes |
 | Delete a conclusion that a dream had put in place of an older one | Every one derived from it. The older one **stays kept** unless it derives from it; delete it by its own id too | The same |
 | Delete a session | The session's own rows are removed, kept or not. Every one derived from them stops being kept, including in other sessions and pairs | All runs of each pair where something was removed, hidden or stopped being kept |
 | Delete a workspace | All of its rows are removed | All of its runs are removed |

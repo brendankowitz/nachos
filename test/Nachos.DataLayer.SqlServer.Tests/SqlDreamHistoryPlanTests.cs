@@ -13,7 +13,7 @@ using static Nachos.DataLayer.SqlServer.Tests.SchemaTestSql;
 namespace Nachos.DataLayer.SqlServer.Tests;
 
 /// <summary>
-/// The purges and the pruning with a month of retained history in the tables: the statements production runs, their actual
+/// The revocation, the purges and the pruning with a month of retained history in the tables: the statements production runs, their actual
 /// plans captured with <c>SET STATISTICS XML</c>, seek past what is retained instead of reading it.
 /// </summary>
 [Collection(M2StoreContracts.Name)]
@@ -27,12 +27,26 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
 
     private static readonly DateTimeOffset Now = new(2026, 3, 31, 12, 0, 0, TimeSpan.Zero);
 
-    [Fact]
-    public async Task ThePurgesAndThePruningDoNotReadWhatIsRetained()
+    /// <param name="stale">Whether the statistics are those of the nearly empty tables, before the history was written.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NoStatementReadsWhatIsRetained(bool stale)
     {
         var database = await SqlTestDatabase.CreateAsync(fixture);
-        await SeedAsync(database);
+        await SeedAsync(database, stale);
+        var workspace = await ScalarAsync<long>(database.ConnectionString, "SELECT Id FROM dbo.Workspaces");
+        var dream = await IdsAsync(database, "PublicId IN (N'k1', N'k2', N'k3')");
+        var expired = await IdsAsync(database, "PublicId IN (N'd6', N'd7', N'd8')");
 
+        await ShouldSeekAsync(
+            database, "revoke", SqlDreamHistory.RevokeSql, SqlParameters.LongText("@ids", dream), SqlParameters.Long("@workspace", workspace));
+        await ShouldSeekAsync(
+            database, "keep", SqlDreamHistory.KeepSql,
+            SqlParameters.LongText("@ids", dream),
+            SqlParameters.Long("@workspace", workspace),
+            SqlParameters.OptionalTime("@until", Now.AddDays(30)),
+            SqlParameters.Time("@now", Now));
         await ShouldSeekAsync(
             database, "purge by age", SqlConclusionStore.PurgeSql,
             SqlParameters.Int("@size", SqlConclusionStore.PurgeBatch), SqlParameters.Time("@cutoff", Now.AddDays(-1)));
@@ -41,6 +55,15 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
             SqlParameters.Int("@size", SqlConclusionStore.PurgeBatch),
             SqlParameters.Time("@now", Now),
             SqlParameters.Time("@cutoff", Now.AddDays(-1)));
+        foreach (var sql in new[] { SqlDreamHistory.LockExpiredSql, SqlDreamHistory.DeleteExpiredSql })
+        {
+            await ShouldSeekAsync(
+                database, "purge of ended windows", sql,
+                SqlParameters.LongText("@ids", expired),
+                SqlParameters.Time("@now", Now),
+                SqlParameters.Time("@cutoff", Now.AddDays(-1)));
+        }
+
         await ShouldSeekAsync(
             database, "run pruning", SqlDreamHistory.PruneRunsSql,
             SqlParameters.Int("@size", 50), SqlParameters.Time("@cutoff", Now.AddDays(-30)));
@@ -51,7 +74,7 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
     public async Task OnlyWhatIsDueGoes()
     {
         var database = await SqlTestDatabase.CreateAsync(fixture);
-        await SeedAsync(database);
+        await SeedAsync(database, stale: false);
         var store = database.CreateStore(new FakeTimeProvider(Now));
 
         (await store.Conclusions.PurgeTombstonesAsync(TimeSpan.FromHours(24), default)).ShouldBe(8, "five by age and three by window");
@@ -67,12 +90,23 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
     /// from its deletion and marked by one of <see cref="RetainedRuns"/> runs; and what is due: five tombstones without a window,
     /// three whose window has ended, and four old runs, two of which never completed.
     /// </summary>
-    private static async Task SeedAsync(SqlTestDatabase database)
+    private static async Task SeedAsync(SqlTestDatabase database, bool stale)
     {
         var store = database.CreateStore(new FakeTimeProvider(Now));
         await store.Workspaces.GetOrCreateAsync("w", null, null, default);
         await store.Peers.GetOrCreateAsync("w", "p", null, null, default);
         await store.Conclusions.InsertAsync("w", [new NewConclusion("p", "p", null, ConclusionLevel.Explicit, "live", null, [], null)], default);
+        if (stale)
+        {
+            await ExecuteAsync(
+                database.ConnectionString,
+                """
+                ALTER DATABASE CURRENT SET AUTO_UPDATE_STATISTICS OFF;
+                UPDATE STATISTICS dbo.Conclusions WITH FULLSCAN;
+                UPDATE STATISTICS dbo.DreamRuns WITH FULLSCAN;
+                """);
+        }
+
         await ExecuteAsync(database.ConnectionString, $"""
             DECLARE @now datetimeoffset(7) = '2026-03-31T12:00:00+00:00';
             DECLARE @w bigint = (SELECT Id FROM dbo.Workspaces);
@@ -96,10 +130,19 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
             SELECT @w, CONCAT(N'd', n.value), @c, 0, N'due', HASHBYTES('SHA2_256', N'due'), 0, DATEADD(day, -40, @now),
                    DATEADD(day, -31, @now), CASE WHEN n.value > 5 THEN DATEADD(day, -1, @now) END
             FROM GENERATE_SERIES(1, 8) AS n;
-            UPDATE STATISTICS dbo.Conclusions WITH FULLSCAN;
-            UPDATE STATISTICS dbo.DreamRuns WITH FULLSCAN;
             """);
+        if (!stale)
+        {
+            await ExecuteAsync(
+                database.ConnectionString,
+                "UPDATE STATISTICS dbo.Conclusions WITH FULLSCAN; UPDATE STATISTICS dbo.DreamRuns WITH FULLSCAN;");
+        }
     }
+
+    /// <summary>The ids of the conclusions <paramref name="where"/> (fixed SQL) names, as a JSON array.</summary>
+    private static async Task<string> IdsAsync(SqlTestDatabase database, string where) =>
+        (await ScalarAsync<string>(
+            database.ConnectionString, $"SELECT CONCAT('[', STRING_AGG(Id, ','), ']') FROM dbo.Conclusions WHERE {where}")).ShouldNotBeNull();
 
     /// <summary>
     /// Runs the statement in a transaction that is rolled back, and checks every access its actual plans make to the two tables:

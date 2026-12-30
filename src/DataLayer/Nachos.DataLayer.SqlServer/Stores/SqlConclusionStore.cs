@@ -357,11 +357,12 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// <remarks>
     /// One transaction (D37): the workspace's S admission (<see cref="WriteAdmission.AdmitWorkspaceAsync"/>), the support
     /// locks of the row's collection and of those with a row derived from it (<see cref="SqlDreamHistory.LockDeletionAsync"/>),
-    /// the row's tombstone, then <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when no live or restorable
-    /// row matched.
+    /// the row's tombstone, then <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when the row is missing, or
+    /// is a tombstone that is neither restorable nor cited by the pair's card or a run's copy of it
+    /// (<see cref="SqlDreamHistory.CardsCiteAsync"/>).
     /// <para>
     /// Retried as a dream producer is (<see cref="DeadlockRetry"/>): each attempt is its own transaction, and a tombstone
-    /// of a row already tombstoned and not restorable writes nothing.
+    /// of a row already tombstoned, not restorable and not cited writes nothing.
     /// </para>
     /// </remarks>
     public async Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct)
@@ -408,6 +409,12 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Text("@publicId", publicId))
             .ToListAsync(ct);
+        if (tombstoned.Count == 0 && found is [var dead]
+            && await SqlDreamHistory.CardsCiteAsync(db, workspaceId, dead.CollectionId, publicId, ct))
+        {
+            tombstoned = found;
+        }
+
         if (tombstoned is [var row])
         {
             await CascadeAndRefreshAsync(db, workspaceId, workspaceName, [row.Id], [row.CollectionId], now, ct);
@@ -600,12 +607,17 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         return collections;
     }
 
-    /// <summary>One batch of the purge by age: the tombstones no dream left restorable.</summary>
+    /// <summary>
+    /// One batch of the purge by age: the tombstones no dream left restorable. The indexes are named (see
+    /// <see cref="SqlDreamHistory"/>): by <c>DeletedAt</c> alone either statement would read every row still restorable.
+    /// </summary>
     internal const string PurgeSql = """
         DECLARE @batch TABLE (Id bigint PRIMARY KEY);
-        INSERT @batch (Id) SELECT TOP (@size) Id FROM dbo.Conclusions WHERE RestorableUntil IS NULL AND DeletedAt <= @cutoff ORDER BY DeletedAt, Id;
+        INSERT @batch (Id)
+        SELECT TOP (@size) Id FROM dbo.Conclusions WITH (INDEX(IX_Conclusions_RestorableUntil_DeletedAt), FORCESEEK)
+        WHERE RestorableUntil IS NULL AND DeletedAt <= @cutoff ORDER BY DeletedAt, Id;
         DELETE cs FROM dbo.ConclusionSources AS cs WITH (FORCESEEK) JOIN @batch AS b ON b.Id = cs.DerivedId;
-        DELETE c FROM dbo.Conclusions AS c WITH (FORCESEEK) JOIN @batch AS b ON b.Id = c.Id WHERE c.DeletedAt <= @cutoff;
+        DELETE c FROM dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) JOIN @batch AS b ON b.Id = c.Id WHERE c.DeletedAt <= @cutoff;
         SELECT @@ROWCOUNT AS [Value];
         """;
 

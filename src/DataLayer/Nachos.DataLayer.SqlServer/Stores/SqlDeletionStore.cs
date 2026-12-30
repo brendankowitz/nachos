@@ -283,28 +283,27 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
 
     /// <summary>
     /// Deletes up to <paramref name="budget"/> of the target's rows, step by step in the purge order, and says whether any
-    /// step still has rows. The caller holds the fence and the target's parent locks. A session's batch first takes the
-    /// support locks of its conclusions' collections and of those with a row derived from one
-    /// (<see cref="SqlDreamHistory.LockSessionDeletionAsync"/>), before any row lock of the batch; the conclusions it
+    /// step still has rows. The caller holds the fence and the target's parent locks. A session's batch first chooses
+    /// the conclusions it may remove and takes the support locks of their collections and of those with a row derived from one
+    /// (<see cref="SqlDreamHistory.LockSessionBatchAsync"/>), before any row lock of the batch; the conclusions it
     /// removed start the cascade, and the collections its <c>DELETE</c> removed them from, with those the cascade reached, get the deletion card refreshes
-    /// (<see cref="SqlConclusionStore.CascadeAndRefreshAsync"/>). Those collections are among the ones it locked: the
-    /// session is being deleted, so no conclusion joins it between the lock and the batch.
+    /// (<see cref="SqlConclusionStore.CascadeAndRefreshAsync"/>). Those collections are among the ones it locked.
     /// </summary>
     private async Task<bool> PurgeAsync(
         NachosDbContext db, WorkLease lease, DeletionTarget target, DeletionScope scope, int budget, CancellationToken ct)
     {
         var sql = scope.SessionId is null ? WorkspacePurge : SessionPurge;
         var now = runtime.Clock.GetUtcNow();
-        if (scope.SessionId is { } sessionId)
-        {
-            await SqlDreamHistory.LockSessionDeletionAsync(db, scope.WorkspaceId, sessionId, ct);
-        }
+        SqlParameter[] chosen = scope.SessionId is { } sessionId
+            ? [await SqlDreamHistory.LockSessionBatchAsync(db, scope.WorkspaceId, sessionId, budget, ct)]
+            : [];
 
         var batch = (await db.Database
                 .SqlQueryRaw<PurgeBatchRow>(
                     sql,
                     [
                         .. ScopeParameters(scope),
+                        .. chosen,
                         SqlParameters.Int("@batch", budget),
                         SqlParameters.Text("@own", lease.WorkUnitKey),
                         SqlParameters.Time("@now", now),
@@ -344,7 +343,10 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     [
         PurgeStep.Rows("dbo.MessageEmbeddings", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
         PurgeStep.Rows("dbo.SessionSummaries", "r.SessionId = @session"),
-        PurgeStep.Conclusions("r.WorkspaceId = @workspace AND r.SessionId = @session", afterDelete: "IF EXISTS (SELECT 1 FROM @gone) SET @left = 0;"),
+        PurgeStep.Conclusions(
+            "r.WorkspaceId = @workspace AND r.SessionId = @session",
+            afterDelete: "IF EXISTS (SELECT 1 FROM @gone) SET @left = 0;",
+            from: SqlDreamHistory.ChosenConclusions),
         PurgeStep.Rows("dbo.WorkItems", "r.WorkspaceId = @workspace AND r.SessionId = @session AND " + NotOwnUnit, " WITH (FORCESEEK)"),
         PurgeStep.Rows("dbo.SessionPeerWindows", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
         PurgeStep.Rows("dbo.SessionPeers", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
@@ -464,13 +466,14 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         /// Conclusions, in any order (each batch cascades from exactly the ones it removed), with their own source rows
         /// (which reference them); <paramref name="afterDelete"/> runs with the removed ids in <c>@gone</c>. The <c>DELETE</c>
         /// outputs the collection of each row it removed into <c>@goneFrom</c>.
-        /// Source rows that name a removed conclusion stay: reads leave purged sources out.
+        /// Source rows that name a removed conclusion stay: reads leave purged sources out. <paramref name="from"/> may limit
+        /// what a batch removes; the test for rows left does not use it.
         /// </summary>
-        public static PurgeStep Conclusions(string predicate, string afterDelete) => new(
+        public static PurgeStep Conclusions(string predicate, string afterDelete, string from = "dbo.Conclusions AS r") => new(
             $"""
             IF @left > 0
             BEGIN
-                INSERT @gone (Id) SELECT TOP (@left) r.Id FROM dbo.Conclusions AS r WHERE {predicate};
+                INSERT @gone (Id) SELECT TOP (@left) r.Id FROM {from} WHERE {predicate};
                 DELETE cs FROM dbo.ConclusionSources AS cs WITH (FORCESEEK) JOIN @gone AS g ON g.Id = cs.DerivedId;
                 DELETE c OUTPUT deleted.CollectionId INTO @goneFrom (CollectionId) FROM dbo.Conclusions AS c WITH (FORCESEEK) JOIN @gone AS g ON g.Id = c.Id;
                 SET @left -= @@ROWCOUNT;

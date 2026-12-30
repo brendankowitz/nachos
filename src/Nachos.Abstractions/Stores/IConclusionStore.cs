@@ -114,7 +114,8 @@ public interface IConclusionStore
 
     /// <summary>
     /// Deletes the conclusion at the user's request: tombstones it, and makes it and everything derived from it impossible to
-    /// restore. A missing conclusion, or a tombstoned one that is not restorable, is a no-op that enqueues nothing.
+    /// restore. A missing conclusion is a no-op that enqueues nothing, and so is a tombstoned one that is neither restorable nor
+    /// cited by an entry of the pair's card or of a copy a dream run keeps.
     /// </summary>
     /// <remarks>
     /// One transaction, admitted as a write to the workspace: the conclusion is tombstoned, then every live conclusion left
@@ -123,7 +124,7 @@ public interface IConclusionStore
     /// enqueued for the conclusion's collection and each collection the cascade reached, deduplicated against pending
     /// dreams of the same unit. In the same transaction, every tombstone a dream left restorable that lists the conclusion as
     /// a source, transitively and in any collection, stops being restorable, and the runs of every collection touched lose
-    /// their copies of the card. A conclusion a dream had already deleted is treated the same way while it is restorable;
+    /// their copies of the card. A conclusion already deleted is treated the same way while it is restorable or cited so;
     /// its deletion time does not change.
     /// </remarks>
     /// <exception cref="ConflictException">The workspace is being deleted.</exception>

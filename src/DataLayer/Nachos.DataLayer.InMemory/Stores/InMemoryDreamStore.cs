@@ -627,7 +627,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             keepsNoText,
             id => workspace.Conclusions.GetValueOrDefault(id) is { } source
                 && source.InCollection(run.Record.ObserverName, run.Record.ObservedName)
-                && (source.IsLive || source.DreamDeletion?.RunId == run.Record.Id));
+                && (source.IsLive || (source.DreamDeletion?.RunId == run.Record.Id && source.RestorableUntil is not null)));
         workspace.DreamRuns[item.Id] = run with { Record = run.Record with { Card = history } };
     }
 

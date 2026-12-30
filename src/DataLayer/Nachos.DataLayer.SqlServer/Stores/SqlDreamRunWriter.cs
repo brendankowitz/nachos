@@ -92,7 +92,8 @@ internal sealed class SqlDreamRunWriter(
             .ToListAsync(ct))
         .Single();
 
-    /// <summary>The cited conclusions of the run's collection that are live, or that this run itself tombstoned.</summary>
+    /// <summary>The cited conclusions of the run's collection that are live, or that this run itself tombstoned and left restorable.
+    /// One it deleted for good does not stand: no later deletion by the user would find a window to end.</summary>
     private async Task<HashSet<string>> StandingAsync(
         long runId, IEnumerable<KeyValuePair<string, IReadOnlyList<string>>> entrySources, CancellationToken ct)
     {
@@ -104,7 +105,8 @@ internal sealed class SqlDreamRunWriter(
                     """
                     SELECT c.PublicId AS [Value] FROM dbo.Conclusions AS c
                     JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
-                    WHERE c.WorkspaceId = @workspace AND c.CollectionId = @collection AND (c.DeletedAt IS NULL OR c.DreamDeletedRunId = @run)
+                    WHERE c.WorkspaceId = @workspace AND c.CollectionId = @collection
+                      AND (c.DeletedAt IS NULL OR (c.DreamDeletedRunId = @run AND c.RestorableUntil IS NOT NULL))
                     """,
                     SqlParameters.LongText("@ids", JsonSerializer.Serialize(ids)),
                     SqlParameters.Long("@workspace", workspaceId),

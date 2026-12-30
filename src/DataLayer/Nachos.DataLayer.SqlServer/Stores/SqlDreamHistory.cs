@@ -26,6 +26,11 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// same place and the same order and take none later, so no cycle can pass through them. A collection reached only after the
 /// locks are held would have to be locked out of order; that attempt fails as contention instead and is retried.
 /// </para>
+/// <para>
+/// <b>Indexes.</b> A statement that reaches conclusions by id names the primary key. <c>FORCESEEK</c> alone would also allow a
+/// range seek on another of its predicates, such as every restorable row of the database, which it would read and lock,
+/// other workspaces' included.
+/// </para>
 /// </remarks>
 internal static class SqlDreamHistory
 {
@@ -35,24 +40,32 @@ internal static class SqlDreamHistory
     /// </summary>
     private const int RunBatch = 50;
 
-    private const string GivenIds = "SELECT DISTINCT Id FROM OPENJSON(@ids) WITH (Id bigint '$')";
+    /// <summary>
+    /// What a statement of a session's purge may take: a batch removes up to 4,000 rows with their vectors, and must not fail
+    /// at the default 30 seconds each time it is retried.
+    /// </summary>
+    private const int LongStatementSeconds = 300;
 
-    private const string SessionIds = "SELECT Id FROM dbo.Conclusions WHERE WorkspaceId = @workspace AND SessionId = @session";
+    private const string GivenIds = "SELECT DISTINCT Id FROM OPENJSON(@ids) WITH (Id bigint '$')";
 
     private const string WalkState = "DECLARE @round int, @added int;";
 
     private const string EmptyIds = "TABLE (Id bigint PRIMARY KEY, Round int NOT NULL);";
 
+    /// <summary>The conclusions <see cref="LockSessionBatchAsync"/> chose, as <c>r</c>: all that a session's purge batch may remove.</summary>
+    internal const string ChosenConclusions =
+        "(SELECT DISTINCT Id FROM OPENJSON(@chosen) WITH (Id bigint '$')) AS k JOIN dbo.Conclusions AS r WITH (INDEX(PK_Conclusions), FORCESEEK) ON r.Id = k.Id";
+
     private static readonly string Derived = Walk("@reached", from: "SourceId", to: "DerivedId");
 
-    private static readonly string RevokeSql = $"""
+    internal static readonly string RevokeSql = $"""
         {WalkState}
         DECLARE @reached {EmptyIds}
         INSERT @reached (Id, Round) SELECT Id, 0 FROM ({GivenIds}) AS s;
         {Derived}
         UPDATE c SET RestorableUntil = NULL
         OUTPUT inserted.CollectionId AS [Value]
-        FROM @reached AS r JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.Id = r.Id
+        FROM @reached AS r JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = r.Id
         WHERE c.WorkspaceId = @workspace AND c.RestorableUntil IS NOT NULL;
         """;
 
@@ -60,7 +73,7 @@ internal static class SqlDreamHistory
     /// <c>@barred</c> starts as the ancestors that are purged, or deleted and not restorable now; the rows this commit
     /// tombstoned (round 0) are themselves being decided, so they bar nothing on their own.
     /// </summary>
-    private static readonly string KeepSql = $"""
+    internal static readonly string KeepSql = $"""
         {WalkState}
         DECLARE @lineage {EmptyIds}
         DECLARE @barred {EmptyIds}
@@ -68,7 +81,7 @@ internal static class SqlDreamHistory
         INSERT @lineage (Id, Round) SELECT Id, 0 FROM ({GivenIds}) AS s;
         {Walk("@lineage", from: "DerivedId", to: "SourceId")}
         INSERT @barred (Id, Round)
-        SELECT l.Id, 0 FROM @lineage AS l LEFT JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.Id = l.Id
+        SELECT l.Id, 0 FROM @lineage AS l LEFT JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = l.Id
         WHERE l.Round > 0
           AND (c.Id IS NULL OR (c.DeletedAt IS NOT NULL AND (c.RestorableUntil IS NULL OR c.RestorableUntil <= @now)));
         {Walk("@barred", from: "SourceId", to: "DerivedId", "AND EXISTS (SELECT 1 FROM @lineage AS l WHERE l.Id = cs.DerivedId)")}
@@ -76,16 +89,37 @@ internal static class SqlDreamHistory
                      InternalMetadata = JSON_MODIFY(c.InternalMetadata, '$.{VectorSpace.ModelMetadataKey}', NULL),
                      RestorableUntil = CASE WHEN EXISTS (SELECT 1 FROM @barred AS b WHERE b.Id = c.Id) THEN NULL ELSE @until END
         OUTPUT inserted.Id, inserted.RestorableUntil INTO @kept (Id, RestorableUntil)
-        FROM @lineage AS l JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.Id = l.Id
+        FROM @lineage AS l JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = l.Id
         WHERE l.Round = 0 AND c.WorkspaceId = @workspace;
         SELECT Id AS [Value] FROM @kept WHERE RestorableUntil IS NULL;
         """;
 
     /// <summary>The conclusions whose restore window has ended, oldest window first. Seeks past every row still restorable.</summary>
     internal const string ExpiredSql = """
-        SELECT TOP (@size) Id, WorkspaceId, CollectionId FROM dbo.Conclusions
+        SELECT TOP (@size) Id, WorkspaceId, CollectionId
+        FROM dbo.Conclusions WITH (INDEX(IX_Conclusions_RestorableUntil_DeletedAt), FORCESEEK)
         WHERE RestorableUntil <= @now AND DeletedAt <= @cutoff
         ORDER BY RestorableUntil, DeletedAt, Id
+        """;
+
+    /// <summary>
+    /// Those of the listed conclusions that are still due, locked, so that they stay so until the transaction ends. Their
+    /// links are deleted before they are: a row that is not due must keep them.
+    /// </summary>
+    internal const string LockExpiredSql = $"""
+        SELECT c.Id AS [Value]
+        FROM ({GivenIds}) AS k JOIN dbo.Conclusions AS c WITH (UPDLOCK, ROWLOCK, INDEX(PK_Conclusions), FORCESEEK) ON c.Id = k.Id
+        WHERE c.DeletedAt <= @cutoff AND (c.RestorableUntil IS NULL OR c.RestorableUntil <= @now)
+        """;
+
+    /// <summary>Deletes the conclusions of <see cref="LockExpiredSql"/>, after their window was ended.</summary>
+    internal const string DeleteExpiredSql = $"""
+        DECLARE @batch TABLE (Id bigint PRIMARY KEY);
+        INSERT @batch (Id) {GivenIds};
+        DELETE cs FROM dbo.ConclusionSources AS cs WITH (FORCESEEK) JOIN @batch AS b ON b.Id = cs.DerivedId;
+        DELETE c FROM dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) JOIN @batch AS b ON b.Id = c.Id
+        WHERE c.DeletedAt <= @cutoff AND (c.RestorableUntil IS NULL OR c.RestorableUntil <= @now);
+        SELECT @@ROWCOUNT AS [Value];
         """;
 
     /// <summary>
@@ -97,11 +131,13 @@ internal static class SqlDreamHistory
         INSERT @runs (Id)
         SELECT TOP (@size) r.Id
         FROM (
-            SELECT Id, WorkItemId FROM dbo.DreamRuns WHERE CompletedAt <= @cutoff
+            SELECT Id, WorkItemId FROM dbo.DreamRuns WITH (INDEX(IX_DreamRuns_CompletedAt_StartedAt), FORCESEEK) WHERE CompletedAt <= @cutoff
             UNION ALL
-            SELECT Id, WorkItemId FROM dbo.DreamRuns WHERE CompletedAt IS NULL AND StartedAt <= @cutoff) AS r
+            SELECT Id, WorkItemId FROM dbo.DreamRuns WITH (INDEX(IX_DreamRuns_CompletedAt_StartedAt), FORCESEEK) WHERE CompletedAt IS NULL AND StartedAt <= @cutoff) AS r
         WHERE NOT EXISTS (SELECT 1 FROM dbo.WorkItems AS i WITH (FORCESEEK) WHERE i.Id = r.WorkItemId AND i.Status IN (0, 1))
-          AND NOT EXISTS (SELECT 1 FROM dbo.Conclusions AS c WITH (FORCESEEK) WHERE c.DreamDeletedRunId = r.Id AND c.RestorableUntil IS NOT NULL);
+          AND NOT EXISTS (
+              SELECT 1 FROM dbo.Conclusions AS c WITH (INDEX(IX_Conclusions_DreamDeletedRunId), FORCESEEK)
+              WHERE c.DreamDeletedRunId = r.Id AND c.RestorableUntil IS NOT NULL);
         UPDATE c SET DreamCreatedRunId = NULL
         FROM @runs AS r JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.DreamCreatedRunId = r.Id;
         UPDATE c SET DreamDeletedRunId = NULL, DreamReplacedById = NULL, DreamDeleteCause = NULL
@@ -117,12 +153,33 @@ internal static class SqlDreamHistory
     /// <exception cref="DreamEnqueueContentionException">A lock failed, or the reach grew meanwhile (transient).</exception>
     public static Task LockDeletionAsync(
         NachosDbContext db, long workspaceId, IReadOnlyCollection<long> ids, IReadOnlyCollection<long> collectionIds, CancellationToken ct) =>
-        LockReachAsync(db, workspaceId, GivenIds, () => IdsParameter(ids), collectionIds, withAncestors: false, ct);
+        LockReachAsync(db, workspaceId, ids, collectionIds, withAncestors: false, ct);
 
-    /// <summary><see cref="LockDeletionAsync"/> for every conclusion of a session, which is being deleted, so none can join it.</summary>
+    /// <summary>
+    /// Chooses the conclusions of a session, which is being deleted, that one purge batch of <paramref name="size"/> rows may
+    /// remove, takes the locks of <see cref="LockDeletionAsync"/> for these alone, and gives the batch time to finish. The
+    /// batch removes no other conclusion, so its cost does not grow with the session.
+    /// </summary>
+    /// <returns>The chosen ids as the parameter <c>@chosen</c>, a JSON array.</returns>
     /// <exception cref="DreamEnqueueContentionException">A lock failed, or the reach grew meanwhile (transient).</exception>
-    public static Task LockSessionDeletionAsync(NachosDbContext db, long workspaceId, long sessionId, CancellationToken ct) =>
-        LockReachAsync(db, workspaceId, SessionIds, () => SqlParameters.Long("@session", sessionId), [], withAncestors: false, ct);
+    public static async Task<SqlParameter> LockSessionBatchAsync(
+        NachosDbContext db, long workspaceId, long sessionId, int size, CancellationToken ct)
+    {
+        AllowLongStatements(db);
+        var chosen = await db.Database
+            .SqlQueryRaw<ChosenRow>(
+                """
+                SELECT TOP (@size) Id, CollectionId FROM dbo.Conclusions WITH (INDEX(IX_Conclusions_Workspace_Session), FORCESEEK)
+                WHERE WorkspaceId = @workspace AND SessionId = @session ORDER BY Id
+                """,
+                SqlParameters.Int("@size", Math.Min(size, SqlConclusionStore.PurgeBatch)),
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Long("@session", sessionId))
+            .ToListAsync(ct);
+        long[] ids = [.. chosen.Select(row => row.Id)];
+        await LockDeletionAsync(db, workspaceId, ids, [.. chosen.Select(row => row.CollectionId)], ct);
+        return SqlParameters.LongText("@chosen", JsonSerializer.Serialize(ids));
+    }
 
     /// <summary>
     /// Takes the support locks of a dream commit in <paramref name="collectionId"/> that deletes <paramref name="targetIds"/>:
@@ -133,7 +190,7 @@ internal static class SqlDreamHistory
         NachosDbContext db, long workspaceId, long collectionId, IReadOnlyCollection<long> targetIds, CancellationToken ct) =>
         targetIds.Count == 0
             ? SqlConclusionStore.LockSupportAsync(db, [collectionId], ct)
-            : LockReachAsync(db, workspaceId, GivenIds, () => IdsParameter(targetIds), [collectionId], withAncestors: true, ct);
+            : LockReachAsync(db, workspaceId, targetIds, [collectionId], withAncestors: true, ct);
 
     /// <summary>
     /// Finishes the tombstones one dream commit made: each loses its embedding, and each that the invariant allows is
@@ -180,12 +237,44 @@ internal static class SqlDreamHistory
             ct);
 
     /// <summary>
+    /// Whether an entry of the pair's card, or of a copy one of its runs keeps, rests on <paramref name="publicId"/>. The
+    /// caller holds the collection's support lock, which every writer of these holds too.
+    /// </summary>
+    /// <remarks>
+    /// The stored JSON is searched for the id as a whole string. Quotes inside an entry's text are escaped, so only an entry
+    /// that is the id and nothing else could match besides; that costs one spare refresh.
+    /// </remarks>
+    public static async Task<bool> CardsCiteAsync(
+        NachosDbContext db, long workspaceId, long collectionId, string publicId, CancellationToken ct) =>
+        (await db.Database
+            .SqlQueryRaw<int>(
+                """
+                SELECT CASE WHEN EXISTS (
+                        SELECT 1 FROM dbo.Collections AS k
+                        JOIN dbo.PeerCards AS p
+                          ON p.WorkspaceId = k.WorkspaceId AND p.ObserverPeerId = k.ObserverPeerId AND p.ObservedPeerId = k.ObservedPeerId
+                        WHERE k.Id = @collection AND k.WorkspaceId = @workspace
+                          AND CHARINDEX(@cited, p.EntrySources COLLATE Latin1_General_100_BIN2) > 0)
+                    OR EXISTS (
+                        SELECT 1 FROM dbo.DreamRuns AS r WITH (FORCESEEK)
+                        WHERE r.WorkspaceId = @workspace AND r.CollectionId = @collection
+                          AND (CHARINDEX(@cited, r.CardBefore COLLATE Latin1_General_100_BIN2) > 0
+                            OR CHARINDEX(@cited, r.CardAfter COLLATE Latin1_General_100_BIN2) > 0))
+                    THEN 1 ELSE 0 END AS [Value]
+                """,
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Long("@collection", collectionId),
+                SqlParameters.Text("@cited", JsonSerializer.Serialize(publicId)))
+            .ToListAsync(ct))
+        .Single() == 1;
+
+    /// <summary>
     /// Deletes the conclusions whose restore window has ended and that were tombstoned by <paramref name="cutoff"/>.
     /// </summary>
     /// <remarks>
     /// One transaction per collection and batch, under the support locks of a deletion: a purged row takes the links to its own
     /// sources with it, so what still derives from it is revoked first, or a later deletion of one of those sources could not
-    /// reach it any more. The list is a snapshot; a row revoked or purged since is deleted or gone all the same.
+    /// reach it any more. The list is a snapshot, so each row is locked and checked again first.
     /// </remarks>
     public static async Task<int> PurgeExpiredAsync(SqlStoreRuntime runtime, DateTimeOffset cutoff, DateTimeOffset now, CancellationToken ct)
     {
@@ -208,7 +297,7 @@ internal static class SqlDreamHistory
             {
                 var (workspaceId, collectionId) = collection.Key;
                 long[] ids = [.. collection.Select(row => row.Id)];
-                total += await DeadlockRetry.RunAsync(attempt => PurgeAsync(runtime, workspaceId, collectionId, ids, attempt), ct);
+                total += await DeadlockRetry.RunAsync(attempt => PurgeAsync(runtime, workspaceId, collectionId, ids, cutoff, now, attempt), ct);
             }
 
             if (expired.Count < SqlConclusionStore.PurgeBatch)
@@ -252,22 +341,18 @@ internal static class SqlDreamHistory
         }
     }
 
-    private static async Task<int> PurgeAsync(SqlStoreRuntime runtime, long workspaceId, long collectionId, long[] ids, CancellationToken ct)
+    private static async Task<int> PurgeAsync(
+        SqlStoreRuntime runtime, long workspaceId, long collectionId, long[] ids, DateTimeOffset cutoff, DateTimeOffset now, CancellationToken ct)
     {
         await using var db = await runtime.OpenAsync(ct);
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         await LockDeletionAsync(db, workspaceId, ids, [collectionId], ct);
-        await RevokeAsync(db, workspaceId, ids, ct);
+        var due = await db.Database
+            .SqlQueryRaw<long>(LockExpiredSql, IdsParameter(ids), SqlParameters.Time("@cutoff", cutoff), SqlParameters.Time("@now", now))
+            .ToListAsync(ct);
+        await RevokeAsync(db, workspaceId, due, ct);
         var purged = (await db.Database
-                .SqlQueryRaw<int>(
-                    $"""
-                    DECLARE @batch TABLE (Id bigint PRIMARY KEY);
-                    INSERT @batch (Id) {GivenIds};
-                    DELETE cs FROM dbo.ConclusionSources AS cs WITH (FORCESEEK) JOIN @batch AS b ON b.Id = cs.DerivedId;
-                    DELETE c FROM dbo.Conclusions AS c WITH (FORCESEEK) JOIN @batch AS b ON b.Id = c.Id;
-                    SELECT @@ROWCOUNT AS [Value];
-                    """,
-                    IdsParameter(ids))
+                .SqlQueryRaw<int>(DeleteExpiredSql, IdsParameter(due), SqlParameters.Time("@cutoff", cutoff), SqlParameters.Time("@now", now))
                 .ToListAsync(ct))
             .Single();
         await transaction.CommitAsync(ct);
@@ -275,14 +360,13 @@ internal static class SqlDreamHistory
     }
 
     /// <summary>
-    /// Locks the collections reached from the seed rows and <paramref name="collectionIds"/>, then reads the reach again: a
+    /// Locks the collections reached from <paramref name="ids"/> and <paramref name="collectionIds"/>, then reads the reach again: a
     /// row committed in between may have extended it to a collection not locked.
     /// </summary>
     private static async Task LockReachAsync(
         NachosDbContext db,
         long workspaceId,
-        string seed,
-        Func<SqlParameter> seedParameter,
+        IReadOnlyCollection<long> ids,
         IReadOnlyCollection<long> collectionIds,
         bool withAncestors,
         CancellationToken ct)
@@ -290,17 +374,17 @@ internal static class SqlDreamHistory
         var sql = $"""
             {WalkState}
             DECLARE @reached {EmptyIds}
-            INSERT @reached (Id, Round) SELECT Id, 0 FROM ({seed}) AS s;
+            INSERT @reached (Id, Round) SELECT Id, 0 FROM ({GivenIds}) AS s;
             {Derived}
             {(withAncestors ? "UPDATE @reached SET Round = 0;" + Environment.NewLine + Walk("@reached", from: "DerivedId", to: "SourceId") : string.Empty)}
             SELECT DISTINCT c.CollectionId AS [Value]
-            FROM @reached AS r JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.Id = r.Id
+            FROM @reached AS r JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = r.Id
             WHERE c.WorkspaceId = @workspace;
             """;
         async Task<HashSet<long>> ReachedAsync() =>
             [
                 .. collectionIds,
-                .. await db.Database.SqlQueryRaw<long>(sql, seedParameter(), SqlParameters.Long("@workspace", workspaceId)).ToListAsync(ct),
+                .. await db.Database.SqlQueryRaw<long>(sql, IdsParameter(ids), SqlParameters.Long("@workspace", workspaceId)).ToListAsync(ct),
             ];
 
         var locked = await ReachedAsync();
@@ -328,8 +412,20 @@ internal static class SqlDreamHistory
         END;
         """;
 
+    /// <summary>Raises the context's command timeout to <see cref="LongStatementSeconds"/>, unless it is longer or unlimited (0).</summary>
+    private static void AllowLongStatements(NachosDbContext db)
+    {
+        var configured = db.Database.GetCommandTimeout() ?? ((SqlConnection)db.Database.GetDbConnection()).CommandTimeout;
+        if (configured is > 0 and < LongStatementSeconds)
+        {
+            db.Database.SetCommandTimeout(LongStatementSeconds);
+        }
+    }
+
     private static SqlParameter IdsParameter(IReadOnlyCollection<long> ids) =>
         SqlParameters.LongText("@ids", JsonSerializer.Serialize(ids.Order()));
+
+    private sealed record ChosenRow(long Id, long CollectionId);
 
     private sealed record ExpiredRow(long Id, long WorkspaceId, long CollectionId);
 }

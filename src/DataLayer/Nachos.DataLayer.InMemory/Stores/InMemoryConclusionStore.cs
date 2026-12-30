@@ -248,7 +248,8 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
 
     /// <remarks>
     /// One critical section under the workspace gate (D37): the lifecycle check, the row's tombstone, then
-    /// <see cref="CascadeAndRefresh"/> from it. Nothing is enqueued when no live or restorable row matched.
+    /// <see cref="CascadeAndRefresh"/> from it. Nothing is enqueued when the row is missing, or
+    /// is a tombstone that is neither restorable nor cited by the pair's card or a run's copy of it.
     /// </remarks>
     public Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct) =>
         state.Run(
@@ -259,15 +260,20 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 lock (workspace.Gate)
                 {
                     workspace.RequireNotDeleting();
-                    if (workspace.Conclusions.GetValueOrDefault(publicId) is not { } stored
-                        || (!stored.IsLive && stored.RestorableUntil is null))
+                    if (workspace.Conclusions.GetValueOrDefault(publicId) is not { } stored)
+                    {
+                        return;
+                    }
+
+                    var pair = (stored.Record.ObserverName, stored.Record.ObservedName);
+                    if (!stored.IsLive && stored.RestorableUntil is null && !DreamHistory.CardsCite(workspace, pair, publicId))
                     {
                         return;
                     }
 
                     var now = state.Clock.GetUtcNow();
                     workspace.Conclusions[publicId] = stored with { DeletedAt = stored.DeletedAt ?? now };
-                    CascadeAndRefresh(state, workspace, [publicId], [(stored.Record.ObserverName, stored.Record.ObservedName)], now);
+                    CascadeAndRefresh(state, workspace, [publicId], [pair], now);
                 }
             },
             ct);

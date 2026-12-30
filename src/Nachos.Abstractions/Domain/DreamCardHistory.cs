@@ -24,7 +24,7 @@ public sealed record DreamCardHistory(DreamCardSnapshot? Before, DreamCardSnapsh
     /// </param>
     /// <param name="stands">
     /// Whether a source of <paramref name="before"/> or of <see cref="Before"/> still stands: it is live, or this run itself
-    /// deleted it.
+    /// deleted it and it is still restorable.
     /// </param>
     /// <remarks>
     /// Text a user deleted must not survive in a snapshot, so none is kept when <paramref name="keepsNoText"/> says so, when an entry of

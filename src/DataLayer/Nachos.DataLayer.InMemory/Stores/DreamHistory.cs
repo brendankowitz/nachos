@@ -58,6 +58,17 @@ internal static class DreamHistory
         }
     }
 
+    /// <summary>Whether an entry of the pair's card, or of a copy one of its runs keeps, rests on <paramref name="id"/>.</summary>
+    public static bool CardsCite(WorkspaceEntry workspace, (string Observer, string Observed) pair, string id)
+    {
+        return Cites(workspace.PeerCards.GetValueOrDefault(pair)?.EntrySources)
+            || workspace.DreamRuns.Values.Any(run => (run.Record.ObserverName, run.Record.ObservedName) == pair
+                && (Cites(run.Record.Card.Before?.EntrySources) || Cites(run.Record.Card.After?.EntrySources)));
+
+        bool Cites(IReadOnlyDictionary<string, IReadOnlyList<string>>? sources) =>
+            sources?.Values.Any(ids => ids.Contains(id, StringComparer.Ordinal)) == true;
+    }
+
     /// <summary>Those of <paramref name="ids"/> with an ancestor that is purged, or deleted and not restorable now.</summary>
     private static HashSet<string> Barred(WorkspaceEntry workspace, IReadOnlyCollection<string> ids, DateTimeOffset now)
     {

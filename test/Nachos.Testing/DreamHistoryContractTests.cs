@@ -324,6 +324,101 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
         (await CardAsync(w)).Entries.ShouldBe(["A", "GONE"], "an entry without recorded sources is kept");
     }
 
+    /// <summary>
+    /// A dream replaces a conclusion that cannot be restored, because the user deleted one of its sources: the run keeps no copy
+    /// of the card that shows it, since the user's later deletion of the replaced one has nothing left to end.
+    /// </summary>
+    [Fact]
+    public async Task ARunKeepsNoCopyOfAnEntryWhoseConclusionItDeletedForGood()
+    {
+        var w = await ArrangeAsync();
+        var (derived, other, kept) = await EntryOnDerivedAsync(w);
+
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(derived, kept, "derived")] });
+
+        (await RowAsync(w, derived)).RestorableUntil.ShouldBeNull();
+        (await CardAsync(w)).EntrySources["Y-TEXT"].ShouldBe([kept], "the entry follows the replacement");
+        var card = (await RunsAsync(w))[^1].Card;
+        (card.Before, card.After, card.AfterUpdatedAt is null).ShouldBe((null, null, false));
+        await w.Store.Conclusions.TombstoneAsync(w.Name, derived, Ct);
+        await ShouldKeepNoCopyAsync(w);
+        (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([other, kept], ignoreOrder: true);
+    }
+
+    /// <summary>
+    /// A conclusion that fell with its last source, not restorable, still has its entry on the card. The user's deletion of it
+    /// must take the entry away as one of a live conclusion does, and a repeated one does nothing more.
+    /// </summary>
+    [Theory]
+    [InlineData(30)]
+    [InlineData(0)]
+    public async Task DeletingATombstoneTheCardStillRestsOnRefreshesTheCard(int retentionDays)
+    {
+        var w = await ArrangeAsync();
+        var (derived, other, kept) = await EntryOnDerivedAsync(w);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(other, kept, "other")], HistoryRetention = TimeSpan.FromDays(retentionDays) });
+        var fallen = await RowAsync(w, derived);
+        (fallen.DeletedAt is not null, fallen.RestorableUntil).ShouldBe((true, null));
+        await DrainAsync(w);
+        w.Clock.Advance(TimeSpan.FromHours(1));
+
+        await w.Store.Conclusions.TombstoneAsync(w.Name, derived, Ct);
+        await w.Store.Conclusions.TombstoneAsync(w.Name, derived, Ct);
+
+        (await RowAsync(w, derived)).ShouldBe(fallen);
+        await ShouldKeepNoCopyAsync(w);
+        var refresh = (await OpenAsync(w)).ShouldHaveSingleItem();
+        (refresh.WorkUnitKey, refresh.Trigger).ShouldBe((RefreshKey(w, Alice), DreamTrigger.Deletion));
+
+        w.Clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        (await EndRefreshAsync(w, "committed")).ShouldBeTrue();
+        (await CardAsync(w)).Entries.ShouldBeEmpty();
+        await DrainAsync(w);
+        await w.Store.Conclusions.TombstoneAsync(w.Name, derived, Ct);
+        (await OpenAsync(w)).ShouldBeEmpty();
+    }
+
+    /// <summary>The card has moved on, but copies of earlier dreams still show the entry.</summary>
+    [Fact]
+    public async Task DeletingATombstoneOnlyACopyStillRestsOnRemovesTheCopies()
+    {
+        var w = await ArrangeAsync();
+        var (derived, other, kept) = await EntryOnDerivedAsync(w);
+        await DreamAsync(w, Card((await CardAsync(w)).UpdatedAt, ("KEPT", kept)));
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(other, kept, "other")] });
+        (await RunsAsync(w)).ShouldContain(run => run.Card.Before != null);
+
+        await w.Store.Conclusions.TombstoneAsync(w.Name, derived, Ct);
+
+        await ShouldKeepNoCopyAsync(w);
+        (await OpenAsync(w)).ShouldHaveSingleItem();
+        await DrainAsync(w);
+        await w.Store.Conclusions.TombstoneAsync(w.Name, derived, Ct);
+        (await OpenAsync(w)).ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// The first phase of a dream makes a conclusion fall, the user deletes it while it is restorable, and the second phase
+    /// writes the card: the run did delete it, but may no longer keep the entry that rests on it.
+    /// </summary>
+    [Fact]
+    public async Task ADeletionBetweenTwoPhasesKeepsItsTextOutOfTheRun()
+    {
+        var w = await ArrangeAsync();
+        var (source, kept) = (await TellAsync(w, "source"), await TellAsync(w, "kept", session: null));
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [source]);
+        await DreamAsync(w, Card(null, ("Y-TEXT", derived)));
+        var lease = await BeginAsync(w, Omni(w));
+        await CommitAsync(w, lease, Step(tombstones: [Outdated(source, kept, "source")]));
+        (await RestorableAsync(w)).ShouldBe([source, derived], ignoreOrder: true);
+
+        await w.Store.Conclusions.TombstoneAsync(w.Name, derived, Ct);
+        await CommitAsync(w, lease, Card((await CardAsync(w)).UpdatedAt, ("KEPT", kept)));
+
+        (await CardAsync(w)).Entries.ShouldBe(["KEPT"]);
+        await ShouldKeepNoCopyAsync(w);
+    }
+
     // ---------------------------------------------------------------- a deletion's refresh, however it ends
 
     [Theory]
@@ -677,6 +772,26 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
             }
         }
     }
+
+    /// <summary>
+    /// A card entry "Y-TEXT" resting on a conclusion derived from two, one of which the user then deleted, so that it is live but
+    /// can no longer become restorable. The refresh of that deletion is done, and the entry stays.
+    /// </summary>
+    private static async Task<(string Derived, string OtherSource, string Kept)> EntryOnDerivedAsync(World w)
+    {
+        var gone = await TellAsync(w, "gone");
+        var (other, kept) = (await TellAsync(w, "other", session: null), await TellAsync(w, "kept", session: null));
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [gone, other]);
+        await w.Store.Conclusions.TombstoneAsync(w.Name, gone, Ct);
+        await DrainAsync(w);
+        await DreamAsync(w, Card(null, ("Y-TEXT", derived)));
+        return (derived, other, kept);
+    }
+
+    /// <summary>No run of the pair holds a copy that shows "Y-TEXT".</summary>
+    private static async Task ShouldKeepNoCopyAsync(World w) =>
+        (await RunsAsync(w)).SelectMany(run => new[] { run.Card.Before, run.Card.After }).OfType<DreamCardSnapshot>()
+            .SelectMany(copy => copy.Entries).ShouldNotContain("Y-TEXT");
 
     private static string RefreshKey(World w, string observer) => WorkUnitKeys.Dream(DreamType.CardRefresh, w.Name, observer, Bob);
 
