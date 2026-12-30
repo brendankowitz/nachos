@@ -14,8 +14,9 @@ Some writes must still be atomic. A message must not commit without the work tha
 
 ## Decision
 
-Each store method opens its own connection. A method that needs a transaction begins and commits its own. When several writes
-must succeed or fail together, they belong to **one** store method:
+Store methods share no transaction. In the SQL Server provider, each method opens its own connection, and one that needs a
+transaction begins and commits its own. The in-memory provider makes a method's changes under its own locks. When several
+writes must succeed or fail together, they belong to **one** store method:
 
 - `IMessageStore.AppendAsync` stores messages, chunks and work items together.
 - `IConclusionStore.CommitDerivationAsync` stores a batch's results and completes its work items together.
@@ -24,7 +25,7 @@ must succeed or fail together, they belong to **one** store method:
 
 ## What must stay true
 
-- Two store calls are two transactions. Code in `Nachos.Core` must not assume that they commit together.
+- Two store calls do not commit together, and code in `Nachos.Core` must not assume that they do.
 - `IWorkQueue` has no general enqueue method. A producer whose work item must match another write enqueues it inside the store
   method that does that write.
 - One store instance is safe for concurrent use, so an implementation cannot share a `DbContext` between calls.

@@ -12,6 +12,8 @@ SQL platforms have a native `json` type, so changing the columns to it looks lik
 
 ## Decision
 
+This decision is about the SQL Server provider. The in-memory provider keeps JSON objects.
+
 Metadata, configuration, work item payloads and peer card entries are stored as `nvarchar(max)`. A `CHECK` constraint with
 `ISJSON` requires a JSON object, or a JSON array for `PeerCards.Entries`.
 
@@ -20,8 +22,8 @@ point, and limits numbers to 38 digits with 10 decimal places. That would silent
 
 ## What must stay true
 
-- Number text is stored as the caller wrote it. `1e2` stays `1e2`, and a 40-digit number keeps every digit. Nothing normalizes or
-  rounds it. `SqlJsonFidelityTests.Number_RoundTripsByteForByte` covers this.
+- Number text in metadata is stored as the caller wrote it. `1e2` stays `1e2`, and a 40-digit number keeps every digit. Nothing
+  normalizes or rounds it. `SqlJsonFidelityTests.Number_RoundTripsByteForByte` covers this.
 - Filters compare numbers by exact value, whatever their spelling, so `100` finds `1e2`.
   `SqlJsonFidelityTests.Number_AnySpelling_IsFoundByAnExactFilter` covers this.
 - Each of these columns has its `ISJSON` check. `SqlJsonFidelityTests.JsonColumn_IsNvarcharMax_WithAnObjectCheck` checks the type and
@@ -31,8 +33,8 @@ point, and limits numbers to 38 digits with 10 decimal places. That would silent
 ## Consequences
 
 SQL reads the text with functions such as `JSON_VALUE` and `OPENJSON`. Exact number comparison needs its own SQL functions,
-`dbo.JsonNumberOrderKey` and `dbo.JsonNumberOrderKeyLong`. `OPENJSON` cuts object keys at 4,000 characters, so a longer key in
-metadata is rejected.
+`dbo.JsonNumberOrderKey` and `dbo.JsonNumberOrderKeyLong`. `OPENJSON` cuts object keys at 4,000 characters, so this provider
+rejects a longer key in metadata.
 
 ## Sources
 

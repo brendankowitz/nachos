@@ -13,17 +13,19 @@ results, and they are meaningless.
 
 ## Decision
 
-- The database records the one model whose vectors it holds, in the single-row table `dbo.EmbeddingSpace`.
+- The store records the one model whose vectors it holds. In SQL Server this is the single-row table `dbo.EmbeddingSpace`.
 - At startup, `EmbeddingSpaceCheck` compares the configured model with that record. On a mismatch, startup fails and the
   message names the command that fixes it.
 - The way to change the model is `nachos embeddings reset --model <id>`. It sends conclusion vectors back to pending, deletes the message
   chunks and records the new model. The worker then embeds everything again.
-- Every stored vector has 1536 dimensions, fixed in the schema. A larger model must be asked for 1536 dimensions. Local models
-  give smaller vectors, which are padded with zeros. Padding does not change cosine distances.
+- Every stored vector has 1536 dimensions. Both providers check the length, and the SQL schema fixes it. A larger model must be
+  asked for 1536 dimensions. Local models give smaller vectors, which are padded with zeros. Padding does not change cosine
+  distances.
 
 ## What must stay true
 
-- No code path stores vectors from a second model, or skips the check.
+- The API and the worker check the model at startup, before they embed stored text or queries. Stores do not check it when they
+  save a vector, so stop every API and worker before a reset.
 - A database without a record is stamped automatically only if it holds no vectors, or if every vector is known to come from the
   configured model. Message chunk vectors do not record a model, so a database that has any is refused.
 - If the database cannot be reached at startup, embeddings wait until the check passes.
@@ -35,8 +37,8 @@ results, and they are meaningless.
 ## Consequences
 
 Switching models means embedding all data again. Until that finishes, the affected rows are missing from vector search; lexical
-search still finds messages. Stop every API and worker before a reset, because the command does not detect a running host. Padded
-local vectors use about four times the storage they need.
+search still finds messages. The reset command does not detect a running host. Padded local vectors use about four times the
+storage they need.
 
 ## Sources
 

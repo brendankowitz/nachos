@@ -11,7 +11,7 @@ milestone plans, and checked against the code.
 |---|---|---|---|
 | [ADR-0001](adr-0001-database-project-owns-the-schema.md) | The SQL database project owns all table DDL; no EF Core migrations | 2026-10-07 | Accepted |
 | [ADR-0002](adr-0002-clean-room-rule.md) | Clean-room rule: nobody building Nachos reads Honcho source or prompts | 2026-10-07 | Accepted |
-| [ADR-0003](adr-0003-stores-are-not-a-unit-of-work.md) | Each store method owns its connection and transaction; `IMemoryStore` is not a unit of work | 2026-10-28 | Accepted |
+| [ADR-0003](adr-0003-stores-are-not-a-unit-of-work.md) | Store methods share no transaction; `IMemoryStore` is not a unit of work | 2026-10-28 | Accepted |
 | [ADR-0004](adr-0004-sql-work-queue-with-fenced-leases.md) | Background work uses a SQL queue with fenced leases | 2026-10-07 | Accepted |
 | [ADR-0005](adr-0005-nachos-owns-the-tool-loops.md) | Nachos owns its tool loops; no Agent Framework | 2026-12-11 | Accepted |
 | [ADR-0006](adr-0006-one-visibility-policy.md) | One `VisibilityPolicy` for every memory read | 2026-10-07 | Accepted |

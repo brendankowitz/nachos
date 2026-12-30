@@ -26,12 +26,13 @@ A worker can also stop for a while, lose its lease, and then try to write. Its o
 - One owner holds a unit at a time, and its items are processed in `Id` order.
 - Every handler write checks the fence in its own transaction. A derivation stores its results and completes its items in one
   transaction. A deletion job or a dream may commit in several steps, each one fenced.
-- Lease rows are never deleted, so a token never restarts.
-- In the claim, `READPAST` needs `READCOMMITTEDLOCK`, because read committed snapshot is on. `ROWLOCK` must not be combined with
-  `READCOMMITTEDLOCK`.
-- Lock order is lease rows, then the workspace row, then session rows, then child rows. `SqlWorkQueue` and `WriteAdmission`
-  document it. The claim is the exception: it locks a work item before the lease row, but it never waits for a lease row that
-  another transaction holds.
+- A unit's token never restarts. SQL Server never deletes a lease row. The in-memory queue removes a lease when its
+  work completes, fails or is released, and takes every token from one counter for the whole store.
+- In the SQL claim, `READPAST` needs `READCOMMITTEDLOCK`, because read committed snapshot is on. `ROWLOCK` must not be combined
+  with `READCOMMITTEDLOCK`.
+- In SQL Server, lock order is lease rows, then the workspace row, then session rows, then child rows. `SqlWorkQueue` and
+  `WriteAdmission` document it. The claim is the exception: it locks a work item before the lease row, but it never waits for a
+  lease row that another transaction holds.
 - The in-memory queue follows the same contract. It is a lock-guarded table, not a `Channel`: consumers poll the same
   interface, so a channel would add nothing.
 

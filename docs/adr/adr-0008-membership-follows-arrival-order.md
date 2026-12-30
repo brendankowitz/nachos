@@ -22,7 +22,8 @@ Membership is a set of windows over the message sequence number, `Seq`, which th
   that batch.
 - Leaving closes the window. Joining again opens a new one and keeps the earlier windows.
 
-The windows are stored in `dbo.SessionPeerWindows`. They decide peer-perspective reads and also which peers observe a message.
+In SQL Server the windows are stored in `dbo.SessionPeerWindows`. They decide peer-perspective reads and also which peers
+observe a message.
 
 ## What must stay true
 
@@ -30,19 +31,19 @@ The windows are stored in `dbo.SessionPeerWindows`. They decide peer-perspective
 - A peer's own messages stay visible to it.
 - Observers are resolved at the message's `Seq`, inside the append transaction, and stored with the work. Nothing resolves them again
   later.
-- A membership has at most one open window. A unique index enforces this.
-- The values of `JoinedAt` and `LeftAt` do not set boundaries. They are kept for compatibility with earlier builds. An open window
-  counts only while `LeftAt` is null.
-- In a session from an earlier build, the date rule applies only to messages stored before the new build's first membership change
-  or append.
+- A membership has at most one open window. In SQL Server a unique index enforces this.
+- In SQL Server, the values of `JoinedAt` and `LeftAt` do not set boundaries. They are kept for compatibility with earlier
+  builds. An open window counts only while `LeftAt` is null.
+- In a SQL Server session from an earlier build, the date rule applies only to messages stored before the new build's first
+  membership change or append.
 
 `SearchContractTests` and `WorkQueueContractTests` cover the rule on both providers, including backdated messages.
 
 ## Consequences
 
 Code outside the stores asks for `MessageSearchScope.PeerPerspective` and does not compare dates.
-`ArchitectureTests.DialecticReadsNoMembershipWindows` enforces this for chat. An imported history is not visible to peers who
-join after the import.
+`ArchitectureTests.DialecticReadsNoMembershipWindows` enforces this for chat. In a read from their perspective, peers who join
+after an import do not see the imported messages of others.
 
 ## Sources
 

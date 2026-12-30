@@ -16,26 +16,35 @@ data under a resource that is being deleted.
 Deletion has two parts:
 
 1. **Acceptance.** One transaction locks the target row exclusively, marks it `Deleting` and enqueues a deletion job. The API
-   answers `202`. A repeated delete returns the same job. Deleting a workspace that still has active sessions is refused
-   with `409`.
+   answers `202`. A repeated delete returns the same job, except that a session delete is refused with `409` once its
+   workspace is being deleted. Deleting a workspace that still has active sessions is refused with `409`.
 2. **The job.** A worker cancels the target's other work, deletes its rows in bounded batches, and removes the target row last.
    After that, the name can be used again.
 
-While the target is `Deleting`, ordinary API writes under it are refused with `409`. A derivation, summary or dream that finishes
-late is discarded.
+While the target is `Deleting`, ordinary API writes under it are refused with `409`. Deleting a single conclusion of a
+session that is being deleted is still allowed until the workspace itself is being deleted. Late derivations and summaries are
+discarded. So is a dream limited to that session, and every dream when the workspace is being deleted. A dream that is not
+limited to one session can still commit while a session is being deleted.
+
+The in-memory provider follows the same rules, with a lock on the workspace in place of transactions and row locks.
 
 ## What must stay true
 
-- `WriteAdmission` is the check that a write path uses against the barrier. It runs in the write's own transaction, and takes a
-  shared lock on the parent row, held to the commit. Without a transaction, it throws.
+In both providers:
+
+- A step of the deletion job is admitted only if its item matches the target's `DeletionJobId` and its lease is still held.
+- The job can stop and resume. Its progress is the set of rows still in the store; there is no separate checkpoint record.
+- If the job fails for good, the target stays `Deleting` and ordinary API writes stay blocked.
+
+In the SQL Server provider:
+
+- `WriteAdmission` is the check that a write path uses against the barrier. It runs in the write's own transaction, and locks the
+  parent row until the commit. Without a transaction, it throws.
 - A write that updates the parent row itself checks the state through that `UPDATE` instead: a workspace update, a session update,
   or an append, which allocates `Seq` on the session row.
 - Acceptance takes the exclusive lock on the target row before it checks that row's state or, for a workspace, its sessions.
   Checking first would allow a race, for example with a new session.
 - Lock order is lease rows, then the workspace row, then session rows in `Id` order, then child rows.
-- A step of the deletion job is admitted only if its item matches the target's `DeletionJobId` and its lease is still held.
-- The job can stop and resume. Its progress is the set of rows still in the store; there is no separate checkpoint record.
-- If the job fails for good, the target stays `Deleting` and ordinary API writes stay blocked.
 
 `DeletionContractTests` and `DeletionPurgeContractTests` run against both providers. `SqlDeletionBarrierTests` covers the races
 in SQL Server.

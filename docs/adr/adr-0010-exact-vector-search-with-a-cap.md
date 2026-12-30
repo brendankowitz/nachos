@@ -18,7 +18,7 @@ The M3 benchmark measured workspace search at one million messages. Its 95th per
 - Vector search uses exact cosine distance, over rows first filtered by workspace, collection, session or peer.
 - A **workspace** search compares at most `Nachos:Search:MaxVectorCandidates` chunks, the most recently stored first. The default is
   100,000. An empty value removes the cap.
-- Session and peer searches have no cap. They already seek to their own chunks. In an earlier benchmark run that capped every
+- Session and peer searches have no cap. In SQL Server they already seek to their own chunks. In an earlier benchmark run that capped every
   scope, the median peer search rose from 0.6 to 1.6 seconds.
 - An approximate index is planned for milestone M7 as an option that is off by default. It must first reach a recall target against exact search.
 
@@ -33,7 +33,8 @@ The M3 benchmark measured workspace search at one million messages. Its 95th per
 
 ## Consequences
 
-In a workspace with more chunks than the cap, vector search misses the oldest messages. Lexical search still covers all of them.
+In a workspace with more chunks than the cap, the vector half of a workspace search misses the chunks stored first. Lexical
+search still covers all messages.
 The cap limits only the vector half: the benchmark still measured workspace search above one second at one million messages.
 
 ## Sources

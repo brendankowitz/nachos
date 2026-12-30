@@ -14,9 +14,10 @@ peer card rule avoids that.
 
 ## Decision
 
-`VisibilityPolicy` decides what one request may read. Every read path that returns or assembles memory passes through it,
-including the reads that feed chat and dreams. The exemptions are listed below. New features use the policy and may add rules to
-it. They never add a parallel check.
+`VisibilityPolicy` decides what one request may read from memory: conclusions, peer cards, summaries, message search, and the
+messages in a session context. Every such read passes through it, including the reads that feed chat and dreams. The exemptions
+are listed below. The routes that list one session's messages, or get one by id, name that session in the path, and route
+authorization decides who may call them. New features use the policy and may add rules to it. They never add a parallel check.
 
 A dream starts from the unrestricted policy, because its agents read as the observer and not on behalf of a caller.
 
