@@ -65,7 +65,7 @@ public sealed class SearchConclusionsToolTests
         await fixture.AddAsync("alice likes tea everywhere", session: null);
         await fixture.AddAsync("alice probably likes tea", level: ConclusionLevel.Deductive);
 
-        (await SearchAsync(fixture, Args("tea", 25), VisibilityPolicy.Create(["S1"], null))).ShouldBe([visible.PublicId]);
+        (await SearchAsync(fixture, Args("tea", 25), VisibilityPolicy.Create(["S1"]))).ShouldBe([visible.PublicId]);
         (await SearchAsync(fixture, Args("tea", 25))).Length.ShouldBe(4);
     }
 

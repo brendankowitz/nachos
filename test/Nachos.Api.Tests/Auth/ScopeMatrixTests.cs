@@ -453,7 +453,7 @@ public sealed partial class ScopeMatrixTests
     [Theory]
     [InlineData("""{"query":"","session_id":"s2"}""", "body/query", null)]
     [InlineData("""{"query":"q","session_id":"s2","reasoning_level":"extreme"}""", "body/reasoning_level", null)]
-    [InlineData("""{"query":"q","session_id":"s2","scope":"s2"}""", null, VisibilityPolicy.ScopeNotSupported)]
+    [InlineData("""{"query":"q","session_id":"s2","scope":"s2"}""", "body/scope", null)]
     [InlineData("""{"query":"q","session_id":"s2","filters":{"session_id":["s1"]}}""", "body/session_id", null)]
     [InlineData("""{"query":"q","session_id":"s2","target":"not an id"}""", null,
         "target must be 1–512 ASCII letters, digits, '_' or '-'.")]

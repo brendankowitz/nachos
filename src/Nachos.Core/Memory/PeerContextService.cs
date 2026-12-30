@@ -22,8 +22,22 @@ public sealed class PeerContextService(IMemoryStore store, RepresentationBuilder
             return null;
         }
 
+        if (policy.ScopeName is not { } scope)
+        {
+            return (await store.PeerCards.GetAsync(workspaceName, observerName, observedName, ct).ConfigureAwait(false))?.Entries;
+        }
+
+        // A scope's card is shown only when no removal was outstanding before and after it was read.
+        if (!string.Equals(observerName, ScopeRecord.ObserverName(scope), StringComparison.Ordinal)
+            || await store.Scopes.GetSettledRemovalAsync(workspaceName, scope, ct).ConfigureAwait(false) is not { } settled)
+        {
+            return null;
+        }
+
         var card = await store.PeerCards.GetAsync(workspaceName, observerName, observedName, ct).ConfigureAwait(false);
-        return card?.Entries;
+        return await store.Scopes.GetSettledRemovalAsync(workspaceName, scope, ct).ConfigureAwait(false) == settled
+            ? card?.Entries
+            : null;
     }
 
     /// <summary>Replaces the card's entries with <paramref name="entries"/>, as sent: no cap or prefix rule.</summary>

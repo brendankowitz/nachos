@@ -215,7 +215,7 @@ public sealed class OpenApiContractTests : ApiTest
     }
 
     [Fact]
-    public async Task DialecticScope_PreservesWireShapeAndDocumentsCurrentRestriction()
+    public async Task DialecticScope_PreservesWireShapeAndSaysWhichKeyItNeeds()
     {
         var document = await Send(HttpMethod.Get, "/openapi/v1.json");
         var scope = document.GetProperty("components").GetProperty("schemas").GetProperty("DialecticOptions")
@@ -226,8 +226,7 @@ public sealed class OpenApiContractTests : ApiTest
         scope.GetProperty("minItems").GetInt32().ShouldBe(1);
         scope.GetProperty("maxItems").GetInt32().ShouldBe(100);
         var description = scope.GetProperty("description").GetString().ShouldNotBeNull();
-        description.ShouldContain("omit this field or send null");
-        description.ShouldContain("422");
+        description.ShouldContain("workspace or admin key");
         // The string member has no length bound.
         scope.TryGetProperty("minLength", out _).ShouldBeFalse();
         scope.TryGetProperty("maxLength", out _).ShouldBeFalse();

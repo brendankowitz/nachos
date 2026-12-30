@@ -69,15 +69,21 @@ public sealed partial class NachosService
 
         var representationQuery = ReadRepresentationQuery("query", query.MaxConclusions, query.IncludeMostFrequent,
             query.SearchQuery, query.SearchTopK, query.SearchMaxDistance, filter: null);
-        // Any scope is rejected by the policy, so which id it named does not matter.
-        var policy = VisibilityPolicy.Create(null, query.Scope is null ? null : []);
         IReadOnlyCollection<string>? narrowing = query.LimitToSession == true ? [sessionId] : sessions;
         var representation = query.PeerTarget is null
             ? null
             : new ContextRepresentation(query.PeerPerspective ?? query.PeerTarget, query.PeerTarget, representationQuery, narrowing);
+        // A scope is a narrowing of the representation and card: the session's own messages and summary are as without it.
+        if (query.Scope is { } scopeId)
+        {
+            var selection = ScopeSelection.One(scopeId);
+            ScopeSelection.Excludes(query.LimitToSession == true, "query", "limit_to_session");
+            var scoped = await ScopeViewResolver.ResolveAsync(store, workspaceId, selection, ct).ConfigureAwait(false);
+            representation = representation! with { ObserverName = scoped.ObserverName!, Policy = scoped.Policy };
+        }
 
         var context = await sessionContext.GetContextAsync(workspaceId, sessionId,
-            new SessionContextRequest(tokens, query.Summary ?? true, representation), policy, ct).ConfigureAwait(false);
+            new SessionContextRequest(tokens, query.Summary ?? true, representation), VisibilityPolicy.Unrestricted, ct).ConfigureAwait(false);
         return new(sessionId, [.. context.Messages.Select(Map)], context.Summary is null ? null : Map(context.Summary),
             context.Representation, context.PeerCard);
     }

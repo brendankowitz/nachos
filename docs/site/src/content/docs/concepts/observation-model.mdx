@@ -195,11 +195,11 @@ flowchart LR
   classDef planned stroke-dasharray: 5 5,color:#6b7280
   narrowing["Request narrowing: session_id, limit_to_session, sessions, session search"]
   keys["Key-derived allowlists (planned, M6)"]:::planned
-  scopes["Scopes (planned, M6): a 422 today"]:::planned
+  scopes["The request's scope: workspace or admin key"]
   policy{"Visibility policy: session allowlist or none"}
   narrowing --> policy
   keys -.-> policy
-  scopes -.-> policy
+  scopes --> policy
   policy -->|"allowlisted sessions only"| msgs["Messages and summaries"]
   policy -->|"explicit, stated in an allowlisted session"| concl["Conclusions"]
   policy -->|"hidden under any allowlist"| card["Peer card"]
@@ -217,3 +217,19 @@ Today the allowlist comes from the request: a representation's `session_id`, a s
 search, or session context's `limit_to_session` and `sessions`. Which routes a key may call at all
 is decided earlier, by [authentication](/nachos/guides/auth/). Scopes are rejected with a `422`
 rather than read without their restriction.
+
+## Scopes
+
+A scope is a named set of sessions. A read that names one needs a workspace or admin key; a peer or
+session key gets `401`, and a scope that does not exist is `404`.
+
+- **One scope** (representation, chat, session context, workspace search) reads that scope's memory:
+  what its observer `scope.<name>` holds, and the messages of its sessions. In the session context
+  it narrows the representation and card, not the session's own messages and summary.
+- **A list of 1 to 100 scopes** (representation and chat) keeps the request's peer and restricts it
+  to the scopes' sessions, as a session allowlist does: explicit conclusions only and no card. More
+  than 1,000 sessions together is a `422`.
+- A scope with no sessions shows nothing.
+- While a session's removal from a scope is still being processed, that scope shows no derived
+  conclusion and no card.
+- A list or query of conclusions that names no observer leaves scope copies out.

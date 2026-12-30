@@ -46,6 +46,32 @@ public sealed class MessageToolVisibilityNegativeTests
 
     [Theory]
     [MemberData(nameof(Tools))]
+    public async Task MessageTools_InAScopesView_ReadOnlyItsSessions(string name)
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var inS1 = await f.PostAsync("alice", "zebra in S1");
+        var inS2 = await f.PostAsync("alice", "zebra in S2", session: "S2");
+        await f.Store.Scopes.GetOrCreateAsync(MemoryFixture.W, "team", null, CancellationToken.None);
+        await f.Store.Scopes.AddSessionsAsync(MemoryFixture.W, "team", ["S1"], CancellationToken.None);
+        var (tool, arguments) = await CaseAsync(f, name, [inS1, inS2], "S1");
+        if (name == DialecticToolNames.GetConclusionContext)
+        {
+            // The view shows only what the scope's own observer holds.
+            var held = await f.Store.Conclusions.InsertAsync(MemoryFixture.W,
+                [new NewConclusion("scope.team", "alice", "S1", ConclusionLevel.Explicit, "alice mentions zebras", null, [],
+                    new JsonObject { ["source_message_ids"] = new JsonArray(inS1.PublicId, inS2.PublicId) })],
+                CancellationToken.None);
+            arguments["conclusion_id"] = held[0].PublicId;
+        }
+
+        var context = ToolKit.Context(VisibilityPolicy.ForScope("team")) with { ObserverName = "scope.team" };
+        var result = await tool.InvokeAsync(context, arguments, CancellationToken.None);
+
+        MessageToolKit.Ids(result).ShouldBe([inS1.PublicId]);
+    }
+
+    [Theory]
+    [MemberData(nameof(Tools))]
     public async Task MessageTools_ConfinedToAllowlist(string name)
     {
         using var f = await new MemoryFixture().SeedAsync();
@@ -53,7 +79,7 @@ public sealed class MessageToolVisibilityNegativeTests
         var inS2 = await f.PostAsync("alice", "zebra in S2", session: "S2");
         var (tool, arguments) = await CaseAsync(f, name, [inS1, inS2], "S1");
 
-        var allowlisted = await MessageToolKit.InvokeAsync(tool, arguments, VisibilityPolicy.Create(["S1"], null));
+        var allowlisted = await MessageToolKit.InvokeAsync(tool, arguments, VisibilityPolicy.Create(["S1"]));
         var unrestricted = await MessageToolKit.InvokeAsync(tool, arguments);
 
         MessageToolKit.Ids(allowlisted).ShouldBe([inS1.PublicId]);
@@ -67,7 +93,7 @@ public sealed class MessageToolVisibilityNegativeTests
         using var f = await new MemoryFixture().SeedAsync();
         var inS1 = await f.PostAsync("alice", "zebra in S1");
         var (tool, arguments) = await CaseAsync(f, name, [inS1], "S1");
-        var nothing = VisibilityPolicy.Create([], null);
+        var nothing = VisibilityPolicy.Create([]);
 
         if (name == DialecticToolNames.GetConclusionContext)
         {
@@ -146,7 +172,7 @@ public sealed class MessageToolVisibilityNegativeTests
         var tool = MessageToolKit.ConclusionContext(f);
         var arguments = new JsonObject { ["conclusion_id"] = conclusion.PublicId };
 
-        var allowlisted = await MessageToolKit.InvokeAsync(tool, arguments, VisibilityPolicy.Create(["S1"], null));
+        var allowlisted = await MessageToolKit.InvokeAsync(tool, arguments, VisibilityPolicy.Create(["S1"]));
         var unrestricted = await MessageToolKit.InvokeAsync(tool, arguments);
 
         allowlisted.Conclusions.ShouldHaveSingleItem().SourceIds.ShouldBe([inS1.PublicId]);

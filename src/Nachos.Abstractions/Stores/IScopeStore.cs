@@ -24,6 +24,13 @@ public interface IScopeStore
 
     Task<ScopeRecord?> GetAsync(string workspaceName, string name, CancellationToken ct);
 
+    /// <summary>
+    /// The number of the scope's last removal when no removed session's copies are still in it, else null. Two equal
+    /// numbers around a read say that no removal was outstanding during it.
+    /// </summary>
+    /// <exception cref="NotFoundException">The scope does not exist.</exception>
+    Task<long?> GetSettledRemovalAsync(string workspaceName, string name, CancellationToken ct);
+
     /// <summary>The workspace's scopes in creation order. The filter's fields are those of a peer.</summary>
     Task<Page<ScopeRecord>> ListAsync(string workspaceName, FilterNode? filter, PageRequest page, CancellationToken ct);
 

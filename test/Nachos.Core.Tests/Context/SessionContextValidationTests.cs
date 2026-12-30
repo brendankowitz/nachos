@@ -57,14 +57,12 @@ public sealed class SessionContextValidationTests
     }
 
     [Fact]
-    public async Task Scope_422NotSupported()
+    public async Task Scope_ThatDoesNotExist_IsNotFound()
     {
         using var f = await new MemoryFixture().SeedAsync();
 
-        var thrown = await Should.ThrowAsync<NachosValidationException>(() =>
+        await Should.ThrowAsync<NotFoundException>(() =>
             f.Service.GetSessionContextAsync(W, "S1", new SessionContextQuery(PeerTarget: "alice", Scope: "s")));
-
-        thrown.Detail.ShouldBe(VisibilityPolicy.ScopeNotSupported);
     }
 
     [Theory]

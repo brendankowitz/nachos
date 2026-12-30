@@ -67,6 +67,20 @@ internal sealed partial class InMemoryScopeStore(InMemoryState state) : IScopeSt
             },
             ct);
 
+    public Task<long?> GetSettledRemovalAsync(string workspaceName, string name, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(name);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    var scope = Require(workspace, name);
+                    return scope.IsSettled ? scope.RemovalRevision : (long?)null;
+                }
+            },
+            ct);
+
     public Task<Page<ScopeRecord>> ListAsync(
         string workspaceName, FilterNode? filter, PageRequest page, CancellationToken ct) =>
         state.Run(

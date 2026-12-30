@@ -295,7 +295,7 @@ public interface INachosClient
     /// optionally semantically matched conclusions, as Markdown sections by level. No model is called.
     /// </summary>
     /// <exception cref="RequestValidationException">A bound is violated.</exception>
-    /// <exception cref="NachosValidationException"><c>scope</c> is set; scopes are not supported in this version.</exception>
+    /// <exception cref="NotFoundException">A named scope does not exist.</exception>
     Task<RepresentationResponse> GetRepresentationAsync(
         string workspaceId, string peerId, PeerRepresentationGet request, CancellationToken ct = default);
 
@@ -309,7 +309,7 @@ public interface INachosClient
     /// best first. A blank query finds nothing.
     /// </summary>
     /// <exception cref="RequestValidationException"><c>limit</c> is out of bounds or a filter is invalid.</exception>
-    /// <exception cref="NachosValidationException"><c>scope</c> is set; scopes are not supported in this version.</exception>
+    /// <exception cref="NotFoundException">A named scope does not exist.</exception>
     /// <exception cref="NotFoundException">The workspace does not exist.</exception>
     Task<IReadOnlyList<Message>> SearchWorkspaceAsync(
         string workspaceId, WorkspaceMessageSearchOptions options, CancellationToken ct = default);
@@ -334,7 +334,7 @@ public interface INachosClient
     /// representation and card, never more than <see cref="SessionContextQuery.Tokens"/> content tokens.
     /// </summary>
     /// <exception cref="RequestValidationException">A bound is exceeded or the parameters do not combine.</exception>
-    /// <exception cref="NachosValidationException">An id is invalid, or <c>scope</c> is set; scopes are not supported in this version.</exception>
+    /// <exception cref="NachosValidationException">An id is invalid.</exception>
     /// <exception cref="NotFoundException">The workspace or the session does not exist.</exception>
     Task<SessionContext> GetSessionContextAsync(
         string workspaceId, string sessionId, SessionContextQuery query, CancellationToken ct = default);
@@ -385,7 +385,7 @@ public interface INachosClient
     /// content is null when nothing was read; the evidence is present only when it was asked for. Never retried.
     /// </summary>
     /// <exception cref="RequestValidationException">The request or its <c>response_format</c> is invalid, or the query or schema does not fit the model input budget; no model was called.</exception>
-    /// <exception cref="NachosValidationException">A scope was named, or the model's answer did not match <c>response_format</c>.</exception>
+    /// <exception cref="NachosValidationException">The model's answer did not match <c>response_format</c>.</exception>
     /// <exception cref="NotFoundException">The workspace or the named session does not exist.</exception>
     /// <exception cref="ServiceUnavailableException">In process: the host has no chat model, or a semantic read could not embed the query.</exception>
     /// <exception cref="HttpRequestException">Over HTTP, bodies over 2 MiB return 413 and those failures return 503. If the response includes a

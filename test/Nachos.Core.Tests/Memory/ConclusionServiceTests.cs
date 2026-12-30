@@ -189,7 +189,7 @@ public sealed class ConclusionServiceTests
         var deduced = await f.InsertAsync("deduced from tea", [source.PublicId], level: ConclusionLevel.Deductive, session: "S1");
         var otherSession = await f.InsertAsync("stated in S2", [source.PublicId], level: ConclusionLevel.Explicit, session: "S2");
         var visible = await f.InsertAsync("stated in S1", [source.PublicId], level: ConclusionLevel.Explicit, session: "S1");
-        var onlyS1 = VisibilityPolicy.Create(["S1"], null);
+        var onlyS1 = VisibilityPolicy.Create(["S1"]);
 
         async Task<string[]> DerivedAsync(VisibilityPolicy policy, int limit, params string[] sources) =>
             [.. (await f.Conclusions.ListDerivedFromAsync(W, policy, "bob", "alice", sources, limit, default)).Select(c => c.PublicId)];

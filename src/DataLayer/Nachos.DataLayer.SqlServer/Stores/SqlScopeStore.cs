@@ -105,6 +105,22 @@ internal sealed partial class SqlScopeStore(SqlStoreRuntime runtime) : IScopeSto
         return (await FindAsync(db, workspaceId, name, ct))?.ToRecord(workspaceName);
     }
 
+    public async Task<long?> GetSettledRemovalAsync(string workspaceName, string name, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(name);
+        await using var db = await runtime.OpenAsync(ct);
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
+        var found = await db.Database
+            .SqlQueryRaw<long>(
+                "SELECT CASE WHEN t.PurgedRevision >= t.RemovalRevision THEN t.RemovalRevision ELSE -1 END AS [Value] " +
+                "FROM dbo.Scopes AS t WHERE t.WorkspaceId = @workspace" + Named,
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Text("@name", name))
+            .ToListAsync(ct);
+        return found.Count == 0 ? throw NotFound(workspaceName, name) : found[0] < 0 ? null : found[0];
+    }
+
     public async Task<Page<ScopeRecord>> ListAsync(
         string workspaceName, FilterNode? filter, PageRequest page, CancellationToken ct)
     {

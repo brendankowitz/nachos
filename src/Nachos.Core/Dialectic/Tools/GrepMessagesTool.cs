@@ -40,7 +40,7 @@ public sealed class GrepMessagesTool(HybridSearchService search) : IDialecticToo
         var text = ToolArguments.RequiredString(arguments, "text", MaxTextCharacters);
         var limit = ToolArguments.OptionalInt(arguments, "limit", 1, MaxLimit, DefaultLimit);
 
-        var request = new MessageSearchRequest(context.WorkspaceName, new MessageSearchScope.PeerPerspective(context.ObserverName),
+        var request = new MessageSearchRequest(context.WorkspaceName, context.Policy.MessageScope(context.ObserverName),
             new FilterNode.Field(FilterColumns.Content, FilterOp.IContains, JsonValue.Create(text)));
         var found = await search.ListAsync(request, new MessageWindow.Time(null, null, NewestFirst: true), limit, context.Policy, ct)
             .ConfigureAwait(false);

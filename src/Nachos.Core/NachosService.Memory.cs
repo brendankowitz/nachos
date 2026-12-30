@@ -111,9 +111,17 @@ public sealed partial class NachosService
 
         var query = ReadRepresentationQuery("body", request.MaxConclusions, request.IncludeMostFrequent, request.SearchQuery,
             request.SearchTopK, request.SearchMaxDistance, FilterParser.Parse(request.Filters, ResourceKind.Conclusion));
-        // Any scope is rejected by the policy, so which ids it named does not matter.
-        var policy = VisibilityPolicy.Create(request.SessionId is null ? null : [request.SessionId], request.Scope is null ? null : []);
-        return new(await peerContext.GetRepresentationAsync(workspaceId, peerId, observed, policy, query, ct).ConfigureAwait(false));
+        var observer = peerId;
+        var policy = VisibilityPolicy.Create(request.SessionId is null ? null : [request.SessionId]);
+        if (ScopeSelection.Parse(request.Scope) is { } selection)
+        {
+            ScopeSelection.Excludes(request.SessionId is not null, "body", "session_id");
+            ScopeSelection.Excludes(request.Filters is not null, "body", "filters");
+            var scoped = await ScopeViewResolver.ResolveAsync(store, workspaceId, selection, ct).ConfigureAwait(false);
+            (observer, policy) = (scoped.ObserverName ?? observer, scoped.Policy);
+        }
+
+        return new(await peerContext.GetRepresentationAsync(workspaceId, observer, observed, policy, query, ct).ConfigureAwait(false));
     }
 
     public Task<PeerContext> GetPeerContextAsync(string workspaceId, string peerId, PeerContextQuery query,

@@ -37,7 +37,7 @@ public sealed class SearchMessagesTool(HybridSearchService search) : IDialecticT
         var query = ToolArguments.RequiredString(arguments, "query", MaxQueryCharacters);
         var limit = ToolArguments.OptionalInt(arguments, "limit", 1, MaxLimit, DefaultLimit);
 
-        var request = new MessageSearchRequest(context.WorkspaceName, new MessageSearchScope.PeerPerspective(context.ObserverName), null);
+        var request = new MessageSearchRequest(context.WorkspaceName, context.Policy.MessageScope(context.ObserverName), null);
         return new ToolResult([], await search.SearchAsync(request, query, limit, context.Policy, ct).ConfigureAwait(false));
     }
 }

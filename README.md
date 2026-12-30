@@ -112,7 +112,7 @@ These are specified and, where a route exists, return **501**:
 
 The exact method and path pairs live in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs).
 
-Options on implemented routes that need a staged feature return **422** "... is not supported in this Nachos version" rather than being ignored: `cursor` pagination on every list route (including `jobs`), `scope_id` on `POST /v3/keys`, `include_scopes`, `scope` and `in_no_scope` on the session list, and the conclusion filter fields `source_ids` and `source_message_ids`. A request that omits them, or sends `include_scopes=false`, `"scope": null` or `"in_no_scope": false`, is accepted. Until scopes land, a non-null `scope` is also a `422` on workspace search, session context, peer representation, and peer chat (`POST /v3/workspaces/{id}/peers/{peer_id}/chat`).
+Options on implemented routes that need a staged feature return **422** "... is not supported in this Nachos version" rather than being ignored: `cursor` pagination on every list route (including `jobs`), `scope_id` on `POST /v3/keys`, `include_scopes`, `scope` and `in_no_scope` on the session list, and the conclusion filter fields `source_ids` and `source_message_ids`. A request that omits them, or sends `include_scopes=false`, `"scope": null` or `"in_no_scope": false`, is accepted. A `scope` on workspace search, session context, peer representation or peer chat needs a workspace or admin key.
 
 The conclusion filter field `times_derived` is a Nachos extension: Honcho's public filter documentation does not list it.
 

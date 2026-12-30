@@ -306,7 +306,7 @@ public sealed partial class DeriverService : IWorkHandler
     private async Task<IReadOnlySet<string>> ReadVisibleAsync(
         WorkBatch batch, string observer, List<MessageRecord> candidates, CancellationToken ct)
     {
-        var policy = VisibilityPolicy.Create([batch.SessionName], null);
+        var policy = VisibilityPolicy.Create([batch.SessionName]);
         var visible = new HashSet<string>(StringComparer.Ordinal);
         foreach (var chunk in candidates.Chunk(VisibilityReadSize))
         {

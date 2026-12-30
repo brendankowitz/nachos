@@ -112,8 +112,8 @@ return less than Honcho in overflow cases; it is listed among the intentional de
   parameters narrow it to the sessions they name, which must include this one (at most 100).
   Either one hides the card. Narrowing never touches this session's own messages and summary,
   and it can never widen what the caller may see.
-- `sessions` cannot be combined with `limit_to_session`, and `scope` is a `422` until scopes
-  exist. An invalid combination is a `422` that names the query parameter.
+- `sessions` cannot be combined with `limit_to_session`, and `scope` (one scope id, with
+  `peer_target`, a workspace or admin key) reads the representation and card from that scope.
 
 ## Keys
 

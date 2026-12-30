@@ -19,7 +19,8 @@ internal static class SearchEndpoints
                 body.As(NachosJsonContext.Default.WorkspaceMessageSearchOptions), http.RequestAborted);
             return TypedResults.Ok(found.ToArray());
         }).Accepts<WorkspaceMessageSearchOptions>("application/json").Produces<Message[]>()
-            .WithDescription("Hybrid (vector and full-text) message search. Any scope value is a 422 until scopes land (M6).");
+            .WithDescription("Hybrid (vector and full-text) message search. A scope id searches the messages of its sessions; it needs a workspace or admin key and " +
+                "cannot be combined with filters.");
         endpoints.MapPost(W + "/sessions/{session_id}/search",
             async (string workspace_id, string session_id, HttpContext http, INachosClient client) =>
             {

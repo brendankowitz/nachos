@@ -32,7 +32,7 @@ public sealed class DreamMutationToolTests
 
         // A conclusion the dream's policy hides does not exist for it.
         var hiddenTool = new CreateDeductiveConclusionsTool(
-            f.Conclusions, DreamToolKit.Context(policy: VisibilityPolicy.Create(["S2"], null)), staged);
+            f.Conclusions, DreamToolKit.Context(policy: VisibilityPolicy.Create(["S2"])), staged);
         Error(await CallAsync(hiddenTool, Items(Deduction("alice drinks tea", tea.PublicId)))).ShouldContain($"'{tea.PublicId}'");
         staged.Created.ShouldBeEmpty();
 

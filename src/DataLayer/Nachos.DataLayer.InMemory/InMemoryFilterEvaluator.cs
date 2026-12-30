@@ -79,7 +79,12 @@ internal static class InMemoryFilterEvaluator
             _ => throw UnknownColumn(column, ResourceKind.Session),
         }));
 
-    public static bool Matches(PreparedFilter? filter, MessageRecord message) =>
+    /// <param name="filter">The prepared filter.</param>
+    /// <param name="message">The message.</param>
+    /// <param name="sees">Whether the named scope shows this row, for a <see cref="FilterNode.ScopeView"/>.</param>
+    public static bool Matches(PreparedFilter? filter, MessageRecord message) => Matches(filter, message, sees: null);
+
+    public static bool Matches(PreparedFilter? filter, MessageRecord message, Func<string, bool>? sees) =>
         filter is null || filter.Matches(new Row(message.Metadata, column => column switch
         {
             FilterColumns.PublicId => message.PublicId,
@@ -89,13 +94,15 @@ internal static class InMemoryFilterEvaluator
             FilterColumns.TokenCount => (decimal)message.TokenCount,
             FilterColumns.CreatedAt => message.CreatedAt,
             _ => throw UnknownColumn(column, ResourceKind.Message),
-        }));
+        }, sees));
 
     /// <remarks>
     /// A conclusion has no metadata, and its session is optional: an unset session is an empty <see cref="AnyOf"/>, so
     /// only <see cref="FilterOp.IsNull"/> and <see cref="FilterOp.Ne"/> match it, as for unset metadata.
     /// </remarks>
-    public static bool Matches(PreparedFilter? filter, ConclusionRecord conclusion) =>
+    public static bool Matches(PreparedFilter? filter, ConclusionRecord conclusion) => Matches(filter, conclusion, sees: null);
+
+    public static bool Matches(PreparedFilter? filter, ConclusionRecord conclusion, Func<string, bool>? sees) =>
         filter is null || filter.Matches(new Row(new JsonObject(), column => column switch
         {
             FilterColumns.PublicId => conclusion.PublicId,
@@ -106,13 +113,13 @@ internal static class InMemoryFilterEvaluator
             FilterColumns.Level => ConclusionLevelNames.Of(conclusion.Level),
             FilterColumns.TimesDerived => (decimal)conclusion.TimesDerived,
             _ => throw UnknownColumn(column, ResourceKind.Conclusion),
-        }));
+        }, sees));
 
     /// <summary>
     /// A row as the evaluator sees it. A column value is a <see cref="string"/>, <see cref="decimal"/>,
     /// <see cref="DateTimeOffset"/>, <see cref="bool"/>, or an <see cref="AnyOf"/> for an existential column.
     /// </summary>
-    internal sealed record Row(JsonObject Metadata, Func<string, object> Column);
+    internal sealed record Row(JsonObject Metadata, Func<string, object> Column, Func<string, bool>? Sees = null);
 
     /// <summary>A multi-valued text column that matches when any of its values does.</summary>
     private sealed record AnyOf(IReadOnlyCollection<string> Values);
@@ -159,6 +166,14 @@ internal static class InMemoryFilterEvaluator
 
             case FilterNode.MatchNone:
                 return static _ => false;
+
+            case FilterNode.ScopeView view:
+            {
+                var scope = view.ScopeName;
+                return row => row.Sees is { } sees
+                    ? sees(scope)
+                    : throw new NotSupportedException("A scope view filters only conclusions and messages.");
+            }
 
             case FilterNode.Field field:
             {

@@ -94,7 +94,8 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 lock (workspace.Gate)
                 {
                     var live = workspace.Conclusions.Values
-                        .Where(c => c.IsLive && InMemoryFilterEvaluator.Matches(prepared, c.Record));
+                        .Where(c => c.IsLive && InMemoryFilterEvaluator.Matches(
+                            prepared, c.Record, scope => ScopeEntry.Sees(workspace, scope, c.Record)));
                     var ordered = order switch
                     {
                         ConclusionOrder.CreatedAt => live.OrderBy(c => c.Record.CreatedAt),
@@ -123,7 +124,8 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 lock (workspace.Gate)
                 {
                     var candidates = workspace.Conclusions.Values
-                        .Where(c => c.IsSearchable && InMemoryFilterEvaluator.Matches(prepared, c.Record));
+                        .Where(c => c.IsSearchable && InMemoryFilterEvaluator.Matches(
+                            prepared, c.Record, scope => ScopeEntry.Sees(workspace, scope, c.Record)));
                     return [.. Nearest(workspace, candidates, query, maxDistance ?? double.PositiveInfinity).Take(topK)];
                 }
             },
