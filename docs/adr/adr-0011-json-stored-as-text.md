@@ -19,7 +19,7 @@ Metadata, configuration, work item payloads and peer card entries are stored as 
 
 `PeerCards.EntrySources`, beside `Entries`, is the one exception. It holds a JSON object that maps the exact text of an entry to the
 ids of the conclusions the entry rests on. `NULL`, or an entry that the object does not name, means that no source is
-recorded, as for an entry that the API added or changed. An API write keeps the sources of the entries it leaves unchanged.
+recorded, as for an entry that the API added or changed, or a card stored before the column existed. An API write keeps the sources of the entries it leaves unchanged.
 The column has no `ISJSON` check, because a constraint added to an existing table makes the upgrade need review. Without
 it, adding the nullable column is an automatic, safe change.
 
