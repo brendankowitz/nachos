@@ -49,7 +49,7 @@ internal static class McpCommands
         var deletes = new Option<bool>("--enable-deletes") { Description = "Offer the tools that delete a session or a conclusion for good." };
         var dreams = new Option<bool>("--enable-dreams") { Description = "Offer the tool that schedules a dream, which runs a model on the server." };
         var command = new Command("mcp",
-            $"Run an MCP server over standard input and output, for an MCP client to start. It calls the Nachos server with the key in the environment variable {KeyVariable}.")
+            $"Run an MCP server over standard input and output, for an MCP client to start. It calls the Nachos server with the key in the environment variable {KeyVariable}. Logs go to standard error; {LogLevelVariable} sets their level (Warning if unset).")
         {
             server, deletes, dreams,
         };

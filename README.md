@@ -271,7 +271,7 @@ dotnet run --project src/Nachos.Cli -- --help
 | `grants add --connection <cs> --object-id <id> --role <Nachos.Admin\|Nachos.Workspace> [--workspace <id>]` | Grants a role (idempotent). |
 | `grants remove` (same options as `add`) | Removes a grant (idempotent). |
 | `grants list --connection <cs> [--object-id <id>]` | Prints grants as JSON. |
-| `mcp --server <url> [--enable-deletes] [--enable-dreams]` | Runs an MCP server over standard input and output, for an MCP client to start. Takes the key from `NACHOS_API_KEY`. |
+| `mcp --server <url> [--enable-deletes] [--enable-dreams]` | Runs an MCP server over standard input and output, for an MCP client to start. Takes the key from `NACHOS_API_KEY`. Logs go to standard error, at `Warning` unless `Logging__LogLevel__Default` names another level. |
 
 Run `--help` on any command for the full options. The API accepts a minted token when its signing ring contains the same key id and secret.
 

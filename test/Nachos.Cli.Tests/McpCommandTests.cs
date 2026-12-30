@@ -53,11 +53,12 @@ public sealed class McpCommandTests
     }
 
     [Fact]
-    public async Task TheHelp_NamesTheVariableForTheKey_AndNoOptionForIt()
+    public async Task TheHelp_NamesTheVariables_AndNoOptionForTheKey()
     {
         var help = (await CliRun.RunAsync("mcp", "--help")).Out;
 
         help.ShouldContain("NACHOS_API_KEY");
+        help.ShouldContain("Logging__LogLevel__Default");
         help.Split('\n').Select(line => line.Trim().Split(' ')[0].TrimEnd(',')).Where(word => word.StartsWith('-'))
             .ShouldBe(["--server", "--enable-deletes", "--enable-dreams", "-?"]);
     }
