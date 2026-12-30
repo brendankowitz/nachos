@@ -19,10 +19,10 @@ internal sealed class StdioServer : IAsyncDisposable
     private readonly Task _reading;
     private int _lastId;
 
-    private StdioServer(Process process)
+    private StdioServer(Process process, bool readError)
     {
         _process = process;
-        _reading = Task.WhenAll(ReadOutput(), ReadError());
+        _reading = Task.WhenAll(ReadOutput(), readError ? ReadError() : Task.CompletedTask);
     }
 
     /// <summary>All that was written to standard output so far.</summary>
@@ -41,7 +41,8 @@ internal sealed class StdioServer : IAsyncDisposable
     /// <param name="key">The key in the environment, or null for none.</param>
     /// <param name="environment">Further variables.</param>
     /// <param name="arguments">Further arguments.</param>
-    internal static StdioServer StartIn(string url, string? key, IReadOnlyDictionary<string, string?> environment, params string[] arguments)
+    /// <param name="readError">Whether standard error is read. Its pipe fills up if not.</param>
+    internal static StdioServer StartIn(string url, string? key, IReadOnlyDictionary<string, string?> environment, string[]? arguments = null, bool readError = true)
     {
         var start = new ProcessStartInfo("dotnet")
         {
@@ -61,12 +62,12 @@ internal sealed class StdioServer : IAsyncDisposable
             start.Environment[name] = value;
         }
 
-        foreach (var argument in (string[])[Cli(), "mcp", "--server", url, .. arguments])
+        foreach (var argument in (string[])[Cli(), "mcp", "--server", url, .. arguments ?? []])
         {
             start.ArgumentList.Add(argument);
         }
 
-        return new(Process.Start(start)!);
+        return new(Process.Start(start)!, readError);
     }
 
     // .../test/Nachos.Api.Tests/bin/<configuration>/<framework>/ has its counterpart under src/Nachos.Cli.

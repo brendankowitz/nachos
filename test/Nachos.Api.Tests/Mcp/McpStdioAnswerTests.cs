@@ -107,6 +107,27 @@ public sealed class McpStdioAnswerTests
         (server.Output + server.Error).ShouldNotContain(Foreign);
     }
 
+    [Fact]
+    public async Task AClientThatDoesNotReadTheLog_StillGetsEveryAnswer()
+    {
+        var (gateway, url) = await Answering(context => context.Response.WriteAsync("not JSON"));
+        await using var _ = gateway;
+        await using var server = StdioServer.StartIn(url, "a-good-key", new Dictionary<string, string?>(), readError: false);
+        await server.Initialize();
+
+        // Each logs an error with its stack, together many times what a pipe holds.
+        for (var i = 0; i < 20; i++)
+        {
+            foreach (var result in await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => server.Call("peer_list", new() { ["workspace_id"] = "A" }))))
+            {
+                result.GetProperty("structuredContent").GetProperty("code").GetString().ShouldBe("internal");
+            }
+        }
+
+        server.CloseInput();
+        (await server.Exit()).ShouldBe(0);
+    }
+
     // The change is made by then, so its result must not become an error.
     [Fact]
     public async Task AWrite_SucceedsHoweverLargeItsAnswerIs()

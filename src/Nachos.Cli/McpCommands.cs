@@ -81,8 +81,9 @@ internal static class McpCommands
 
         var key = Environment.GetEnvironmentVariable(KeyVariable) is { Length: > 0 } value ? value : null;
         using var calls = new SemaphoreSlim(MaxCalls);
+        await using var logs = new StderrLoggerProvider(StderrLoggerProvider.Independent(error));
         var services = new ServiceCollection();
-        services.AddLogging(logging => logging.SetMinimumLevel(level).AddProvider(new StderrLoggerProvider(error)));
+        services.AddLogging(logging => logging.SetMinimumLevel(level).AddProvider(logs));
         services.AddNachosMcp(switches).WithStdioServerTransport()
             .WithRequestFilters(filters => filters.AddCallToolFilter(next => async (request, cancellationToken) =>
             {
