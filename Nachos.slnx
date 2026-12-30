@@ -13,6 +13,7 @@
     <Project Path="src/Nachos.Client/Nachos.Client.csproj" />
     <Project Path="src/Nachos.Core/Nachos.Core.csproj" />
     <Project Path="src/Nachos.Hosting/Nachos.Hosting.csproj" />
+    <Project Path="src/Nachos.Mcp/Nachos.Mcp.csproj" />
     <Project Path="src/Nachos.ServiceDefaults/Nachos.ServiceDefaults.csproj" />
     <Project Path="src/Nachos.Worker/Nachos.Worker.csproj" />
   </Folder>

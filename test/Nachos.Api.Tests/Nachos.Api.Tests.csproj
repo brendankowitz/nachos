@@ -3,6 +3,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Nachos.Api\Nachos.Api.csproj" />
     <ProjectReference Include="..\Nachos.Testing\Nachos.Testing.csproj" />
+    <!-- Only built: StdioServer runs it from its own output, as a user does. -->
+    <ProjectReference Include="..\..\src\Nachos.Cli\Nachos.Cli.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
   <ItemGroup>
     <None Include="..\contracts\honcho-v3-wire.json" Link="honcho-v3-wire.json" CopyToOutputDirectory="PreserveNewest" />

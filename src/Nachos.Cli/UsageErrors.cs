@@ -16,6 +16,7 @@ internal enum UsageError
     ObjectIdPadded,
     ObjectIdTooLong,
     RoleUnknown,
+    ServerInvalid,
     WorkspaceInvalid,
     WorkspaceOnAdminRole,
 }
@@ -81,6 +82,7 @@ internal static class UsageErrors
         UsageError.ObjectIdPadded => "--object-id must not start or end with whitespace.",
         UsageError.ObjectIdTooLong => $"--object-id must be at most {GrantCommands.MaxObjectIdLength} characters.",
         UsageError.RoleUnknown => $"--role must be one of: {string.Join(", ", GrantCommands.KnownRoles)}.",
+        UsageError.ServerInvalid => "--server must be an absolute http or https URL without a user name, password, query or fragment.",
         UsageError.WorkspaceInvalid => "--workspace must be 1–512 ASCII letters, digits, '_' or '-'.",
         UsageError.WorkspaceOnAdminRole => $"--workspace applies only to the {GrantRoles.Workspace} role; {GrantRoles.Admin} is not scoped to a workspace.",
         _ => throw new ArgumentOutOfRangeException(nameof(error)),
