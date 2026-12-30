@@ -113,9 +113,10 @@ public interface IConclusionStore
         string workspaceName, IReadOnlyList<NewConclusion> conclusions, CancellationToken ct);
 
     /// <summary>
-    /// Deletes the conclusion at the user's request: tombstones it, and makes it and everything derived from it impossible to
-    /// restore. A missing conclusion is a no-op that enqueues nothing, and so is a tombstoned one that is neither restorable nor
-    /// cited by an entry of the pair's card or of a copy a dream run keeps.
+    /// Deletes the conclusion at the user's request: tombstones it, and makes it, everything a dream deleted in its pair with
+    /// exactly its text, and everything derived from any of these impossible to restore. A missing conclusion is a no-op that
+    /// enqueues nothing, and so is a tombstoned one that is not restorable, whose text no restorable one of the pair has, and
+    /// that no entry of the pair's card or of a copy a dream run keeps cites.
     /// </summary>
     /// <remarks>
     /// One transaction, admitted as a write to the workspace: the conclusion is tombstoned, then every live conclusion left
@@ -123,9 +124,10 @@ public interface IConclusionStore
     /// (<see cref="DreamDefaults.DeletionRefreshDelay"/>) <c>card_refresh</c> with <see cref="DreamTrigger.Deletion"/> is
     /// enqueued for the conclusion's collection and each collection the cascade reached, deduplicated against pending
     /// dreams of the same unit. In the same transaction, every tombstone a dream left restorable that lists the conclusion as
-    /// a source, transitively and in any collection, stops being restorable, and the runs of every collection touched lose
-    /// their copies of the card. A conclusion already deleted is treated the same way while it is restorable or cited so;
-    /// its deletion time does not change.
+    /// a source, transitively and in any collection, stops being restorable. So does every restorable one of its collection
+    /// whose content is ordinally equal, at any level, with what derives from it; a live one with that content is left alone.
+    /// The runs of every collection touched lose their copies of the card. A conclusion already deleted is treated the same
+    /// way unless the call is a no-op; its deletion time does not change.
     /// </remarks>
     /// <exception cref="ConflictException">The workspace is being deleted.</exception>
     Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct);

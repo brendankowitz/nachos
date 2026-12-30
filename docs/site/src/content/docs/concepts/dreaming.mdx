@@ -290,7 +290,9 @@ source to the run's deletions, whichever pair it belongs to.
 What a dream deletes is hidden from every read at once and loses its vector, but its row is **kept
 for `Reconciler:DreamHistoryRetention`** (30 days by default) instead of the 24 hours of any other
 tombstone. A conclusion that derives, through any of its sources, from one that is purged or that a
-user deleted is not kept longer. Nothing in the API restores or shows a kept row.
+user deleted is not kept longer. Neither is one with **exactly the same text** as a memory of the
+same pair that a user deletes afterwards; the same memory in other words stays kept. Nothing in the
+API restores or shows a kept row.
 
 A run that changed the peer card keeps a copy of its entries and their sources from before its first
 change and after its latest. It keeps **no copy** when it covers a deletion, when an entry it

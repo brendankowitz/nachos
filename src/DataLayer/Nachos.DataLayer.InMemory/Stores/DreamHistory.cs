@@ -4,8 +4,9 @@ namespace Nachos.DataLayer.InMemory.Stores;
 
 /// <summary>
 /// Which tombstones a dream leaves restorable, and what ends that. The invariant: a restorable conclusion never derives,
-/// through any of its sources and transitively, from one that is purged or was deleted without being restorable. The caller
-/// holds the workspace's gate, so every method sees and leaves a consistent graph.
+/// through any of its sources and transitively, from one that is purged or was deleted without being restorable. Nor does one
+/// keep the text of a conclusion of its pair that a user deleted after it. The caller holds the workspace's gate, so every
+/// method sees and leaves a consistent graph.
 /// </summary>
 internal static class DreamHistory
 {
@@ -48,6 +49,16 @@ internal static class DreamHistory
 
         return pairs;
     }
+
+    /// <summary>The restorable conclusions of the pair of <paramref name="deleted"/> with the same text, at any level.</summary>
+    public static IReadOnlyList<string> Twins(WorkspaceEntry workspace, StoredConclusion deleted) =>
+    [
+        .. workspace.Conclusions.Values
+            .Where(c => c.RestorableUntil is not null
+                && c.InCollection(deleted.Record.ObserverName, deleted.Record.ObservedName)
+                && string.Equals(c.Record.Content, deleted.Record.Content, StringComparison.Ordinal))
+            .Select(c => c.Record.PublicId),
+    ];
 
     /// <summary>Removes the card copies of every run of the pairs.</summary>
     public static void ForgetCards(WorkspaceEntry workspace, IReadOnlySet<(string Observer, string Observed)> pairs)

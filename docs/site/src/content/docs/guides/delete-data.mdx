@@ -94,19 +94,26 @@ time has passed.
 
 A conclusion that a [dream](/nachos/concepts/dreaming/#what-a-dream-records) deletes is hidden at
 once but its row is kept for `Reconciler:DreamHistoryRetention` (30 days by default). A user's
-deletion ends that for everything derived from what it deletes, in its own transaction. "Derived"
-means through **any** source, not only the last one, at any distance and in any pair of the
+deletion ends that, in its own transaction, for everything derived from what it deletes, for every
+kept conclusion of the same pair with exactly the same text, and for everything derived from those.
+"Derived" means through **any** source, not only the last one, at any distance and in any pair of the
 workspace.
 
 | You | Kept conclusions that stop being kept | Card copies removed from dream runs |
 | --- | --- | --- |
 | Delete a live conclusion | Every one derived from it | All runs of its pair and of each pair where something was hidden or stopped being kept |
 | Delete a conclusion a dream had already deleted, still kept | It and every one derived from it | The same |
-| Delete a conclusion already deleted and not kept | None: nothing derived from it is kept | All runs of its pair, when the pair's card or one of these copies still has an entry that rests on it. Otherwise nothing changes |
+| Delete a conclusion already deleted and not kept | Only those with its text, and every one derived from them | All runs of its pair and of each pair where something stopped being kept, when there was one or when the pair's card or one of these copies still has an entry that rests on it. Otherwise nothing changes |
+| Delete any conclusion, or a session with it, whose exact text a dream deleted earlier in the same pair | The one the dream deleted, and every one derived from it, besides those of the row for that deletion. A live conclusion with that text is left alone | The same as in the row for that deletion |
 | Delete a conclusion that a dream had put in place of an older one | Every one derived from it. The older one **stays kept** unless it derives from it; delete it by its own id too | The same |
 | Delete a session | The session's own rows are removed, kept or not. Every one derived from them stops being kept, including in other sessions and pairs | All runs of each pair where something was removed, hidden or stopped being kept |
 | Delete a workspace | All of its rows are removed | All of its runs are removed |
 | Write a card with `PUT .../card` | None | All runs of that pair |
+
+"Exactly the same text" means just that: another case, spelling or space makes it another text. **A
+memory put in other words is not found**, nor is the same text in another pair. If a dream merged or
+reworded something you want gone, delete those conclusions by their own ids too. The comparison is
+made when you delete: a live copy that a dream deletes later is kept as usual.
 
 A conclusion that stops being kept is purged like any other tombstone: at the reconciler's next tick
 once `Reconciler:TombstoneRetention` (24 hours) has passed since the dream deleted it. Until the

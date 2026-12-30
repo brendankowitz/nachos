@@ -95,8 +95,8 @@ public sealed class SqlDreamHistoryLockTests(SqlServerFixture fixture)
     }
 
     /// <summary>
-    /// 20,000 conclusions, each with one a dream left restorable: every batch is done well within a command timeout, the last
-    /// ones like the first, and each ends the windows of what derives from its own.
+    /// 20,000 conclusions, each with one a dream left restorable that derives from it and one with its text: every batch is done well within a command timeout, the last
+    /// ones like the first, and each ends the windows that go with its own.
     /// </summary>
     [Fact]
     public async Task ALargeSessionIsPurgedInBatchesOfConstantCost()
@@ -109,9 +109,11 @@ public sealed class SqlDreamHistoryLockTests(SqlServerFixture fixture)
             database.ConnectionString,
             $"""
             INSERT dbo.Conclusions (WorkspaceId, PublicId, CollectionId, SessionId, Level, Content, ContentHash, EmbeddingState, CreatedAt)
-            SELECT c.WorkspaceId, CONCAT(N's-', n.value), c.CollectionId, c.SessionId, 0, N'told', c.ContentHash, 0, c.CreatedAt
-            FROM GENERATE_SERIES(1, {Size}) AS n CROSS JOIN dbo.Conclusions AS c WHERE c.Content = N'source';
+            SELECT c.WorkspaceId, CONCAT(N's-', n.value), c.CollectionId, c.SessionId, 0, t.Content, HASHBYTES('SHA2_256', t.Content), 0, c.CreatedAt
+            FROM GENERATE_SERIES(1, {Size}) AS n CROSS APPLY (SELECT CONCAT(N't ', n.value) AS Content) AS t
+            CROSS JOIN dbo.Conclusions AS c WHERE c.Content = N'source';
             {Restorable("w", "d", Size)}
+            {Restorable("w", "t", Size)}
             INSERT dbo.ConclusionSources (DerivedId, Position, SourceId)
             SELECT d.Id, 0, s.Id FROM GENERATE_SERIES(1, {Size}) AS n
             JOIN dbo.Conclusions AS d ON d.PublicId = CONCAT(N'd-', n.value)
@@ -125,6 +127,7 @@ public sealed class SqlDreamHistoryLockTests(SqlServerFixture fixture)
             if (batches == 1)
             {
                 (await RestorableCountAsync(database, "d-%")).ShouldBeInRange(Size - BatchSize, Size - BatchSize + 1);
+                (await RestorableCountAsync(database, "t-%")).ShouldBeInRange(Size - BatchSize, Size - BatchSize + 1);
             }
 
             batches++;
@@ -132,6 +135,7 @@ public sealed class SqlDreamHistoryLockTests(SqlServerFixture fixture)
 
         batches.ShouldBeInRange(Size / BatchSize, (Size / BatchSize) + 3);
         (await RestorableCountAsync(database, "d-%")).ShouldBe(0);
+        (await RestorableCountAsync(database, "t-%")).ShouldBe(0);
         (await ScalarAsync<int>(database.ConnectionString, "SELECT COUNT(*) FROM dbo.Conclusions WHERE SessionId IS NOT NULL")).ShouldBe(0);
     }
 
@@ -159,15 +163,15 @@ public sealed class SqlDreamHistoryLockTests(SqlServerFixture fixture)
         return (lease.ShouldNotBeNull(), DeletionTarget.Session("w", "s"));
     }
 
-    /// <summary>SQL that adds restorable tombstones named <c>prefix-1</c>... to the workspace's pair, outside any session.</summary>
+    /// <summary>SQL that adds restorable tombstones named <c>prefix-1</c>... with the text "prefix 1"... to the workspace's pair, outside any session.</summary>
     private static string Restorable(string workspace, string prefix, int count) => string.Create(
         CultureInfo.InvariantCulture,
         $"""
         INSERT dbo.Conclusions
             (WorkspaceId, PublicId, CollectionId, Level, Content, ContentHash, EmbeddingState, CreatedAt, DeletedAt, RestorableUntil)
-        SELECT c.WorkspaceId, CONCAT(N'{prefix}-', n.value), c.CollectionId, 1, N'kept', c.ContentHash, 0, c.CreatedAt,
+        SELECT c.WorkspaceId, CONCAT(N'{prefix}-', n.value), c.CollectionId, 1, t.Content, HASHBYTES('SHA2_256', t.Content), 0, c.CreatedAt,
                '2026-03-30T12:00:00+00:00', '2026-04-29T12:00:00+00:00'
-        FROM GENERATE_SERIES(1, {count}) AS n
+        FROM GENERATE_SERIES(1, {count}) AS n CROSS APPLY (SELECT CONCAT(N'{prefix} ', n.value) AS Content) AS t
         CROSS JOIN dbo.Conclusions AS c JOIN dbo.Workspaces AS w ON w.Id = c.WorkspaceId
         WHERE c.Content = N'source' AND w.Name = N'{workspace}';
 

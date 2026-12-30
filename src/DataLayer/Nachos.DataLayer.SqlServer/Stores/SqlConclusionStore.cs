@@ -356,13 +356,13 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
     /// <remarks>
     /// One transaction (D37): the workspace's S admission (<see cref="WriteAdmission.AdmitWorkspaceAsync"/>), the support
-    /// locks of the row's collection and of those with a row derived from it (<see cref="SqlDreamHistory.LockDeletionAsync"/>),
+    /// locks of the row's collection and of those with a row derived from it or from a restorable one with its text (<see cref="SqlDreamHistory.LockDeletionAsync"/>),
     /// the row's tombstone, then <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when the row is missing, or
-    /// is a tombstone that is neither restorable nor cited by the pair's card or a run's copy of it
-    /// (<see cref="SqlDreamHistory.CardsCiteAsync"/>).
+    /// is a tombstone that is not restorable, whose text no restorable conclusion of the pair has, and that neither the pair's
+    /// card nor a run's copy of it cites (<see cref="SqlDreamHistory.CardsCiteAsync"/>).
     /// <para>
     /// Retried as a dream producer is (<see cref="DeadlockRetry"/>): each attempt is its own transaction, and a tombstone
-    /// of a row already tombstoned, not restorable and not cited writes nothing.
+    /// that the paragraph above calls a no-op writes nothing.
     /// </para>
     /// </remarks>
     public async Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct)
@@ -393,7 +393,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Text("@publicId", publicId))
             .ToListAsync(ct);
-        await SqlDreamHistory.LockDeletionAsync(
+        var twins = await SqlDreamHistory.LockDeletionAsync(
             db, workspaceId, [.. found.Select(row => row.Id)], [.. found.Select(row => row.CollectionId)], ct);
 
         // A row a dream already deleted keeps its deletion time: only its restore window ends.
@@ -410,14 +410,14 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
                 SqlParameters.Text("@publicId", publicId))
             .ToListAsync(ct);
         if (tombstoned.Count == 0 && found is [var dead]
-            && await SqlDreamHistory.CardsCiteAsync(db, workspaceId, dead.CollectionId, publicId, ct))
+            && (twins.Count > 0 || await SqlDreamHistory.CardsCiteAsync(db, workspaceId, dead.CollectionId, publicId, ct)))
         {
             tombstoned = found;
         }
 
         if (tombstoned is [var row])
         {
-            await CascadeAndRefreshAsync(db, workspaceId, workspaceName, [row.Id], [row.CollectionId], now, ct);
+            await CascadeAndRefreshAsync(db, workspaceId, workspaceName, [row.Id], twins, [row.CollectionId], now, ct);
         }
 
         await transaction.CommitAsync(ct);
@@ -476,7 +476,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// The aftermath of tombstoning or removing conclusions inside the caller's transaction, which holds the workspace's S
     /// admission and the support locks of a deletion (<see cref="SqlDreamHistory.LockDeletionAsync"/>; D11, D28, D37): runs the
     /// support cascade (<see cref="ConclusionSupportCascade"/>) from <paramref name="goneIds"/>, ends the restore window of
-    /// everything derived from them and removes the card copies of the touched collections' runs, then enqueues one unscoped deletion <see cref="DreamType.CardRefresh"/>, available
+    /// everything derived from them, of <paramref name="twinIds"/> and of everything derived from these, and removes the card copies of the touched collections' runs, then enqueues one unscoped deletion <see cref="DreamType.CardRefresh"/>, available
     /// <see cref="DreamDefaults.DeletionRefreshDelay"/> after <paramref name="now"/>, for each collection of
     /// <paramref name="collectionIds"/> and each collection the cascade or the revocation reached, through the already-admitted
     /// <see cref="DreamEnqueue.EnqueueAdmittedAsync"/> (nothing under a workspace being deleted).
@@ -492,6 +492,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         long workspaceId,
         string workspaceName,
         IReadOnlyCollection<long> goneIds,
+        IReadOnlyCollection<long> twinIds,
         IEnumerable<long> collectionIds,
         DateTimeOffset now,
         CancellationToken ct)
@@ -502,7 +503,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             collections.UnionWith(await FallenCollectionsAsync(db, workspaceId, goneIds, now, ct));
         }
 
-        collections.UnionWith(await SqlDreamHistory.RevokeAsync(db, workspaceId, goneIds, ct));
+        collections.UnionWith(await SqlDreamHistory.RevokeAsync(db, workspaceId, [.. goneIds, .. twinIds], ct));
         if (collections.Count == 0)
         {
             return;

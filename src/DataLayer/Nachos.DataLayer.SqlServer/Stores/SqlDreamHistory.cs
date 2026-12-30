@@ -10,13 +10,13 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// <summary>
 /// Which tombstones a dream leaves restorable (<c>RestorableUntil</c>), what ends that, and how the history is purged. The
 /// invariant: a restorable conclusion never derives, through any of its sources and transitively, from one that is purged or
-/// was deleted without being restorable.
+/// was deleted without being restorable. Nor does one keep the text of a conclusion of its pair that a user deleted after it.
 /// </summary>
 /// <remarks>
 /// <para>
 /// <b>Locks.</b> Every transaction that opens or ends a restore window first takes the support locks
 /// (<see cref="SqlConclusionStore.LockSupportAsync"/>) of every collection holding a row it can reach, in one ascending pass:
-/// a deletion those of what derives from its rows, a dream commit those of what derives from its targets and of everything
+/// a deletion those of what derives from its rows and their twins (<see cref="LockDeletionAsync"/>), a dream commit those of what derives from its targets and of everything
 /// these derive from. A window opened on a row and a deletion of anything it derives from therefore share the lock of the
 /// row's collection, so one runs after the other and reads what the other committed.
 /// </para>
@@ -94,6 +94,12 @@ internal static class SqlDreamHistory
         SELECT Id AS [Value] FROM @kept WHERE RestorableUntil IS NULL;
         """;
 
+    /// <summary>The twins of the listed conclusions: the restorable ones of the same collection with the same text, at any level.</summary>
+    internal static readonly string TwinsSql = Twins(locks: "");
+
+    /// <summary><see cref="TwinsSql"/>, and the listed conclusions stay locked, so that their text cannot change before they are deleted.</summary>
+    internal static readonly string LockTwinsSql = Twins(locks: "UPDLOCK, ROWLOCK, ");
+
     /// <summary>The conclusions whose restore window has ended, oldest window first. Seeks past every row still restorable.</summary>
     internal const string ExpiredSql = """
         SELECT TOP (@size) Id, WorkspaceId, CollectionId
@@ -147,22 +153,39 @@ internal static class SqlDreamHistory
         """;
 
     /// <summary>
-    /// Takes the support locks a deletion of <paramref name="ids"/> needs: those of <paramref name="collectionIds"/> and of
-    /// every collection with a row derived from one of them.
+    /// Takes the support locks a user's deletion of <paramref name="ids"/> needs: those of <paramref name="collectionIds"/>
+    /// and of every collection with a row derived from one of the ids or of their twins, the restorable conclusions of the
+    /// same collection with the same text. Then locks the conclusions themselves.
     /// </summary>
+    /// <returns>The twins, whose restore window the deletion ends too.</returns>
     /// <exception cref="DreamEnqueueContentionException">A lock failed, or the reach grew meanwhile (transient).</exception>
-    public static Task LockDeletionAsync(
-        NachosDbContext db, long workspaceId, IReadOnlyCollection<long> ids, IReadOnlyCollection<long> collectionIds, CancellationToken ct) =>
-        LockReachAsync(db, workspaceId, ids, collectionIds, withAncestors: false, ct);
+    public static async Task<IReadOnlyList<long>> LockDeletionAsync(
+        NachosDbContext db, long workspaceId, IReadOnlyCollection<long> ids, IReadOnlyCollection<long> collectionIds, CancellationToken ct)
+    {
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+
+        var expected = await TwinsAsync(db, TwinsSql, workspaceId, ids, ct);
+        var locked = await ReachAsync(db, workspaceId, [.. ids, .. expected], collectionIds, withAncestors: false, ct);
+        await SqlConclusionStore.LockSupportAsync(db, locked, ct);
+        var twins = await TwinsAsync(db, LockTwinsSql, workspaceId, ids, ct);
+        RequireLocked(await ReachAsync(db, workspaceId, [.. ids, .. twins], collectionIds, withAncestors: false, ct), locked);
+        return twins;
+    }
 
     /// <summary>
     /// Chooses the conclusions of a session, which is being deleted, that one purge batch of <paramref name="size"/> rows may
     /// remove, takes the locks of <see cref="LockDeletionAsync"/> for these alone, and gives the batch time to finish. The
     /// batch removes no other conclusion, so its cost does not grow with the session.
     /// </summary>
-    /// <returns>The chosen ids as the parameter <c>@chosen</c>, a JSON array.</returns>
+    /// <returns>
+    /// The chosen ids as the parameter <c>@chosen</c>, a JSON array, and their twins. The window of a twin may end in an earlier
+    /// batch than the one that removes its conclusion, when other rows used up the budget: the session goes in any case.
+    /// </returns>
     /// <exception cref="DreamEnqueueContentionException">A lock failed, or the reach grew meanwhile (transient).</exception>
-    public static async Task<SqlParameter> LockSessionBatchAsync(
+    public static async Task<SessionBatch> LockSessionBatchAsync(
         NachosDbContext db, long workspaceId, long sessionId, int size, CancellationToken ct)
     {
         AllowLongStatements(db);
@@ -177,8 +200,8 @@ internal static class SqlDreamHistory
                 SqlParameters.Long("@session", sessionId))
             .ToListAsync(ct);
         long[] ids = [.. chosen.Select(row => row.Id)];
-        await LockDeletionAsync(db, workspaceId, ids, [.. chosen.Select(row => row.CollectionId)], ct);
-        return SqlParameters.LongText("@chosen", JsonSerializer.Serialize(ids));
+        var twins = await LockDeletionAsync(db, workspaceId, ids, [.. chosen.Select(row => row.CollectionId)], ct);
+        return new SessionBatch(SqlParameters.LongText("@chosen", JsonSerializer.Serialize(ids)), twins);
     }
 
     /// <summary>
@@ -272,9 +295,9 @@ internal static class SqlDreamHistory
     /// Deletes the conclusions whose restore window has ended and that were tombstoned by <paramref name="cutoff"/>.
     /// </summary>
     /// <remarks>
-    /// One transaction per collection and batch, under the support locks of a deletion: a purged row takes the links to its own
+    /// One transaction per collection and batch, under the support locks of all that derives from the batch: a purged row takes the links to its own
     /// sources with it, so what still derives from it is revoked first, or a later deletion of one of those sources could not
-    /// reach it any more. The list is a snapshot, so each row is locked and checked again first.
+    /// reach it any more. No user deleted these, so their twins are left. The list is a snapshot, so each row is locked and checked again first.
     /// </remarks>
     public static async Task<int> PurgeExpiredAsync(SqlStoreRuntime runtime, DateTimeOffset cutoff, DateTimeOffset now, CancellationToken ct)
     {
@@ -346,7 +369,7 @@ internal static class SqlDreamHistory
     {
         await using var db = await runtime.OpenAsync(ct);
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
-        await LockDeletionAsync(db, workspaceId, ids, [collectionId], ct);
+        await LockReachAsync(db, workspaceId, ids, [collectionId], withAncestors: false, ct);
         var due = await db.Database
             .SqlQueryRaw<long>(LockExpiredSql, IdsParameter(ids), SqlParameters.Time("@cutoff", cutoff), SqlParameters.Time("@now", now))
             .ToListAsync(ct);
@@ -371,6 +394,23 @@ internal static class SqlDreamHistory
         bool withAncestors,
         CancellationToken ct)
     {
+        var locked = await ReachAsync(db, workspaceId, ids, collectionIds, withAncestors, ct);
+        await SqlConclusionStore.LockSupportAsync(db, locked, ct);
+        RequireLocked(await ReachAsync(db, workspaceId, ids, collectionIds, withAncestors, ct), locked);
+    }
+
+    /// <summary>
+    /// <paramref name="collectionIds"/> and the collections of <paramref name="ids"/> and of what derives from them; with
+    /// <paramref name="withAncestors"/>, of everything all these derive from too.
+    /// </summary>
+    private static async Task<HashSet<long>> ReachAsync(
+        NachosDbContext db,
+        long workspaceId,
+        IReadOnlyCollection<long> ids,
+        IReadOnlyCollection<long> collectionIds,
+        bool withAncestors,
+        CancellationToken ct)
+    {
         var sql = $"""
             {WalkState}
             DECLARE @reached {EmptyIds}
@@ -381,19 +421,45 @@ internal static class SqlDreamHistory
             FROM @reached AS r JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = r.Id
             WHERE c.WorkspaceId = @workspace;
             """;
-        async Task<HashSet<long>> ReachedAsync() =>
-            [
-                .. collectionIds,
-                .. await db.Database.SqlQueryRaw<long>(sql, IdsParameter(ids), SqlParameters.Long("@workspace", workspaceId)).ToListAsync(ct),
-            ];
+        return
+        [
+            .. collectionIds,
+            .. await db.Database.SqlQueryRaw<long>(sql, IdsParameter(ids), SqlParameters.Long("@workspace", workspaceId)).ToListAsync(ct),
+        ];
+    }
 
-        var locked = await ReachedAsync();
-        await SqlConclusionStore.LockSupportAsync(db, locked, ct);
-        if (!(await ReachedAsync()).IsSubsetOf(locked))
+    private static void RequireLocked(HashSet<long> reached, HashSet<long> locked)
+    {
+        if (!reached.IsSubsetOf(locked))
         {
             throw new DreamEnqueueContentionException("Conclusions of another collection were linked while the support locks were taken.");
         }
     }
+
+    private static async Task<IReadOnlyList<long>> TwinsAsync(
+        NachosDbContext db, string sql, long workspaceId, IReadOnlyCollection<long> ids, CancellationToken ct) =>
+        await db.Database.SqlQueryRaw<long>(sql, IdsParameter(ids), SqlParameters.Long("@workspace", workspaceId)).ToListAsync(ct);
+
+    /// <summary>
+    /// Seeks each distinct text once per level by its hash, then confirms it ordinally as the dedupe of a dream commit does
+    /// (<see cref="ContentHash"/>), so it reads no kept row with another text.
+    /// </summary>
+    private static string Twins(string locks) => $"""
+        DECLARE @given TABLE (Id bigint PRIMARY KEY, CollectionId bigint NOT NULL, ContentHash binary(32) NOT NULL, INDEX IX_Given (CollectionId, ContentHash));
+        INSERT @given (Id, CollectionId, ContentHash)
+        SELECT c.Id, c.CollectionId, c.ContentHash
+        FROM ({GivenIds}) AS k JOIN dbo.Conclusions AS c WITH ({locks}INDEX(PK_Conclusions), FORCESEEK) ON c.Id = k.Id
+        WHERE c.WorkspaceId = @workspace;
+        SELECT t.Id AS [Value]
+        FROM (SELECT DISTINCT CollectionId, ContentHash FROM @given) AS k
+        CROSS JOIN (VALUES (CAST(0 AS tinyint)), (CAST(1 AS tinyint)), (CAST(2 AS tinyint)), (CAST(3 AS tinyint))) AS l (Level)
+        JOIN dbo.Conclusions AS t WITH (FORCESEEK (IX_Conclusions_Collection_Level_ContentHash (CollectionId, Level, ContentHash)))
+          ON t.CollectionId = k.CollectionId AND t.Level = l.Level AND t.ContentHash = k.ContentHash
+        WHERE t.RestorableUntil IS NOT NULL AND EXISTS (
+            SELECT 1 FROM @given AS g JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = g.Id
+            WHERE g.CollectionId = t.CollectionId AND g.ContentHash = t.ContentHash
+              AND c.Content = t.Content COLLATE Latin1_General_100_BIN2_UTF8);
+        """;
 
     /// <summary>
     /// Adds to <paramref name="set"/>, whose first rows are round 0, every id reached over the source links from
@@ -424,6 +490,9 @@ internal static class SqlDreamHistory
 
     private static SqlParameter IdsParameter(IReadOnlyCollection<long> ids) =>
         SqlParameters.LongText("@ids", JsonSerializer.Serialize(ids.Order()));
+
+    /// <summary>What one purge batch of a session may remove, and the twins whose window ends with it.</summary>
+    internal sealed record SessionBatch(SqlParameter Chosen, IReadOnlyList<long> TwinIds);
 
     private sealed record ChosenRow(long Id, long CollectionId);
 

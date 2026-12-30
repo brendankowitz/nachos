@@ -41,6 +41,14 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
 
         await ShouldSeekAsync(
             database, "revoke", SqlDreamHistory.RevokeSql, SqlParameters.LongText("@ids", dream), SqlParameters.Long("@workspace", workspace));
+        // It has the text of k1, one of the 20,000 kept in its collection.
+        var same = await IdsAsync(database, "PublicId = N'same'");
+        foreach (var sql in new[] { SqlDreamHistory.TwinsSql, SqlDreamHistory.LockTwinsSql })
+        {
+            await ShouldSeekAsync(
+                database, "same text", sql, SqlParameters.LongText("@ids", same), SqlParameters.Long("@workspace", workspace));
+        }
+
         await ShouldSeekAsync(
             database, "keep", SqlDreamHistory.KeepSql,
             SqlParameters.LongText("@ids", dream),
@@ -82,11 +90,11 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
 
         (await ScalarAsync<int>(database.ConnectionString, "SELECT COUNT(*) FROM dbo.Conclusions WHERE DeletedAt IS NOT NULL")).ShouldBe(RetainedConclusions);
         (await ScalarAsync<int>(database.ConnectionString, "SELECT COUNT(*) FROM dbo.DreamRuns")).ShouldBe(RetainedRuns);
-        (await store.Embeddings.CountPendingAsync(PendingEmbeddingKind.Conclusion, default)).ShouldBe(1, "a kept tombstone is not pending");
+        (await store.Embeddings.CountPendingAsync(PendingEmbeddingKind.Conclusion, default)).ShouldBe(2, "a kept tombstone is not pending");
     }
 
     /// <summary>
-    /// One live conclusion; <see cref="RetainedConclusions"/> tombstones spread over the last 29 days, each restorable for 30
+    /// Two live conclusions, one of them with the text of a tombstone; <see cref="RetainedConclusions"/> tombstones spread over the last 29 days, each restorable for 30
     /// from its deletion and marked by one of <see cref="RetainedRuns"/> runs; and what is due: five tombstones without a window,
     /// three whose window has ended, and four old runs, two of which never completed.
     /// </summary>
@@ -120,16 +128,19 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
             FROM GENERATE_SERIES(1, 4) AS n;
             INSERT dbo.Conclusions
                 (WorkspaceId, PublicId, CollectionId, Level, Content, ContentHash, EmbeddingState, CreatedAt, DeletedAt, DreamDeletedRunId, RestorableUntil)
-            SELECT @w, CONCAT(N'k', n.value), @c, 0, N'kept', HASHBYTES('SHA2_256', N'kept'), 0, DATEADD(day, -40, @now),
+            SELECT @w, CONCAT(N'k', n.value), @c, 0, t.Content, HASHBYTES('SHA2_256', t.Content), 0, DATEADD(day, -40, @now),
                    d.DeletedAt, r.Id, DATEADD(day, 30, d.DeletedAt)
             FROM GENERATE_SERIES(1, {RetainedConclusions}) AS n
             CROSS APPLY (SELECT DATEADD(second, -125 * n.value, @now) AS DeletedAt) AS d
+            CROSS APPLY (SELECT CONCAT(N'kept ', n.value) AS Content) AS t
             JOIN dbo.DreamRuns AS r ON r.PublicId = CONCAT(N'r', (n.value - 1) % {RetainedRuns} + 1);
             INSERT dbo.Conclusions
                 (WorkspaceId, PublicId, CollectionId, Level, Content, ContentHash, EmbeddingState, CreatedAt, DeletedAt, RestorableUntil)
             SELECT @w, CONCAT(N'd', n.value), @c, 0, N'due', HASHBYTES('SHA2_256', N'due'), 0, DATEADD(day, -40, @now),
                    DATEADD(day, -31, @now), CASE WHEN n.value > 5 THEN DATEADD(day, -1, @now) END
             FROM GENERATE_SERIES(1, 8) AS n;
+            INSERT dbo.Conclusions (WorkspaceId, PublicId, CollectionId, Level, Content, ContentHash, EmbeddingState, CreatedAt)
+            SELECT @w, N'same', @c, 1, N'kept 1', HASHBYTES('SHA2_256', N'kept 1'), 0, @now;
             """);
         if (!stale)
         {

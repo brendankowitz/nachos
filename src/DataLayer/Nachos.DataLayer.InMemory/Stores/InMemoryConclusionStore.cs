@@ -266,14 +266,15 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                     }
 
                     var pair = (stored.Record.ObserverName, stored.Record.ObservedName);
-                    if (!stored.IsLive && stored.RestorableUntil is null && !DreamHistory.CardsCite(workspace, pair, publicId))
+                    var twins = DreamHistory.Twins(workspace, stored);
+                    if (!stored.IsLive && stored.RestorableUntil is null && twins.Count == 0 && !DreamHistory.CardsCite(workspace, pair, publicId))
                     {
                         return;
                     }
 
                     var now = state.Clock.GetUtcNow();
                     workspace.Conclusions[publicId] = stored with { DeletedAt = stored.DeletedAt ?? now };
-                    CascadeAndRefresh(state, workspace, [publicId], [pair], now);
+                    CascadeAndRefresh(state, workspace, [publicId], twins, [pair], now);
                 }
             },
             ct);
@@ -313,7 +314,7 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
     /// <summary>
     /// The aftermath of tombstoning or removing conclusions, under the workspace gate the caller holds (D11, D28, D37):
     /// runs the support cascade (<see cref="ConclusionSupportCascade"/>) from <paramref name="goneIds"/>, ends the restore
-    /// window of everything derived from them (<see cref="DreamHistory"/>) and removes the card copies of the touched pairs'
+    /// window of everything derived from them, of <paramref name="twinIds"/> and of everything derived from these (<see cref="DreamHistory"/>) and removes the card copies of the touched pairs'
     /// runs, then, unless the workspace is being deleted, enqueues one unscoped deletion <see cref="DreamType.CardRefresh"/>, available
     /// <see cref="DreamDefaults.DeletionRefreshDelay"/> after <paramref name="now"/>, for each pair of
     /// <paramref name="pairs"/> and each pair the cascade or the revocation reached.
@@ -322,6 +323,7 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
         InMemoryState state,
         WorkspaceEntry workspace,
         IReadOnlyCollection<string> goneIds,
+        IReadOnlyCollection<string> twinIds,
         IEnumerable<(string ObserverName, string ObservedName)> pairs,
         DateTimeOffset now)
     {
@@ -334,7 +336,7 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 .Select(c => (c.Record.ObserverName, c.Record.ObservedName)));
         }
 
-        refreshed.UnionWith(DreamHistory.Revoke(workspace, goneIds));
+        refreshed.UnionWith(DreamHistory.Revoke(workspace, [.. goneIds, .. twinIds]));
         DreamHistory.ForgetCards(workspace, refreshed);
         if (refreshed.Count == 0 || workspace.IsDeleting)
         {

@@ -294,9 +294,10 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     {
         var sql = scope.SessionId is null ? WorkspacePurge : SessionPurge;
         var now = runtime.Clock.GetUtcNow();
-        SqlParameter[] chosen = scope.SessionId is { } sessionId
-            ? [await SqlDreamHistory.LockSessionBatchAsync(db, scope.WorkspaceId, sessionId, budget, ct)]
-            : [];
+        var conclusions = scope.SessionId is { } sessionId
+            ? await SqlDreamHistory.LockSessionBatchAsync(db, scope.WorkspaceId, sessionId, budget, ct)
+            : null;
+        SqlParameter[] chosen = conclusions is null ? [] : [conclusions.Chosen];
 
         var batch = (await db.Database
                 .SqlQueryRaw<PurgeBatchRow>(
@@ -310,13 +311,14 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
                     ])
                 .ToListAsync(ct))
             .Single();
-        if (scope.SessionId is not null && batch.Removed is { } removed)
+        if (conclusions is not null && batch.Removed is { } removed)
         {
             await SqlConclusionStore.CascadeAndRefreshAsync(
                 db,
                 scope.WorkspaceId,
                 target.WorkspaceName,
                 JsonSerializer.Deserialize<long[]>(removed)!,
+                conclusions.TwinIds,
                 batch.RemovedFrom is { } removedFrom ? JsonSerializer.Deserialize<long[]>(removedFrom)! : [],
                 now,
                 ct);

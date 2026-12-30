@@ -250,6 +250,107 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
         (await RestorableAsync(other)).Count.ShouldBe(1);
     }
 
+    // ---------------------------------------------------------------- the same text elsewhere in the pair
+
+    /// <summary>
+    /// The text a user deletes may also be stored as a conclusion a dream deleted earlier. Every such copy in the pair, whatever
+    /// its level, stops being restorable, with all that derives from it; other words, other pairs and live copies are left alone.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AUserDeletionRevokesTheSameTextOfItsPairAndWhatDerivesFromIt(bool purged)
+    {
+        const string Text = "likes tea";
+        var w = await ArrangeAsync();
+        var kept = await TellAsync(w, "kept", session: null);
+        var old = await TellAsync(w, Text, session: null);
+        var inferred = await TellAsync(w, Text, ConclusionLevel.Deductive, sources: [kept]);
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [old, kept]);
+        var carols = await TellAsync(w, "carol's", ConclusionLevel.Deductive, Carol, sources: [derived]);
+        string[] otherWords = [await TellAsync(w, "enjoys tea", session: null), await TellAsync(w, "Likes tea", session: null), await TellAsync(w, "likes tea ", session: null)];
+        var (carolKept, carolSame) = (await TellAsync(w, "kept", null, observer: Carol), await TellAsync(w, Text, null, observer: Carol));
+        await DreamAsync(w, Card(null, ("A", kept)) with
+        {
+            Tombstones =
+            [
+                Outdated(old, kept, Text), Outdated(inferred, kept, Text), Outdated(derived, kept, "derived"),
+                Outdated(otherWords[0], kept, "enjoys tea"), Outdated(otherWords[1], kept, "Likes tea"), Outdated(otherWords[2], kept, "likes tea "),
+            ],
+        });
+        await CommitCarolsAsync(w, await BeginAsync(w, CarolsOmni(w)), Finish() with { Tombstones = [Outdated(carolSame, carolKept, Text)] });
+        var told = await TellAsync(w, Text);
+        var liveCopy = await TellAsync(w, Text, session: null);
+        var onLiveCopy = await TellAsync(w, "on the live copy", ConclusionLevel.Deductive, sources: [liveCopy]);
+        (await RestorableAsync(w)).ShouldBe([old, inferred, derived, carols, .. otherWords, carolSame], ignoreOrder: true);
+
+        await RemoveAsync(w, told, purged);
+
+        (await RestorableAsync(w)).ShouldBe([.. otherWords, carolSame], ignoreOrder: true);
+        (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([kept, carolKept, liveCopy, onLiveCopy], ignoreOrder: true);
+        await ShouldKeepNoCardAsync(w, await OnlyRunAsync(w));
+        (await OpenAsync(w)).Select(item => item.WorkUnitKey).ShouldBe([RefreshKey(w, Alice), RefreshKey(w, Carol)], ignoreOrder: true);
+    }
+
+    /// <summary>The first phase of a run deletes one copy of a text, the user deletes the other, and the second phase commits.</summary>
+    [Fact]
+    public async Task ADeletionBetweenTwoPhasesRevokesTheSameTextTheFirstDeleted()
+    {
+        var w = await ArrangeAsync();
+        var kept = await TellAsync(w, "kept", session: null);
+        var (old, told) = (await TellAsync(w, "Y-TEXT", session: null), await TellAsync(w, "Y-TEXT"));
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [old, kept]);
+        await DreamAsync(w, Card(null, ("Y-TEXT", old)));
+        var lease = await BeginAsync(w, Omni(w));
+        await CommitAsync(w, lease, Step(tombstones: [Outdated(old, kept, "Y-TEXT")]));
+        (await RestorableAsync(w)).ShouldBe([old]);
+
+        await w.Store.Conclusions.TombstoneAsync(w.Name, told, Ct);
+        await CommitAsync(w, lease, Card((await CardAsync(w)).UpdatedAt, ("KEPT", kept)) with { Tombstones = [Outdated(derived, kept, "derived")] });
+
+        (await RowAsync(w, derived)).DeletedAt.ShouldNotBeNull();
+        (await RestorableAsync(w)).ShouldBeEmpty();
+        await ShouldKeepNoCopyAsync(w);
+    }
+
+    /// <summary>The copy the user names may itself be a tombstone with no window; a repeated deletion finds nothing left to end.</summary>
+    [Fact]
+    public async Task DeletingATombstoneRevokesTheSameTextOnce()
+    {
+        var w = await ArrangeAsync();
+        var kept = await TellAsync(w, "kept");
+        var (dead, old) = (await TellAsync(w, "same"), await TellAsync(w, "same"));
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(dead, kept, "same")], HistoryRetention = TimeSpan.Zero });
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, kept, "same")] });
+        (await RestorableAsync(w)).ShouldBe([old]);
+
+        await w.Store.Conclusions.TombstoneAsync(w.Name, dead, Ct);
+
+        (await RestorableAsync(w)).ShouldBeEmpty();
+        (await OpenAsync(w)).ShouldHaveSingleItem();
+        await DrainAsync(w);
+        await w.Store.Conclusions.TombstoneAsync(w.Name, dead, Ct);
+        (await OpenAsync(w)).ShouldBeEmpty();
+    }
+
+    /// <summary>The end of a window is no user's deletion: another copy of the text keeps its own.</summary>
+    [Fact]
+    public async Task ThePurgeOfAnEndedWindowLeavesTheSameTextRestorable()
+    {
+        var w = await ArrangeAsync();
+        var kept = await TellAsync(w, "kept");
+        var (first, second) = (await TellAsync(w, "same"), await TellAsync(w, "same"));
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(first, kept, "same")] });
+        w.Clock.Advance(TimeSpan.FromDays(1));
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(second, kept, "same")] });
+        w.Clock.Advance(Retention - TimeSpan.FromDays(1));
+
+        await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct);
+
+        (await StoredIdsAsync(w)).ShouldBe([kept, second], ignoreOrder: true);
+        (await RestorableAsync(w)).ShouldBe([second]);
+    }
+
     // ---------------------------------------------------------------- card copies
 
     [Theory]
@@ -521,6 +622,31 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
     }
 
     /// <summary>
+    /// A dream of another pair deletes what derives from a kept conclusion while the user deletes the same text as that one.
+    /// Whichever commits first, neither stays restorable.
+    /// </summary>
+    [Fact]
+    public async Task ADreamAndADeletionOfTheSameTextAtTheSameTimeLeaveNothingRestorable()
+    {
+        for (var round = 0; round < 25; round++)
+        {
+            var w = await ArrangeAsync();
+            var (kept, carolKept) = (await TellAsync(w, "kept"), await TellAsync(w, "kept", observer: Carol));
+            var (old, told) = (await TellAsync(w, "same"), await TellAsync(w, "same"));
+            var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, Carol, sources: [old, carolKept]);
+            await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, kept, "same")] });
+            var lease = await BeginAsync(w, CarolsOmni(w));
+
+            await TogetherAsync(
+                () => RetriedAsync(w, () => CommitCarolsAsync(w, lease, Finish() with { Tombstones = [Outdated(derived, carolKept, "derived")] })),
+                () => RetriedAsync(w, () => w.Store.Conclusions.TombstoneAsync(w.Name, told, Ct)));
+
+            (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([kept, carolKept], ignoreOrder: true, $"round {round}");
+            (await RestorableAsync(w)).ShouldBeEmpty($"round {round}");
+        }
+    }
+
+    /// <summary>
     /// Everything that takes several pairs' locks at once, over two pairs whose conclusions derive from each other's: a dream in
     /// each, a deletion in each, a card write and the purge. All end, and what the users deleted is not restorable.
     /// </summary>
@@ -539,16 +665,15 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
             await DreamAsync(w, Finish() with { Tombstones = [Outdated(expired, aliceKept, "expired")], HistoryRetention = TimeSpan.FromTicks(1) });
             w.Clock.Advance(TimeSpan.FromMinutes(1));
             var aliceDream = await BeginAsync(w, Omni(w));
-            var carolRequest = new DreamRequest(w.Name, DreamType.Omni, Carol, Bob, false, null, DreamTrigger.Manual);
-            var carolDream = await BeginAsync(w, carolRequest);
+            var carolDream = await BeginAsync(w, CarolsOmni(w));
 
             await TogetherAsync(
                 () => RetriedAsync(w, () => CommitAsync(w, aliceDream, Finish() with
                 {
                     Tombstones = [Outdated(onCarols, aliceKept, "on c"), Outdated(unrelated, aliceKept, "unrelated")],
                 })),
-                () => RetriedAsync(w, () => w.Store.Dreams.CommitAsync(
-                    carolDream, carolRequest, Finish() with { Tombstones = [Outdated(onAlices, carolKept, "on a")] }, Ct)),
+                () => RetriedAsync(w, () => CommitCarolsAsync(
+                    w, carolDream, Finish() with { Tombstones = [Outdated(onAlices, carolKept, "on a")] })),
                 () => RetriedAsync(w, () => w.Store.Conclusions.TombstoneAsync(w.Name, alices, Ct)),
                 () => RetriedAsync(w, () => w.Store.Conclusions.TombstoneAsync(w.Name, carols, Ct)),
                 () => RetriedAsync(w, () => SetCardAsync(w, "IDENTITY: the user's")),
@@ -792,6 +917,11 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
     private static async Task ShouldKeepNoCopyAsync(World w) =>
         (await RunsAsync(w)).SelectMany(run => new[] { run.Card.Before, run.Card.After }).OfType<DreamCardSnapshot>()
             .SelectMany(copy => copy.Entries).ShouldNotContain("Y-TEXT");
+
+    private static DreamRequest CarolsOmni(World w) => new(w.Name, DreamType.Omni, Carol, Bob, false, null, DreamTrigger.Manual);
+
+    private static Task<DreamCommitResult> CommitCarolsAsync(World w, WorkLease lease, DreamCommit commit) =>
+        w.Store.Dreams.CommitAsync(lease, CarolsOmni(w), commit, Ct);
 
     private static string RefreshKey(World w, string observer) => WorkUnitKeys.Dream(DreamType.CardRefresh, w.Name, observer, Bob);
 
