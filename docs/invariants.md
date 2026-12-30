@@ -67,6 +67,22 @@ rejoins keeps its earlier windows. Messages that others sent in the gaps stay hi
 - **Providers:** Both.
 - **Limit:** in a SQL Server database, dates still decide for messages stored by a build that did not record windows.
 
+### INV-26: An observer never receives a fact that the deriver extracted from a model input holding a message that the observer could not read.
+
+For this rule, an observer can read its own messages, the messages that arrived while it was a member (INV-2), and the target
+messages that were stored with it as an observer. A model can word a fact with details from any message in its input. So
+observers that can read the same messages share one model call, and the others get calls of their own. When that would take too
+many calls, each target message gets one call, which shows only earlier messages that all its observers could read.
+
+- **Enforced by**
+  - `src/Nachos.Core/Deriver/ExtractionPlan.cs`: `Create`
+  - `src/Nachos.Core/Deriver/DeriverService.cs`: `PlanAsync`, `ReadVisibleAsync`, `Validate`
+- **Proved by**
+  - `test/Nachos.Testing/DeriverVisibilityContractTests.cs`: `LateJoiner_GetsNoDetailSaidBeforeItJoined`, `RejoinedMember_GetsNothingFromItsGap_ButKeepsItsEarlierWindow`, `SameNamedObserverElsewhere_LendsNothing`, `MoreViewsThanTheBound_ServeEachObserverEachOfItsTargetsOnce_FromWhatItCouldRead`
+  - `test/Nachos.Core.Tests/Deriver/DeriverVisibilityTests.cs`: `ManyViews_StayWithinTheBound_AndLeakNothing`, `FactCitingATargetOfAnotherCall_IsDropped`
+- **Providers:** Both for the contract tests. In-memory for the others.
+- **Limit:** conclusions stored before this rule existed are not checked again.
+
 ## Isolation
 
 ### INV-3: A read for one observer and observed pair returns only that pair's conclusions, and a dream reads, cites, replaces and writes only the conclusions and card of its own pair in its own workspace.
@@ -109,15 +125,17 @@ that rested only on it would be tombstoned too.
 
 ## HTTP access
 
-### INV-5: While authentication is on, a `/v3` request without a verified principal gets 401, and only a Development host can start with it off.
+### INV-5: While authentication is on, a `/v3` or `/mcp` request without a verified principal gets 401, and only a Development host can start with it off.
 
 - **Enforced by**
   - `src/Nachos.Api/Program.cs`: the startup check of `Nachos:Auth:Enabled`, and the middleware that covers every `/v3` path
+  - `src/Nachos.Api/Mcp/McpGate.cs`: `UseMcpGate`, for `/mcp`
   - `src/Nachos.Api/Auth/AuthenticationRegistration.cs`: `AddNachosAuthentication`
 - **Proved by**
   - `test/Nachos.Api.Tests/Auth/ScopeMatrixTests.cs`: `AnonymousUnknownCaseAndEncodedRoutes_FailClosed`, `ActualRouteAndVerifiedPrincipal_EnforceNarrowestScope`
   - `test/Nachos.Api.Tests/TransportBoundaryTests.cs`: `DefaultAuth_IsClosedWithoutInventedCredentials`
   - `test/Nachos.Api.Tests/Auth/StartupTests.cs`: `DisabledAuthOutsideDevelopment_FailsStartup`
+  - `test/Nachos.Api.Tests/Mcp/McpMatrixTests.cs`: `WithoutAValidCredential_EveryRequestIsTheRest401`
 - **Providers:** In-memory.
 
 ### INV-6: A key reaches only what its scope names, and a route with no listed scope requires an admin key.
@@ -136,6 +154,40 @@ these, the `peers/{peer_id}/config` route is allowed only for the key's own peer
   - `test/Nachos.Api.Tests/SessionContextEndpointTests.cs`: `Context_PeerKey_NonMemberSessionsParam_401`, `Context_PeerKey_OtherPerspective_401`, `Context_SessionKey_NamesOnlyItsOwnSession`
 - **Providers:** In-memory.
 - **Limit:** the matrix test fails when a route is added without a row in it, so a new route needs its own row.
+
+### INV-27: A call to an MCP tool can do only what the caller's own credential may do over REST.
+
+The tools have no other way to the data than the REST API, which authorizes every call. At `/mcp`, the API sends a tool's
+requests through its own `/v3` pipeline, with the `Authorization` header of that MCP request. `nachos mcp` sends them over HTTP,
+with the key from `NACHOS_API_KEY`.
+
+- **Enforced by**
+  - `src/Nachos.Api/Mcp/InProcessHandler.cs`: `SendAsync`
+  - `src/Nachos.Api/Mcp/McpCaller.cs`: `Capture`
+  - `src/Nachos.Cli/McpCommands.cs`: `AddServer`
+  - `src/Nachos.Mcp/ToolClient.cs`: `ToolClient`
+- **Proved by**
+  - `test/Nachos.Api.Tests/Mcp/McpMatrixTests.cs`: `EveryCall_MatchesRest_UnderAKey`, `EveryCall_MatchesRest_UnderAnEntraToken`
+  - `test/Nachos.Api.Tests/Mcp/McpMatrixTests.Writes.cs`: `EveryWrite_MatchesRest_AndStoresTheSame_UnderAKey`
+  - `test/Nachos.Api.Tests/Mcp/McpDispatchTests.cs`: `ParallelCalls_KeepTheirOwnCredentialContextAndScope`
+  - `test/Nachos.Api.Tests/Mcp/McpStdioTests.cs`: `Calls_GoToTheRestApiWithTheCallersKey_AndLeaveNoTextOutsideTheirResults`
+  - `test/Nachos.Architecture.Tests/DependencyRuleTests.cs`: `Mcp_DependsOnly_OnAbstractionsAndTheMcpSdk`
+- **Providers:** In-memory. None for the architecture test.
+
+### INV-28: The MCP tools that delete data or ask for a dream are offered only after the operator turns them on.
+
+The tools are `session_delete`, `conclusion_delete` and `workspace_schedule_dream`. Both hosts, `/mcp` and `nachos mcp`, have
+the same two switches, and both are off by default. A call to a tool that is off is answered like a call to an unknown tool.
+
+- **Enforced by**
+  - `src/Nachos.Mcp/NachosMcpOptions.cs`: `EnableDeletes`, `EnableDreams`, `Offers`
+  - `src/Nachos.Mcp/OffByDefaultAttribute.cs`: `OffByDefaultAttribute`, which marks these tools
+  - `src/Nachos.Mcp/NachosMcpServiceCollectionExtensions.cs`: `AddNachosMcp`
+- **Proved by**
+  - `test/Nachos.Api.Tests/Mcp/McpSwitchTests.cs`: `EachSwitch_AddsItsToolsAndNoOthers`
+  - `test/Nachos.Api.Tests/Mcp/McpStdioTests.cs`: `TheTools_AreThoseOfTheHttpEndpoint_WithTheSameSwitches`
+- **Providers:** In-memory.
+- **Limit:** the switches decide which tools a model is offered, not what a key may do. The REST routes stay as they are.
 
 ## Messages and background work
 
@@ -391,7 +443,7 @@ message. Dreams use none.
 
 ### INV-19: Ids and tool calls that a model proposes are checked by code before they change memory.
 
-The deriver drops a fact unless all its sources are target messages of the batch. A dream can cite or delete only live
+The deriver drops a fact unless all its sources are target messages of the model call that proposed it. A dream can cite or delete only live
 conclusions of its own pair that its visibility policy shows, and can call only the tools its agent was offered.
 
 A dream can delete a conclusion only when all of this holds:
@@ -521,14 +573,17 @@ Scopes are not built yet. This covers representations, workspace search, session
 ### INV-22: A host checks at startup that its embedding model is the one the database records, and does not keep running after a mismatch.
 
 Vectors of different models must not be compared. A mismatch fails startup. If the database cannot be reached at startup,
-embeddings wait for the check, and a mismatch then stops the host. See
+nothing is embedded until the check has passed, and a mismatch then stops the host. Until then, background work waits, and a
+request that needs an embedding of its query gets 503. See
 [ADR-0009](adr/adr-0009-one-embedding-model-per-database.md).
 
 - **Enforced by**
   - `src/Nachos.Core/Llm/EmbeddingSpaceCheck.cs`: `StartAsync`, `RecheckAsync`
   - `src/Nachos.Core/Llm/GatedEmbeddingGenerator.cs`: `GatedEmbeddingGenerator`
+  - `src/Nachos.Core/Memory/QueryEmbedding.cs`: `EmbedAsync`
 - **Proved by**
   - `test/Nachos.Core.Tests/Llm/EmbeddingSpaceCheckTests.cs`: `Mismatch_FailsWithResetCommand`, `Unstamped_OtherRecordedModel_Fails`, `StoreUnavailableAtStartup_RecheckMismatch_KeepsEmbeddingsHeldAndStopsTheHostWithExitCode1`
+  - `test/Nachos.Core.Tests/Llm/ClosedEmbeddingGateTests.cs`: `AReadThatNeedsAnEmbedding_IsServiceUnavailableAtOnce`
   - `test/Nachos.Testing/EmbeddingSpaceContractTests.cs`: `EmbeddingSpace_Unstamped_IsNull_AndTheFirstStampWins`
 - **Providers:** Both for the recorded model. In-memory for the check.
 - **Limit:** a host that is already running is not checked again. Stop every API and worker before
