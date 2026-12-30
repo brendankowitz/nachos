@@ -262,7 +262,7 @@ public sealed partial class ReconcilerService : BackgroundService
 
         var messages = await _store.Embeddings.ListUnchunkedMessagesAsync(_options.BackfillBatch, ct).ConfigureAwait(false);
         var chunks = messages
-            .SelectMany(message => _chunker.Chunk(message.Content)
+            .SelectMany(message => _chunker.Chunk(message.Content, ct)
                 .Select((content, index) => new MessageChunk(message.WorkspaceName, message.SessionName, message.PublicId, index, content)))
             .ToList();
         if (chunks.Count > 0)

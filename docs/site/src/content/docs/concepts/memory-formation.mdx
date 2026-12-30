@@ -221,7 +221,7 @@ metadata also names the model that embedded it (`embedding_model`).
 A semantic read (`conclusions/query`, or a representation or context with `search_query`)
 answers `503` when the host has no embedding generator or the embedding service is
 unavailable; retry it later. While the host starts, until the embedding model has been checked against the database, it
-answers `503` "embedding model not yet checked against the database" with `Retry-After: 5`.
+answers `503` "The embedding model has not yet been checked against the database; retry shortly." with `Retry-After: 5`.
 
 ## Where the loops run
 
