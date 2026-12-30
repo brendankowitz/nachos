@@ -112,13 +112,19 @@ public interface IConclusionStore
     Task<IReadOnlyList<ConclusionRecord>> InsertAsync(
         string workspaceName, IReadOnlyList<NewConclusion> conclusions, CancellationToken ct);
 
-    /// <summary>Tombstones the conclusion. A missing or already tombstoned conclusion is a no-op that enqueues nothing.</summary>
+    /// <summary>
+    /// Deletes the conclusion at the user's request: tombstones it, and makes it and everything derived from it impossible to
+    /// restore. A missing conclusion, or a tombstoned one that is not restorable, is a no-op that enqueues nothing.
+    /// </summary>
     /// <remarks>
     /// One transaction, admitted as a write to the workspace: the conclusion is tombstoned, then every live conclusion left
     /// without a live source is tombstoned too, transitively (the support cascade), and one delayed
     /// (<see cref="DreamDefaults.DeletionRefreshDelay"/>) <c>card_refresh</c> with <see cref="DreamTrigger.Deletion"/> is
     /// enqueued for the conclusion's collection and each collection the cascade reached, deduplicated against pending
-    /// dreams of the same unit.
+    /// dreams of the same unit. In the same transaction, every tombstone a dream left restorable that lists the conclusion as
+    /// a source, transitively and in any collection, stops being restorable, and the runs of every collection touched lose
+    /// their copies of the card. A conclusion a dream had already deleted is treated the same way while it is restorable;
+    /// its deletion time does not change.
     /// </remarks>
     /// <exception cref="ConflictException">The workspace is being deleted.</exception>
     Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct);
@@ -137,7 +143,11 @@ public interface IConclusionStore
         int limit,
         CancellationToken ct);
 
-    /// <summary>Deletes conclusions tombstoned at least <paramref name="retention"/> ago, in every workspace.</summary>
+    /// <summary>
+    /// Deletes conclusions tombstoned at least <paramref name="retention"/> ago, in every workspace, except those a dream left
+    /// restorable until later. A tombstone that lists one purged at the end of its restore window, transitively, stops being
+    /// restorable.
+    /// </summary>
     /// <returns>How many conclusions were deleted.</returns>
     Task<int> PurgeTombstonesAsync(TimeSpan retention, CancellationToken ct);
 }

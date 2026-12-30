@@ -174,7 +174,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             },
             ct);
 
-    public Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
+    public Task<DreamCancelResult> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
         state.Run(
             () =>
             {
@@ -189,9 +189,17 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                     lock (state.Queue.Gate)
                     {
                         var item = state.Queue.RequireDreamItem(lease);
-                        var deleted = IsUnderDeletion(workspace, item);
-                        state.Queue.CompleteWithError(lease, deleted ? DreamOutcomes.ResourceDeleted : error, state.Clock.GetUtcNow());
-                        return deleted ? DreamOutcome.Deleted : DreamOutcome.Cancelled;
+                        var now = state.Clock.GetUtcNow();
+                        if (IsUnderDeletion(workspace, item))
+                        {
+                            state.Queue.CompleteWithError(lease, DreamOutcomes.ResourceDeleted, now);
+                            return new DreamCancelResult(DreamOutcome.Deleted, CardCleared: false);
+                        }
+
+                        var cleared = DreamPayload.CoversDeletion(item.Payload)
+                            && SettleCard(workspace, DreamPayload.RequestOf(workspace.Name, item.Payload), now) > 0;
+                        state.Queue.CompleteWithError(lease, error, now);
+                        return new DreamCancelResult(DreamOutcome.Cancelled, cleared);
                     }
                 }
             },
@@ -247,6 +255,124 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                 }
             },
             ct);
+
+    public Task<IReadOnlyList<long>> ListDeadLetteredDeletionRefreshesAsync(int limit, CancellationToken ct) =>
+        state.Run<IReadOnlyList<long>>(
+            () =>
+            {
+                ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+                List<(long Id, string Workspace)> items;
+                lock (state.Queue.Gate)
+                {
+                    items = [.. state.Queue.DreamItems().Where(IsUnsettledDeadLetter).Select(item => (item.Id, item.WorkspaceName!))];
+                }
+
+                // Asked outside the queue's gate, because a workspace's gate comes first in the lock order.
+                return [.. items.Where(item => IsActive(item.Workspace)).Select(item => item.Id).Take(limit)];
+
+                bool IsActive(string name)
+                {
+                    if (state.FindWorkspace(name) is not { } workspace)
+                    {
+                        return false;
+                    }
+
+                    lock (workspace.Gate)
+                    {
+                        return !workspace.IsDeleting;
+                    }
+                }
+            },
+            ct);
+
+    public Task<DreamCardClearing?> SettleDeadLetteredDeletionRefreshAsync(long workItemId, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                string? workspaceName;
+                lock (state.Queue.Gate)
+                {
+                    workspaceName = state.Queue.DreamItems().FirstOrDefault(item => item.Id == workItemId)?.WorkspaceName;
+                }
+
+                if (workspaceName is null || state.FindWorkspace(workspaceName) is not { } workspace)
+                {
+                    return null;
+                }
+
+                lock (workspace.Gate)
+                {
+                    lock (state.Queue.Gate)
+                    {
+                        // Read again: the workspace's gate comes first in the lock order, and the item may have gone meanwhile.
+                        if (workspace.IsDeleting
+                            || state.Queue.DreamItems().FirstOrDefault(i => i.Id == workItemId) is not { } item
+                            || !IsUnsettledDeadLetter(item))
+                        {
+                            return null;
+                        }
+
+                        var request = DreamPayload.RequestOf(workspace.Name, item.Payload);
+                        var dropped = SettleCard(workspace, request, state.Clock.GetUtcNow());
+                        DreamPayload.MarkSettled(item.Payload);
+                        return dropped == 0
+                            ? null
+                            : new DreamCardClearing(item.Id, workspace.Name, request.ObserverName, request.ObservedName, dropped);
+                    }
+                }
+            },
+            ct);
+
+    public Task<int> PruneRunsAsync(TimeSpan retention, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentOutOfRangeException.ThrowIfLessThan(retention, TimeSpan.Zero);
+                var now = state.Clock.GetUtcNow();
+                var pruned = 0;
+                foreach (var workspace in state.AllWorkspaces())
+                {
+                    lock (workspace.Gate)
+                    {
+                        lock (state.Queue.Gate)
+                        {
+                            pruned += PruneRuns(workspace, run => now - (run.CompletedAt ?? run.StartedAt) >= retention);
+                        }
+                    }
+                }
+
+                return pruned;
+            },
+            ct);
+
+    private int PruneRuns(WorkspaceEntry workspace, Func<DreamRunRecord, bool> isOld)
+    {
+        var open = state.Queue.DreamItems().Where(item => item.IsOpen).Select(item => item.Id).ToHashSet();
+        var restorable = workspace.Conclusions.Values.Where(c => c.RestorableUntil is not null).Select(c => c.DreamDeletion?.RunId).ToHashSet();
+        var pruned = workspace.DreamRuns
+            .Where(pair => isOld(pair.Value.Record) && !open.Contains(pair.Key) && !restorable.Contains(pair.Value.Record.Id))
+            .ToDictionary(pair => pair.Value.Record.Id, pair => pair.Key, StringComparer.Ordinal);
+        bool IsPruned(string? runId) => runId is not null && pruned.ContainsKey(runId);
+        foreach (var (id, conclusion) in workspace.Conclusions
+                     .Where(c => IsPruned(c.Value.DreamCreatedRunId) || IsPruned(c.Value.DreamDeletion?.RunId)).ToList())
+        {
+            workspace.Conclusions[id] = conclusion with
+            {
+                DreamCreatedRunId = IsPruned(conclusion.DreamCreatedRunId) ? null : conclusion.DreamCreatedRunId,
+                DreamDeletion = IsPruned(conclusion.DreamDeletion?.RunId) ? null : conclusion.DreamDeletion,
+            };
+        }
+
+        foreach (var item in pruned.Values)
+        {
+            workspace.DreamRuns.Remove(item);
+        }
+
+        return pruned.Count;
+    }
+
+    private static bool IsUnsettledDeadLetter(QueuedItem item) =>
+        item.Status == WorkItemStatus.DeadLettered && DreamPayload.CoversDeletion(item.Payload) && !DreamPayload.IsSettled(item.Payload);
 
     /// <summary>
     /// The phase's writes (D7, D22, D27), in the SQL provider's order: the collection, the tombstones and their cascade, the
@@ -314,7 +440,13 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                 };
             }
 
-            tombstoned = applied.Count + ConclusionSupportCascade.Run(workspace, applied.Select(t => t.ConclusionId), now, runId);
+            string[] gone =
+            [
+                .. applied.Select(t => t.ConclusionId),
+                .. ConclusionSupportCascade.Run(workspace, applied.Select(t => t.ConclusionId), now, runId),
+            ];
+            DreamHistory.Keep(workspace, gone, commit.RestorableUntil(now), now);
+            tombstoned = gone.Length;
         }
 
         // A superseded source is not a lost one: the card's ids follow the replacement.
@@ -410,20 +542,33 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             reasons.Add(DreamPartialReason.InvalidReference);
         }
 
-        DreamPartialReason? gaveUp = null;
-        if (commit.Complete && (cardConflict || cardSourceGone) && request.Type == DreamType.CardRefresh
-            && DreamPayload.CoversDeletion(item.Payload))
+        var covers = request.Type == DreamType.CardRefresh && DreamPayload.CoversDeletion(item.Payload);
+        var requeues = DreamPayload.ConflictRequeues(item.Payload);
+        var cleared = false;
+        if (commit.Complete && covers)
         {
-            gaveUp = RefusedDeletionRefresh(workspace, item, request, now);
-            if (gaveUp is { } reason)
+            // Refused its card write, the refresh gets another try. Ending any other way, it must leave no entry resting on
+            // deleted evidence.
+            if ((cardConflict || cardSourceGone) && requeues < DreamCommit.MaxCardConflictRequeues)
             {
-                reasons.Add(reason);
+                EnqueueDeletionRefresh(request, requeues + 1, now);
+            }
+            else if (DropLostEntries(workspace, request, now) > 0)
+            {
+                cleared = true;
+                reasons.Add(DreamPartialReason.CardCleared);
             }
         }
 
-        if (cardChanged || gaveUp == DreamPartialReason.CardCleared)
+        if (cardChanged || cleared)
         {
-            RecordCard(workspace, item, card, workspace.PeerCards[(observer, observed)]);
+            RecordCard(workspace, item, card, workspace.PeerCards[(observer, observed)], keepsNoText: covers || commit.RestorableUntil(now) is null);
+        }
+
+        if (covers)
+        {
+            // An entry without recorded sources may have put the deleted text into a copy taken since the deletion.
+            DreamHistory.ForgetCards(workspace, new HashSet<(string, string)> { (observer, observed) });
         }
 
         DreamPayload.RecordProgress(item.Payload, commit.Phase, reasons);
@@ -443,7 +588,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, CardOf(workspace, request), terminal)
         {
             Applied = [.. applied.Select(t => new DreamAppliedTombstone(t.ConclusionId, t.ReplacedById))],
-            CardCleared = gaveUp == DreamPartialReason.CardCleared,
+            CardCleared = cleared,
         };
     }
 
@@ -473,13 +618,13 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
     }
 
     /// <summary>Records on the item's run that this commit changed the card.</summary>
-    private void RecordCard(WorkspaceEntry workspace, QueuedItem item, PeerCardRecord? before, PeerCardRecord after)
+    private void RecordCard(WorkspaceEntry workspace, QueuedItem item, PeerCardRecord? before, PeerCardRecord after, bool keepsNoText)
     {
         var run = RunOf(workspace, item);
         var history = run.Record.Card.Record(
             before,
             after,
-            DreamPayload.CoversDeletion(item.Payload),
+            keepsNoText,
             id => workspace.Conclusions.GetValueOrDefault(id) is { } source
                 && source.InCollection(run.Record.ObserverName, run.Record.ObservedName)
                 && (source.IsLive || source.DreamDeletion?.RunId == run.Record.Id));
@@ -487,32 +632,32 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
     }
 
     /// <summary>
-    /// A card refresh that covered a deletion was refused its card write, so the deleted evidence could stay on the card.
-    /// It is enqueued again at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times. After that the entries that lost
-    /// evidence are dropped, the others kept, and one fresh refresh queued. With none lost there is nothing to drop and
-    /// nothing is queued, so this cannot repeat by itself.
+    /// Cleans up after a refresh that covered a deletion and never ran to its end: <see cref="DropLostEntries"/>, and the
+    /// pair's runs lose their card copies. Returns how many entries were removed.
     /// </summary>
-    /// <returns><see cref="DreamPartialReason.CardCleared"/> when entries were dropped.</returns>
-    private DreamPartialReason? RefusedDeletionRefresh(
-        WorkspaceEntry workspace, QueuedItem item, DreamRequest request, DateTimeOffset now)
+    private int SettleCard(WorkspaceEntry workspace, DreamRequest request, DateTimeOffset now)
     {
-        var requeues = DreamPayload.ConflictRequeues(item.Payload);
-        if (requeues < DreamCommit.MaxCardConflictRequeues)
-        {
-            Enqueue(requeues + 1);
-            return null;
-        }
+        var dropped = DropLostEntries(workspace, request, now);
+        DreamHistory.ForgetCards(workspace, new HashSet<(string, string)> { (request.ObserverName, request.ObservedName) });
+        return dropped;
+    }
 
+    /// <summary>
+    /// Removes the card's entries that rest on a conclusion no longer live, keeps the others, and when there were any queues
+    /// one fresh refresh. With none lost nothing is queued, so this cannot repeat by itself.
+    /// </summary>
+    private int DropLostEntries(WorkspaceEntry workspace, DreamRequest request, DateTimeOffset now)
+    {
         var pair = (request.ObserverName, request.ObservedName);
         if (workspace.PeerCards.GetValueOrDefault(pair) is not { } card)
         {
-            return null;
+            return 0;
         }
 
         var lost = CardProvenance.Lost(card.Entries, card.EntrySources, id => IsLiveIn(workspace, id, request));
         if (lost.Count == 0)
         {
-            return null;
+            return 0;
         }
 
         string[] kept = [.. card.Entries.Except(lost, StringComparer.Ordinal)];
@@ -523,17 +668,18 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             UpdatedBy = PeerCardAuthor.Dream,
             EntrySources = CardProvenance.Retain(card.Entries, card.EntrySources, kept),
         };
-        Enqueue(0);
-        return DreamPartialReason.CardCleared;
+        EnqueueDeletionRefresh(request, conflictRequeues: 0, now);
+        return lost.Count;
+    }
 
-        void Enqueue(int count) => state.Queue.EnqueueDream(
+    private void EnqueueDeletionRefresh(DreamRequest request, int conflictRequeues, DateTimeOffset now) =>
+        state.Queue.EnqueueDream(
             new DreamRequest(
                 request.WorkspaceName, DreamType.CardRefresh, request.ObserverName, request.ObservedName,
                 Rebuild: false, SessionName: null, DreamTrigger.Deletion),
             now + DreamDefaults.DeletionRefreshDelay,
             now,
-            count);
-    }
+            conflictRequeues);
 
     /// <summary>
     /// True when a created conclusion still has the support it claims: it belongs to the dream's collection and every source
@@ -666,7 +812,8 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             commit.Complete,
             [.. commit.CardSourceIds.Distinct(StringComparer.Ordinal)],
             commit.CardEntrySources.ToDictionary(
-                pair => pair.Key, pair => (IReadOnlyList<string>)[.. pair.Value], StringComparer.Ordinal));
+                pair => pair.Key, pair => (IReadOnlyList<string>)[.. pair.Value], StringComparer.Ordinal),
+            commit.RestorableUntil);
     }
 
     /// <summary>A public id unused in the workspace, so the insert cannot fail on a (astronomically unlikely) collision.</summary>
@@ -693,5 +840,6 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         IReadOnlyList<DreamPartialReason> PartialReasons,
         bool Complete,
         string[] CardSourceIds,
-        IReadOnlyDictionary<string, IReadOnlyList<string>> CardEntrySources);
+        IReadOnlyDictionary<string, IReadOnlyList<string>> CardEntrySources,
+        Func<DateTimeOffset, DateTimeOffset?> RestorableUntil);
 }

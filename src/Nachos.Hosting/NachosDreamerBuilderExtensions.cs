@@ -17,7 +17,8 @@ public static class NachosDreamerBuilderExtensions
     /// items, dispatching each to the <see cref="IDreamRun"/> keyed by its <see cref="DreamType"/> (<see cref="OmniDream"/>
     /// for <see cref="DreamType.Omni"/>, <see cref="CardRefreshDream"/> for <see cref="DreamType.CardRefresh"/>). The dream
     /// agents need a chat client (<c>UseChatClient</c>, <c>UseAzureOpenAI</c> or <c>UseFakeAI</c>). <see cref="DreamOptions"/>
-    /// bind from <c>Dream</c> and are validated at host start. Calling it again is harmless.
+    /// bind from <c>Dream</c> and are validated at host start, like <see cref="ReconcilerOptions.DreamHistoryRetention"/> from
+    /// <c>Reconciler</c>. Calling it again is harmless.
     /// </summary>
     public static NachosBuilder AddDreamer(this NachosBuilder builder)
     {
@@ -46,6 +47,11 @@ public static class NachosDreamerBuilderExtensions
                 "Dream:MaxInputTokens and Dream:MaxDeletionsPerSpecialist must be positive.")
             .Validate(o => o.MaxTargetsPerReplacement >= 1, "Dream:MaxTargetsPerReplacement must be positive.")
             .Validate(o => o.MaxCardRemovalsPerRun >= 1, "Dream:MaxCardRemovalsPerRun must be positive.")
+            .ValidateOnStart();
+        // Dreams read this one reconciler option when they commit, so a host that only dreams binds and validates it too.
+        builder.Services.AddOptions<ReconcilerOptions>()
+            .BindConfiguration("Reconciler")
+            .Validate(o => o.DreamHistoryRetention >= TimeSpan.Zero, "Reconciler:DreamHistoryRetention must not be negative.")
             .ValidateOnStart();
         DreamSchedulerRegistration.AddDreamScheduler(builder.Services);
         // A factory, so the chat model is resolved when a dream first runs instead of being required by start-up validation:

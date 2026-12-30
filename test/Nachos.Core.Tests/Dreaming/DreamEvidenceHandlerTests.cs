@@ -199,7 +199,6 @@ public sealed class DreamEvidenceHandlerTests
     {
         await using var host = new DreamHost();
         await LoseEvidenceAsync(host, live: ["IDENTITY: Al"], lost: ["ATTRIBUTE: Likes coffee"]);
-        var before = (await host.CardAsync()).ShouldNotBeNull();
         host.Chat
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard,
                 DreamArgs.Card(DreamArgs.Unsourced("IDENTITY: Al"), DreamArgs.Unsourced("ATTRIBUTE: Likes coffee")))
@@ -208,7 +207,7 @@ public sealed class DreamEvidenceHandlerTests
         await host.HandleAsync(await host.LeaseAsync());
 
         ErrorOf(host.Chat.Requests[^1]).ShouldContain("entries[1].source_ids");
-        await ShouldBeUnchangedAsync(host, before);
+        (await host.CardAsync()).ShouldNotBeNull().Entries.ShouldBe(["IDENTITY: Al"], "the refresh ended without a write, so the store dropped it");
     }
 
     [Fact]
@@ -442,9 +441,8 @@ public sealed class DreamEvidenceHandlerTests
     {
         await using var host = new DreamHost();
         await LoseEvidenceAsync(host, live: ["IDENTITY: Al"], lost: ["ATTRIBUTE: Likes coffee"]);
-        // The queued refresh runs first and changes nothing, so the omni dream is what finds the entry.
-        host.Chat.EnqueueText("nothing to change");
-        await host.HandleAsync(await host.LeaseAsync());
+        // Another worker holds the queued refresh, so the omni dream is what finds the entry.
+        await host.LeaseAsync("another worker");
         (await host.ScheduleAsync(DreamHost.Omni())).ShouldBe(DreamScheduleResult.Scheduled);
         host.Chat
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.Card(DreamArgs.Unsourced("IDENTITY: Al")))

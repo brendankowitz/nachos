@@ -22,7 +22,8 @@ namespace Nachos.Core.Dreaming;
 /// Then <c>dream.enabled</c> and <c>reasoning.enabled</c> are resolved for the workspace, for every trigger, as the scheduler
 /// resolves them (D33): when either is false the store cancels the item (<c>cancelled_disabled</c>), and no model is called and
 /// no count consumed. <c>peer_card.create</c> is resolved with them, from the same read, unset meaning true (spec §11.2): when
-/// it is false a card refresh, of any trigger, is cancelled the same way, since writing the card is all it does, and an omni
+/// it is false a card refresh, of any trigger, is cancelled the same way, since writing the card is all it does (cancelling one
+/// that covers a deletion still removes the card's entries that lost their evidence, which is logged as an error), and an omni
 /// dream runs with <see cref="DreamRunContext.MayWriteCard"/> false, so neither specialist is offered <c>update_peer_card</c>.
 /// Otherwise the run keyed by the begun request's type runs it. The trigger, the rebuild flag and the
 /// session scope come from that request, never from the leased payload, which a promotion may have changed since (D5, D29).
@@ -163,7 +164,13 @@ public sealed partial class DreamHandler : IWorkHandler
         // A card refresh does nothing but write the card, so one that may not is ended like a disabled dream.
         if (!enabled || (request.Type == DreamType.CardRefresh && !mayWriteCard))
         {
-            return await _store.Dreams.CancelAsync(lease, DreamCancelReason.Disabled, ct).ConfigureAwait(false);
+            var cancelled = await _store.Dreams.CancelAsync(lease, DreamCancelReason.Disabled, ct).ConfigureAwait(false);
+            if (cancelled.CardCleared)
+            {
+                DreamCommitLog.LogCardCleared(_logger, request.WorkspaceName, request.ObserverName, request.ObservedName);
+            }
+
+            return cancelled.Outcome;
         }
 
         var run = _services.GetKeyedService<IDreamRun>(request.Type)

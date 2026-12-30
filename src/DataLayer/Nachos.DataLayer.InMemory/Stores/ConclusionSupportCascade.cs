@@ -16,14 +16,14 @@ internal static class ConclusionSupportCascade
 {
     /// <summary>
     /// Tombstones every conclusion left without a live source, marked with <paramref name="dreamRunId"/> when a dream run
-    /// caused it; returns how many.
+    /// caused it; returns their ids.
     /// </summary>
-    public static int Run(
+    public static IReadOnlyList<string> Run(
         WorkspaceEntry workspace, IEnumerable<string> tombstonedIds, DateTimeOffset now, string? dreamRunId = null)
     {
         var mark = dreamRunId is null ? null : new DreamDeletionMark(dreamRunId, null, DreamDeleteCause.Unsupported);
         var frontier = tombstonedIds.ToHashSet(StringComparer.Ordinal);
-        var tombstoned = 0;
+        var tombstoned = new List<string>();
         while (frontier.Count > 0)
         {
             var unsupported = workspace.Conclusions.Values
@@ -37,8 +37,8 @@ internal static class ConclusionSupportCascade
                 workspace.Conclusions[conclusion.Record.PublicId] = conclusion with { DeletedAt = now, DreamDeletion = mark };
             }
 
-            tombstoned += unsupported.Count;
             frontier = unsupported.Select(c => c.Record.PublicId).ToHashSet(StringComparer.Ordinal);
+            tombstoned.AddRange(frontier);
         }
 
         return tombstoned;

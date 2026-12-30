@@ -608,7 +608,7 @@ public sealed class CardRefreshHandlerTests
                 : inner.Dreams.CommitAsync(lease, request, commit, ct);
         }
 
-        public Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
+        public Task<DreamCancelResult> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
             inner.Dreams.CancelAsync(lease, reason, ct);
 
         public Task<Page<DreamRunRecord>> ListRunsAsync(
@@ -617,6 +617,15 @@ public sealed class CardRefreshHandlerTests
 
         public Task<DreamRunDetail?> GetRunAsync(string workspaceName, string runId, CancellationToken ct) =>
             inner.Dreams.GetRunAsync(workspaceName, runId, ct);
+
+        public Task<IReadOnlyList<long>> ListDeadLetteredDeletionRefreshesAsync(int limit, CancellationToken ct) =>
+            inner.Dreams.ListDeadLetteredDeletionRefreshesAsync(limit, ct);
+
+        public Task<DreamCardClearing?> SettleDeadLetteredDeletionRefreshAsync(long workItemId, CancellationToken ct) =>
+            inner.Dreams.SettleDeadLetteredDeletionRefreshAsync(workItemId, ct);
+
+        public Task<int> PruneRunsAsync(TimeSpan retention, CancellationToken ct) =>
+            inner.Dreams.PruneRunsAsync(retention, ct);
     }
 
     private sealed class StoreContentionException()

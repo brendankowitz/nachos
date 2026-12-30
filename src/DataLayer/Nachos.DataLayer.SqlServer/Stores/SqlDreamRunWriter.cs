@@ -10,8 +10,9 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 
 /// <summary>
 /// The dream run of one work item, as one commit writes it. The row is inserted by the first change that needs its id, so a
-/// commit that changes nothing leaves none. It runs in the commit's transaction, under the item's update lock, and nothing
-/// else writes the row.
+/// commit that changes nothing leaves none. It runs in the commit's transaction, under the item's update lock and the
+/// collection's support lock; only a deletion or a card write, which remove the card copies under that support lock, also
+/// write the row.
 /// </summary>
 internal sealed class SqlDreamRunWriter(
     NachosDbContext db, long workspaceId, long collectionId, long workItemId, DreamRequest request, JsonObject payload)
@@ -34,8 +35,11 @@ internal sealed class SqlDreamRunWriter(
         return _id.Value;
     }
 
-    /// <summary>Records that this commit changed the card from <paramref name="before"/> to <paramref name="after"/>.</summary>
-    public async Task RecordCardAsync(PeerCardRecord? before, PeerCardRecord after, CancellationToken ct)
+    /// <summary>
+    /// Records that this commit changed the card from <paramref name="before"/> to <paramref name="after"/>, with no copy of
+    /// either when <paramref name="keepsNoText"/> says so.
+    /// </summary>
+    public async Task RecordCardAsync(PeerCardRecord? before, PeerCardRecord after, bool keepsNoText, CancellationToken ct)
     {
         var runId = await IdAsync(ct);
         var row = (await db.Database
@@ -46,7 +50,7 @@ internal sealed class SqlDreamRunWriter(
         var history = DreamCardJson.Read(row.CardBefore, row.CardAfter, row.CardAfterUpdatedAt);
         var standing = await StandingAsync(
             runId, (before?.EntrySources ?? CardProvenance.None).Concat(history.Before?.EntrySources ?? CardProvenance.None), ct);
-        var recorded = history.Record(before, after, DreamPayload.CoversDeletion(payload), standing.Contains);
+        var recorded = history.Record(before, after, keepsNoText, standing.Contains);
         await db.Database.ExecuteSqlRawAsync(
             "UPDATE dbo.DreamRuns SET CardBefore = @before, CardAfter = @after, CardAfterUpdatedAt = @updatedAt WHERE Id = @id",
             [

@@ -65,7 +65,7 @@ public sealed class SqlDreamRunContractTests(SqlServerFixture fixture) : DreamRu
             null,
             DreamPhase.Induction,
             [],
-            Complete: true);
+            Complete: true) { HistoryRetention = TimeSpan.FromDays(30) };
         await SchemaTestSql.ExecuteAsync(connectionString, """
             CREATE TRIGGER dbo.FailItemWrite ON dbo.WorkItems AFTER UPDATE AS
             BEGIN

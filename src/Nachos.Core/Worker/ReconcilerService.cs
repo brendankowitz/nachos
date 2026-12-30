@@ -18,7 +18,8 @@ namespace Nachos.Core.Worker;
 /// messages that have none (when a <see cref="MessageChunker"/> is registered), deletes tombstoned conclusions older than
 /// <see cref="ReconcilerOptions.TombstoneRetention"/>, prunes succeeded work items older than
 /// <see cref="ReconcilerOptions.CompletedRetention"/>, refreshes the backlog gauges of <see cref="WorkerMetrics"/>, and
-/// deletes expired idempotency records.
+/// deletes expired idempotency records. It also cleans the card after a dead-lettered card refresh that covered a deletion, and
+/// prunes dream runs older than <see cref="ReconcilerOptions.DreamHistoryRetention"/>.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -52,6 +53,9 @@ public sealed partial class ReconcilerService : BackgroundService
 {
     /// <summary>Bounds one tick's embedding work, so the other steps run even under a large backlog.</summary>
     private const int MaxBatchesPerTick = 100;
+
+    /// <summary>Bounds one tick's cleaning of cards; the rest wait for the next tick.</summary>
+    private const int DeadLetteredRefreshesPerTick = 100;
 
     /// <summary>Embedded when every input of a tick was rejected, to tell bad inputs from a generator that rejects all.</summary>
     private const string ProbeText = "embedding health check";
@@ -228,13 +232,58 @@ public sealed partial class ReconcilerService : BackgroundService
 
     private async Task TickAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> policies, CancellationToken ct)
     {
+        // First and isolated: a card must not keep a deleted fact because another step is slow or failing.
+        var settled = await TrySettleDeadLettersAsync(ct).ConfigureAwait(false);
         var embedding = _embeddings is null ? new EmbeddingOutcome(0, 0, 0) : await EmbedPendingAsync(_embeddings, ct).ConfigureAwait(false);
         var tombstones = await _store.Conclusions.PurgeTombstonesAsync(_options.TombstoneRetention, ct).ConfigureAwait(false);
+        // After the purge: a run whose last restorable conclusion just went can go in the same tick.
+        var runs = await _store.Dreams.PruneRunsAsync(_options.DreamHistoryRetention, ct).ConfigureAwait(false);
         var items = await _store.WorkQueue.PruneSucceededAsync(_options.CompletedRetention, ct).ConfigureAwait(false);
         await RefreshBacklogAsync(policies, ct).ConfigureAwait(false);
         var idempotency = await _store.Idempotency.PurgeExpiredAsync(ct).ConfigureAwait(false);
         var backfilled = await TryBackfillChunksAsync(ct).ConfigureAwait(false);
-        LogTick(embedding.Embedded, embedding.Failed, embedding.MarkedFailed, backfilled, tombstones, items, idempotency);
+        LogTick(embedding.Embedded, embedding.Failed, embedding.MarkedFailed, backfilled, tombstones, runs, items, idempotency, settled);
+    }
+
+    /// <summary>
+    /// Settles the dead-lettered card refreshes that covered a deletion
+    /// (<see cref="IDreamStore.SettleDeadLetteredDeletionRefreshAsync"/>), so that the card keeps no entry resting on what was
+    /// deleted. Each is isolated; one that fails is tried again next tick.
+    /// </summary>
+    /// <returns>How many were settled, whether or not the card had such an entry.</returns>
+    private async Task<int> TrySettleDeadLettersAsync(CancellationToken ct)
+    {
+        IReadOnlyList<long> items;
+        try
+        {
+            items = await _store.Dreams.ListDeadLetteredDeletionRefreshesAsync(DeadLetteredRefreshesPerTick, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            LogSettlingFailed(ex);
+            return 0;
+        }
+
+        var settled = 0;
+        foreach (var item in items)
+        {
+            try
+            {
+                if (await _store.Dreams.SettleDeadLetteredDeletionRefreshAsync(item, ct).ConfigureAwait(false) is { } cleared)
+                {
+                    LogDeadLetterCleared(
+                        cleared.WorkItemId, cleared.WorkspaceName, cleared.ObserverName, cleared.ObservedName, cleared.EntriesDropped);
+                }
+
+                settled++;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                LogSettlingItemFailed(ex, item);
+            }
+        }
+
+        return settled;
     }
 
     /// <summary>
@@ -576,6 +625,15 @@ public sealed partial class ReconcilerService : BackgroundService
     [LoggerMessage(Level = LogLevel.Error, Message = "Chunking unchunked messages failed; the other reconciler steps ran, and the backfill is retried next tick.")]
     private partial void LogBackfillFailed(Exception exception);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Reconciler tick: embedded {Embedded}, {Failed} embedding failures ({MarkedFailed} marked failed), chunked {Backfilled} unchunked messages, purged {Tombstones} tombstones, pruned {Items} work items and {Idempotency} idempotency records.")]
-    private partial void LogTick(int embedded, int failed, int markedFailed, int backfilled, int tombstones, int items, int idempotency);
+    [LoggerMessage(Level = LogLevel.Error, Message = "The card refresh {WorkItemId} after a deletion in {Workspace} ({Observer}, {Observed}) was dead-lettered: {Entries} card entries that lost evidence were dropped and one fresh refresh queued.")]
+    private partial void LogDeadLetterCleared(long workItemId, string workspace, string observer, string observed, int entries);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Reading the dead-lettered card refreshes failed; retried next tick.")]
+    private partial void LogSettlingFailed(Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Cleaning the card after the dead-lettered card refresh {WorkItemId} failed; it may still hold entries that lost evidence. Retried next tick.")]
+    private partial void LogSettlingItemFailed(Exception exception, long workItemId);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Reconciler tick: embedded {Embedded}, {Failed} embedding failures ({MarkedFailed} marked failed), chunked {Backfilled} unchunked messages, purged {Tombstones} tombstones, pruned {Runs} dream runs, {Items} work items and {Idempotency} idempotency records, settled {Settled} dead-lettered card refreshes.")]
+    private partial void LogTick(int embedded, int failed, int markedFailed, int backfilled, int tombstones, int runs, int items, int idempotency, int settled);
 }

@@ -428,7 +428,8 @@ internal sealed class WorkQueueState
     /// The payload of a dream item (plan Task 1): the request (<c>dream_type</c>, <c>observer</c>, <c>observed</c>,
     /// <c>rebuild</c>, <c>session_id</c>, <c>trigger</c>, <c>enqueued_at</c>) and, once begun, <c>started_at</c>,
     /// <c>snapshot_new_explicit</c>, <c>phase_done</c> and <c>partial_reasons</c>. The SQL provider writes the same
-    /// fields; the payload is the persisted progress a resumed dream relies on.
+    /// fields; the payload is the persisted progress a resumed dream relies on. A dead-lettered refresh that covered a
+    /// deletion also gets <c>card_settled</c>.
     /// </summary>
     internal static class DreamPayload
     {
@@ -508,6 +509,11 @@ internal sealed class WorkQueueState
 
         /// <summary>True when the item must take a deletion's evidence out of the card: created or joined by one.</summary>
         public static bool CoversDeletion(JsonObject payload) => payload["covers_deletion"] is not null;
+
+        /// <summary>True once the card was cleaned up after this item, which covered a deletion, was dead-lettered.</summary>
+        public static bool IsSettled(JsonObject payload) => payload["card_settled"] is not null;
+
+        public static void MarkSettled(JsonObject payload) => payload["card_settled"] = true;
 
         /// <summary>How often this refresh has been enqueued again after a <c>card_conflict</c>.</summary>
         public static int ConflictRequeues(JsonObject payload) => (int?)payload["conflict_requeues"] ?? 0;

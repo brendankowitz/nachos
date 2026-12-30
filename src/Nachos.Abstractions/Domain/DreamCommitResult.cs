@@ -21,8 +21,9 @@ public sealed record DreamCommitResult(
     public IReadOnlyList<DreamAppliedTombstone> Applied { get; init; } = [];
 
     /// <summary>
-    /// A card refresh that covered a deletion was refused its card write for the last time, so the commit removed the card's
-    /// entries that had lost evidence (<see cref="DreamPartialReason.CardCleared"/>) and queued one fresh refresh.
+    /// A card refresh that covered a deletion ended with entries on the card that had lost evidence (it wrote no card, was
+    /// refused its write for the last time, or left them there), so the commit removed them
+    /// (<see cref="DreamPartialReason.CardCleared"/>) and queued one fresh refresh.
     /// </summary>
     public bool CardCleared { get; init; }
 }

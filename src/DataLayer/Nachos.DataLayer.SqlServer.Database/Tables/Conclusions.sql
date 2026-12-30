@@ -27,7 +27,7 @@ CREATE TABLE [dbo].[Conclusions]
     [DreamDeletedRunId]   BIGINT  NULL, -- the run that tombstoned it, directly or by its support cascade; NULL for any other deletion
     [DreamReplacedById]   BIGINT  NULL, -- the conclusion the run named as its replacement; NULL for a cascaded one
     [DreamDeleteCause]    TINYINT NULL, -- 0 = outdated, 1 = superseded, 2 = unsupported (cascade)
-    [RestorableUntil]     DATETIMEOFFSET (7) NULL, -- reserved; nothing writes it yet
+    [RestorableUntil]     DATETIMEOFFSET (7) NULL, -- a tombstone a dream left restorable, until then; NULL for every other row
     [PinnedAt]            DATETIMEOFFSET (7) NULL, -- reserved; nothing writes it yet
 
     CONSTRAINT [PK_Conclusions] PRIMARY KEY CLUSTERED ([Id]),
@@ -70,9 +70,21 @@ CREATE NONCLUSTERED INDEX [IX_Conclusions_EmbeddingState]
     ON [dbo].[Conclusions] ([EmbeddingState]);
 GO
 
--- Serves the reconciler's tombstone purge (DeletedAt <= cutoff).
+-- Serves the same scan while tombstones are kept: they are pending too, and there can be far more of them than live ones.
+CREATE NONCLUSTERED INDEX [IX_Conclusions_EmbeddingState_DeletedAt]
+    ON [dbo].[Conclusions] ([EmbeddingState], [DeletedAt]);
+GO
+
+-- Served the tombstone purge before tombstones could be kept; kept because an earlier build still uses it while both run.
 CREATE NONCLUSTERED INDEX [IX_Conclusions_DeletedAt]
     ON [dbo].[Conclusions] ([DeletedAt]);
+GO
+
+-- Serves the reconciler's two tombstone purges: by age (RestorableUntil IS NULL AND DeletedAt <= cutoff) and by the end of the
+-- restore window (RestorableUntil <= now). Neither reads a row that is still restorable.
+CREATE NONCLUSTERED INDEX [IX_Conclusions_RestorableUntil_DeletedAt]
+    ON [dbo].[Conclusions] ([RestorableUntil], [DeletedAt])
+    INCLUDE ([WorkspaceId], [CollectionId]);
 GO
 
 -- Serve reading what one dream run created and deleted.

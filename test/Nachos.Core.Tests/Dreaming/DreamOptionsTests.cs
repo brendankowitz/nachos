@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Domain;
 using Nachos.Core.Dreaming;
+using Nachos.Core.Worker;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Dreaming;
@@ -120,14 +121,27 @@ public sealed class DreamOptionsTests
         }
     }
 
+    /// <summary>A host that only dreams, without the worker's registration, binds and checks the retention its commits use.</summary>
+    [Fact]
+    public void TheHistoryRetentionIsBoundAndValidatedWithTheDreamer()
+    {
+        const string Key = "Reconciler:DreamHistoryRetention";
+        Resolve<ReconcilerOptions>([]).DreamHistoryRetention.ShouldBe(TimeSpan.FromDays(30));
+        Resolve<ReconcilerOptions>(new() { [Key] = "00:00:00" }).DreamHistoryRetention.ShouldBe(TimeSpan.Zero);
+        Should.Throw<OptionsValidationException>(() => Resolve<ReconcilerOptions>(new() { [Key] = "-1.00:00:00" })).Message.ShouldContain(Key);
+    }
+
+    private static DreamOptions Resolve(Dictionary<string, string?> settings) => Resolve<DreamOptions>(settings);
+
     /// <summary>The options as <c>AddDreamer</c> registers them, bound from <paramref name="settings"/>.</summary>
-    private static DreamOptions Resolve(Dictionary<string, string?> settings)
+    private static TOptions Resolve<TOptions>(Dictionary<string, string?> settings)
+        where TOptions : class
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton<IConfiguration>(new ConfigurationBuilder().AddInMemoryCollection(settings).Build());
         services.AddNachos(builder => builder.UseInMemory().AddDreamer());
         using var provider = services.BuildServiceProvider();
-        return provider.GetRequiredService<IOptions<DreamOptions>>().Value;
+        return provider.GetRequiredService<IOptions<TOptions>>().Value;
     }
 }

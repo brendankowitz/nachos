@@ -31,6 +31,14 @@ public sealed class ReconcilerOptionsValidationTests
         failure.Message.ShouldContain("Reconciler:MaxInterval");
     }
 
+    [Fact]
+    public async Task StartUpRejectsANegativeDreamHistoryRetention()
+    {
+        var failure = await StartAsync(new() { ["Reconciler:DreamHistoryRetention"] = "-00:00:01" });
+
+        failure.Message.ShouldContain("Reconciler:DreamHistoryRetention");
+    }
+
     private static async Task<OptionsValidationException> StartAsync(Dictionary<string, string?> reconciler)
     {
         var settings = new Dictionary<string, string?>

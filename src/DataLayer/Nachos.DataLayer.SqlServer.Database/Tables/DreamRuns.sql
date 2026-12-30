@@ -39,3 +39,9 @@ GO
 -- Serves a pair's runs by time, the composite FK, and the workspace purge.
 CREATE NONCLUSTERED INDEX [IX_DreamRuns_Workspace_Collection_StartedAt]
     ON [dbo].[DreamRuns] ([WorkspaceId], [CollectionId], [StartedAt]);
+GO
+
+-- Serves the reconciler's pruning by age: by CompletedAt, and by StartedAt for runs that never completed.
+CREATE NONCLUSTERED INDEX [IX_DreamRuns_CompletedAt_StartedAt]
+    ON [dbo].[DreamRuns] ([CompletedAt], [StartedAt])
+    INCLUDE ([WorkItemId]);

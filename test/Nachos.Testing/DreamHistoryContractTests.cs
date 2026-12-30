@@ -1,0 +1,714 @@
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Options;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Stores;
+using Nachos.Abstractions.Work;
+using Nachos.Core.Configuration;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dreaming;
+using Nachos.Core.Dreaming.Tools;
+using Nachos.Core.Llm;
+using Nachos.Core.Memory;
+using Nachos.Core.Search;
+using Nachos.Core.Tokens;
+using Shouldly;
+using Xunit;
+
+namespace Nachos.Testing;
+
+/// <summary>
+/// How long what a dream deleted stays restorable, what a user's deletion does to it, and what a deletion's card refresh leaves
+/// on the card however it ends. A provider's test project derives from this class and supplies the store.
+/// </summary>
+public abstract class DreamHistoryContractTests : DreamRunTestBase
+{
+    private static readonly TimeSpan Day = TimeSpan.FromHours(24);
+
+    // Holds nothing to release; static so the class need not be disposable.
+    private static readonly DeterministicEmbeddingGenerator Embeddings = new();
+
+    /// <summary>The workspace's conclusions as stored, tombstones included; production code never reads them this way.</summary>
+    protected abstract Task<IReadOnlyList<StoredRow>> ReadStoredAsync(IMemoryStore store, string workspace);
+
+    /// <summary>Every dream item the store holds.</summary>
+    protected abstract Task<IReadOnlyList<DreamItemSnapshot>> ReadDreamItemsAsync(IMemoryStore store);
+
+    // ---------------------------------------------------------------- the restore window
+
+    [Fact]
+    public async Task WhatADreamDeletesIsRestorableForTheRetentionAndLosesItsEmbedding()
+    {
+        var w = await ArrangeAsync();
+        var (old, replacement) = (await TellAsync(w, "old"), await TellAsync(w, "new"));
+        var dependent = await TellAsync(w, "carol's", ConclusionLevel.Deductive, Carol, sources: [old]);
+        await EmbedAsync(w);
+        w.Clock.Advance(TimeSpan.FromMinutes(1));
+
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, replacement, "old")] });
+
+        var now = w.Clock.GetUtcNow();
+        (await RowAsync(w, old)).ShouldBe(new StoredRow(old, now, now + Retention, HasEmbedding: false, Marked: true));
+        (await RowAsync(w, dependent)).ShouldBe(new StoredRow(dependent, now, now + Retention, HasEmbedding: false, Marked: true));
+        (await RowAsync(w, replacement)).ShouldBe(new StoredRow(replacement, null, null, HasEmbedding: true, Marked: false));
+    }
+
+    [Fact]
+    public async Task ARestorableRowIsPurgedWhenItsWindowEnds()
+    {
+        var w = await ArrangeAsync();
+        var (old, _) = await SupersedeAsync(w);
+
+        w.Clock.Advance(Retention - TimeSpan.FromSeconds(1));
+        (await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct)).ShouldBe(0);
+        (await RowAsync(w, old)).RestorableUntil.ShouldNotBeNull();
+        w.Clock.Advance(TimeSpan.FromSeconds(1));
+
+        (await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct)).ShouldBe(1);
+        (await StoredIdsAsync(w)).ShouldNotContain(old);
+    }
+
+    /// <summary>A window shorter than the tombstone retention does not shorten that.</summary>
+    [Fact]
+    public async Task AShortWindowDoesNotPurgeBeforeTheTombstoneRetention()
+    {
+        var w = await ArrangeAsync();
+        var (old, _) = await SupersedeAsync(w, TimeSpan.FromHours(1));
+
+        w.Clock.Advance(Day - TimeSpan.FromSeconds(1));
+        (await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct)).ShouldBe(0);
+        w.Clock.Advance(TimeSpan.FromSeconds(1));
+        (await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct)).ShouldBe(1);
+        (await StoredIdsAsync(w)).ShouldNotContain(old);
+    }
+
+    [Fact]
+    public async Task WithoutARetentionNothingIsRestorableAndTheRunKeepsNoCard()
+    {
+        var w = await ArrangeAsync();
+        var (old, replacement) = (await TellAsync(w, "old"), await TellAsync(w, "new"));
+        await EmbedAsync(w);
+
+        await DreamAsync(w, Card(null, ("A", replacement)) with
+        {
+            Tombstones = [Outdated(old, replacement, "old")], HistoryRetention = TimeSpan.Zero,
+        });
+
+        (await RowAsync(w, old)).ShouldBe(new StoredRow(old, w.Clock.GetUtcNow(), null, HasEmbedding: false, Marked: true));
+        await ShouldKeepNoCardAsync(w, await OnlyRunAsync(w));
+        w.Clock.Advance(Day);
+        (await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct)).ShouldBe(1);
+    }
+
+    /// <summary>The purge of a row takes its links to its own sources with it, so what derives from it cannot stay restorable.</summary>
+    [Fact]
+    public async Task PurgingARestorableRowRevokesWhatDerivesFromIt()
+    {
+        var w = await ArrangeAsync();
+        var (old, replacement) = (await TellAsync(w, "old"), await TellAsync(w, "new"));
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [old, replacement]);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, replacement, "old")] });
+        w.Clock.Advance(TimeSpan.FromDays(29));
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(derived, replacement, "derived")] });
+        (await RowAsync(w, derived)).RestorableUntil.ShouldNotBeNull();
+        w.Clock.Advance(TimeSpan.FromDays(1));
+
+        await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct);
+
+        (await StoredIdsAsync(w)).ShouldNotContain(old);
+        (await RestorableAsync(w)).ShouldBeEmpty();
+    }
+
+    // ---------------------------------------------------------------- a user's deletion revokes
+
+    /// <summary>By any source, transitively, through live and deleted rows, into another pair.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AUserDeletionRevokesEverythingDerivedFromItsRow(bool purged)
+    {
+        var w = await ArrangeAsync();
+        var gone = await TellAsync(w, "gone");
+        var kept = await TellAsync(w, "kept", session: null);
+        var direct = await TellAsync(w, "direct", ConclusionLevel.Deductive, sources: [gone, kept]);
+        var live = await TellAsync(w, "live", ConclusionLevel.Deductive, sources: [gone, kept]);
+        var throughLive = await TellAsync(w, "through live", ConclusionLevel.Deductive, sources: [live, kept]);
+        var carols = await TellAsync(w, "carol's", ConclusionLevel.Deductive, Carol, sources: [direct]);
+        var unrelated = await TellAsync(w, "unrelated", session: null);
+        await DreamAsync(w, Finish() with
+        {
+            Tombstones = [Outdated(direct, kept, "direct"), Outdated(throughLive, kept, "through live"), Outdated(unrelated, kept, "unrelated")],
+        });
+        (await RestorableAsync(w)).ShouldBe([direct, throughLive, carols, unrelated], ignoreOrder: true);
+
+        await RemoveAsync(w, gone, purged);
+
+        (await RestorableAsync(w)).ShouldBe([unrelated]);
+        (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([kept, live], ignoreOrder: true);
+        w.Clock.Advance(Day);
+        await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct);
+        (await StoredIdsAsync(w)).ShouldBe([kept, live, unrelated], ignoreOrder: true);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeletingAReplacementRevokesTheOldMemoryOnlyWhenDerivedFromIt(bool derived)
+    {
+        var w = await ArrangeAsync();
+        var (kept, replacement) = (await TellAsync(w, "kept"), await TellAsync(w, "new"));
+        var old = await TellAsync(w, "old", ConclusionLevel.Deductive, sources: derived ? [replacement, kept] : [kept]);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, replacement, "old")] });
+
+        await w.Store.Conclusions.TombstoneAsync(w.Name, replacement, Ct);
+
+        (await RestorableAsync(w)).ShouldBe(derived ? [] : [old]);
+    }
+
+    /// <summary>A row a dream already deleted can be deleted by the user: that ends its window without moving its deletion time.</summary>
+    [Fact]
+    public async Task DeletingARestorableRowRevokesItOnce()
+    {
+        var w = await ArrangeAsync();
+        var (old, replacement) = (await TellAsync(w, "old"), await TellAsync(w, "new"));
+        var dependent = await TellAsync(w, "carol's", ConclusionLevel.Deductive, Carol, sources: [old]);
+        await DreamAsync(w, Card(null, ("A", replacement)) with { Tombstones = [Outdated(old, replacement, "old")] });
+        var deletedAt = w.Clock.GetUtcNow();
+        w.Clock.Advance(TimeSpan.FromHours(1));
+
+        await w.Store.Conclusions.TombstoneAsync(w.Name, old, Ct);
+
+        (await RestorableAsync(w)).ShouldBeEmpty();
+        (await RowAsync(w, old)).DeletedAt.ShouldBe(deletedAt);
+        (await RowAsync(w, dependent)).DeletedAt.ShouldBe(deletedAt);
+        await ShouldKeepNoCardAsync(w, await OnlyRunAsync(w));
+        (await OpenAsync(w)).Select(item => (item.WorkUnitKey, item.Trigger)).ShouldBe(
+            [(RefreshKey(w, Alice), DreamTrigger.Deletion), (RefreshKey(w, Carol), DreamTrigger.Deletion)], ignoreOrder: true);
+
+        // Again, it is a tombstone like any other: a no-op, which leaves the run's later card alone.
+        await DrainAsync(w);
+        await DreamAsync(w, Card((await CardAsync(w)).UpdatedAt, ("B", replacement)));
+        await w.Store.Conclusions.TombstoneAsync(w.Name, old, Ct);
+        (await OpenAsync(w)).ShouldBeEmpty();
+        (await RunsAsync(w))[^1].Card.After.ShouldNotBeNull();
+    }
+
+    /// <summary>The user deletes a source first and the dream the derived row later: nothing of it may become restorable.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ADreamCannotMakeRestorableWhatDerivesFromADeletedRow(bool purged, bool throughLive)
+    {
+        var w = await ArrangeAsync();
+        var gone = await TellAsync(w, "gone");
+        var kept = await TellAsync(w, "kept", session: null);
+        var middle = await TellAsync(w, "middle", ConclusionLevel.Deductive, sources: [gone, kept]);
+        var leaf = throughLive ? await TellAsync(w, "leaf", ConclusionLevel.Deductive, sources: [middle, kept]) : middle;
+        var unrelated = await TellAsync(w, "unrelated", session: null);
+        await RemoveAsync(w, gone, purged);
+
+        await DreamAsync(w, Finish() with
+        {
+            Tombstones = [Outdated(leaf, kept, throughLive ? "leaf" : "middle"), Outdated(unrelated, kept, "unrelated")],
+        });
+
+        (await RestorableAsync(w)).ShouldBe([unrelated]);
+        (await RowAsync(w, leaf)).DeletedAt.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task DeletingAWorkspaceLeavesNothingRestorable()
+    {
+        var w = await ArrangeAsync();
+        var other = await ArrangeAsync(w.Store, w.Clock);
+        await SupersedeAsync(w);
+        await SupersedeAsync(other);
+
+        await w.Store.Deletion.BeginDeleteSessionAsync(w.Name, w.Session, Ct);
+        await w.Store.Deletion.BeginDeleteWorkspaceAsync(w.Name, Ct);
+        var target = DeletionTarget.Workspace(w.Name);
+        WorkLease? job;
+        while ((job = await AcquireAsync(w.Store, WorkTaskType.Deletion)) is not null)
+        {
+            if (job.WorkUnitKey != target.WorkUnitKey)
+            {
+                await w.Store.WorkQueue.CompleteAsync(job, Ct);
+                continue;
+            }
+
+            while (await w.Store.Deletion.PurgeBatchAsync(job, target, 500, Ct))
+            {
+            }
+
+            await w.Store.Deletion.RemoveAsync(job, target, Ct);
+        }
+
+        (await ReadStoredAsync(w.Store, w.Name)).ShouldBeEmpty();
+        (await RestorableAsync(other)).Count.ShouldBe(1);
+    }
+
+    // ---------------------------------------------------------------- card copies
+
+    [Theory]
+    [InlineData("conclusion")]
+    [InlineData("session")]
+    [InlineData("api card write")]
+    public async Task AUserChangeRemovesTheCardCopiesOfEveryRunOfThePair(string change)
+    {
+        var w = await ArrangeAsync();
+        var kept = await TellAsync(w, "kept", session: null);
+        var unrelated = await TellAsync(w, "unrelated");
+        await DreamAsync(w, Card(null, ("A", kept)));
+        w.Clock.Advance(TimeSpan.FromMinutes(1));
+        var first = (await CardAsync(w)).UpdatedAt;
+        await DreamAsync(w, Card(first, ("B", kept)));
+        var second = (await CardAsync(w)).UpdatedAt;
+        (await RunsAsync(w)).ShouldAllBe(run => run.Card.After != null);
+
+        if (change == "api card write")
+        {
+            await SetCardAsync(w, "IDENTITY: the user's");
+        }
+        else
+        {
+            await RemoveAsync(w, unrelated, purged: change == "session");
+        }
+
+        (await RunsAsync(w)).Select(run => run.Card)
+            .ShouldBe([new DreamCardHistory(null, null, first), new DreamCardHistory(null, null, second)]);
+    }
+
+    /// <summary>A deletion in one pair whose cascade or revocation reaches another also removes that one's copies.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ADeletionReachingAnotherPairRemovesItsCardCopies(bool onlyRevokes)
+    {
+        var w = await ArrangeAsync();
+        var carols = await TellAsync(w, "carol's source", observer: Carol);
+        var kept = await TellAsync(w, "kept");
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [carols]);
+        await DreamAsync(w, Card(null, ("A", kept)) with { Tombstones = onlyRevokes ? [Outdated(derived, kept, "derived")] : [] });
+        (await OnlyRunAsync(w)).Card.After.ShouldNotBeNull();
+
+        await w.Store.Conclusions.TombstoneAsync(w.Name, carols, Ct);
+
+        await ShouldKeepNoCardAsync(w, await OnlyRunAsync(w));
+        (await RestorableAsync(w)).ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// After the deletion, and before its refresh ends, a dream can still copy a card with an entry that names no source, which
+    /// may be the deleted fact. The refresh removes that copy however it ends.
+    /// </summary>
+    [Theory]
+    [InlineData("committed")]
+    [InlineData("refused")]
+    [InlineData("cancelled")]
+    [InlineData("dead-lettered")]
+    public async Task ACardCopiedAfterADeletionGoesWhenItsRefreshEnds(string ending)
+    {
+        var w = await ArrangeAsync();
+        var (gone, kept) = (await TellAsync(w, "gone"), await TellAsync(w, "kept"));
+        await w.Store.Conclusions.TombstoneAsync(w.Name, gone, Ct);
+        await DreamAsync(w, Card(null, ("A", kept), ("GONE", null)));
+        (await OnlyRunAsync(w)).Card.After.ShouldNotBeNull();
+        w.Clock.Advance(DreamDefaults.DeletionRefreshDelay);
+
+        await EndRefreshAsync(w, ending);
+
+        (await OnlyRunAsync(w)).Card.ShouldBe(new DreamCardHistory(null, null, Start));
+        (await CardAsync(w)).Entries.ShouldBe(["A", "GONE"], "an entry without recorded sources is kept");
+    }
+
+    // ---------------------------------------------------------------- a deletion's refresh, however it ends
+
+    [Theory]
+    [InlineData("committed")]
+    [InlineData("out of budget")]
+    [InlineData("left the entry")]
+    [InlineData("cancelled")]
+    [InlineData("dead-lettered")]
+    public async Task ACoveringRefreshThatEndsWithALostEntryDropsOnlyThat(string ending)
+    {
+        var w = await ArrangeAsync();
+        var (gone, kept) = (await TellAsync(w, "gone"), await TellAsync(w, "kept"));
+        await DreamAsync(w, Card(null, ("A", gone), ("B", kept)));
+        await SetCardAsync(w, "A", "B", "IDENTITY: the user's");
+        await w.Store.Conclusions.TombstoneAsync(w.Name, gone, Ct);
+        w.Clock.Advance(DreamDefaults.DeletionRefreshDelay);
+
+        (await EndRefreshAsync(w, ending)).ShouldBeTrue("the caller logs it");
+
+        var card = await CardAsync(w);
+        card.Entries.ShouldBe(["B", "IDENTITY: the user's"]);
+        card.EntrySources.Keys.ShouldBe(["B"]);
+        var fresh = (await OpenAsync(w)).ShouldHaveSingleItem();
+        (fresh.WorkUnitKey, fresh.Trigger, fresh.AvailableAt)
+            .ShouldBe((RefreshKey(w, Alice), DreamTrigger.Deletion, w.Clock.GetUtcNow() + DreamDefaults.DeletionRefreshDelay));
+
+        // The fresh refresh ends the same way: nothing is lost any more, so nothing more is dropped or queued.
+        w.Clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        (await EndRefreshAsync(w, ending)).ShouldBeFalse();
+        (await CardAsync(w)).Entries.ShouldBe(["B", "IDENTITY: the user's"]);
+        (await OpenAsync(w)).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task OnlyDeadLetteredRefreshesThatCoverADeletionAreSettledAndOnlyOnce()
+    {
+        var w = await ArrangeAsync();
+        var (gone, kept) = (await TellAsync(w, "gone"), await TellAsync(w, "kept"));
+        await w.Store.Dreams.ScheduleAsync(Refresh(w, DreamTrigger.Manual), Start, Ct);
+        await FailAsync(w);
+        await DreamAsync(w, Card(null, ("A", gone), ("B", kept)));
+        (await w.Store.Dreams.ListDeadLetteredDeletionRefreshesAsync(10, Ct)).ShouldBeEmpty("no deletion joined it");
+
+        await w.Store.Conclusions.TombstoneAsync(w.Name, gone, Ct);
+        w.Clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        (await w.Store.Dreams.ListDeadLetteredDeletionRefreshesAsync(10, Ct)).ShouldBeEmpty("it is still open");
+        await FailAsync(w);
+        var item = (await w.Store.Dreams.ListDeadLetteredDeletionRefreshesAsync(10, Ct)).ShouldHaveSingleItem();
+
+        (await w.Store.Dreams.SettleDeadLetteredDeletionRefreshAsync(item, Ct))
+            .ShouldBe(new DreamCardClearing(item, w.Name, Alice, Bob, EntriesDropped: 1));
+
+        (await w.Store.Dreams.ListDeadLetteredDeletionRefreshesAsync(10, Ct)).ShouldBeEmpty();
+        (await w.Store.Dreams.SettleDeadLetteredDeletionRefreshAsync(item, Ct)).ShouldBeNull();
+        (await w.Store.Dreams.SettleDeadLetteredDeletionRefreshAsync(long.MaxValue, Ct)).ShouldBeNull();
+        (await OpenAsync(w)).Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task ADeadLetterOfAWorkspaceBeingDeletedIsLeftToItsPurge()
+    {
+        var w = await ArrangeAsync();
+        await w.Store.Conclusions.TombstoneAsync(w.Name, await TellAsync(w, "gone"), Ct);
+        w.Clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        await FailAsync(w);
+        var item = (await w.Store.Dreams.ListDeadLetteredDeletionRefreshesAsync(10, Ct)).ShouldHaveSingleItem();
+        await w.Store.Deletion.BeginDeleteSessionAsync(w.Name, w.Session, Ct);
+        await w.Store.Deletion.BeginDeleteWorkspaceAsync(w.Name, Ct);
+
+        (await w.Store.Dreams.ListDeadLetteredDeletionRefreshesAsync(10, Ct)).ShouldBeEmpty();
+        (await w.Store.Dreams.SettleDeadLetteredDeletionRefreshAsync(item, Ct)).ShouldBeNull();
+    }
+
+    // ---------------------------------------------------------------- at the same time
+
+    /// <summary>
+    /// A dream deletes a memory while the user deletes, in another pair, what it derives from. Whichever commits first, nothing
+    /// stays restorable and no card copy stays.
+    /// </summary>
+    [Fact]
+    public async Task ADreamAndAUserDeletionAtTheSameTimeLeaveNothingRestorable()
+    {
+        for (var round = 0; round < 25; round++)
+        {
+            var w = await ArrangeAsync();
+            var source = await TellAsync(w, "source", observer: Carol);
+            var kept = await TellAsync(w, "kept", session: null);
+            var middle = await TellAsync(w, "middle", ConclusionLevel.Deductive, Carol, sources: [source]);
+            var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [middle, kept]);
+            var lease = await BeginAsync(w, Omni(w));
+            var commit = Card(null, ("A", kept)) with { Tombstones = [Outdated(derived, kept, "derived")] };
+
+            await TogetherAsync(
+                () => RetriedAsync(w, () => CommitAsync(w, lease, commit)),
+                () => RetriedAsync(w, () => w.Store.Conclusions.TombstoneAsync(w.Name, source, Ct)));
+
+            (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([kept], $"round {round}");
+            (await RestorableAsync(w)).ShouldBeEmpty($"round {round}");
+        }
+    }
+
+    /// <summary>
+    /// Everything that takes several pairs' locks at once, over two pairs whose conclusions derive from each other's: a dream in
+    /// each, a deletion in each, a card write and the purge. All end, and what the users deleted is not restorable.
+    /// </summary>
+    [Fact]
+    public async Task DreamsDeletionsAndPurgesOfLinkedPairsAllFinish()
+    {
+        for (var round = 0; round < 25; round++)
+        {
+            var w = await ArrangeAsync();
+            var (alices, carols) = (await TellAsync(w, "a"), await TellAsync(w, "c", observer: Carol));
+            var (aliceKept, carolKept) = (await TellAsync(w, "ka", session: null), await TellAsync(w, "kc", null, observer: Carol));
+            var onCarols = await TellAsync(w, "on c", ConclusionLevel.Deductive, sources: [carols, aliceKept]);
+            var onAlices = await TellAsync(w, "on a", ConclusionLevel.Deductive, Carol, sources: [alices, carolKept]);
+            var unrelated = await TellAsync(w, "unrelated", session: null);
+            var expired = await TellAsync(w, "expired", ConclusionLevel.Deductive, sources: [aliceKept]);
+            await DreamAsync(w, Finish() with { Tombstones = [Outdated(expired, aliceKept, "expired")], HistoryRetention = TimeSpan.FromTicks(1) });
+            w.Clock.Advance(TimeSpan.FromMinutes(1));
+            var aliceDream = await BeginAsync(w, Omni(w));
+            var carolRequest = new DreamRequest(w.Name, DreamType.Omni, Carol, Bob, false, null, DreamTrigger.Manual);
+            var carolDream = await BeginAsync(w, carolRequest);
+
+            await TogetherAsync(
+                () => RetriedAsync(w, () => CommitAsync(w, aliceDream, Finish() with
+                {
+                    Tombstones = [Outdated(onCarols, aliceKept, "on c"), Outdated(unrelated, aliceKept, "unrelated")],
+                })),
+                () => RetriedAsync(w, () => w.Store.Dreams.CommitAsync(
+                    carolDream, carolRequest, Finish() with { Tombstones = [Outdated(onAlices, carolKept, "on a")] }, Ct)),
+                () => RetriedAsync(w, () => w.Store.Conclusions.TombstoneAsync(w.Name, alices, Ct)),
+                () => RetriedAsync(w, () => w.Store.Conclusions.TombstoneAsync(w.Name, carols, Ct)),
+                () => RetriedAsync(w, () => SetCardAsync(w, "IDENTITY: the user's")),
+                () => RetriedAsync(w, () => w.Store.Conclusions.PurgeTombstonesAsync(TimeSpan.Zero, Ct)));
+
+            (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([aliceKept, carolKept], ignoreOrder: true, $"round {round}");
+            (await RestorableAsync(w)).ShouldBe([unrelated], $"round {round}");
+        }
+    }
+
+    // ---------------------------------------------------------------- a restorable row is invisible
+
+    public static TheoryData<string> Reads => new(
+        "get", "list", "count", "find exact", "find nearest", "query", "derived from", "pending embeddings",
+        "pending count", "representation", "get_recent_conclusions", "search_conclusions");
+
+    [Theory]
+    [MemberData(nameof(Reads))]
+    public async Task ARestorableRowIsNotRead(string read)
+    {
+        var w = await ArrangeAsync();
+        var kept = await TellAsync(w, "kept tea");
+        await EmbedAsync(w);
+        var old = await TellAsync(w, "old tea", ConclusionLevel.Deductive, sources: [kept]);
+        if (!read.StartsWith("pending", StringComparison.Ordinal))
+        {
+            await EmbedAsync(w);
+        }
+
+        (await SeesAsync(w, read, old, kept)).ShouldBeTrue("the read shows the row while it is live");
+
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, kept, "old tea")] });
+
+        (await RestorableAsync(w)).ShouldBe([old]);
+        (await SeesAsync(w, read, old, kept)).ShouldBeFalse();
+    }
+
+    // ---------------------------------------------------------------- pruning runs
+
+    [Fact]
+    public async Task ARunIsPrunedWithItsMarksOnceItIsOldEnough()
+    {
+        var w = await ArrangeAsync();
+        var (old, replacement) = (await TellAsync(w, "old"), await TellAsync(w, "new"));
+        await DreamAsync(w, Finish() with { Created = [Inferred("derived", replacement)], Tombstones = [Outdated(old, replacement, "old")] });
+        w.Clock.Advance(TimeSpan.FromDays(1));
+        await DreamAsync(w, Finish() with { Created = [Inferred("later", replacement)] });
+        var runs = await RunsAsync(w);
+
+        w.Clock.Advance(Retention - TimeSpan.FromDays(1) - TimeSpan.FromSeconds(1));
+        (await w.Store.Dreams.PruneRunsAsync(Retention, Ct)).ShouldBe(0);
+        w.Clock.Advance(TimeSpan.FromSeconds(1));
+        (await w.Store.Dreams.PruneRunsAsync(Retention, Ct)).ShouldBe(0, "its deletion is still stored as restorable");
+        await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct);
+        (await w.Store.Dreams.PruneRunsAsync(Retention, Ct)).ShouldBe(1);
+
+        (await OnlyRunAsync(w)).Id.ShouldBe(runs[1].Id);
+        (await RowAsync(w, await IdOfAsync(w, "derived"))).Marked.ShouldBeFalse();
+        (await RowAsync(w, await IdOfAsync(w, "later"))).Marked.ShouldBeTrue();
+        (await LiveAsync(w)).Select(c => c.Content).ShouldBe(["new", "derived", "later"], ignoreOrder: true);
+    }
+
+    /// <summary>A tombstone that outlives its run (a longer tombstone retention) loses the marks that named it.</summary>
+    [Fact]
+    public async Task ATombstoneLosesTheMarksOfAPrunedRun()
+    {
+        var w = await ArrangeAsync();
+        var (old, _) = await SupersedeAsync(w, TimeSpan.Zero);
+
+        (await w.Store.Dreams.PruneRunsAsync(TimeSpan.Zero, Ct)).ShouldBe(1);
+
+        (await RowAsync(w, old)).ShouldBe(new StoredRow(old, Start, null, HasEmbedding: false, Marked: false));
+    }
+
+    [Fact]
+    public async Task ARunThatNeverCompletedIsPrunedByItsStartOnceItsItemIsClosed()
+    {
+        var w = await ArrangeAsync();
+        var source = await TellAsync(w, "a");
+        var lease = await BeginAsync(w, Omni(w));
+        await CommitAsync(w, lease, Step([Inferred("b", source)]));
+        w.Clock.Advance(Retention);
+
+        (await w.Store.Dreams.PruneRunsAsync(Retention, Ct)).ShouldBe(0, "its item is open, so a commit may still continue it");
+        await FailAsync(w);
+        (await w.Store.Dreams.PruneRunsAsync(Retention, Ct)).ShouldBe(1);
+
+        (await RunsAsync(w)).ShouldBeEmpty();
+        (await RowAsync(w, await IdOfAsync(w, "b"))).Marked.ShouldBeFalse();
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /// <summary>Whether <paramref name="read"/> shows <paramref name="old"/>, whose content is "old tea" and whose source is <paramref name="kept"/>.</summary>
+    private static async Task<bool> SeesAsync(World w, string read, string old, string kept)
+    {
+        const string Content = "old tea";
+        var store = w.Store;
+        var vector = (await Embeddings.GenerateAsync([Content]))[0].Vector;
+        return read switch
+        {
+            "get" => await store.Conclusions.GetAsync(w.Name, old, Ct) is not null,
+            "list" => (await LiveAsync(w)).Any(c => c.PublicId == old),
+            "count" => (await store.Conclusions.ListAsync(w.Name, null, ConclusionOrder.CreatedAt, new PageRequest(Page: 1, Size: 1), Ct)).Total > 1,
+            "find exact" =>
+                await store.Conclusions.FindExactAsync(w.Name, Alice, Bob, ConclusionLevel.Deductive, Content, null, Ct) is not null,
+            "find nearest" =>
+                await store.Conclusions.FindNearestAsync(w.Name, Alice, Bob, ConclusionLevel.Deductive, vector, 2, null, Ct) is not null,
+            "query" => (await store.Conclusions.QueryAsync(w.Name, vector, 10, null, null, Ct)).Any(m => m.Conclusion.PublicId == old),
+            "derived from" => (await store.Conclusions.ListDerivedFromAsync(w.Name, Alice, Bob, [kept], 10, Ct)).Count > 0,
+            "pending embeddings" => (await store.Embeddings.ListPendingAsync(1_000, Ct)).Any(p => p.SourceId == old),
+            "pending count" => await store.Embeddings.CountPendingAsync(PendingEmbeddingKind.Conclusion, Ct) > 0,
+            "representation" => (await new RepresentationBuilder(store, Embeddings).BuildAsync(
+                    w.Name, Alice, Bob, VisibilityPolicy.Unrestricted,
+                    new RepresentationQuery(IncludeMostFrequent: true, SearchQuery: Content), Ct))
+                .Contains(Content, StringComparison.Ordinal),
+            _ => await ToolSeesAsync(w, read, old),
+        };
+    }
+
+    private static async Task<bool> ToolSeesAsync(World w, string name, string id)
+    {
+        var tools = new DreamToolset(
+            new ConclusionService(w.Store, null, Embeddings),
+            new HybridSearchService(w.Store, Options.Create(new NachosOptions()), Embeddings),
+            new TiktokenTokenCounter(),
+            Embeddings).For(
+            DreamAgentLoop.DeductionAgent,
+            new DreamAgentContext(Omni(w), null, VisibilityPolicy.Unrestricted),
+            new InputBudget(1_000_000),
+            []);
+        var arguments = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (name == DreamToolNames.SearchConclusions)
+        {
+            arguments["query"] = "old tea";
+        }
+
+        var answer = await tools.Single(tool => tool.Name == name).InvokeAsync(new AIFunctionArguments(arguments));
+        return answer.ShouldBeOfType<string>().Contains(id, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Ends the pair's due covering refresh as <paramref name="ending"/> says, a dead-lettered one with the reconciler's
+    /// clean-up. Returns whether entries were removed from the card.
+    /// </summary>
+    private static async Task<bool> EndRefreshAsync(World w, string ending)
+    {
+        if (ending == "dead-lettered")
+        {
+            await FailAsync(w);
+            var item = (await w.Store.Dreams.ListDeadLetteredDeletionRefreshesAsync(10, Ct)).ShouldHaveSingleItem();
+            return await w.Store.Dreams.SettleDeadLetteredDeletionRefreshAsync(item, Ct) is not null;
+        }
+
+        var lease = (await AcquireAsync(w.Store, WorkTaskType.Dream)).ShouldNotBeNull();
+        var begin = await w.Store.Dreams.BeginAsync(lease, Gates, Ct);
+        begin.Request.Type.ShouldBe(DreamType.CardRefresh);
+        if (ending == "cancelled")
+        {
+            var cancelled = await w.Store.Dreams.CancelAsync(lease, DreamCancelReason.Disabled, Ct);
+            cancelled.Outcome.ShouldBe(DreamOutcome.Cancelled);
+            return cancelled.CardCleared;
+        }
+
+        var card = await CardAsync(w);
+        var nothing = Finish() with { Phase = null };
+        var commit = ending switch
+        {
+            "committed" => nothing,
+            "out of budget" => nothing with { PartialReasons = [DreamPartialReason.InputBudget] },
+            "left the entry" => nothing with { CardEntries = card.Entries, ExpectedCardUpdatedAt = card.UpdatedAt },
+            "refused" => nothing with { CardEntries = ["C"], ExpectedCardUpdatedAt = card.UpdatedAt.AddTicks(-1) },
+            _ => throw new ArgumentOutOfRangeException(nameof(ending), ending, null),
+        };
+        return (await w.Store.Dreams.CommitAsync(lease, begin.Request, commit, Ct)).CardCleared;
+    }
+
+    /// <summary>Dead-letters the next due dream.</summary>
+    private static async Task FailAsync(World w)
+    {
+        var lease = (await AcquireAsync(w.Store, WorkTaskType.Dream)).ShouldNotBeNull();
+        await w.Store.WorkQueue.FailAsync(lease, "llm down", TimeSpan.Zero, 1, Ct);
+    }
+
+    /// <summary>Completes every dream due by now or queued by a deletion, without effect.</summary>
+    private static async Task DrainAsync(World w)
+    {
+        w.Clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        while (await AcquireAsync(w.Store, WorkTaskType.Dream) is { } lease)
+        {
+            await w.Store.WorkQueue.CompleteAsync(lease, Ct);
+        }
+    }
+
+    private static Task TogetherAsync(params Func<Task>[] writes)
+    {
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var all = writes.Select(write => Task.Run(async () =>
+        {
+            await start.Task;
+            await write();
+        })).ToArray();
+        start.SetResult();
+        return Task.WhenAll(all).WaitAsync(TimeSpan.FromMinutes(2));
+    }
+
+    /// <summary>Repeats a write the store reports as transiently failed, as the queue and an API client do.</summary>
+    private static async Task RetriedAsync(World w, Func<Task> write)
+    {
+        const int Attempts = 10;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await write();
+                return;
+            }
+            catch (Exception failure) when (attempt < Attempts && w.Store.IsTransientFailure(failure))
+            {
+                await Task.Delay(Random.Shared.Next(20));
+            }
+        }
+    }
+
+    private static string RefreshKey(World w, string observer) => WorkUnitKeys.Dream(DreamType.CardRefresh, w.Name, observer, Bob);
+
+    /// <summary>One dream that replaces "old" by "new".</summary>
+    private static async Task<(string Old, string Replacement)> SupersedeAsync(World w, TimeSpan? retention = null)
+    {
+        var (old, replacement) = (await TellAsync(w, "old"), await TellAsync(w, "new"));
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, replacement, "old")], HistoryRetention = retention ?? Retention });
+        return (old, replacement);
+    }
+
+    /// <summary>Embeds everything pending.</summary>
+    private static async Task EmbedAsync(World w)
+    {
+        foreach (var pending in await w.Store.Embeddings.ListPendingAsync(1_000, Ct))
+        {
+            await w.Store.Embeddings.SaveAsync(pending, (await Embeddings.GenerateAsync([pending.Content]))[0].Vector, "test-model", Ct);
+        }
+    }
+
+    private async Task<StoredRow> RowAsync(World w, string id) => (await ReadStoredAsync(w.Store, w.Name)).Single(row => row.Id == id);
+
+    private async Task<IEnumerable<string>> StoredIdsAsync(World w) => (await ReadStoredAsync(w.Store, w.Name)).Select(row => row.Id);
+
+    private async Task<IReadOnlyList<string>> RestorableAsync(World w) =>
+        [.. (await ReadStoredAsync(w.Store, w.Name)).Where(row => row.RestorableUntil is not null).Select(row => row.Id)];
+
+    /// <summary>The pair's or another's open refreshes; no omni dream is ever left open here.</summary>
+    private async Task<IReadOnlyList<DreamItemSnapshot>> OpenAsync(World w) =>
+        [.. (await ReadDreamItemsAsync(w.Store)).Where(item => item.State == DreamItemState.Open && item.WorkUnitKey.Contains(w.Name, StringComparison.Ordinal))];
+
+    /// <summary>One conclusion as stored.</summary>
+    /// <param name="Marked">Whether it names a dream run or what a run did to it.</param>
+    public sealed record StoredRow(string Id, DateTimeOffset? DeletedAt, DateTimeOffset? RestorableUntil, bool HasEmbedding, bool Marked);
+}

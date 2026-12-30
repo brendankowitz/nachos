@@ -57,6 +57,7 @@ internal static partial class DreamCommitLog
     [LoggerMessage(Level = LogLevel.Information, Message = "Dream {Type} of {Workspace} tombstoned conclusion {ConclusionId}, replaced by {ReplacementId}.")]
     private static partial void LogTombstone(ILogger logger, DreamType type, string workspace, string conclusionId, string replacementId);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "The card refresh after a deletion in {Workspace} ({Observer}, {Observed}) gave up: the entries that lost evidence were dropped and one fresh refresh queued.")]
-    private static partial void LogCardCleared(ILogger logger, string workspace, string observer, string observed);
+    /// <summary>A card refresh that covered a deletion ended, by its commit or cancelled, with lost entries on the card.</summary>
+    [LoggerMessage(Level = LogLevel.Error, Message = "The card refresh after a deletion in {Workspace} ({Observer}, {Observed}) ended with entries it had not dealt with: the entries that lost evidence were dropped and one fresh refresh queued.")]
+    internal static partial void LogCardCleared(ILogger logger, string workspace, string observer, string observed);
 }

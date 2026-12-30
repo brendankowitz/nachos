@@ -35,9 +35,9 @@ internal static class ConclusionSupportCascade
 
     /// <summary>
     /// Tombstones the unsupported dependents of <paramref name="tombstonedIds"/>, transitively, marked with
-    /// <paramref name="dreamRunId"/> when a dream run caused it, and returns how many.
+    /// <paramref name="dreamRunId"/> when a dream run caused it, and returns their ids.
     /// </summary>
-    public static async Task<int> RunAsync(
+    public static async Task<IReadOnlyList<long>> RunAsync(
         NachosDbContext db,
         long workspaceId,
         IReadOnlyCollection<long> tombstonedIds,
@@ -46,7 +46,7 @@ internal static class ConclusionSupportCascade
         long? dreamRunId = null)
     {
         ArgumentNullException.ThrowIfNull(tombstonedIds);
-        var total = 0;
+        var total = new List<long>();
         IReadOnlyCollection<long> frontier = tombstonedIds;
         while (frontier.Count > 0)
         {
@@ -59,7 +59,7 @@ internal static class ConclusionSupportCascade
                     SqlParameters.OptionalLong("@dreamRun", dreamRunId),
                     SqlParameters.Byte("@unsupported", (byte)DreamDeleteCause.Unsupported))
                 .ToListAsync(ct);
-            total += fallen.Count;
+            total.AddRange(fallen);
             frontier = fallen;
         }
 

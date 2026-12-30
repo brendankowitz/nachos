@@ -76,6 +76,8 @@ public sealed class DreamSchemaDeployTests(SqlServerFixture fixture)
         await ExecuteAsync(connectionString, $"""
             DROP INDEX [IX_Conclusions_DreamCreatedRunId] ON [dbo].[Conclusions];
             DROP INDEX [IX_Conclusions_DreamDeletedRunId] ON [dbo].[Conclusions];
+            DROP INDEX [IX_Conclusions_RestorableUntil_DeletedAt] ON [dbo].[Conclusions];
+            DROP INDEX [IX_Conclusions_EmbeddingState_DeletedAt] ON [dbo].[Conclusions];
             ALTER TABLE [dbo].[Conclusions] DROP COLUMN {Columns};
             DROP TABLE [dbo].[DreamRuns];
             """);

@@ -73,6 +73,11 @@ public interface IDeletionStore
     /// is). Under a workspace being deleted it enqueues nothing and does not fail. A transient producer-lock failure
     /// propagates for the job to retry.
     /// </para>
+    /// <para>
+    /// <b>Dream history.</b> Also in the same transaction, every tombstone a dream left restorable that lists a removed or
+    /// tombstoned conclusion as a source, transitively and in any collection, stops being restorable, and the dream runs of
+    /// every collection touched lose their copies of the card. A workspace's dream runs and tombstones are deleted with it.
+    /// </para>
     /// </remarks>
     /// <returns>True while rows remain; false once only the target's own row is left.</returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="batchSize"/> is less than 1.</exception>

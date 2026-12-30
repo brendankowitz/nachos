@@ -284,9 +284,9 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     /// <summary>
     /// Deletes up to <paramref name="budget"/> of the target's rows, step by step in the purge order, and says whether any
     /// step still has rows. The caller holds the fence and the target's parent locks. A session's batch first takes the
-    /// support locks of its conclusions' collections (<see cref="SqlConclusionStore.LockSupportAsync"/>), before any row
-    /// lock of the batch; the conclusions it removed start the cascade, and the collections its <c>DELETE</c> removed them
-    /// from, with those the cascade reached, get the deletion card refreshes
+    /// support locks of its conclusions' collections and of those with a row derived from one
+    /// (<see cref="SqlDreamHistory.LockSessionDeletionAsync"/>), before any row lock of the batch; the conclusions it
+    /// removed start the cascade, and the collections its <c>DELETE</c> removed them from, with those the cascade reached, get the deletion card refreshes
     /// (<see cref="SqlConclusionStore.CascadeAndRefreshAsync"/>). Those collections are among the ones it locked: the
     /// session is being deleted, so no conclusion joins it between the lock and the batch.
     /// </summary>
@@ -295,16 +295,9 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     {
         var sql = scope.SessionId is null ? WorkspacePurge : SessionPurge;
         var now = runtime.Clock.GetUtcNow();
-        if (scope.SessionId is not null)
+        if (scope.SessionId is { } sessionId)
         {
-            await SqlConclusionStore.LockSupportAsync(
-                db,
-                await db.Database
-                    .SqlQueryRaw<long>(
-                        "SELECT DISTINCT CollectionId AS [Value] FROM dbo.Conclusions WHERE WorkspaceId = @workspace AND SessionId = @session",
-                        ScopeParameters(scope))
-                    .ToListAsync(ct),
-                ct);
+            await SqlDreamHistory.LockSessionDeletionAsync(db, scope.WorkspaceId, sessionId, ct);
         }
 
         var batch = (await db.Database

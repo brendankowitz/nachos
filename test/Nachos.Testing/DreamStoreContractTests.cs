@@ -770,7 +770,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         (await ItemsAsync(store, workspace)).ShouldHaveSingleItem()
             .ShouldSatisfyAllConditions(item => item.State.ShouldBe(DreamItemState.Open), item => item.Error.ShouldBeNull());
         // The new holder's lease is untouched: its own cancel still goes through.
-        (await store.Dreams.CancelAsync(held, DreamCancelReason.Disabled, Ct)).ShouldBe(DreamOutcome.Cancelled);
+        (await store.Dreams.CancelAsync(held, DreamCancelReason.Disabled, Ct)).Outcome.ShouldBe(DreamOutcome.Cancelled);
     }
 
     [Fact]
@@ -876,7 +876,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var lease = await LeaseDreamAsync(store);
         await store.Dreams.BeginAsync(lease, Gates, Ct);
 
-        (await store.Dreams.CancelAsync(lease, DreamCancelReason.Disabled, Ct)).ShouldBe(DreamOutcome.Cancelled);
+        (await store.Dreams.CancelAsync(lease, DreamCancelReason.Disabled, Ct)).Outcome.ShouldBe(DreamOutcome.Cancelled);
 
         (await ItemsAsync(store, workspace)).ShouldHaveSingleItem()
             .ShouldBe(Ended(DreamType.Omni, workspace, DreamTrigger.Manual, "cancelled_disabled") with { Started = true });
@@ -889,7 +889,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         await store.Dreams.ScheduleAsync(Omni(workspace, session: session), clock.GetUtcNow(), Ct);
         lease = await LeaseDreamAsync(store);
         await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
-        (await store.Dreams.CancelAsync(lease, DreamCancelReason.Disabled, Ct)).ShouldBe(DreamOutcome.Deleted);
+        (await store.Dreams.CancelAsync(lease, DreamCancelReason.Disabled, Ct)).Outcome.ShouldBe(DreamOutcome.Deleted);
         (await ItemsAsync(store, workspace))[^1]
             .ShouldBe(Ended(DreamType.Omni, workspace, DreamTrigger.Manual, ResourceDeleted) with { SessionName = session });
     }
@@ -1920,16 +1920,10 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var ids = await SeedAsync(store, workspace, session, "old", "new");
         await DreamWritesCardAsync(store, workspace, ("A", ids["old"]));
         await store.Conclusions.TombstoneAsync(workspace, ids["old"], Ct);
-        // The refresh the deletion queued runs and writes no card; the runs after it cover no deletion.
-        (await LostAtBeginAsync(store, workspace)).ShouldBe(["A"]);
-        await DreamWritesCardAsync(store, workspace, ("A", ids["new"]));
-        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["old"]}"]);
 
-        var card = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull();
-        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
-        var lease = await LeaseDreamAsync(store);
-        var begin = await store.Dreams.BeginAsync(lease, Gates, Ct);
-        await store.Dreams.CommitAsync(lease, begin.Request, SourcedWrite(card.UpdatedAt, ("A", ids["new"])) with { Complete = true }, Ct);
+        // An omni runs before the refresh the deletion queued, and covers no deletion.
+        await DreamWritesCardAsync(store, workspace, ("A", ids["new"]));
+
         (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["old"]}"]);
     }
 
@@ -1950,10 +1944,10 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
 
     /// <summary>
     /// A carried-over source is not rechecked at commit, or one deleted conclusion would refuse every card write. The
-    /// deletion queued its own refresh behind the started one, and that refresh finds the entry.
+    /// entry is dropped as the refresh ends instead.
     /// </summary>
     [Fact]
-    public async Task ASourceDeletedDuringADeletionRefreshIsHandledByTheRefreshItQueued()
+    public async Task AnEntryWhoseSourceIsDeletedDuringADeletionRefreshLeavesTheCardWithIt()
     {
         var (store, clock) = await NewStoreAsync();
         var (workspace, session) = await ArrangeAsync(store);
@@ -1967,14 +1961,14 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
 
         var result = await store.Dreams.CommitAsync(lease, request, CardWrite(["A"], read, complete: true), Ct);
 
-        result.CardConflict.ShouldBeFalse();
-        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["a"]}"]);
+        (result.CardConflict, result.CardCleared).ShouldBe((false, true));
+        (await CardEntriesAsync(store, workspace)).ShouldBeEmpty();
         (await OpenDreamsAsync(store, workspace)).ShouldHaveSingleItem();
         clock.Advance(DreamDefaults.DeletionRefreshDelay);
         var next = await LeaseDreamAsync(store);
         var begin = await store.Dreams.BeginAsync(next, Gates, Ct);
         begin.Snapshot.ShouldNotBeNull().CoversDeletion.ShouldBeTrue();
-        begin.Snapshot.CardEntriesLostEvidence.ShouldBe(["A"]);
+        begin.Snapshot.CardEntriesLostEvidence.ShouldBeEmpty();
     }
 
     /// <summary>A source cited in this run that is gone by the commit refuses the write, as for any card.</summary>

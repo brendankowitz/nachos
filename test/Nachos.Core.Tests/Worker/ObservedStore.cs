@@ -28,7 +28,10 @@ internal sealed class ObservedStore(IMemoryStore inner) : IMemoryStore, IWorkQue
     public ISummaryStore Summaries => inner.Summaries;
     public IMessageSearch Search => inner.Search;
     public IDeletionStore Deletion => this;
-    public IDreamStore Dreams => inner.Dreams;
+    public IDreamStore Dreams => DreamsOverride ?? inner.Dreams;
+
+    /// <summary>Replaces the dream store when set.</summary>
+    public IDreamStore? DreamsOverride { get; set; }
 
     /// <summary>A <see cref="TransientStoreException"/> is transient, as a store would report a deadlock.</summary>
     public bool IsTransientFailure(Exception exception) =>

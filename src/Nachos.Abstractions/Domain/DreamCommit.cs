@@ -30,6 +30,25 @@ public sealed record DreamCommit(
     /// card refresh that covers a deletion the ones that lost evidence (<see cref="CardProvenance.Merge"/>).
     /// </summary>
     public IReadOnlyDictionary<string, IReadOnlyList<string>> CardEntrySources { get; init; } = CardProvenance.None;
+
+    /// <summary>
+    /// How long the conclusions this commit deletes stay restorable. Zero, the default, keeps no history: they are purged like
+    /// any other tombstone, and the run keeps no copy of the card.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public TimeSpan HistoryRetention
+    {
+        get;
+        init => field = value >= TimeSpan.Zero
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "The history retention must not be negative.");
+    }
+
+    /// <summary>When a conclusion deleted at <paramref name="now"/> stops being restorable; null when no history is kept.</summary>
+    public DateTimeOffset? RestorableUntil(DateTimeOffset now) =>
+        HistoryRetention == TimeSpan.Zero ? null
+        : HistoryRetention >= DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue
+        : now + HistoryRetention;
 }
 
 /// <summary>

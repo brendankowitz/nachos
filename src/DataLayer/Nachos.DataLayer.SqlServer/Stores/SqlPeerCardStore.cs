@@ -75,8 +75,11 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
     }
 
     /// <remarks>
-    /// One transaction behind the workspace's S lock (spec §13.1). Concurrent first sets race on the unique key; the loser
-    /// of the insert then updates the winner's row.
+    /// One transaction behind the workspace's S lock (spec §13.1), then the pair's support lock
+    /// (<see cref="SqlConclusionStore.LockSupportAsync"/>), then the card and last the pair's dream runs. A dream commit may
+    /// write its run before the card, so without the support lock the two could each hold what the other waits for.
+    /// Concurrent first sets race on the unique key; the loser of the insert then updates the winner's row. Lock contention
+    /// is retried (<see cref="DeadlockRetry"/>).
     /// </remarks>
     public async Task<PeerCardRecord> SetAsync(
         string workspaceName,
@@ -89,6 +92,13 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
         ReentryGuard.ThrowIfReentered();
         ArgumentNullException.ThrowIfNull(entries);
         string[] owned = [.. entries];
+        return await DeadlockRetry.RunAsync(
+            attempt => SetOnceAsync(workspaceName, observerName, observedName, owned, updatedBy, attempt), ct);
+    }
+
+    private async Task<PeerCardRecord> SetOnceAsync(
+        string workspaceName, string observerName, string observedName, string[] owned, PeerCardAuthor updatedBy, CancellationToken ct)
+    {
         var stored = JsonSerializer.Serialize(owned);
         await using var db = await runtime.OpenAsync(ct);
         var now = runtime.Clock.GetUtcNow();
@@ -96,6 +106,11 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
         var workspaceId = await WriteAdmission.AdmitWorkspaceAsync(db, workspaceName, ct);
         var observer = await RequirePeerIdAsync(db, workspaceId, workspaceName, observerName, ct);
         var observed = await RequirePeerIdAsync(db, workspaceId, workspaceName, observedName, ct);
+
+        if (await SqlDreamStore.FindCollectionIdAsync(db, workspaceId, observer, observed, ct) is { } known)
+        {
+            await SqlConclusionStore.LockSupportAsync(db, [known], ct);
+        }
 
         // The ids of unchanged entries are carried over from the row as it is under its update lock.
         async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> RetainedAsync()
@@ -163,6 +178,12 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
                 retained = await RetainedAsync();
                 updatedAt = await UpdateAsync(retained);
             }
+        }
+
+        // Looked up again: a dream that created the pair's collection meanwhile had its card write serialized by the card's row.
+        if (await SqlDreamStore.FindCollectionIdAsync(db, workspaceId, observer, observed, ct) is { } collectionId)
+        {
+            await SqlDreamHistory.ForgetCardsAsync(db, workspaceId, [collectionId], ct);
         }
 
         await transaction.CommitAsync(ct);
