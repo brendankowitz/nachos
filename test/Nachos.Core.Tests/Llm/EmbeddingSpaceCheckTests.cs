@@ -481,8 +481,41 @@ public sealed class EmbeddingSpaceCheckTests
 
         var error = await Should.ThrowAsync<InvalidOperationException>(() => check.StartAsync(CancellationToken.None));
 
-        error.InnerException.ShouldBeSameAs(refusal);
-        error.Message.ShouldContain("Embeddings settings");
+        error.InnerException.ShouldBeNull();
+        error.Message.ShouldContain($"Failure: {typeof(HttpRequestException).FullName}; provider status: {(int)status}");
+        error.Message.ShouldContain("The generator reports no model name");
+    }
+
+    /// <summary>The message replaces the provider's exception, so it alone must say what to correct.</summary>
+    [Fact]
+    public async Task RefusedProbe_NamesTheConfiguredModelAndTheSettingsToCheck()
+    {
+        var refusal = new HttpRequestException("refused", null, HttpStatusCode.NotFound);
+        var check = Check(new ThrowingGenerator(refusal, model: "my-deployment"));
+
+        var error = await Should.ThrowAsync<InvalidOperationException>(() => check.StartAsync(CancellationToken.None));
+
+        error.Message.ShouldContain("'my-deployment'");
+        error.Message.ShouldContain("AzureOpenAI:EmbeddingDeployment");
+        error.Message.ShouldContain("Embeddings:RequestDimensions");
+    }
+
+    /// <summary>The host logs what startup throws, so a provider's failure that the cancellation caused is left out.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AStartupCancelledDuringTheProbe_ThrowsTheCancellationWithoutTheProvidersException(bool wrapped)
+    {
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        var failure = new HttpRequestException("canary-text");
+        var check = Check(new ThrowingGenerator(wrapped ? new OperationCanceledException("canary-text", failure) : failure));
+
+        var error = await Should.ThrowAsync<OperationCanceledException>(() => check.StartAsync(cancelled.Token));
+
+        error.CancellationToken.ShouldBe(cancelled.Token);
+        error.InnerException.ShouldBeNull();
+        error.ToString().ShouldNotContain("canary-text");
     }
 
     [Fact]
@@ -523,13 +556,14 @@ public sealed class EmbeddingSpaceCheckTests
         public void StopApplication() => Stopped.TrySetResult();
     }
 
-    private sealed class ThrowingGenerator(Exception failure) : IEmbeddingGenerator<string, Embedding<float>>
+    private sealed class ThrowingGenerator(Exception failure, string? model = null) : IEmbeddingGenerator<string, Embedding<float>>
     {
         public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
             IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default) =>
             Task.FromException<GeneratedEmbeddings<Embedding<float>>>(failure);
 
-        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public object? GetService(Type serviceType, object? serviceKey = null) =>
+            model is not null && serviceType == typeof(EmbeddingGeneratorMetadata) ? new EmbeddingGeneratorMetadata(defaultModelId: model) : null;
 
         public void Dispose()
         {

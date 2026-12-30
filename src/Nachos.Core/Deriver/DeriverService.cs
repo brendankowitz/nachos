@@ -43,6 +43,11 @@ namespace Nachos.Core.Deriver;
 /// never adds an observer, and never takes a target from an observer in its snapshot.
 /// </para>
 /// <para>
+/// A fact whose text the embedding provider refuses is stored without a vector, so it costs neither the batch nor the
+/// other facts anything: only its exact text is recognised as a duplicate, and the reconciler tries to embed it a bounded
+/// number of times. Any other embedding failure fails the attempt.
+/// </para>
+/// <para>
 /// When the workspace or session is gone (<see cref="NotFoundException"/> while reading), the batch completes with no
 /// changes instead of failing until it is dead-lettered. Deleted messages are skipped rather than thrown on; a batch
 /// left with no messages completes the same way.
@@ -139,6 +144,9 @@ public sealed partial class DeriverService : IWorkHandler
     /// A work item is malformed, the model's answer is not an <see cref="ExtractionResult"/>, or the embedding generator
     /// returned the wrong number or size of vectors.
     /// </exception>
+    /// <exception cref="ModelAnswerException">
+    /// The provider marked an answer of the batch as filtered or cut short; nothing was written, and the attempt counts.
+    /// </exception>
     /// <exception cref="LeaseLostException">The lease was lost; nothing was written.</exception>
     /// <exception cref="ConflictException">
     /// A conclusion the batch replaces was deleted after it was read; nothing was written, and a retry derives the batch again.
@@ -196,8 +204,10 @@ public sealed partial class DeriverService : IWorkHandler
         var target = targets[0].PeerName;
         if (targets.Any(message => !string.Equals(message.PeerName, target, StringComparison.Ordinal)))
         {
-            throw new InvalidOperationException(
-                $"Work unit '{workUnitKey}' holds messages from more than one sender; a representation unit has one.");
+            throw FailureReasons.With(
+                new InvalidOperationException(
+                    $"Work unit '{workUnitKey}' holds messages from more than one sender; a representation unit has one."),
+                FailureReasons.MalformedWorkItem);
         }
 
         var system = Prompt.Render(new Dictionary<string, string>
@@ -322,12 +332,13 @@ public sealed partial class DeriverService : IWorkHandler
             - costs.Of(system)
             - costs.OfEnvelope(target, instructions);
         var included = extraction.Targets.Select(message => (message.Seq, Entry: Entry(message, isTarget: true))).ToList();
-        remaining -= included.Sum(e => costs.Of(e.Entry));
+        // Each entry after the first brings the comma before it.
+        remaining -= included.Sum(e => costs.Of(e.Entry)) + included.Count - 1;
 
         foreach (var message in extraction.Context.OrderByDescending(message => message.Seq))
         {
             var entry = Entry(message, isTarget: false);
-            var cost = costs.Of(entry);
+            var cost = costs.Of(entry) + 1;
             if (cost > remaining)
             {
                 break;
@@ -393,6 +404,9 @@ public sealed partial class DeriverService : IWorkHandler
             : $"\n## Additional instructions\n\n{string.Join("\n\n", present)}\n";
     }
 
+    /// <summary>One model call. A missing finish reason is accepted: not every client reports one.</summary>
+    /// <exception cref="ModelAnswerException">The provider marked the answer as filtered or cut short.</exception>
+    /// <exception cref="InvalidOperationException">The answer is not an <see cref="ExtractionResult"/>.</exception>
     private async Task<ExtractionResult> ExtractAsync(
         string workUnitKey, string workspaceName, string system, string transcript, CancellationToken ct)
     {
@@ -400,11 +414,23 @@ public sealed partial class DeriverService : IWorkHandler
             [new ChatMessage(ChatRole.System, system), new ChatMessage(ChatRole.User, transcript)],
             AgentCallTags.CreateOptions(AgentName, workspaceName, Prompt),
             cancellationToken: ct).ConfigureAwait(false);
+        // Checked before the JSON: a filtered or cut answer can still parse, but facts are missing from it or changed.
+        if (response.FinishReason is { } reason && (reason == ChatFinishReason.ContentFilter || reason == ChatFinishReason.Length))
+        {
+            throw FailureReasons.With(
+                new ModelAnswerException(
+                    $"The deriver model's answer for work unit '{workUnitKey}' is incomplete (finish reason: {reason.Value}); " +
+                    "the unit will be retried."),
+                reason == ChatFinishReason.Length ? FailureReasons.CutAtProfileLimit : FailureReasons.ContentFiltered);
+        }
+
         return response.TryGetResult(out var result)
             ? result
-            : throw new InvalidOperationException(
-                $"The deriver model's answer for work unit '{workUnitKey}' is not a valid ExtractionResult JSON object " +
-                $"(finish reason: {response.FinishReason?.Value ?? "none"}); the unit will be retried.");
+            : throw FailureReasons.With(
+                new InvalidOperationException(
+                    $"The deriver model's answer for work unit '{workUnitKey}' is not a valid ExtractionResult JSON object " +
+                    $"(finish reason: {response.FinishReason?.Value ?? "none"}); the unit will be retried."),
+                FailureReasons.InvalidJson);
     }
 
     /// <summary>
@@ -444,20 +470,62 @@ public sealed partial class DeriverService : IWorkHandler
     }
 
     /// <summary>
-    /// The embedding of each distinct fact content, <see cref="MaxEmbeddingInputs"/> to a request, one request after the
+    /// The embedding of each distinct fact content, or null for one the embedding provider refuses
+    /// (<see cref="ProviderFailure.IsInputRefusal"/>), <see cref="MaxEmbeddingInputs"/> to a request, one request after the
     /// other; no request when there are no facts.
     /// </summary>
-    private async Task<IReadOnlyDictionary<string, ReadOnlyMemory<float>>> EmbedAsync(
+    /// <remarks>
+    /// One input can make the provider refuse a whole request, so a refused request is halved until each refused fact stands
+    /// alone: about 2 log2(n) more requests for one refused fact among n, and never more than 2n - 2. The first refusal sends
+    /// a probe text before anything is split. If the provider refuses that too, or fails, the facts are not at fault and the
+    /// attempt fails with the probe's error. Any failure that is not a refusal propagates.
+    /// </remarks>
+    private async Task<IReadOnlyDictionary<string, ReadOnlyMemory<float>?>> EmbedAsync(
         string workUnitKey, List<ExtractedStatement> facts, CancellationToken ct)
     {
-        var embeddings = new Dictionary<string, ReadOnlyMemory<float>>(StringComparer.Ordinal);
-        foreach (var contents in facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).Chunk(MaxEmbeddingInputs))
+        var embeddings = new Dictionary<string, ReadOnlyMemory<float>?>(StringComparer.Ordinal);
+        var requests = new Queue<string[]>(
+            facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).Chunk(MaxEmbeddingInputs));
+        var refused = 0;
+        var probed = false;
+        while (requests.TryDequeue(out var contents))
         {
-            var vectors = await RequestEmbeddingsAsync(workUnitKey, contents, ct).ConfigureAwait(false);
-            foreach (var (content, vector) in contents.Zip(vectors))
+            try
             {
-                embeddings.Add(content, vector);
+                var vectors = await RequestEmbeddingsAsync(workUnitKey, contents, ct).ConfigureAwait(false);
+                foreach (var (content, vector) in contents.Zip(vectors))
+                {
+                    embeddings.Add(content, vector);
+                }
+
+                continue;
             }
+            catch (Exception refusal) when (ProviderFailure.IsInputRefusal(refusal))
+            {
+                // Handled below, and not logged with the exception: a provider's message can echo the input.
+            }
+
+            if (!probed)
+            {
+                await EmbeddingRequests.ProbeAsync(_embeddings, ct).ConfigureAwait(false);
+                probed = true;
+            }
+
+            if (contents.Length == 1)
+            {
+                embeddings.Add(contents[0], null);
+                refused++;
+                continue;
+            }
+
+            var half = contents.Length / 2;
+            requests.Enqueue(contents[..half]);
+            requests.Enqueue(contents[half..]);
+        }
+
+        if (refused > 0)
+        {
+            LogFactsRefused(workUnitKey, refused, embeddings.Count);
         }
 
         return embeddings;
@@ -470,9 +538,11 @@ public sealed partial class DeriverService : IWorkHandler
         var embeddings = await _embeddings.GenerateAsync(contents, cancellationToken: ct).ConfigureAwait(false);
         if (embeddings.Count != contents.Length || embeddings.Any(e => e.Vector.Length != VectorSpace.Dimensions))
         {
-            throw new InvalidOperationException(
-                $"The embedding generator returned {embeddings.Count} vectors for {contents.Length} facts of work unit " +
-                $"'{workUnitKey}', or vectors that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration.");
+            throw FailureReasons.With(
+                new InvalidOperationException(
+                    $"The embedding generator returned {embeddings.Count} vectors for {contents.Length} facts of work unit " +
+                    $"'{workUnitKey}', or vectors that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration."),
+                FailureReasons.WrongVectors);
         }
 
         return [.. embeddings.Select(embedding => embedding.Vector)];
@@ -487,7 +557,7 @@ public sealed partial class DeriverService : IWorkHandler
         WorkBatch batch,
         string target,
         List<ExtractedStatement> facts,
-        IReadOnlyDictionary<string, ReadOnlyMemory<float>> embeddings,
+        IReadOnlyDictionary<string, ReadOnlyMemory<float>?> embeddings,
         CancellationToken ct)
     {
         var inserts = new List<NewConclusion>();
@@ -519,13 +589,22 @@ public sealed partial class DeriverService : IWorkHandler
         return (new DerivationChanges(batch.WorkspaceName, inserts, corroborations, replacements, corroborationSources), observerFacts);
     }
 
-    private JsonObject Provenance(DerivedFact fact) => new()
+    private JsonObject Provenance(DerivedFact fact)
     {
-        ["prompt_id"] = Prompt.Id,
-        ["prompt_version"] = Prompt.Version,
-        ["source_message_ids"] = new JsonArray([.. fact.SourceMessageIds.Select(id => JsonValue.Create(id))]),
-        [VectorSpace.ModelMetadataKey] = _embeddingModel,
-    };
+        var provenance = new JsonObject
+        {
+            ["prompt_id"] = Prompt.Id,
+            ["prompt_version"] = Prompt.Version,
+            ["source_message_ids"] = new JsonArray([.. fact.SourceMessageIds.Select(id => JsonValue.Create(id))]),
+        };
+        if (fact.Embedding is not null)
+        {
+            // Names the model of the stored vector, so without one it is left to whoever embeds the fact later.
+            provenance[VectorSpace.ModelMetadataKey] = _embeddingModel;
+        }
+
+        return provenance;
+    }
 
     /// <summary>
     /// The tokens of one batch's texts. Extractions repeat the system prompt and most messages and instructions, so each
@@ -548,10 +627,14 @@ public sealed partial class DeriverService : IWorkHandler
 
         public int Of(JsonObject entry) => Of(entry.ToJsonString(TranscriptJson));
 
-        /// <summary>The user message without its entries. An empty instruction stands for the list that holds the others.</summary>
+        /// <summary>
+        /// The user message without its entries. An empty instruction stands for the list that holds the others, and each
+        /// comma between two instructions counts as one token.
+        /// </summary>
         public int OfEnvelope(string target, IReadOnlyList<string> instructions) =>
             Of(Transcript(target, instructions.Count == 0 ? [] : [string.Empty], []))
-            + instructions.Sum(text => Of(JsonValue.Create(text).ToJsonString(TranscriptJson)));
+            + instructions.Sum(text => Of(JsonValue.Create(text).ToJsonString(TranscriptJson)))
+            + Math.Max(0, instructions.Count - 1);
     }
 
     /// <summary>A validated fact of one extraction, and the observers it reaches.</summary>
@@ -570,6 +653,9 @@ public sealed partial class DeriverService : IWorkHandler
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The deriver model's answer for work unit {WorkUnitKey} has no 'facts' field; treating it as no facts.")]
     private partial void LogFactsMissing(string workUnitKey);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The embedding provider refused {Refused} of {Facts} facts for work unit {WorkUnitKey}; they are stored without a vector.")]
+    private partial void LogFactsRefused(string workUnitKey, int refused, int facts);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Committed work unit {WorkUnitKey}: {Facts} facts, {Inserts} inserts, {Corroborations} corroborations, {Replacements} replacements.")]
     private partial void LogCommitted(string workUnitKey, int facts, int inserts, int corroborations, int replacements);

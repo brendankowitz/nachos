@@ -1,5 +1,6 @@
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Work;
+using Nachos.Core.Llm;
 
 namespace Nachos.Core.Deriver;
 
@@ -73,8 +74,10 @@ internal sealed class WorkBatch
             }
             catch (FormatException ex)
             {
-                throw new InvalidOperationException(
-                    $"Representation work item {item.Id} of unit '{item.WorkUnitKey}' has an unreadable payload: {ex.Message}", ex);
+                throw FailureReasons.With(
+                    new InvalidOperationException(
+                        $"Representation work item {item.Id} of unit '{item.WorkUnitKey}' has an unreadable payload: {ex.Message}", ex),
+                    FailureReasons.MalformedWorkItem);
             }
 
             if (!work.TryAdd(messageId, snapshot))
@@ -89,5 +92,7 @@ internal sealed class WorkBatch
     }
 
     private static InvalidOperationException Malformed(WorkItemRecord item, string problem) =>
-        new($"Representation work item {item.Id} of unit '{item.WorkUnitKey}' {problem}.");
+        FailureReasons.With(
+            new InvalidOperationException($"Representation work item {item.Id} of unit '{item.WorkUnitKey}' {problem}."),
+            FailureReasons.MalformedWorkItem);
 }
