@@ -54,6 +54,14 @@ database instead.
    `--approve-reviewed` only after you have reviewed and accepted them.
 4. Start the M4 API and worker only after the upgrade succeeds.
 
+### Lease tokens
+
+A later build adds the `FencingTokens` table (additive and auto-safe) and
+deletes a work unit's lease row when the lease ends. Earlier builds count tokens
+on the row and expect it to stay, so **drain every old worker before you start a
+new one**. The queue is durable, and API replicas can roll as usual: they take
+no leases. With the in-memory provider there is nothing to do.
+
 Do not run an older build against an upgraded database, not even to roll back:
 its purge does not know the `SessionPeerWindows` table and would fail on that
 table's foreign key.

@@ -642,7 +642,7 @@ Core validates the batch (1–100 messages, each ≤ 25,000 characters) and reso
 `IWorkQueue.TryAcquireAsync(owner, taskTypes, leaseDuration)` (Δ M2, D2: inline SQL in `SqlWorkQueue`) does the following:
 
 1. Selects, from a snapshot, the oldest eligible units without an unexpired lease. For `representation`, a unit is eligible when its accumulated `TokenCount` reaches the eligibility threshold or its oldest item exceeds the max age.
-2. Per candidate, locks its lowest open item and takes the lease: a fresh row with `FencingToken = 1`, or the reclaim below. Lease rows are never deleted, so tokens only grow; complete and fail release a lease by moving its token on and expiring it.
+2. Per candidate, locks its lowest open item and takes the lease: a fresh row, or the reclaim below. Δ Complete, fail, release and deletion fencing **delete** the lease row, so no row outlives the names in its key. Tokens come from `FencingTokens` (an identity table seeded at 2^40, above any token a row counted itself; an identity value is never reissued after a delete or a rollback), and one is taken only while the unit's row is held, so a unit's tokens only grow. A sequence is not used: taking a value needs `UPDATE` on it, which the runtime roles do not have. `PruneSucceededAsync` also deletes rows that have been expired for 24 hours (holders that stopped without ending their lease) and spent tokens.
 3. Returns the unit's items, up to the batch token target.
 
 The worker renews the lease while it processes. All writes made by a handler check the fencing token. Expired leases are reclaimed.
@@ -653,7 +653,7 @@ The worker renews the lease while it processes. All writes made by a handler che
 - reads `WorkItems` and `WorkUnitLeases` candidates with `WITH (UPDLOCK, READPAST, READCOMMITTEDLOCK)`;
 - never combines `ROWLOCK` with `READCOMMITTEDLOCK` (same mutually exclusive hint group);
 - never uses `READPAST` without `READCOMMITTEDLOCK`, which RCSI rejects;
-- claims an expired lease with a single `UPDATE … SET Owner, ExpiresAt, FencingToken = FencingToken + 1 WHERE WorkUnitKey = @k AND ExpiresAt < SYSUTCDATETIME()`, checking `@@ROWCOUNT = 1`, so no read-then-write race exists.
+- claims an expired lease with a single `UPDATE … SET Owner, ExpiresAt WHERE WorkUnitKey = @k AND ExpiresAt < @now`, checking the row count, so no read-then-write race exists; the new token is then put on the row it holds, in the same transaction.
 
 Multi-row locks are always taken in `Id` order. Integration tests (§17, item 2) cover RCSI ON, concurrent claimers, and expiry/reclaim contention, and assert that a unit is never held by two owners.
 

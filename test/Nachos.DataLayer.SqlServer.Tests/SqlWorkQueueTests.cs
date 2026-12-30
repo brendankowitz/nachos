@@ -56,6 +56,95 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
         return await Task.WhenAll(tasks);
     }
 
+    private static async Task<int> CountAsync(SqlTestDatabase database, string sql, string value = "")
+    {
+        await using var connection = new SqlConnection(database.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        command.Parameters.AddWithValue("@value", value);
+        return (int)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    private static Task<int> LeaseRowsAsync(SqlTestDatabase database, string keyPart) =>
+        CountAsync(database, "SELECT COUNT(*) FROM dbo.WorkUnitLeases WHERE CHARINDEX(@value, WorkUnitKey) > 0", keyPart);
+
+    [Fact]
+    public async Task AnEndedLease_LeavesNoRow_AndTheNextTokenIsStillGreater()
+    {
+        var database = await DatabaseAsync();
+        var store = database.CreateStore(TimeProvider.System);
+        var key = Unique("unit");
+        var last = 0L;
+        foreach (var end in new Func<WorkLease, Task>[]
+        {
+            lease => store.WorkQueue.CompleteAsync(lease, Ct),
+            lease => store.WorkQueue.ReleaseAsync(lease, TimeSpan.Zero, Ct),
+            lease => store.WorkQueue.FailAsync(lease, "failed", TimeSpan.Zero, 5, Ct),
+        })
+        {
+            var lease = (await store.WorkQueue.TryLeaseAsync(key, "w", TimeSpan.FromMinutes(5), Ct)).ShouldNotBeNull();
+            lease.FencingToken.ShouldBeGreaterThan(last);
+            last = lease.FencingToken;
+
+            await end(lease);
+
+            (await LeaseRowsAsync(database, key)).ShouldBe(0);
+            await Should.ThrowAsync<LeaseLostException>(() => store.WorkQueue.RenewAsync(lease, TimeSpan.FromMinutes(5), Ct));
+        }
+    }
+
+    [Fact]
+    public async Task ADeletedSession_LeavesNoLeaseRowWithItsName()
+    {
+        var database = await DatabaseAsync();
+        var store = database.CreateStore(TimeProvider.System);
+        var workspace = Unique("ws");
+        var session = Unique("session");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, null, Ct);
+        var held = (await store.WorkQueue.TryLeaseAsync(
+            WorkUnitKeys.Summary(workspace, session), "w", TimeSpan.FromMinutes(5), Ct)).ShouldNotBeNull();
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var job = (await store.WorkQueue.TryAcquireAsync("w",
+            new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Deletion] = WorkBatchPolicy.Immediate },
+            TimeSpan.FromMinutes(5), Ct)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, session);
+
+        await store.Deletion.CancelOtherWorkAsync(job, target, Ct);
+        while (await store.Deletion.PurgeBatchAsync(job, target, 500, Ct))
+        {
+        }
+
+        await store.Deletion.RemoveAsync(job, target, Ct);
+
+        (await LeaseRowsAsync(database, workspace)).ShouldBe(0);
+        await Should.ThrowAsync<LeaseLostException>(() => store.WorkQueue.RenewAsync(held, TimeSpan.FromMinutes(5), Ct));
+    }
+
+    [Fact]
+    public async Task Pruning_RemovesLeaseRowsADayPastExpiry_AndSpentTokens()
+    {
+        var database = await DatabaseAsync();
+        var clock = new FakeTimeProvider(Start);
+        var store = database.CreateStore(clock);
+        var abandoned = Unique("unit");
+        var recent = Unique("unit");
+        var first = (await store.WorkQueue.TryLeaseAsync(abandoned, "w", TimeSpan.FromMinutes(5), Ct)).ShouldNotBeNull();
+        clock.Advance(TimeSpan.FromHours(2));
+        var expired = (await store.WorkQueue.TryLeaseAsync(recent, "w", TimeSpan.FromMinutes(5), Ct)).ShouldNotBeNull();
+        clock.Advance(TimeSpan.FromHours(23));
+
+        await store.WorkQueue.PruneSucceededAsync(TimeSpan.FromDays(7), Ct);
+
+        (await LeaseRowsAsync(database, abandoned)).ShouldBe(0);
+        (await LeaseRowsAsync(database, recent)).ShouldBe(1);
+        (await CountAsync(database, "SELECT COUNT(*) FROM dbo.FencingTokens")).ShouldBe(0);
+        await store.WorkQueue.RenewAsync(expired, TimeSpan.FromMinutes(5), Ct);
+        (await store.WorkQueue.TryLeaseAsync(abandoned, "w", TimeSpan.FromMinutes(5), Ct)).ShouldNotBeNull()
+            .FencingToken.ShouldBeGreaterThan(first.FencingToken);
+    }
+
     private static async Task<(string Workspace, string Session)> ArrangeAsync(SqlMemoryStore store)
     {
         var workspace = Unique("ws");

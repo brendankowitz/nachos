@@ -30,7 +30,7 @@ sequenceDiagram
   A->>S: One transaction: messages, memberships, work items, chunks
   A->>C: 201 with the stored messages
   Note over S,W: The unit is due at 512 tokens or after 30 minutes
-  W->>S: Claim the unit: take its lease, fencing token + 1
+  W->>S: Claim the unit: take its lease with a new fencing token
   S->>W: The unit's items, attempts + 1
   W->>S: Read configuration, target messages, recent context
   W->>L: Extract facts about the sender
@@ -52,10 +52,10 @@ The numbered arrows follow these steps:
    (`representation:{workspace}:{session}:{sender}`). A unit becomes due when its pending messages
    reach `Nachos:Deriver:EligibilityTokens` (512 by default) or its oldest message is
    `Nachos:Deriver:MaxAge` old (30 minutes by default).
-3. **Lease (4 and 5).** A consumer loop claims a due unit by taking its lease row and raising the
-   row's **fencing token**, and keeps renewing the lease while it works. A unit is held by one
+3. **Lease (4 and 5).** A consumer loop claims a due unit by taking its lease row with a new,
+   higher **fencing token**, and keeps renewing the lease while it works. A unit is held by one
    lease at a time and runs oldest item first; different units run in parallel. If the worker
-   dies, the lease expires, and the next claimer raises the token again, so the old worker can no
+   dies, the lease expires, and the next claimer takes a higher token, so the old worker can no
    longer commit.
 4. **Deriver (6 to 8).** The worker sends the sender's messages, marked as targets, with recent
    messages of the session as context. The chat model returns facts about the sender, each naming

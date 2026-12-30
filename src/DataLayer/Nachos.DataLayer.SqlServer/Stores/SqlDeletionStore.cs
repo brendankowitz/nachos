@@ -257,7 +257,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     }
 
     /// <summary>
-    /// Ends every other lease on a unit with open items in the target: its token moves on and the unit is free, so its
+    /// Ends every other lease on a unit with open items in the target: its row is deleted and the unit is free, so its
     /// holder's next fence fails. One statement per lease row, in a fixed order (see <see cref="CancelOtherWorkAsync"/>).
     /// The units come from a snapshot read; no work can be added under the target once it is being deleted.
     /// </summary>
@@ -277,10 +277,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
             .ThenBy(unit => unit.WorkUnitKey, StringComparer.Ordinal);
         foreach (var unit in others)
         {
-            await db.Database.ExecuteSqlRawAsync(
-                "UPDATE dbo.WorkUnitLeases SET FencingToken = FencingToken + 1, ExpiresAt = @released WHERE WorkUnitKey = @key",
-                [SqlParameters.Time("@released", DateTimeOffset.MinValue), SqlParameters.Text("@key", unit.WorkUnitKey)],
-                ct);
+            await SqlWorkQueue.DeleteLeaseAsync(db, unit.WorkUnitKey, ct);
         }
     }
 

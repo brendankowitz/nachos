@@ -111,9 +111,10 @@ sequenceDiagram
   Note over C,S: s1 answers 404, and W/jobs shows completed
 ```
 
-Cancelling other work deletes the session's pending work items and raises the fencing token of
-every other lease on its work, so a Deriver or summarizer that is still running cannot commit a
-result for it. Its own deletion unit is left alone.
+Cancelling other work deletes the session's pending work items and every other lease on its work,
+so a Deriver or summarizer that is still running cannot commit a result for it. Its own deletion
+unit is left alone. A lease row is named after what it works on, so ended leases leave none behind.
+The deletion job's own entry in the job list keeps the deleted name.
 
 ## Watch the job
 
