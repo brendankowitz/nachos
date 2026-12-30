@@ -89,10 +89,18 @@ internal static class Program
         }
         catch (Exception ex) when (IsFailure(ex) || EvalFailure.Category(ex, ct) is not null)
         {
-            await error.WriteLineAsync($"error: {ex.Message}").ConfigureAwait(false);
+            // A live run's output is public, and a provider's message can echo what the model was sent.
+            await error.WriteLineAsync($"error: {(CarriesProviderText(ex) ? StderrLogger.Types(ex) : ex.Message)}").ConfigureAwait(false);
             return Failed;
         }
     }
+
+    /// <summary>Whether a provider's or credential's exception is among <paramref name="ex"/> and what it wraps.</summary>
+    private static bool CarriesProviderText(Exception ex) =>
+        ex is ClientResultException or RequestFailedException or HttpRequestException or ServiceUnavailableException
+        || EvalFailure.IsAzureAuthenticationFailure(ex)
+        || (ex is AggregateException many && many.InnerExceptions.Any(CarriesProviderText))
+        || (ex.InnerException is { } inner && CarriesProviderText(inner));
 
     /// <summary>
     /// A failure reported as <see cref="Failed"/>: bad input or output, a run that could not finish, or, in a live run, a

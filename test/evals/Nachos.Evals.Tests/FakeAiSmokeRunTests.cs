@@ -169,7 +169,8 @@ public sealed class FakeAiSmokeRunTests : IDisposable
     [Fact]
     public async Task LiveRun_ARetriedProviderFailureOutsideAQuestion_ExitsFailedRatherThanCrashing()
     {
-        Action<NachosBuilder> liveAI(LiveSettings _) => throw Retried(new HttpRequestException("down"));
+        Action<NachosBuilder> liveAI(LiveSettings _) => throw Retried(new HttpRequestException("canary"));
+        var stderr = new StringWriter();
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["AzureOpenAI:Endpoint"] = "https://eval-retried.invalid/",
@@ -180,9 +181,11 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         var exit = await Program.RunAsync(
             ["--mode", "live", "--corpora-dir", CorpusTests.CorporaDirectory, "--corpus", "team-project", "--levels", "low",
                 "--out", Path.Combine(_directory, "retried")],
-            LiveGuard.ApprovalValue, configuration, liveAI, new StringWriter(), new StringWriter(), CancellationToken.None);
+            LiveGuard.ApprovalValue, configuration, liveAI, new StringWriter(), stderr, CancellationToken.None);
 
         exit.ShouldBe(Program.Failed);
+        stderr.ToString().ShouldNotContain("canary");
+        stderr.ToString().ShouldContain($"error: {typeof(AggregateException).FullName} <- {typeof(HttpRequestException).FullName}");
     }
 
     private static AggregateException Retried(Exception attempt) => new("Retry failed after 4 tries.", attempt, attempt);

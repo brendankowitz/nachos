@@ -164,6 +164,134 @@ public sealed class BoundDialecticToolTests
         reserved.ShouldBeGreaterThanOrEqualTo(counter.Count(BoundDialecticTool.NotRunResult));
     }
 
+    private static StubTool LongRows(int rows, int characters) => new(DialecticToolNames.SearchMessages, (_, _) =>
+        new ToolResult([], [.. Enumerable.Range(0, rows).Select(i => ToolKit.Message($"m{i}", new string('\u4e00', characters)))]));
+
+    [Theory]
+    [InlineData(25, 25_000)]
+    [InlineData(25, 200_000)]
+    [InlineData(2_000, 300)]
+    [InlineData(2_000, 5_000)]
+    public async Task ACall_CountsABoundedNumberOfCharacters(int rows, int characters)
+    {
+        var counter = new RecordingCharCounter();
+
+        var result = await InvokeAsync(LongRows(rows, characters), ToolKit.Context(), counter);
+
+        counter.Counted.Sum(text => (long)text.Length).ShouldBeLessThanOrEqualTo(BoundDialecticTool.MaxCountedCharacters);
+        counter.Counted.Length.ShouldBeLessThan(100, "rows are not tried one after another once two did not fit");
+        var sent = ToolKit.Ids(result, "messages");
+        sent.ShouldNotBeEmpty();
+        ToolKit.Parse(result)["rows_left_out"]!.GetValue<int>().ShouldBe(rows - sent.Length);
+        ((string)result!).Length.ShouldBeLessThanOrEqualTo(BoundDialecticTool.MaxResultTokens);
+    }
+
+    [Fact]
+    public async Task ARowIsCountedOnce_ThoughTheRowsAreChosenTwice()
+    {
+        var counter = new RecordingCharCounter();
+        var tool = new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult(
+            [], [ToolKit.Message("m1"), ToolKit.Message("long", new string('a', 5_000)), ToolKit.Message("m3")]));
+
+        var result = await InvokeAsync(tool, ToolKit.Context(), counter);
+
+        ToolKit.Ids(result, "messages").ShouldBe(["m1", "m3"]);
+        foreach (var id in (string[])["m1", "long", "m3"])
+        {
+            counter.Counted.Count(text => text.StartsWith($$"""{"id":"{{id}}",""", StringComparison.Ordinal)).ShouldBe(1, id);
+        }
+    }
+
+    [Fact]
+    public async Task ACancelledCall_StopsBeforeTheNextRow()
+    {
+        using var cancelled = new CancellationTokenSource();
+        var counter = new CancellingCounter(cancelled);
+        var context = ToolKit.Context();
+        var bound = new BoundDialecticTool(LongRows(25, 10), context, counter);
+
+        context.Evidence.BeginRound();
+        await Should.ThrowAsync<OperationCanceledException>(() => bound.InvokeAsync(new AIFunctionArguments(), cancelled.Token).AsTask());
+
+        counter.RowsCounted.ShouldBe(1);
+        context.Budget.Remaining.ShouldBe(1_000_000);
+        ShouldRecordNothing(context);
+    }
+
+    [Theory]
+    [InlineData(false, """{"conclusions":[],"messages":[],"rows_left_out":1}""")]
+    [InlineData(true, """{"conclusions":[],"messages":[]}""")]
+    public async Task ATextThatFallsBackToNoRows_RecordsNoneAsEvidence(bool noteNeverFits, string expected)
+    {
+        // Every row fits by itself, and no text holding a row can then be counted within the limit.
+        var tool = new StubTool(DialecticToolNames.SearchConclusions,
+            (_, _) => new ToolResult([ToolKit.Conclusion("c1")], []));
+        var context = ToolKit.Context();
+
+        var result = await InvokeAsync(tool, context, new WholeResultsNeverFit(noteNeverFits));
+
+        result.ShouldBe(expected);
+        context.Evidence.ToEvidence().Conclusions.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task TheRoomForTheNote_IsKeptWhileRowsAreChosen()
+    {
+        static StubTool Tool(params string[] ids) => new(DialecticToolNames.SearchMessages, (_, _) => new ToolResult(
+            [], [.. ids.Select(id => ToolKit.Message(id, id == "b" ? new string('b', 200) : "hello"))]));
+        // The first two rows fit this exactly, but not beside the note that the third was left out.
+        var budget = ((string)(await InvokeAsync(Tool("a", "b"), ToolKit.Context(), new CharacterCounter()))!).Length;
+
+        var result = await InvokeAsync(Tool("a", "b", "c"), ToolKit.Context(budget: budget), new CharacterCounter());
+
+        ToolKit.Ids(result, "messages").ShouldBe(["a", "c"]);
+    }
+
+    [Fact]
+    public async Task AShortenedRowAlone_SetsToolResultCut_AndIsMarkedInTheEvidenceUntilReadWhole()
+    {
+        var content = new string('a', 1_000);
+        var tool = new StubTool(DialecticToolNames.SearchConclusions,
+            (_, _) => new ToolResult([ToolKit.Conclusion("c1", content)], []));
+        var context = ToolKit.Context(budget: 400);
+
+        var result = await InvokeAsync(tool, context, new CharacterCounter());
+
+        ToolKit.Parse(result).ContainsKey("rows_left_out").ShouldBeFalse();
+        context.Budget.ToolResultCut.ShouldBeTrue();
+        context.Evidence.Conclusions.ShouldHaveSingleItem().Shortened.ShouldBeTrue();
+        context.Evidence.ToEvidence().Conclusions.ShouldHaveSingleItem().Content.ShouldBe(content);
+
+        // The same request's evidence, on a budget with room for all of it.
+        var roomy = ToolKit.Context();
+        await InvokeAsync(tool, context with { Budget = roomy.Budget }, new CharacterCounter());
+
+        context.Evidence.Conclusions.ShouldHaveSingleItem().Shortened.ShouldBeFalse();
+    }
+
+    private sealed class CancellingCounter(CancellationTokenSource cancel) : ITokenCounter
+    {
+        public int RowsCounted { get; private set; }
+
+        public int Count(string text)
+        {
+            if (text.StartsWith("""{"id":""", StringComparison.Ordinal))
+            {
+                RowsCounted++;
+                cancel.Cancel();
+            }
+
+            return text.Length;
+        }
+    }
+
+    private sealed class WholeResultsNeverFit(bool norTheNote) : ITokenCounter
+    {
+        public int Count(string text) =>
+            text.StartsWith("""{"conclusions":[{""", StringComparison.Ordinal)
+                || (norTheNote && text.EndsWith("\"rows_left_out\":1}", StringComparison.Ordinal)) ? 1_000_000 : text.Length;
+    }
+
     private sealed class BracketCounter : ITokenCounter
     {
         public int Count(string text) => text.Length + 100 * text.Count(c => c == '[');

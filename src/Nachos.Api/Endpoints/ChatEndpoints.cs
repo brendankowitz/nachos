@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.OpenApi;
 using Microsoft.OpenApi;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Api.Errors;
 using Nachos.Api.Json;
 using Nachos.Core;
 using Nachos.Core.Dialectic;
@@ -283,13 +284,14 @@ internal static partial class ChatEndpoints
         {
             if (!ct.IsCancellationRequested)
             {
-                StreamFailed(logger, error);
+                StreamFailed(logger, FailureTypes.Of(error), FailureTypes.StatusOf(error));
             }
 
             http.Abort();
         }
     }
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "A chat stream failed after its first frame; the connection was aborted.")]
-    private static partial void StreamFailed(ILogger logger, Exception exception);
+    [LoggerMessage(Level = LogLevel.Error,
+        Message = "A chat stream failed after its first frame; the connection was aborted. Failure: {Failure}; provider status: {Status}.")]
+    private static partial void StreamFailed(ILogger logger, string failure, string status);
 }

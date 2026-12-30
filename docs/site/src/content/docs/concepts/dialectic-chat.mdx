@@ -261,7 +261,7 @@ With `"include_evidence": true` the response is
 | `reasoning_trace_id` | The W3C trace id (hex) of the chat's span, or `null`. |
 
 A row is listed only if it was actually supplied to the model, so evidence cannot name something the
-policy hid.
+policy hid. A conclusion listed with its full `content` may have been given to the model shortened.
 
 ## Failures
 

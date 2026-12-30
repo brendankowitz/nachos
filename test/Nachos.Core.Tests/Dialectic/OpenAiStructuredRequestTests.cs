@@ -1,3 +1,4 @@
+using Nachos.Core.Llm;
 using Nachos.Abstractions;
 using Microsoft.Extensions.Logging;
 using System.ClientModel;
@@ -63,6 +64,20 @@ public sealed class OpenAiStructuredRequestTests
         handler.Bodies.ShouldHaveSingleItem("a refusal is not retried");
         f.Memory.Logs.At(LogLevel.Warning).ShouldHaveSingleItem().ShouldNotContain("canary");
         f.Memory.Logs.Exceptions.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task AContentFilterRefusalIsRecognisedThroughInnerExceptions()
+    {
+        using var handler = new CapturingHandler("""{"error":{"code":"content_filter"}}""", HttpStatusCode.BadRequest);
+        using var http = new HttpClient(handler);
+        using var f = await new DialecticFixture().SeedAsync();
+        UseOpenAi(f, http);
+        var refused = await Should.ThrowAsync<ClientResultException>(
+            () => f.Models["openai"].GetResponseAsync("q"));
+
+        ProviderFailure.IsContentFilterRejection(new InvalidOperationException("wrapped", new AggregateException(refused)))
+            .ShouldBeTrue();
     }
 
     [Theory]

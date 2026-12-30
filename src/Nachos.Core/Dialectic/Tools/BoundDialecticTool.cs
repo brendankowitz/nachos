@@ -11,8 +11,10 @@ namespace Nachos.Core.Dialectic.Tools;
 /// <summary>
 /// One tool as one request offers it to the model: it renders the tool's rows within <see cref="MaxResultTokens"/> and
 /// what remains of the request's <see cref="InputBudget"/>, charges the result, and records only the rows it rendered.
-/// A row that does not fit is skipped, not the rows after it; when none fits, the first is sent shortened; and the result
-/// says in <c>rows_left_out</c> how many the model did not get.
+/// A row that does not fit is skipped, not the next one, until a second does not fit; when none is sent, the first is sent
+/// shortened; and the result says in <c>rows_left_out</c> how many the model did not get. Counting tokens is synchronous
+/// processor time, so one call counts at most <see cref="MaxCountedCharacters"/> characters, each row once, and checks for
+/// cancellation before each count.
 /// </summary>
 /// <remarks>
 /// Every result is the compact JSON text the chat client sends as the tool message's content, so the tokens charged
@@ -24,6 +26,12 @@ public sealed class BoundDialecticTool : AIFunction
 {
     /// <summary>The most a single result may cost, whatever the budget.</summary>
     public const int MaxResultTokens = 4_000;
+
+    /// <summary>The most characters one call gives the token counter; rows it cannot afford to count are left out.</summary>
+    public const int MaxCountedCharacters = 100_000;
+
+    // How many rows that do not fit end the search: a few long rows may hide a short one, but not be worth counting all.
+    private const int MaxRowsThatDoNotFit = 2;
 
     /// <summary>The result of a call that returns no row.</summary>
     public const string EmptyResult = """{"conclusions":[],"messages":[]}""";
@@ -99,35 +107,51 @@ public sealed class BoundDialecticTool : AIFunction
             throw;
         }
 
-        return Render(input, result);
+        return Render(input, result, cancellationToken);
     }
 
-    private string Render(JsonObject input, ToolResult result)
+    private string Render(JsonObject input, ToolResult result, CancellationToken cancellationToken)
     {
         var limit = Math.Min(MaxResultTokens, _context.Budget.Remaining);
-        var total = result.Conclusions.Count + result.Messages.Count;
-        var rows = Fill(result, limit);
+        var meter = new Meter(_counter, cancellationToken);
+        var candidates = Candidates(result);
+        var total = candidates.Count;
+        var (empty, comma) = (meter.Count(EmptyResult), meter.Count(","));
+        var rows = Fill(candidates, meter, limit, empty, comma);
         if (rows.Sent < total)
         {
-            // Again, with room for the note that says how many rows the model did not get.
-            rows = Fill(result, limit - (_counter.Count(LeftOutResult(total)) - _counter.Count(EmptyResult)));
-            if (rows.Sent == 0)
+            // Again, with room for the note that says how many rows the model did not get. Rows are not counted again.
+            rows = Fill(candidates, meter, limit - (meter.Count(LeftOutResult(total)) - empty), empty, comma);
+            if (rows.Sent == 0 && total > 0)
             {
-                Shorten(rows, result, limit, total);
+                Shorten(rows, candidates[0], meter, limit, total);
             }
         }
 
-        var leftOut = total - rows.Sent;
-        var text = rows.Text(leftOut);
-        // The last row that was appended already counted this exact text, unless a note was added since.
-        var tokens = text == rows.Counted.Text ? rows.Counted.Tokens : _counter.Count(text);
-        if (tokens > limit)
+        // The rows were chosen by their own counts; the text sent is counted whole, and gives up rows until it fits.
+        string text;
+        int tokens;
+        while (true)
         {
-            text = EmptyResult;
-            tokens = _counter.Count(text);
+            text = rows.Text(total - rows.Sent);
+            var fits = text == rows.Counted.Text
+                ? (tokens = rows.Counted.Tokens) <= limit
+                : meter.TryCount(text, out tokens) && tokens <= limit;
+            if (fits)
+            {
+                break;
+            }
+
+            if (rows.Sent == 0)
+            {
+                (text, tokens) = (EmptyResult, empty);
+                break;
+            }
+
+            rows.RemoveLast();
         }
 
-        if ((leftOut > 0 || rows.Shortened) && _context.Budget.Remaining < MaxResultTokens)
+        if ((rows.Sent < total || rows.Shortened) && _context.Budget.Remaining < MaxResultTokens)
         {
             _context.Budget.ToolResultCut = true;
         }
@@ -142,90 +166,104 @@ public sealed class BoundDialecticTool : AIFunction
         return text;
     }
 
-    /// <summary>Every row, in rank order, that fits <paramref name="limit"/> beside those before it.</summary>
-    private Rows Fill(ToolResult result, int limit)
+    /// <summary>The result's rows in rank order, conclusions first.</summary>
+    private List<Candidate> Candidates(ToolResult result)
     {
-        var rows = new Rows();
         var includeSourceIds = Name == DialecticToolNames.GetReasoningChain;
+        var candidates = new List<Candidate>(result.Conclusions.Count + result.Messages.Count);
         foreach (var conclusion in result.Conclusions)
         {
             var projected = new ProjectedConclusion(conclusion, conclusion.SourceIds);
-            if (TryAppend(rows, rows.ConclusionRows, ToolProjection.Conclusion(projected, includeSourceIds), limit))
-            {
-                rows.Conclusions.Add(projected);
-            }
+            candidates.Add(new Candidate(ToolProjection.Conclusion(projected, includeSourceIds), projected, null));
         }
 
-        foreach (var message in result.Messages)
+        candidates.AddRange(result.Messages.Select(m => new Candidate(ToolProjection.Message(m), null, m)));
+        return candidates;
+    }
+
+    /// <summary>Every row, in rank order, that fits <paramref name="limit"/> beside those before it.</summary>
+    private static Rows Fill(List<Candidate> candidates, Meter meter, int limit, int empty, int comma)
+    {
+        var rows = new Rows();
+        var (used, length, misses) = (empty, EmptyResult.Length, 0);
+        foreach (var candidate in candidates)
         {
-            if (TryAppend(rows, rows.MessageRows, ToolProjection.Message(message), limit))
+            meter.ThrowIfCancelled();
+            var row = candidate.Json;
+            if (candidate.Tokens is null)
             {
-                rows.Messages.Add(message);
+                var alone = row.ToJsonString(ResultText);
+                candidate.Length = alone.Length;
+                // Worth counting only if the whole text with this row can still be counted afterwards.
+                if (meter.Affords((2L * alone.Length) + length) && meter.TryCount(alone, out var counted))
+                {
+                    candidate.Tokens = counted;
+                }
             }
+
+            var array = candidate.Conclusion is not null ? rows.ConclusionRows : rows.MessageRows;
+            var cost = candidate.Tokens + (array.Count > 0 ? comma : 0);
+            if (cost is null || used + cost > limit || !meter.Affords((long)length + candidate.Length + 1))
+            {
+                if (++misses == MaxRowsThatDoNotFit)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            // A node has one parent, and the candidate may be offered again.
+            rows.Add(candidate, (JsonObject)row.DeepClone());
+            (used, length) = (used + cost.Value, length + candidate.Length + 1);
         }
 
         return rows;
-    }
-
-    private bool TryAppend(Rows rows, JsonArray array, JsonObject row, int limit)
-    {
-        array.Add(row);
-        var text = rows.Text(leftOut: 0);
-        var tokens = _counter.Count(text);
-        if (tokens <= limit)
-        {
-            rows.Counted = (text, tokens);
-            return true;
-        }
-
-        array.RemoveAt(array.Count - 1);
-        return false;
     }
 
     /// <summary>
     /// Sends the first row with as much of its content as fits, marked <c>truncated</c>, so that a result whose rows are
     /// all too long does not read as "nothing is stored". Sends nothing when not even one character of it fits.
     /// </summary>
-    private void Shorten(Rows rows, ToolResult result, int limit, int total)
+    private static void Shorten(Rows rows, Candidate first, Meter meter, int limit, int total)
     {
-        var projected = result.Conclusions.Count > 0
-            ? new ProjectedConclusion(result.Conclusions[0], result.Conclusions[0].SourceIds)
-            : null;
-        var row = projected is not null
-            ? ToolProjection.Conclusion(projected, Name == DialecticToolNames.GetReasoningChain)
-            : ToolProjection.Message(result.Messages[0]);
-        var array = projected is not null ? rows.ConclusionRows : rows.MessageRows;
-        var content = projected?.Record.Content ?? result.Messages[0].Content;
+        var row = (JsonObject)first.Json.DeepClone();
+        var content = first.Conclusion?.Record.Content ?? first.Message!.Content;
         row["truncated"] = true;
-        array.Add(row);
+        rows.Add(first with { Conclusion = first.Conclusion is null ? null : first.Conclusion with { Shortened = true } }, row);
 
-        // The longest prefix that fits. No token stands for more than a few characters of real text, so the search does
-        // not count prefixes far past what could be sent.
+        // The longest prefix that fits, found by doubling from a character a token and then halving, so that prefixes far
+        // past what could be sent are not counted. No token stands for more than a few characters of real text.
         var (low, high) = (0, (int)Math.Min(content.Length, (long)limit * 8));
+        var probe = Math.Min(high, limit);
+        var (best, doubling) = ((Content: "", Text: (string?)null, Tokens: 0), true);
         while (low < high)
         {
-            var middle = (low + high + 1) / 2;
-            row["content"] = Prefix(content, middle);
-            (low, high) = _counter.Count(rows.Text(total - 1)) <= limit ? (middle, high) : (low, middle - 1);
+            meter.ThrowIfCancelled();
+            var prefix = Prefix(content, probe);
+            row["content"] = prefix;
+            var text = rows.Text(total - 1);
+            if (meter.TryCount(text, out var tokens) && tokens <= limit)
+            {
+                (low, best) = (probe, (prefix, text, tokens));
+            }
+            else
+            {
+                (high, doubling) = (probe - 1, false);
+            }
+
+            probe = doubling ? (int)Math.Min(high, 2L * probe) : (low + high + 1) / 2;
         }
 
-        var sent = Prefix(content, low);
-        if (sent.Length == 0)
+        if (best.Content.Length == 0)
         {
-            array.RemoveAt(array.Count - 1);
+            rows.RemoveLast();
             return;
         }
 
-        row["content"] = sent;
+        row["content"] = best.Content;
         rows.Shortened = true;
-        if (projected is not null)
-        {
-            rows.Conclusions.Add(projected);
-        }
-        else
-        {
-            rows.Messages.Add(result.Messages[0]);
-        }
+        rows.Counted = (best.Text, best.Tokens);
     }
 
     private static string Prefix(string content, int length) =>
@@ -233,10 +271,44 @@ public sealed class BoundDialecticTool : AIFunction
 
     private static string LeftOutResult(int leftOut) => new Rows().Text(leftOut);
 
+    /// <summary>A row that may be sent: its rendering, the record it stands for, and its cost once counted.</summary>
+    private sealed record Candidate(JsonObject Json, ProjectedConclusion? Conclusion, MessageRecord? Message)
+    {
+        public int Length { get; set; }
+
+        public int? Tokens { get; set; }
+    }
+
+    /// <summary>The token counter, held to <see cref="MaxCountedCharacters"/> for one call.</summary>
+    private sealed class Meter(ITokenCounter counter, CancellationToken cancellationToken)
+    {
+        private long _counted;
+
+        public void ThrowIfCancelled() => cancellationToken.ThrowIfCancellationRequested();
+
+        public bool Affords(long characters) => _counted + characters <= MaxCountedCharacters;
+
+        /// <summary>For the few fixed texts, which the allowance always covers.</summary>
+        public int Count(string text)
+        {
+            ThrowIfCancelled();
+            _counted += text.Length;
+            return counter.Count(text);
+        }
+
+        public bool TryCount(string text, out int tokens)
+        {
+            var affordable = Affords(text.Length);
+            tokens = affordable ? Count(text) : 0;
+            return affordable;
+        }
+    }
+
     /// <summary>The rows of one result as they are rendered, and the records they stand for.</summary>
     private sealed class Rows
     {
         private readonly JsonObject _result;
+        private readonly List<Candidate> _sent = [];
 
         public Rows() => _result = new JsonObject { ["conclusions"] = ConclusionRows, ["messages"] = MessageRows };
 
@@ -244,16 +316,33 @@ public sealed class BoundDialecticTool : AIFunction
 
         public JsonArray MessageRows { get; } = [];
 
-        public List<ProjectedConclusion> Conclusions { get; } = [];
+        public IEnumerable<ProjectedConclusion> Conclusions => _sent.Select(c => c.Conclusion).OfType<ProjectedConclusion>();
 
-        public List<MessageRecord> Messages { get; } = [];
+        public IEnumerable<MessageRecord> Messages => _sent.Select(c => c.Message).OfType<MessageRecord>();
 
         public bool Shortened { get; set; }
 
-        /// <summary>The text of the rows as last appended, and its tokens.</summary>
+        /// <summary>The text of a shortened result as it was counted, and its tokens.</summary>
         public (string? Text, int Tokens) Counted { get; set; }
 
-        public int Sent => Conclusions.Count + Messages.Count;
+        public int Sent => _sent.Count;
+
+        public void Add(Candidate candidate, JsonObject row)
+        {
+            (candidate.Conclusion is not null ? ConclusionRows : MessageRows).Add(row);
+            _sent.Add(candidate);
+        }
+
+        public void RemoveLast()
+        {
+            var array = _sent[^1].Conclusion is not null ? ConclusionRows : MessageRows;
+            array.RemoveAt(array.Count - 1);
+            _sent.RemoveAt(_sent.Count - 1);
+            if (_sent.Count == 0)
+            {
+                Shortened = false;
+            }
+        }
 
         /// <summary>The result text, with <c>rows_left_out</c> when <paramref name="leftOut"/> is not zero.</summary>
         public string Text(int leftOut)
