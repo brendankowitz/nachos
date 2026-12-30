@@ -90,7 +90,9 @@ public sealed partial class ConclusionService(
 
     private async Task TryEmbedAsync(string workspaceName, IReadOnlyList<ConclusionRecord> created, CancellationToken ct)
     {
-        if (embeddings is null)
+        // While the gate is closed the rows stay pending for the reconciler: waiting here, with them committed, would
+        // invite a retry that creates them again.
+        if (embeddings is null || embeddings.GetService<GatedEmbeddingGenerator>() is { IsOpen: false })
         {
             return;
         }
