@@ -96,11 +96,14 @@ document neither resolves the governing-terms question nor waives it.
 
 ## Ordinary o200k_base tokenization
 
-`TiktokenTokenCounter` uses the existing MIT-licensed
-`Microsoft.ML.Tokenizers` and `Microsoft.ML.Tokenizers.Data.O200kBase` 2.0.0
-packages. Its ordinary-text pretokenization pattern comes from OpenAI tiktoken;
-the vocabulary remains in Microsoft's package, not a new vendored data file.
-Both special-token recognition and special-aware pretokenization are disabled.
+`TiktokenTokenCounter` is Nachos's own managed counter. Its vocabulary is read from
+the MIT-licensed `Microsoft.ML.Tokenizers.Data.O200kBase` 2.0.0 package and stays
+there, not in a new vendored data file. It implements by hand the ordinary-text
+pretokenization pattern and the byte-pair merge rule of OpenAI tiktoken, and
+recognizes no special tokens.
+
+The test vectors in `test/Nachos.Core.Tests/Tokens` are the output of tiktoken
+0.14.0 on generated text; `generate_o200k_vectors.py` there reproduces them.
 
 The non-public resource name `o200k_base.tiktoken.deflate` is an explicit
 compatibility dependency. Initialization fails closed unless its compressed
@@ -114,7 +117,7 @@ fallback to special-token counting.
 The existing packages' complete licenses and third-party notices must still
 accompany redistribution. Their OpenAI tokenizer/vocabulary notice and the
 retained tiktoken 0.14.0 license in the frozen bundle give the following terms
-for the copied pattern:
+for the pattern and merge rule:
 
 MIT License
 

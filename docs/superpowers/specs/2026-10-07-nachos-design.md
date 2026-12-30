@@ -98,7 +98,7 @@ Legend for the **M** column: milestone in §20. Δ marks an intentional deviatio
 | Workspace: root tenant with metadata, internal metadata, configuration | `Workspaces` table. Every repository call is workspace-scoped. Composite unique key `(WorkspaceId, Name)` on all children. | M1 |
 | Peer: human or agent participant; per-peer config (`observe_me`) | `Peers` table. Typed `PeerConfiguration`. | M1 |
 | Session: conversation container, `is_active`, many-to-many peers | `Sessions` table, plus an explicit join entity `SessionPeers` with `JoinedAt`/`LeftAt` and membership config (`observe_me`, `observe_others`). | M1 |
-| Message: ordered by `seq_in_session`; public ID; token count; batch create 1–100; metadata-only update | `Messages` table. Sequence numbers are allocated atomically from `Sessions.NextMessageSeq`. Public ID is a nanoid. Token count comes from `Microsoft.ML.Tokenizers` (`o200k_base`). | M1 |
+| Message: ordered by `seq_in_session`; public ID; token count; batch create 1–100; metadata-only update | `Messages` table. Sequence numbers are allocated atomically from `Sessions.NextMessageSeq`. Public ID is a nanoid. Token count is `o200k_base`, as tiktoken counts it (Nachos's managed counter). | M1 |
 | Public `metadata` vs `internal_metadata` vs `configuration` | Three separate columns, each `nvarchar(max)` with an `ISJSON` object check (§7.3). Public APIs can never write internal metadata. | M1 |
 | Hierarchical config: message → session → workspace → global | `IConfigurationResolver` returns a `ResolvedConfiguration` and records the source of each value. | M1 |
 | Collections keyed by (observer, observed) | `Collections` table, internal only (no public route). | M2 |
@@ -603,7 +603,7 @@ Multi-row locks are always taken in `Id` order. Integration tests (§17, item 2)
   - `NachosFallbackChatClient`, which retries on the next profile for retryable errors. Once a tool loop has settled on a provider, the final streaming attempt is pinned to that provider.
   - Optional `UseDistributedCache()` for deterministic calls.
 - `IEmbeddingGenerator` with dimension validation at startup (the schema fixes 1536). Token-based chunking (20% overlap) arrives with message embeddings in M3.
-- Tokenization uses `Microsoft.ML.Tokenizers` Tiktoken (`o200k_base` for budgets; the embedding model's encoding for chunking).
+- Budgets count `o200k_base` with a managed counter that matches tiktoken 0.14.0 and runs in near-linear time; chunking uses the embedding model's encoding through `Microsoft.ML.Tokenizers`.
 
 ### 11.2 Deriver (explicit-fact extraction)
 
@@ -1083,7 +1083,7 @@ Until both hold, the worker stays at `minReplicas = 1`.
 | R2 | SQL Server Linux containers lack FTS by default. | Custom dev/test image with `mssql-server-fts` plus the `LIKE` fallback. Azure SQL has FTS. |
 | R3 | Clean-room prompts may underperform Honcho's tuned prompts. | Eval harness from M4. Prompt versions are tracked and iterated. |
 | R4 | Wire-compatibility drift as Honcho evolves. | Conformance pins the **public** OpenAPI document `https://honcho.dev/docs/v3/openapi.json` (canonical; `docs.honcho.dev/v3/openapi.json` redirects there with the same bytes) (version 3.6.0, raw-bytes SHA-256 `d1b75cea…40060f`). Only a Nachos-generated manifest of interface facts, `test/contracts/honcho-v3-wire.json`, is committed; the raw document never is (§3). Re-pinning is a deliberate commit that regenerates the manifest. A scheduled job may report upstream drift, but it never re-pins automatically. |
-| R5 | Tokenizer differences (.NET vs tiktoken) affect budgets and batching. | Use `Microsoft.ML.Tokenizers` Tiktoken encodings (same BPE tables). Run a corpus comparison test in M2. |
+| R5 | Tokenizer differences (.NET vs tiktoken) affect budgets and batching. | Count with tiktoken's vocabulary, pattern and merge rule; checked-in tiktoken vectors compare the results. |
 | R6 | Azure OpenAI model availability and quota differ by region. | Model/deployment names are Bicep parameters. Fallback profiles. Quota preflight in `azd` hook. |
 | R7 | The KEDA `mssql` scaler needs a database identity. Upstream KEDA documents workload identity for mssql from 2.20+, but that does not prove Azure Container Apps exposes this version or auth path. | **Deployment-verification gate in M2.** If ACA supports managed identity for the mssql scale rule, use it. Otherwise scale on CPU with `minReplicas = 1`. **No SQL-login fallback**: the database is Entra-only (§18.2). |
 | R8 | Serverless Azure SQL auto-pause conflicts with a polling worker. | Auto-pause is disabled by default. Documented. |
