@@ -113,6 +113,61 @@ public sealed class DreamAgentLoopTests
         })], ct: cts.Token));
     }
 
+    /// <summary>JSON can escape half a surrogate pair, which is no string; the model is told its arguments are invalid.</summary>
+    [Theory]
+    [InlineData("""{"query":"tea \ud83d"}""")]
+    [InlineData("""{"query":{"\ud83d":1}}""")]
+    public async Task ArgumentsThatAreNoTextAreAnsweredAsInvalid(string arguments)
+    {
+        using var kit = new DreamLoopKit();
+        var call = new FunctionCallContent("call-1", DreamLoopKit.Echo,
+            JsonSerializer.Deserialize<Dictionary<string, object?>>(arguments));
+        kit.Chat.EnqueueResponse(new ChatResponse(new ChatMessage(ChatRole.Assistant, [call]))).EnqueueText("done");
+
+        (await kit.RunAsync()).ShouldBe("done");
+
+        kit.Echoed.ShouldBeEmpty();
+        var next = kit.Chat.Requests[1].Messages;
+        next[^1].Contents.ShouldHaveSingleItem().ShouldBeOfType<FunctionResultContent>().Result
+            .ShouldBe(BoundDialecticTool.ErrorResult("the arguments are not valid JSON"));
+        next[^2].Contents.OfType<FunctionCallContent>().ShouldHaveSingleItem().Arguments.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task ToolCallsOfAFilteredReplyRunNothingAndFailTheSpecialist()
+    {
+        using var kit = new DreamLoopKit();
+        kit.Model = new FinishReasonClient(kit.Chat, _ => ChatFinishReason.ContentFilter);
+        kit.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueText("unreachable");
+
+        var error = await Should.ThrowAsync<DreamSpecialistException>(() => kit.RunAsync());
+
+        error.Reason.ShouldBeNull();
+        error.Message.ShouldStartWith(DreamSpecialistException.FinalAnswerIncomplete);
+        kit.Echoed.ShouldBeEmpty();
+        kit.Chat.Requests.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task ARowTooLongForAReadDoesNotHideTheRowsAfterIt()
+    {
+        using var kit = new DreamLoopKit();
+        using var f = await new MemoryFixture(kit.Counter).SeedAsync();
+        var memory = await DreamToolKit.SeedAsync(f);
+        // The newest conclusion, so the first row of the read, is far longer than a whole result may be.
+        await f.AddAsync(string.Join(' ', Enumerable.Repeat("tea", 6_000)), session: null);
+        var budget = new InputBudget(100_000);
+        var tools = DreamToolKit.Toolset(f).For(DreamAgentLoop.DeductionAgent, kit.Context, budget, []);
+        kit.Chat.EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject { ["limit"] = 3 }).EnqueueText("done");
+
+        await kit.RunAsync(tools: tools, budget: budget);
+
+        var result = JsonNode.Parse(kit.Chat.Requests[^1].Messages[^1].Contents.OfType<FunctionResultContent>()
+            .ShouldHaveSingleItem().Result.ShouldBeOfType<string>())!.AsObject();
+        DreamToolKit.ConclusionIds(result).ShouldBe([memory.Deductive.PublicId, memory.Unattributed.PublicId]);
+        result["rows_left_out"]!.GetValue<int>().ShouldBe(1);
+    }
+
     private const string OverLimit = "at most 2 tool calls run in one round; this call was not run";
     private const string NotRun = """{"error":"this call was not run: the input budget is used up"}""";
 

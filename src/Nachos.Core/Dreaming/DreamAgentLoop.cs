@@ -53,9 +53,6 @@ public sealed class DreamAgentLoop
     private const string InvalidArguments = "the arguments are not valid JSON";
     private const string UnknownTool = "unknown tool";
 
-    // The dialectic's wording for the same refusal.
-    private static readonly string NotRunResult = BoundDialecticTool.ErrorResult("this call was not run: the input budget is used up");
-
     private static readonly PromptTemplate DeductionPrompt = Load("dream-deduction.v1.md");
     private static readonly PromptTemplate InductionPrompt = Load("dream-induction.v1.md");
     private static readonly PromptTemplate CardRefreshPrompt = Load("dream-card-refresh.v1.md");
@@ -158,6 +155,12 @@ public sealed class DreamAgentLoop
                     DreamPartialReason.ToolRoundCap);
             }
 
+            // Its calls are not run: what a filtered reply asks for must not stage a change (as the dialectic, M4).
+            if (response.FinishReason == ChatFinishReason.ContentFilter)
+            {
+                throw CutShort(agent, ChatFinishReason.ContentFilter);
+            }
+
             var toolMessage = await RunRoundAsync(reply, calls, offered, budget, ct).ConfigureAwait(false);
             if (toolMessage is null)
             {
@@ -191,16 +194,18 @@ public sealed class DreamAgentLoop
     {
         if (finishReason is { } cut && (cut == ChatFinishReason.Length || cut == ChatFinishReason.ContentFilter))
         {
-            throw new DreamSpecialistException(
-                $"{DreamSpecialistException.FinalAnswerIncomplete}: the {agent} specialist's final answer stopped with finish "
-                + $"reason '{cut.Value}'.",
-                reason: null);
+            throw CutShort(agent, cut);
         }
 
         return string.IsNullOrWhiteSpace(reply.Text) || reply.Contents.OfType<FunctionCallContent>().Any()
             ? throw new DreamSpecialistException($"The {agent} specialist ended without a final answer.", reason: null)
             : reply.Text;
     }
+
+    private static DreamSpecialistException CutShort(string agent, ChatFinishReason reason) => new(
+        $"{DreamSpecialistException.FinalAnswerIncomplete}: the {agent} specialist's answer stopped with finish reason "
+        + $"'{reason.Value}'.",
+        reason: null);
 
     /// <summary>
     /// Answers every call of <paramref name="reply"/> in order, admitting the round whole before any tool runs.
@@ -213,19 +218,17 @@ public sealed class DreamAgentLoop
         InputBudget budget,
         CancellationToken ct)
     {
-        var overLimit = $"at most {_maxToolCallsPerRound} tool calls run in one round; this call was not run";
-        // A call that may run is held at the longer of the two answers it can get without running, so either always fits.
-        var mayRun = _tokenCounter.Count(NotRunResult) > _tokenCounter.Count(BoundDialecticTool.EmptyResult)
-            ? NotRunResult
-            : BoundDialecticTool.EmptyResult;
+        // A call that may run is held at the longest answer it can get without sending a row, so that answer always fits.
+        var mayRun = BoundDialecticTool.LongestResultWithoutRows(_tokenCounter);
         var planned = calls.Select((call, index) =>
         {
             // A call that will not run is answered with a fixed error; one that may run is held until it does.
             var tool = call.Exception is null && index < _maxToolCallsPerRound ? offered.GetValueOrDefault(call.Name) : null;
             var held = tool is not null
                 ? mayRun
-                : BoundDialecticTool.ErrorResult(
-                    index >= _maxToolCallsPerRound ? overLimit : call.Exception is not null ? InvalidArguments : UnknownTool);
+                : index >= _maxToolCallsPerRound
+                    ? BoundDialecticTool.OverLimitResult(_maxToolCallsPerRound)
+                    : BoundDialecticTool.ErrorResult(call.Exception is not null ? InvalidArguments : UnknownTool);
             return (Call: call, Tool: tool, Held: held);
         }).ToList();
         var reserve = new ChatMessage(ChatRole.Tool, [.. planned.Select(p => new FunctionResultContent(p.Call.CallId, p.Held))]);
@@ -243,7 +246,7 @@ public sealed class DreamAgentLoop
             if (tool is not null && budget.ToolResultCut)
             {
                 // No longer than what the call was held at.
-                result = NotRunResult;
+                result = BoundDialecticTool.NotRunResult;
                 budget.Refund(_tokenCounter.Count(held) - _tokenCounter.Count(result));
             }
             else if (tool is not null)
@@ -271,7 +274,7 @@ public sealed class DreamAgentLoop
     {
         var last = response.Messages.LastOrDefault(message => message.Role == ChatRole.Assistant);
         return new ChatMessage(ChatRole.Assistant,
-            [.. last?.Contents.Where(content => content is TextContent or FunctionCallContent) ?? []]);
+            [.. last?.Contents.Where(content => content is TextContent or FunctionCallContent).Select(DialecticService.Writable) ?? []]);
     }
 
     private static bool IsError(string result) => JsonNode.Parse(result) is JsonObject json && json.ContainsKey("error");

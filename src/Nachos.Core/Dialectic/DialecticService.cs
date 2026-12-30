@@ -622,7 +622,6 @@ public sealed partial class DialecticService
         var budget = context.Budget;
         var before = budget.Remaining;
         var limit = _settings.MaxToolCallsPerRound;
-        var overLimit = $"at most {limit} tool calls run in one round; this call was not run";
         // A call that may run is reserved at the longest answer it can get without sending a row.
         var mayRun = BoundDialecticTool.LongestResultWithoutRows(_tokenCounter);
         var planned = calls.Select((call, index) =>
@@ -631,8 +630,9 @@ public sealed partial class DialecticService
             var tool = call.Exception is null && index < limit ? offered.GetValueOrDefault(call.Name) : null;
             var held = tool is not null
                 ? mayRun
-                : BoundDialecticTool.ErrorResult(
-                    index >= limit ? overLimit : call.Exception is not null ? InvalidArguments : UnknownTool);
+                : index >= limit
+                    ? BoundDialecticTool.OverLimitResult(limit)
+                    : BoundDialecticTool.ErrorResult(call.Exception is not null ? InvalidArguments : UnknownTool);
             return (Call: call, Tool: tool, Held: held);
         }).ToList();
         var reserve = new ChatMessage(ChatRole.Tool, [.. planned.Select(p => new FunctionResultContent(p.Call.CallId, p.Held))]);
@@ -883,7 +883,7 @@ public sealed partial class DialecticService
     /// A call whose arguments are no JSON text (an escape can name half a surrogate pair) cannot be measured, run or sent
     /// back; it is kept as one whose arguments did not parse.
     /// </summary>
-    private static AIContent Writable(AIContent content)
+    internal static AIContent Writable(AIContent content)
     {
         if (content is not FunctionCallContent { Arguments: { } arguments } call)
         {
