@@ -61,6 +61,14 @@ public static class NachosClientServiceCollectionExtensions
     /// to at least 150 s if every honoured wait must complete.
     /// </para>
     /// <para>
+    /// Chat is exempt from the attempt timeout (see <see cref="NachosClientOptions.AttemptTimeout"/>), and this method
+    /// does not make <see cref="HttpClient.Timeout"/> infinite: it stays 100 s. For
+    /// <see cref="NachosHttpClient.ChatAsync"/> it bounds the headers and the answer body, so raise it with
+    /// <c>ConfigureHttpClient</c> if a model's answer can take longer. For <see cref="NachosHttpClient.StreamChatAsync"/>
+    /// it bounds only the time to the response headers; once frames flow, the stream is bounded by nothing but the
+    /// caller's token, so pass one that cancels a stream you no longer want.
+    /// </para>
+    /// <para>
     /// <b>Secrets in logs and exceptions.</b> A server that reflects the request's credentials back into its response is
     /// misconfigured or hostile; the client still keeps the bearer value (token or API key) out of what it controls:
     /// <list type="bullet">

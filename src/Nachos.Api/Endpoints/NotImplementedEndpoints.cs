@@ -14,7 +14,7 @@ internal static class NotImplementedEndpoints
     // Explicit method/path pairs: a typo or wrong verb must remain a 404/405, not a blanket 501.
     public static IReadOnlyList<(string Method, string Path)> Routes { get; } =
     [
-        ("POST", W + "/chat"), ("POST", P + "/chat"),
+        ("POST", W + "/chat"),
         ("POST", W + "/schedule_dream"), ("POST", W + "/scopes"), ("POST", W + "/scopes/list"),
         ("GET", Q), ("POST", Q + "/sessions"), ("POST", Q + "/sessions/list"),
         ("DELETE", Q + "/sessions/{session_id}"), ("GET", Q + "/status"),

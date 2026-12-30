@@ -27,6 +27,7 @@ public sealed class DependencyRuleTests
     {
         Nachos.ServiceDefaults.Extensions.LlmSourceName.ShouldBe(Nachos.Core.Llm.NachosChatClients.TelemetrySourceName);
         Nachos.ServiceDefaults.Extensions.WorkerMeterName.ShouldBe(Nachos.Core.Worker.WorkerMetrics.MeterName);
+        Nachos.ServiceDefaults.Extensions.DialecticSourceName.ShouldBe(Nachos.Core.Dialectic.DialecticTelemetry.SourceName);
     }
 
     [Fact]

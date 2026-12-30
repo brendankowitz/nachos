@@ -190,7 +190,7 @@ public sealed partial class SummarizerService : IWorkHandler
             return null;
         }
 
-        var system = (kind == SummaryKind.Short ? ShortPrompt : LongPrompt)
+        var system = PromptFor(kind)
             .Render(new Dictionary<string, string> { ["custom_instructions"] = customInstructions });
         var messages = await NewestFittingAsync(workspaceName, sessionName, kind, prior, fromSeq, throughSeq, system, ct)
             .ConfigureAwait(false);
@@ -290,10 +290,12 @@ public sealed partial class SummarizerService : IWorkHandler
             ["messages"] = new JsonArray([.. messages.Select(message => (JsonNode)Entry(message))]),
         }.ToJsonString(InputJson);
 
+    private static PromptTemplate PromptFor(SummaryKind kind) => kind == SummaryKind.Short ? ShortPrompt : LongPrompt;
+
     private async Task<string> CompleteAsync(
         string workspaceName, string sessionName, SummaryKind kind, string system, string input, int maxOutputTokens, CancellationToken ct)
     {
-        var options = AgentCallTags.CreateOptions(AgentName, workspaceName);
+        var options = AgentCallTags.CreateOptions(AgentName, workspaceName, PromptFor(kind));
         options.MaxOutputTokens = maxOutputTokens;
         var response = await _chatClients.ForAgent(AgentName).GetResponseAsync(
             [new ChatMessage(ChatRole.System, system), new ChatMessage(ChatRole.User, input)],

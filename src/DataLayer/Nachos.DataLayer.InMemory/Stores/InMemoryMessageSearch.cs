@@ -4,9 +4,14 @@ using Nachos.DataLayer.InMemory.Storage;
 
 namespace Nachos.DataLayer.InMemory.Stores;
 
-/// <remarks>Both lists are computed by brute force over the candidate messages, under the workspace gate.</remarks>
+/// <remarks>
+/// Every list is computed by brute force over the candidate messages, under the workspace gate, and every method reads
+/// the same candidates (<see cref="Matching"/>).
+/// </remarks>
 internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearch
 {
+    private const int MaxListTake = 100;
+
     public Task<IReadOnlyList<MessageHit>> VectorAsync(
         MessageSearchRequest request, ReadOnlyMemory<float> query, int take, int? maxCandidates, CancellationToken ct) =>
         state.Run(
@@ -61,6 +66,46 @@ internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearc
             },
             ct);
 
+    public Task<IReadOnlyList<MessageRecord>> ListAsync(
+        MessageSearchRequest request, MessageWindow window, int take, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                ArgumentNullException.ThrowIfNull(window);
+                ArgumentOutOfRangeException.ThrowIfLessThan(take, 1);
+                ArgumentOutOfRangeException.ThrowIfGreaterThan(take, MaxListTake);
+                var workspace = state.RequireWorkspace(request.WorkspaceName);
+                var filter = InMemoryFilterEvaluator.Prepare(request.Filter);
+                lock (workspace.Gate)
+                {
+                    var candidates = Matching(workspace, request.Scope, filter).Select(candidate => candidate.Message);
+                    var ordered = window switch
+                    {
+                        MessageWindow.Time time => InTime(candidates, time),
+                        MessageWindow.SeqRange range => InSeqRange(candidates, range),
+                        _ => throw new ArgumentOutOfRangeException(nameof(window), window, "Unknown message window."),
+                    };
+                    return (IReadOnlyList<MessageRecord>)[.. ordered.Take(take).Select(message => JsonCopy.Out(message))];
+                }
+            },
+            ct);
+
+    private static IEnumerable<MessageRecord> InTime(IEnumerable<MessageRecord> candidates, MessageWindow.Time window)
+    {
+        var inWindow = candidates.Where(m => (window.From is not { } from || m.CreatedAt >= from) && (window.Before is not { } before || m.CreatedAt < before));
+        return window.NewestFirst
+            ? inWindow.OrderByDescending(m => m.CreatedAt).ThenByDescending(m => m.Seq).ThenByDescending(m => m.PublicId, StringComparer.Ordinal)
+            : inWindow.OrderBy(m => m.CreatedAt).ThenBy(m => m.Seq).ThenBy(m => m.PublicId, StringComparer.Ordinal);
+    }
+
+    private static IEnumerable<MessageRecord> InSeqRange(IEnumerable<MessageRecord> candidates, MessageWindow.SeqRange window)
+    {
+        var inWindow = candidates.Where(m =>
+            string.Equals(m.SessionName, window.SessionName, StringComparison.Ordinal) && m.Seq >= window.FromSeq && m.Seq <= window.ToSeq);
+        return window.NewestFirst ? inWindow.OrderByDescending(m => m.Seq) : inWindow.OrderBy(m => m.Seq);
+    }
+
     /// <summary>
     /// The candidates of <paramref name="request"/> that the scoring function scores (lower is better; null leaves a
     /// message out), best first, ties newest first, then by public id.
@@ -75,12 +120,7 @@ internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearc
         var filter = InMemoryFilterEvaluator.Prepare(request.Filter);
         lock (workspace.Gate)
         {
-            List<(SessionEntry Session, MessageRecord Message)> candidates =
-            [
-                .. Candidates(workspace, request.Scope).SelectMany(candidate => candidate.Session.Messages
-                    .Where(m => candidate.Visible(m) && InMemoryFilterEvaluator.Matches(filter, m))
-                    .Select(m => (candidate.Session, m))),
-            ];
+            var candidates = Matching(workspace, request.Scope, filter);
             var score = scoreFor(candidates);
             var scored = new List<(MessageRecord Message, double Score)>();
             foreach (var (_, message) in candidates)
@@ -104,6 +144,18 @@ internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearc
         }
     }
 
+    /// <summary>
+    /// The candidates of a request: the messages in <paramref name="scope"/> that pass <paramref name="filter"/>. Call
+    /// under the workspace gate.
+    /// </summary>
+    private static List<(SessionEntry Session, MessageRecord Message)> Matching(
+        WorkspaceEntry workspace, MessageSearchScope scope, PreparedFilter? filter) =>
+    [
+        .. Candidates(workspace, scope).SelectMany(candidate => candidate.Session.Messages
+            .Where(m => candidate.Visible(m) && InMemoryFilterEvaluator.Matches(filter, m))
+            .Select(m => (candidate.Session, m))),
+    ];
+
     /// <summary>The sessions in scope, each with the test of which of its messages are in scope.</summary>
     /// <remarks>A workspace or session being deleted has no candidates.</remarks>
     private static IEnumerable<(SessionEntry Session, Func<MessageRecord, bool> Visible)> Candidates(
@@ -121,10 +173,10 @@ internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearc
             .Where(session => session.Members.ContainsKey(peer))
             .Select(session =>
             {
+                // By arrival order (Seq), not CreatedAt: a backdated message stays outside a window it did not arrive in.
                 var membership = session.Members[peer];
                 return (session, (Func<MessageRecord, bool>)(message =>
-                    string.Equals(message.PeerName, peer, StringComparison.Ordinal)
-                    || (membership.JoinedAt <= message.CreatedAt && (membership.LeftAt is not { } left || message.CreatedAt < left))));
+                    string.Equals(message.PeerName, peer, StringComparison.Ordinal) || membership.Covers(message.Seq)));
             }),
         _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unknown message search scope."),
     };

@@ -91,6 +91,7 @@ routes.MapSessionContextEndpoints();
 routes.MapJobEndpoints();
 routes.MapKeyEndpoints();
 routes.MapGrantEndpoints();
+routes.MapChatEndpoints();
 routes.MapNotImplementedEndpoints();
 if (app.Environment.IsDevelopment())
 {

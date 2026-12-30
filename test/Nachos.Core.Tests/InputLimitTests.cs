@@ -3,6 +3,7 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Microsoft.Extensions.AI;
+using Nachos.Core.Configuration;
 using Nachos.Core.Llm;
 using Nachos.Core.Tokens;
 using Nachos.Core.Validation;
@@ -178,13 +179,13 @@ public sealed class InputLimitTests
     }
 
     private static readonly int InstructionLimit =
-        new Configuration.NachosOptions().Deriver.MaxCustomInstructionsTokens * InputLimits.MaxInstructionCharactersPerToken;
+        new NachosOptions().Deriver.MaxCustomInstructionsTokens * InputLimits.MaxInstructionCharactersPerToken;
 
     private static MessageCreate Instructed(string instructions) =>
         new("hello", "alice", Configuration: new(new(CustomInstructions: instructions)));
 
     private static RequestValidator Validator(ITokenCounter counter) =>
-        new(Options.Create(new Configuration.NachosOptions()), counter);
+        new(Options.Create(new NachosOptions()), counter);
 
     [Fact]
     public void Instructions_AreRefusedOverTheCharacterLimit_Uncounted()

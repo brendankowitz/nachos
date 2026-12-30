@@ -80,12 +80,13 @@ public sealed partial class SchemaDeployerTests
     public async Task AdditiveUpgrade_WithTheFullTextIndex_IsAutoSafeAndKeepsIt()
     {
         var connectionString = await DeployedDatabaseWithFullTextIndexAsync();
-        await ExecuteAsync(connectionString, "ALTER TABLE dbo.SessionPeers DROP COLUMN LeftAt");
+        // LegacyLeftAt is the table's last column, so restoring it is a plain ADD; restoring one before it rebuilds.
+        await ExecuteAsync(connectionString, "ALTER TABLE dbo.SessionPeers DROP COLUMN LegacyLeftAt");
         await SetVersionAsync(connectionString, 0);
 
         (await AutoSafeDeployAsync(connectionString)).Applied.ShouldBeTrue();
 
-        (await ColumnCountAsync(connectionString, "dbo.SessionPeers", "LeftAt")).ShouldBe(1);
+        (await ColumnCountAsync(connectionString, "dbo.SessionPeers", "LegacyLeftAt")).ShouldBe(1);
         (await ScalarAsync<int>(connectionString, FullTextIndexCount)).ShouldBe(1);
     }
 

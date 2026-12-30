@@ -321,7 +321,7 @@ public sealed partial class DeriverService : IWorkHandler
     {
         var response = await _chatClients.ForAgent(AgentName).GetResponseAsync<ExtractionResult>(
             [new ChatMessage(ChatRole.System, system), new ChatMessage(ChatRole.User, transcript)],
-            AgentCallTags.CreateOptions(AgentName, workspaceName),
+            AgentCallTags.CreateOptions(AgentName, workspaceName, Prompt),
             cancellationToken: ct).ConfigureAwait(false);
         return response.TryGetResult(out var result)
             ? result

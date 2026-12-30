@@ -1,5 +1,6 @@
 using System.ClientModel;
 using System.Net;
+using System.Text.Json;
 
 namespace Nachos.Core.Llm;
 
@@ -35,6 +36,47 @@ internal static class ProviderFailure
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when the provider refused the prompt itself: HTTP 400 whose body carries the error code Azure OpenAI documents
+    /// for its content filter, <c>content_filter</c>. A body without that code, or one that cannot be read, is not.
+    /// </summary>
+    public static bool IsContentFilterRejection(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is ClientResultException { Status: (int)HttpStatusCode.BadRequest } refused)
+            {
+                return ErrorCode(refused) == "content_filter";
+            }
+        }
+
+        return false;
+    }
+
+    private static string? ErrorCode(ClientResultException refused)
+    {
+        if (refused.GetRawResponse() is not { } response)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var body = JsonDocument.Parse(response.Content.ToMemory());
+            return body.RootElement.ValueKind == JsonValueKind.Object
+                && body.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String
+                    ? code.GetString()
+                    : null;
+        }
+        catch (Exception unreadable) when (unreadable is JsonException or InvalidOperationException)
+        {
+            // Not JSON, or a body the client did not buffer.
+            return null;
+        }
     }
 
     /// <summary>The HTTP status of the first exception in the chain that carries one, or null.</summary>

@@ -42,6 +42,49 @@ public sealed class ChatClientsTests
     }
 
     [Fact]
+    public void ForProfile_SharesPipelineWithForAgent()
+    {
+        var options = new LlmOptions
+        {
+            Profiles =
+            {
+                ["default"] = new ModelProfile { Model = "unused" },
+                ["fast"] = new ModelProfile { Model = "mini" },
+            },
+            Agents = { ["deriver"] = "fast" },
+        };
+        var built = 0;
+        using var clients = new NachosChatClients(options, _ =>
+        {
+            built++;
+            return new ScriptedChatClient();
+        }, NullLogger.Instance);
+
+        var byProfile = clients.ForProfile("fast");
+
+        byProfile.ShouldBeSameAs(clients.ForAgent("deriver"));
+        clients.ForProfile("fast").ShouldBeSameAs(byProfile);
+        clients.ForProfile("default").ShouldNotBeSameAs(byProfile);
+        built.ShouldBe(2);
+    }
+
+    [Fact]
+    public void ForProfile_Unknown_Throws()
+    {
+        using var clients = new NachosChatClients(
+            new LlmOptions { Profiles = { ["default"] = new ModelProfile() } }, _ => new ScriptedChatClient(), NullLogger.Instance);
+        using var mapped = new NachosChatClients(
+            new LlmOptions { Profiles = { ["default"] = new ModelProfile() }, Agents = { ["x"] = "missing" } },
+            _ => new ScriptedChatClient(), NullLogger.Instance);
+
+        var forProfile = Should.Throw<InvalidOperationException>(() => clients.ForProfile("missing"));
+        var forAgent = Should.Throw<InvalidOperationException>(() => mapped.ForAgent("x"));
+        forProfile.Message.ShouldContain("Llm:Profiles:missing");
+        forProfile.Message.ShouldBe(forAgent.Message);
+        Should.Throw<ArgumentException>(() => clients.ForProfile(""));
+    }
+
+    [Fact]
     public void UnmappedAgent_UsesDefaultProfile_AndMissingProfileFailsClearly()
     {
         var provider = new ScriptedChatClient();

@@ -3,6 +3,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Nachos.Core.Deriver;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dialectic.StructuredOutput;
 using Nachos.Core.Summarizer;
 
 namespace Nachos.Core.Llm;
@@ -11,12 +13,17 @@ namespace Nachos.Core.Llm;
 /// The chat client of fake-AI mode (<c>UseFakeAI</c>). It answers a <see cref="DeriverService"/> request with one fact per
 /// <c>target</c> message of its transcript, the message's content verbatim, sourced from that message, and a
 /// <see cref="SummarizerService"/> request with the first characters of the newest messages (<see cref="ShortSummaryLength"/>
-/// or <see cref="LongSummaryLength"/>). Not a memory-quality mode; it only lets the pipelines run without a model.
+/// or <see cref="LongSummaryLength"/>), and a dialectic request from the conclusions in its input document (never a tool
+/// call; a structured synthesis gets a minimal instance of its schema). Every answer carries <see cref="ModelId"/> and
+/// deterministic usage. Not a memory-quality mode; it only lets the pipelines run without a model.
 /// </summary>
 internal sealed class FakeChatClient : IChatClient
 {
+    /// <summary>The <see cref="ChatResponse.ModelId"/> of every answer, so offline token totals have a model to attribute to.</summary>
+    internal const string ModelId = "nachos-fake-chat";
     internal const int ShortSummaryLength = 200;
     internal const int LongSummaryLength = 600;
+    internal const int MaxQuotedConclusions = 5;
 
     public Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
@@ -24,16 +31,67 @@ internal sealed class FakeChatClient : IChatClient
         ArgumentNullException.ThrowIfNull(messages);
         cancellationToken.ThrowIfCancellationRequested();
         var agent = options?.AdditionalProperties?.TryGetValue(AgentCallTags.AgentTag, out var tagged) == true ? tagged as string : null;
-        if (agent is not (DeriverService.AgentName or SummarizerService.AgentName))
+        if (agent is not (DeriverService.AgentName or SummarizerService.AgentName or DialecticService.AgentName))
         {
             throw new NotSupportedException(
-                $"UseFakeAI only answers the '{DeriverService.AgentName}' and '{SummarizerService.AgentName}' agents; configure a real chat client for other agents.");
+                $"UseFakeAI only answers the '{DeriverService.AgentName}', '{SummarizerService.AgentName}' and '{DialecticService.AgentName}' agents; configure a real chat client for other agents.");
         }
 
-        var request = JsonNode.Parse(messages.Last(message => message.Role == ChatRole.User).Text)!;
-        var answer = agent == DeriverService.AgentName ? Derive(request) : Summarize(request);
-        return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, answer)));
+        var conversation = messages.ToList();
+        var answer = agent switch
+        {
+            DeriverService.AgentName => Derive(UserDocument(conversation.LastOrDefault(IsUser))),
+            SummarizerService.AgentName => Summarize(UserDocument(conversation.LastOrDefault(IsUser))),
+            _ => Dialectic(UserDocument(conversation.FirstOrDefault(IsUser)), options!),
+        };
+        var inputCharacters = conversation.Sum(message => message.Text.Length);
+        return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, answer))
+        {
+            ModelId = ModelId,
+            Usage = new UsageDetails
+            {
+                InputTokenCount = inputCharacters,
+                OutputTokenCount = answer.Length,
+                TotalTokenCount = inputCharacters + answer.Length,
+            },
+        });
     }
+
+    private static bool IsUser(ChatMessage message) => message.Role == ChatRole.User;
+
+    private static JsonNode UserDocument(ChatMessage? user) =>
+        JsonNode.Parse((user ?? throw new InvalidOperationException("UseFakeAI needs a user message holding the request document.")).Text)!;
+
+    /// <summary>
+    /// The text of up to <see cref="MaxQuotedConclusions"/> explicit conclusions (else higher-level ones) of the input
+    /// document, or, for a structured synthesis, a minimal instance of the schema the caller attached.
+    /// </summary>
+    private static string Dialectic(JsonNode request, ChatOptions options)
+    {
+        if (ResponseSchema(options) is { } schema)
+        {
+            return schema.MinimalInstance().ToJsonString();
+        }
+
+        var explicitConclusions = request["explicit_conclusions"]!.AsArray();
+        var quoted = (explicitConclusions.Count > 0 ? explicitConclusions : request["higher_level_conclusions"]!.AsArray())
+            .Take(MaxQuotedConclusions)
+            .Select(row => row!["content"]!.GetValue<string>())
+            .ToList();
+        return quoted.Count == 0
+            ? $"No conclusions about {request["observed"]!.GetValue<string>()} yet."
+            : string.Join("; ", quoted);
+    }
+
+    /// <exception cref="InvalidOperationException">The schema property holds something other than a JSON object: a caller bug.</exception>
+    private static ResponseFormatSchema? ResponseSchema(ChatOptions options) =>
+        options.AdditionalProperties?.TryGetValue(DialecticService.ResponseSchemaKey, out var value) != true ? null : value switch
+        {
+            null => null,
+            JsonElement { ValueKind: JsonValueKind.Object } element => ResponseFormatSchema.Parse(JsonObject.Create(element)!),
+            _ => throw new InvalidOperationException(
+                $"'{DialecticService.ResponseSchemaKey}' must be a JSON object, but was {value.GetType().Name}."),
+        };
 
     private static string Derive(JsonNode request)
     {

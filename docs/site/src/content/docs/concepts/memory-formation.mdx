@@ -150,11 +150,12 @@ flowchart LR
 | `GET /v3/workspaces/{id}/peers/{id}/context` | The representation together with the peer card. |
 | `GET` and `PUT /v3/workspaces/{id}/peers/{id}/card` | The peer card: a short list of stable facts that you maintain (dreaming, which will also update it, is not built yet). |
 | `GET /v3/workspaces/{id}/queue/status` | Counts of pending, in-progress and completed work. |
+| `POST /v3/workspaces/{id}/peers/{id}/chat` | A model's answer to a question about a peer, written from its conclusions and messages. See [Dialectic chat](/nachos/concepts/dialectic-chat/). |
 
 You can also create conclusions directly with `POST /v3/workspaces/{id}/conclusions` and
 delete them by id. Messages are read back through [search](/nachos/concepts/search/) and
-[session context](/nachos/concepts/session-context/). Dialectic chat and dreaming are not
-built yet and answer `501`.
+[session context](/nachos/concepts/session-context/). [Dialectic chat](/nachos/concepts/dialectic-chat/)
+reads the same conclusions to answer a question about a peer. Dreaming is not built yet.
 
 ## Fake AI is not memory quality
 
