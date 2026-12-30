@@ -232,8 +232,9 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   conclusions that contradict or supersede it, and an `omni` specialist cannot empty a card that
   has entries. A rebuild starts from no card, so none of these limits hold it. The stored card is
   still a list of strings, and `PUT .../card` is unchanged. A dream
-  writes the card only if its last-update time still matches, so a concurrent write is normally
-  detected (a write in the very same clock tick cannot be told apart).
+  writes the card only if its last-update time still matches. Every card write moves that time
+  forward, even within one clock tick, so a dream never overwrites a card that changed after the
+  dream read it.
 - **What each entry rests on** is stored beside the card: the conclusions a dream cited for the
   entry, matched by its exact text. An entry whose text does not change keeps them exactly,
   whatever a later run sends; `PUT .../card` keeps them for unchanged text and records none for
