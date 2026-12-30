@@ -64,6 +64,24 @@ public sealed class McpResponseBudgetTests
     }
 
     [Fact]
+    public async Task ManyTakers_AreNotRefusedWhileThereIsRoom()
+    {
+        const int Takers = 8, Each = 20_000;
+        for (var round = 0; round < 10; round++)
+        {
+            var budget = new ResponseBudget();
+            using var start = new Barrier(Takers);
+            var refusals = await Task.WhenAll(Enumerable.Range(0, Takers).Select(_ => Task.Factory.StartNew(() =>
+            {
+                start.SignalAndWait();
+                return Enumerable.Range(0, Each).Count(_ => !budget.TryTake(1));
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
+            refusals.ShouldAllBe(count => count == 0);
+            budget.Held.ShouldBe(Takers * Each);
+        }
+    }
+
+    [Fact]
     public async Task ParallelLargeCalls_StayWithinTheTotal_AndSmallOnesStillWork()
     {
         const int Large = 6, Each = Total / 3;
@@ -145,7 +163,7 @@ public sealed class McpResponseBudgetTests
             }
             finally
             {
-                context.Response.Body.Length.ShouldBe(0);
+                context.Response.Body.ShouldBeAssignableTo<MemoryStream>()!.Capacity.ShouldBe(0);
                 refused.SetResult();
                 await done.Task.WaitAsync(Patience);
             }
