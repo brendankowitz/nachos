@@ -9,15 +9,23 @@
     <ProjectReference Include="..\..\src\DataLayer\Nachos.DataLayer.SqlServer\Nachos.DataLayer.SqlServer.csproj" />
     <InternalsVisibleTo Include="Nachos.DocsGen.Tests" />
   </ItemGroup>
-  <!-- Build actual XML separately from normal library builds, which remove XML on rebuild.
-       Keep the snapshot in this producer's obj directory, not in a product source project. -->
+  <!-- Compile actual XML apart from normal library builds, which remove XML on rebuild. The compile has intermediate and
+       output folders of its own under this producer's obj directory and stops before anything is copied to bin: a
+       solution build reads the product projects' bin and obj while this runs, so it must write nothing there.
+       CompileUsingReferenceAssemblies=false makes each compile read its references from their bin, as already built. -->
   <Target Name="CaptureOptionsXml" AfterTargets="Build">
+    <PropertyGroup>
+      <OptionsXmlCompile>$([System.IO.Path]::GetFullPath('$(BaseIntermediateOutputPath)', '$(MSBuildProjectDirectory)'))options-xml-compile/$(Configuration)/</OptionsXmlCompile>
+    </PropertyGroup>
     <ItemGroup>
       <OptionsProject Include="..\..\src\Nachos.Abstractions\Nachos.Abstractions.csproj;..\..\src\Nachos.Core\Nachos.Core.csproj;..\..\src\Nachos.Hosting\Nachos.Hosting.csproj;..\..\src\DataLayer\Nachos.DataLayer.SqlServer\Nachos.DataLayer.SqlServer.csproj" />
+      <OptionsProject Update="@(OptionsProject)">
+        <AdditionalProperties>IntermediateOutputPath=$(OptionsXmlCompile)%(Filename)/</AdditionalProperties>
+      </OptionsProject>
     </ItemGroup>
-    <MSBuild Projects="@(OptionsProject)" Targets="Build" BuildInParallel="false"
-             Properties="Configuration=$(Configuration);BuildProjectReferences=false;GenerateDocumentationFile=true;NoWarn=CS1591;WarningsNotAsErrors=CS1573%3BCS0419;UseSharedCompilation=false" />
-    <Copy SourceFiles="@(OptionsProject->'%(RootDir)%(Directory)bin\$(Configuration)\net10.0\%(Filename).xml')"
+    <MSBuild Projects="@(OptionsProject)" Targets="Compile" BuildInParallel="false"
+             Properties="Configuration=$(Configuration);BuildProjectReferences=false;CompileUsingReferenceAssemblies=false;GenerateDocumentationFile=true;NoWarn=CS1591;WarningsNotAsErrors=CS1573%3BCS0419;UseSharedCompilation=false" />
+    <Copy SourceFiles="@(OptionsProject->'$(OptionsXmlCompile)%(Filename)/%(Filename).xml')"
           DestinationFolder="$(BaseIntermediateOutputPath)options-xml\$(Configuration)" />
   </Target>
 </Project>
