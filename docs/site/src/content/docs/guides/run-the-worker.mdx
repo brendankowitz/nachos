@@ -174,12 +174,14 @@ status, the SQL error number and the stack instead.
 
 | Reason | Cause | What to change |
 | --- | --- | --- |
-| `cut_at_profile_max_output_tokens` | The deriver's answer was cut at the output limit. | Raise `Llm:Profiles:{name}:MaxOutputTokens` of the profile that `Llm:Agents:deriver` names (`default` when unset), or of the fallback profile that answered. When the profile sets no limit, the model's own applies: use a model with a higher one. |
+| `cut_at_profile_max_output_tokens` | The answer of the deriver or of a dream specialist was cut at the output limit. | Raise `Llm:Profiles:{name}:MaxOutputTokens` of the profile that the failed agent uses (`Llm:Agents:deriver`, `dream-deduction`, `dream-induction` or `dream-card-refresh`; `default` when unset), or of the fallback profile that answered. When the profile sets no limit, the model's own applies: use a model with a higher one. |
 | `cut_at_summary_max_tokens_short` | A short summary was cut at the output limit. | Raise `Nachos:Summary:MaxTokensShort`. |
 | `cut_at_summary_max_tokens_long` | A long summary was cut at the output limit. | Raise `Nachos:Summary:MaxTokensLong`. |
-| `final_answer_incomplete` | A dream specialist's answer was cut at the output limit, or the provider's content filter stopped it. | Raise `Llm:Profiles:{name}:MaxOutputTokens` of the profile that `Llm:Agents:dream-deduction`, `dream-induction` or `dream-card-refresh` names, or of the fallback profile that answered. If that does not help, see `stopped_by_content_filter`. |
+| `no_final_answer` | A dream specialist ended with an empty answer, or called a tool after its input budget was used up and its tools were withdrawn. | If it repeats, raise `Dream:MaxInputTokens`, or point the `Llm:Agents` entry of the specialist (`dream-deduction`, `dream-induction` or `dream-card-refresh`) at another profile. |
+| `prompt_over_dream_max_input_tokens` | The instructions, context and tool declarations of a dream specialist alone exceed its input budget; no model was called. | Raise `Dream:MaxInputTokens`. |
+| `tool_result_over_dream_max_input_tokens` | A dream tool ran, but its result no longer fitted the specialist's input budget. | Raise `Dream:MaxInputTokens`. |
 | `ToolRoundCap` | A dream specialist still called tools after its last round. | Raise `Dream:MaxToolRounds`. |
-| `stopped_by_content_filter` | The provider's content filter stopped the deriver's or the summarizer's answer. | No Nachos setting: adjust the content filter of the model deployment, or point `Llm:Agents:deriver` or `Llm:Agents:summarizer` at another profile. |
+| `stopped_by_content_filter` | The provider's content filter stopped an answer of the deriver, the summarizer or a dream specialist. | No Nachos setting: adjust the content filter of the model deployment, or point the `Llm:Agents` entry of the failed agent (`deriver`, `summarizer`, `dream-deduction`, `dream-induction` or `dream-card-refresh`) at another profile. |
 | `answer_is_not_valid_json` | The deriver's answer was not the JSON it was asked for. | Point `Llm:Agents:deriver` at a profile whose model supports structured output. |
 | `summary_is_empty` | The model answered a summary request with no text. | Point `Llm:Agents:summarizer` at another profile if it repeats. |
 | `wrong_embedding_count_or_dimensions` | The embedding model returned the wrong number of vectors, or vectors that are not 1536 long. | Set `Embeddings:RequestDimensions` to 1536 if the model supports it; otherwise use a model with 1536 dimensions (`AzureOpenAI:EmbeddingDeployment`). |

@@ -179,7 +179,7 @@ public sealed class ProviderFailureLogTests : IDisposable
     [Theory]
     [InlineData(null, Marker, "none")]
     [InlineData(DreamPartialReason.ToolRoundCap, Marker, nameof(DreamPartialReason.ToolRoundCap))]
-    [InlineData(null, $"{DreamSpecialistException.FinalAnswerIncomplete}: {Marker}", DreamSpecialistException.FinalAnswerIncomplete)]
+    [InlineData(null, $"{DreamSpecialistException.FinalAnswerIncomplete}: {Marker}", "none")]
     public async Task TheOmniDream_NamesTheTypeAndReasonOfAFailedSpecialist(DreamPartialReason? reason, string message, string named)
     {
         await using var host = new DreamHost(services: Capture);

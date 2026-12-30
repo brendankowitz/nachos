@@ -39,13 +39,19 @@ internal static class FailureReasons
     /// <summary>A dream specialist's <see cref="DreamPartialReason.ToolRoundCap"/>.</summary>
     public const string ToolRoundCap = nameof(DreamPartialReason.ToolRoundCap);
 
-    /// <summary>A dream specialist's answer, cut or filtered.</summary>
-    public const string FinalAnswerIncomplete = DreamSpecialistException.FinalAnswerIncomplete;
+    /// <summary>A dream specialist's prompt, context and tool declarations over <see cref="DreamOptions.MaxInputTokens"/>.</summary>
+    public const string DreamPromptTooLong = "prompt_over_dream_max_input_tokens";
+
+    /// <summary>A tool result over what was left of <see cref="DreamOptions.MaxInputTokens"/> after its tool ran.</summary>
+    public const string DreamToolResultTooLong = "tool_result_over_dream_max_input_tokens";
+
+    /// <summary>A dream specialist that ended with no text, or with a tool call when it had no tools.</summary>
+    public const string NoFinalAnswer = "no_final_answer";
 
     private static readonly FrozenSet<string> Known = FrozenSet.Create(
         StringComparer.Ordinal,
         CutAtProfileLimit, CutAtShortSummaryLimit, CutAtLongSummaryLimit, ContentFiltered, InvalidJson, EmptySummary, WrongVectors,
-        VectorNotFinite, MalformedWorkItem, ToolRoundCap, FinalAnswerIncomplete);
+        VectorNotFinite, MalformedWorkItem, ToolRoundCap, DreamPromptTooLong, DreamToolResultTooLong, NoFinalAnswer);
 
     // Not a constant: every constant of this class is a code.
     private static readonly string Key = "nachos.failure_reason";
@@ -84,8 +90,5 @@ internal static class FailureReasons
 
     private static string? CodeOf(Exception exception) =>
         exception.Data[Key] as string
-        ?? (exception is not DreamSpecialistException dream ? null
-            : dream.Reason is { } reason ? reason.ToString()
-            : dream.Message.StartsWith(FinalAnswerIncomplete, StringComparison.Ordinal) ? FinalAnswerIncomplete
-            : null);
+        ?? (exception as DreamSpecialistException)?.Reason?.ToString();
 }
