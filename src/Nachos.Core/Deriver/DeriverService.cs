@@ -43,6 +43,11 @@ namespace Nachos.Core.Deriver;
 /// never adds an observer, and never takes a target from an observer in its snapshot.
 /// </para>
 /// <para>
+/// A fact whose text the embedding provider refuses is stored without a vector, so it costs neither the batch nor the
+/// other facts anything: only its exact text is recognised as a duplicate, and the reconciler tries to embed it a bounded
+/// number of times. Any other embedding failure fails the attempt.
+/// </para>
+/// <para>
 /// When the workspace or session is gone (<see cref="NotFoundException"/> while reading), the batch completes with no
 /// changes instead of failing until it is dead-lettered. Deleted messages are skipped rather than thrown on; a batch
 /// left with no messages completes the same way.
@@ -451,25 +456,66 @@ public sealed partial class DeriverService : IWorkHandler
         return valid;
     }
 
-    /// <summary>The embedding of each distinct fact content, from one request; no request when there are no facts.</summary>
-    private async Task<IReadOnlyDictionary<string, ReadOnlyMemory<float>>> EmbedAsync(
+    /// <summary>
+    /// The embedding of each distinct fact content, or null for one the embedding provider refuses
+    /// (<see cref="ProviderFailure.IsInputRefusal"/>); no request when there are no facts.
+    /// </summary>
+    /// <remarks>
+    /// When every fact is refused, a probe text is embedded first: if the provider refuses that too, or fails, the facts are
+    /// not at fault and the attempt fails with the probe's error.
+    /// </remarks>
+    private async Task<IReadOnlyDictionary<string, ReadOnlyMemory<float>?>> EmbedAsync(
         string workUnitKey, List<ExtractedStatement> facts, CancellationToken ct)
     {
         var contents = facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).ToList();
         if (contents.Count == 0)
         {
-            return new Dictionary<string, ReadOnlyMemory<float>>();
+            return new Dictionary<string, ReadOnlyMemory<float>?>();
         }
 
-        var embeddings = await _embeddings.GenerateAsync(contents, cancellationToken: ct).ConfigureAwait(false);
-        if (embeddings.Count != contents.Count || embeddings.Any(e => e.Vector.Length != VectorSpace.Dimensions))
+        var vectors = await EmbedRequestAsync(contents, ct).ConfigureAwait(false);
+        var refused = vectors.Count(vector => vector is null);
+        if (refused == contents.Count)
         {
-            throw new InvalidOperationException(
-                $"The embedding generator returned {embeddings.Count} vectors for {contents.Count} facts of work unit " +
-                $"'{workUnitKey}', or vectors that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration.");
+            await EmbeddingRequests.GenerateAsync(_embeddings, [EmbeddingRequests.ProbeText], ct).ConfigureAwait(false);
         }
 
-        return contents.Zip(embeddings).ToDictionary(pair => pair.First, pair => pair.Second.Vector, StringComparer.Ordinal);
+        if (refused > 0)
+        {
+            LogFactsRefused(workUnitKey, refused, contents.Count);
+        }
+
+        return contents.Zip(vectors).ToDictionary(pair => pair.First, pair => pair.Second, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Embeds <paramref name="contents"/> in one request, or one by one when the provider refuses that request, because one
+    /// input can make it refuse them all. Any failure that is not a refusal propagates.
+    /// </summary>
+    /// <returns>The vectors in the order of <paramref name="contents"/>; null for a content refused alone.</returns>
+    private async Task<IReadOnlyList<ReadOnlyMemory<float>?>> EmbedRequestAsync(List<string> contents, CancellationToken ct)
+    {
+        try
+        {
+            var vectors = await EmbeddingRequests.GenerateAsync(_embeddings, contents, ct).ConfigureAwait(false);
+            return [.. vectors.Select(vector => (ReadOnlyMemory<float>?)vector)];
+        }
+        catch (Exception refusal) when (ProviderFailure.IsInputRefusal(refusal))
+        {
+            // Not logged with the exception: a provider's message can echo the input.
+            if (contents.Count == 1)
+            {
+                return [null];
+            }
+        }
+
+        var alone = new List<ReadOnlyMemory<float>?>(contents.Count);
+        foreach (var content in contents)
+        {
+            alone.AddRange(await EmbedRequestAsync([content], ct).ConfigureAwait(false));
+        }
+
+        return alone;
     }
 
     /// <summary>
@@ -481,7 +527,7 @@ public sealed partial class DeriverService : IWorkHandler
         WorkBatch batch,
         string target,
         List<ExtractedStatement> facts,
-        IReadOnlyDictionary<string, ReadOnlyMemory<float>> embeddings,
+        IReadOnlyDictionary<string, ReadOnlyMemory<float>?> embeddings,
         CancellationToken ct)
     {
         var inserts = new List<NewConclusion>();
@@ -513,13 +559,22 @@ public sealed partial class DeriverService : IWorkHandler
         return (new DerivationChanges(batch.WorkspaceName, inserts, corroborations, replacements, corroborationSources), observerFacts);
     }
 
-    private JsonObject Provenance(DerivedFact fact) => new()
+    private JsonObject Provenance(DerivedFact fact)
     {
-        ["prompt_id"] = Prompt.Id,
-        ["prompt_version"] = Prompt.Version,
-        ["source_message_ids"] = new JsonArray([.. fact.SourceMessageIds.Select(id => JsonValue.Create(id))]),
-        [VectorSpace.ModelMetadataKey] = _embeddingModel,
-    };
+        var provenance = new JsonObject
+        {
+            ["prompt_id"] = Prompt.Id,
+            ["prompt_version"] = Prompt.Version,
+            ["source_message_ids"] = new JsonArray([.. fact.SourceMessageIds.Select(id => JsonValue.Create(id))]),
+        };
+        if (fact.Embedding is not null)
+        {
+            // Names the model of the stored vector, so without one it is left to whoever embeds the fact later.
+            provenance[VectorSpace.ModelMetadataKey] = _embeddingModel;
+        }
+
+        return provenance;
+    }
 
     /// <summary>A validated fact of one extraction, and the observers it reaches.</summary>
     private sealed record ExtractedStatement(string Content, IReadOnlyList<string> Sources, IReadOnlyList<string> Observers);
@@ -537,6 +592,9 @@ public sealed partial class DeriverService : IWorkHandler
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The deriver model's answer for work unit {WorkUnitKey} has no 'facts' field; treating it as no facts.")]
     private partial void LogFactsMissing(string workUnitKey);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The embedding provider refused {Refused} of {Facts} facts for work unit {WorkUnitKey}; they are stored without a vector.")]
+    private partial void LogFactsRefused(string workUnitKey, int refused, int facts);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Committed work unit {WorkUnitKey}: {Facts} facts, {Inserts} inserts, {Corroborations} corroborations, {Replacements} replacements.")]
     private partial void LogCommitted(string workUnitKey, int facts, int inserts, int corroborations, int replacements);

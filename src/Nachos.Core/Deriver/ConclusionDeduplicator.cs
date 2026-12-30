@@ -14,8 +14,9 @@ namespace Nachos.Core.Deriver;
 /// <remarks>
 /// A fact is a duplicate when its normalized content equals an existing conclusion's, or when its embedding is within
 /// <see cref="DeriverOptions.DedupMaxDistance"/> of one. A duplicate corroborates the conclusion, or replaces its content
-/// when the fact is richer (see <see cref="IsRicher"/>). Facts of the batch are also checked against each other, so
-/// duplicates within one batch insert once. Reads only; nothing is written until the caller commits the result.
+/// when the fact is richer (see <see cref="IsRicher"/>). A fact without an embedding, or a conclusion still without one, only
+/// matches by content. Facts of the batch are also checked against each other, so duplicates within one batch insert once.
+/// Reads only; nothing is written until the caller commits the result.
 /// </remarks>
 public sealed partial class ConclusionDeduplicator
 {
@@ -108,20 +109,20 @@ public sealed partial class ConclusionDeduplicator
         var exact = await _store.Conclusions.FindExactAsync(
             workspaceName, observerName, observedName, ConclusionLevel.Explicit, fact.Content, sessionName, ct)
             .ConfigureAwait(false);
-        if (exact is not null)
+        if (exact is not null || fact.Embedding is not { } embedding)
         {
             return exact;
         }
 
         var nearest = await _store.Conclusions.FindNearestAsync(
-            workspaceName, observerName, observedName, ConclusionLevel.Explicit, fact.Embedding, _maxDistance, sessionName, ct)
+            workspaceName, observerName, observedName, ConclusionLevel.Explicit, embedding, _maxDistance, sessionName, ct)
             .ConfigureAwait(false);
         return nearest?.Conclusion;
     }
 
     private bool IsSameFact(DerivedFact a, DerivedFact b) =>
         string.Equals(a.Content, b.Content, StringComparison.Ordinal)
-        || CosineDistance(a.Embedding.Span, b.Embedding.Span) <= _maxDistance;
+        || (a.Embedding is { } x && b.Embedding is { } y && CosineDistance(x.Span, y.Span) <= _maxDistance);
 
     /// <summary>
     /// A fact is richer than another when it is longer and keeps every word of it, so replacing loses nothing.

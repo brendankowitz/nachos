@@ -85,6 +85,14 @@ The numbered arrows follow these steps:
    `times_derived` is a Nachos extension). When the new fact is richer than the stored one, it
    replaces the conclusion's content. Existing conclusions are compared after extraction; they are
    not sent to the model.
+
+   A fact that the embedding model refuses (HTTP 400, 413 or 422, for example because it is too
+   long) is stored without a vector, for every observer, and costs the other facts of the batch
+   nothing. Lists and representations without a `search_query` include it, but semantic reads do
+   not, and only the same text is recognised as a duplicate of it. The reconciler tries to embed it
+   a few more times (`Reconciler:EmbeddingMaxAttempts`) and then leaves it as it is. If the model
+   fails in any other way, or refuses every fact and a short test text as well, nothing is stored
+   and the batch is tried again.
 6. **Commit (11).** One transaction checks the fencing token, checks that the workspace and session
    are not being deleted, completes the work items, and writes the new conclusions, corroborations
    and replacements. A crash leaves either all of it or none of it, and a worker that lost its
@@ -121,7 +129,8 @@ sequenceDiagram
 ```
 
 A **reconciler** runs alongside the consumer. It embeds conclusions that were created
-without a vector (for example through the API while a model was unavailable) and message
+without a vector (for example through the API while a model was unavailable, or from a fact the
+model refused) and message
 chunks for [search](/nachos/concepts/search/), chunks messages stored before chunking existed, purges
 tombstoned conclusions, old completed queue items and expired idempotency keys after
 their retention period, reports the queue backlog gauges, and runs as a singleton

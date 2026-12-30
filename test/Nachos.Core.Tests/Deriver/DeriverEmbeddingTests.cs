@@ -1,0 +1,289 @@
+using System.Net;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Domain;
+using Nachos.Core.Deriver;
+using Nachos.Core.Llm;
+using Nachos.Testing;
+using Shouldly;
+using static Nachos.Core.Tests.Deriver.DeriverFixture;
+
+namespace Nachos.Core.Tests.Deriver;
+
+/// <summary>What the Deriver stores when the embedding provider refuses a fact or fails (spec §11.2).</summary>
+public sealed class DeriverEmbeddingTests : IDisposable
+{
+    private const string Refused = "Alice said something the model refuses.";
+    private const string Tea = "Alice likes tea.";
+    private const string Paris = "Alice lives in Paris.";
+
+    private static readonly string[] Observers = ["alice", "bob"];
+
+    private static CancellationToken Ct => CancellationToken.None;
+
+    private readonly PickyEmbeddings _embeddings = new();
+    private readonly ScriptedChatClient _chat = new();
+    private readonly DeriverFixture _fixture;
+
+    public DeriverEmbeddingTests()
+    {
+        _fixture = new DeriverFixture(builder => builder
+            .UseChatClient((_, _) => _chat)
+            .UseEmbeddingGenerator(_ => _embeddings, _ => EmbeddingChunking.Cl100kBase()));
+    }
+
+    public void Dispose() => _fixture.Dispose();
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge)]
+    [InlineData(HttpStatusCode.UnprocessableEntity)]
+    public async Task ARefusedFact_IsStoredWithoutAVector_AndCostsNoOtherFactOrObserverAnything(HttpStatusCode status)
+    {
+        _embeddings.Fail = texts => texts.Contains(Refused) ? Http(status) : null;
+        var lease = await SayAndAnswerAsync(Tea, Refused, Paris);
+
+        await _fixture.HandleAsync(lease);
+
+        _embeddings.Calls.ShouldBe([[Tea, Refused, Paris], [Tea], [Refused], [Paris]]);
+        foreach (var observer in Observers)
+        {
+            (await _fixture.ConclusionsAsync(observer)).Select(c => c.Content).ShouldBe([Tea, Refused, Paris], ignoreOrder: true, observer);
+        }
+
+        (await PendingAsync()).ShouldBe([Refused, Refused]);
+        (await SearchableAsync("bob")).ShouldBe([Tea, Paris], ignoreOrder: true);
+        (await _fixture.QueueAsync()).Completed.ShouldBe(1);
+    }
+
+    /// <summary>A stored model name means "this vector came from that model"; the reconciler records it with the vector.</summary>
+    [Fact]
+    public async Task OnlyAFactWithAVector_NamesTheEmbeddingModel()
+    {
+        _embeddings.Fail = texts => texts.Contains(Refused) ? Http(HttpStatusCode.BadRequest) : null;
+        await _fixture.HandleAsync(await SayAndAnswerAsync(Tea, Refused));
+
+        var metadata = (await _fixture.ConclusionsAsync("bob")).ToDictionary(c => c.Content, c => c.InternalMetadata);
+        metadata[Tea].ContainsKey(VectorSpace.ModelMetadataKey).ShouldBeTrue();
+        metadata[Refused].ContainsKey(VectorSpace.ModelMetadataKey).ShouldBeFalse();
+    }
+
+    /// <summary>The provider may refuse only the whole request, for its total size.</summary>
+    [Fact]
+    public async Task ARefusedRequestWhoseFactsAreAcceptedAlone_LeavesNothingWithoutAVector()
+    {
+        _embeddings.Fail = texts => texts.Length > 1 ? Http(HttpStatusCode.RequestEntityTooLarge) : null;
+
+        await _fixture.HandleAsync(await SayAndAnswerAsync(Tea, Paris));
+
+        (await PendingAsync()).ShouldBeEmpty();
+        (await SearchableAsync("alice")).ShouldBe([Tea, Paris], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task ABatchOfOnlyRefusedFacts_IsStoredOnceTheModelEmbedsAProbe()
+    {
+        _embeddings.Fail = texts => texts.Contains(Refused) ? Http(HttpStatusCode.BadRequest) : null;
+
+        await _fixture.HandleAsync(await SayAndAnswerAsync(Refused));
+
+        // One fact is not sent a second time alone.
+        _embeddings.Calls.ShouldBe([[Refused], [EmbeddingRequests.ProbeText]]);
+        (await PendingAsync()).ShouldBe([Refused, Refused]);
+    }
+
+    /// <summary>A model that refuses everything has a configuration problem, or fails; the facts are not at fault.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, false)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, true)]
+    public async Task AModelThatDoesNotEmbedTheProbeEither_FailsTheAttempt_AndStoresNothing(HttpStatusCode probeStatus, bool transient)
+    {
+        _embeddings.Fail = texts => Http(texts.Contains(EmbeddingRequests.ProbeText) ? probeStatus : HttpStatusCode.BadRequest);
+        var lease = await SayAndAnswerAsync(Tea, Paris);
+
+        var failure = await Should.ThrowAsync<HttpRequestException>(() => _fixture.HandleAsync(lease));
+
+        ProviderFailure.IsTransient(failure, Ct).ShouldBe(transient);
+        await ShouldHaveStoredNothingAsync();
+    }
+
+    public static TheoryData<string> OtherFailures =>
+        ["401", "403", "404", "408", "429", "500", "503", "connection", "timeout", "count", "size"];
+
+    /// <summary>Nothing is retried one by one: the failure would meet any input, or is not known to be of one.</summary>
+    [Theory]
+    [MemberData(nameof(OtherFailures))]
+    public async Task AnyOtherFailure_FailsTheAttempt_AndStoresNothing(string failure)
+    {
+        Misbehave(failure, _ => true);
+        var lease = await SayAndAnswerAsync(Tea, Paris);
+
+        await Should.ThrowAsync<Exception>(() => _fixture.HandleAsync(lease));
+
+        _embeddings.Calls.Count.ShouldBe(1);
+        await ShouldHaveStoredNothingAsync();
+    }
+
+    /// <summary>The same failures after a refusal, once one fact is embedded and another refused.</summary>
+    [Theory]
+    [MemberData(nameof(OtherFailures))]
+    public async Task AnyOtherFailureOfOneFactAlone_FailsTheAttempt_AndStoresNothing(string failure)
+    {
+        Misbehave(failure, texts => texts is [Paris]);
+        var lease = await SayAndAnswerAsync(Tea, Refused, Paris);
+
+        await Should.ThrowAsync<Exception>(() => _fixture.HandleAsync(lease));
+
+        _embeddings.Calls.Count.ShouldBe(4);
+        await ShouldHaveStoredNothingAsync();
+    }
+
+    [Fact]
+    public async Task ARefusedFact_IsCountedOncePerBatch_WhateverTheRetriesAndRepeats()
+    {
+        _embeddings.Fail = texts => texts.Contains(Refused) ? Http(HttpStatusCode.BadRequest) : null;
+        await _fixture.SeedAsync();
+        var message = await _fixture.SayAsync("alice", "A message.");
+        var stale = await _fixture.AcquireAsync("first");
+        _fixture.Clock.Advance(TimeSpan.FromMinutes(6));
+        var current = await _fixture.AcquireAsync("second");
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            Answer(message.PublicId, Refused, Refused, Tea);
+        }
+
+        await Should.ThrowAsync<LeaseLostException>(() => _fixture.HandleAsync(stale));
+        await ShouldHaveStoredNothingAsync();
+        await _fixture.HandleAsync(current);
+        await ShouldHoldAsync(times: 1);
+
+        // The next batch states it again, still without a vector.
+        var again = await _fixture.SayAsync("alice", "Another message.");
+        Answer(again.PublicId, Refused, Tea);
+        await _fixture.HandleAsync(await _fixture.AcquireAsync());
+        await ShouldHoldAsync(times: 2);
+    }
+
+    /// <summary>The text may be accepted later, when the stored copy still has no vector or was given up on.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFactStoredWithoutAVector_IsRecognisedWhenItComesBackWithOne(bool givenUp)
+    {
+        _embeddings.Fail = texts => texts.Contains(Refused) ? Http(HttpStatusCode.BadRequest) : null;
+        await _fixture.HandleAsync(await SayAndAnswerAsync(Refused, Tea));
+        if (givenUp)
+        {
+            foreach (var pending in await _fixture.Store.Embeddings.ListPendingAsync(10, Ct))
+            {
+                await _fixture.Store.Embeddings.MarkFailedAsync(pending, Ct);
+            }
+        }
+
+        _embeddings.Fail = null;
+        var again = await _fixture.SayAsync("alice", "Another message.");
+        Answer(again.PublicId, Refused, Tea);
+        await _fixture.HandleAsync(await _fixture.AcquireAsync());
+
+        await ShouldHoldAsync(times: 2);
+        (await PendingAsync()).Count.ShouldBe(givenUp ? 0 : 2, "a fact that was given up on is not queued again");
+    }
+
+    private async Task ShouldHoldAsync(int times)
+    {
+        foreach (var observer in Observers)
+        {
+            (await _fixture.ConclusionsAsync(observer)).Select(c => (c.Content, c.TimesDerived))
+                .ShouldBe([(Refused, times), (Tea, times)], ignoreOrder: true, observer);
+        }
+    }
+
+    private async Task ShouldHaveStoredNothingAsync()
+    {
+        foreach (var observer in Observers)
+        {
+            (await _fixture.ConclusionsAsync(observer)).ShouldBeEmpty(observer);
+        }
+
+        (await _fixture.QueueAsync()).Completed.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Refuses every request that holds <see cref="Refused"/>, except that requests matching <paramref name="when"/> meet
+    /// <paramref name="failure"/>.
+    /// </summary>
+    private void Misbehave(string failure, Func<string[], bool> when)
+    {
+        _embeddings.Fail = texts => when(texts)
+            ? failure switch
+            {
+                "connection" => new HttpRequestException("refused"),
+                "timeout" => new TimeoutException(),
+                "count" or "size" => null,
+                _ => Http(Enum.Parse<HttpStatusCode>(failure)),
+            }
+            : texts.Contains(Refused) ? Http(HttpStatusCode.BadRequest) : null;
+        _embeddings.Reshape = (texts, vectors) => !when(texts)
+            ? vectors
+            : failure switch
+            {
+                "count" => [.. vectors, .. vectors],
+                "size" => [.. vectors.Select(_ => new Embedding<float>(new float[3]))],
+                _ => vectors,
+            };
+    }
+
+    private static HttpRequestException Http(HttpStatusCode status) => new("the provider's text", null, status);
+
+    private async Task<WorkLease> SayAndAnswerAsync(params string[] facts)
+    {
+        await _fixture.SeedAsync();
+        var message = await _fixture.SayAsync("alice", "A message.");
+        Answer(message.PublicId, facts);
+        return await _fixture.AcquireAsync();
+    }
+
+    private void Answer(string source, params string[] facts) =>
+        _chat.EnqueueJson(new ExtractionResult(
+            [.. facts.Select(fact => new ExtractedFact(fact, [source]))]));
+
+    private async Task<IReadOnlyList<string>> PendingAsync() =>
+        [.. (await _fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Select(pending => pending.Content)];
+
+    /// <summary>The contents of <paramref name="observer"/>'s conclusions that a vector read finds, whatever their distance.</summary>
+    private async Task<IReadOnlyList<string>> SearchableAsync(string observer) =>
+        [.. (await _fixture.Store.Conclusions.QueryAsync(WorkspaceId, FlakyEmbeddingGenerator.Axis(0), 100, null, null, Ct))
+            .Where(match => match.Conclusion.ObserverName == observer)
+            .Select(match => match.Conclusion.Content)];
+
+    /// <summary>Deterministic embeddings that fail or misshape chosen requests, and record every request.</summary>
+    private sealed class PickyEmbeddings : IEmbeddingGenerator<string, Embedding<float>>
+    {
+        private readonly DeterministicEmbeddingGenerator _inner = new();
+
+        public List<string[]> Calls { get; } = [];
+
+        public Func<string[], Exception?>? Fail { get; set; }
+
+        public Func<string[], IReadOnlyList<Embedding<float>>, IReadOnlyList<Embedding<float>>>? Reshape { get; set; }
+
+        public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
+            IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var texts = values.ToArray();
+            Calls.Add(texts);
+            if (Fail?.Invoke(texts) is { } failure)
+            {
+                throw failure;
+            }
+
+            var vectors = await _inner.GenerateAsync(texts, options, cancellationToken);
+            return Reshape is null ? vectors : new GeneratedEmbeddings<Embedding<float>>(Reshape(texts, vectors));
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => _inner.GetService(serviceType, serviceKey);
+
+        public void Dispose() => _inner.Dispose();
+    }
+}
