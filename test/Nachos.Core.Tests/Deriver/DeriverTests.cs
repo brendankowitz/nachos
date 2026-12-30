@@ -419,7 +419,7 @@ public sealed class DeriverTests : IDisposable
 
     /// <summary>
     /// The system prompt is the same whatever was said and whoever else spoke: only the target's name and the configured
-    /// instructions vary it. Peer ids that come through the API hold no markup; the store takes any name.
+    /// instructions vary it.
     /// </summary>
     [Fact]
     public async Task SystemPrompt_HoldsNoMessageTextOrOtherSpeakersName_AndKeepsTheConfiguredInstructions()
