@@ -1,9 +1,13 @@
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Observation;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Context;
 using Nachos.Core.Deriver;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Memory;
 using Nachos.Core.Search;
 using Nachos.Core.Summarizer;
@@ -46,6 +50,13 @@ public sealed class ArchitectureTests
         .Select(field => (OpCode)field.GetValue(null)!)
         .ToDictionary(code => code.Value);
 
+    private const string DialecticNamespace = "Nachos.Core.Dialectic";
+
+    private static readonly HashSet<string> MembershipMembers = new(StringComparer.Ordinal)
+    {
+        "JoinedAt", "LeftAt", "get_JoinedAt", "get_LeftAt", "set_JoinedAt", "set_LeftAt",
+    };
+
     [Fact]
     public void MemoryReads_RequireVisibilityPolicy()
     {
@@ -57,12 +68,89 @@ public sealed class ArchitectureTests
         reads.ShouldContain(r => r.Owner.DeclaringType == typeof(PeerContextService) && r.Read.DeclaringType == typeof(IPeerCardStore));
         reads.ShouldContain(r => r.Owner.DeclaringType == typeof(HybridSearchService) && r.Read.Name == nameof(IMessageSearch.VectorAsync));
         reads.ShouldContain(r => r.Owner.DeclaringType == typeof(HybridSearchService) && r.Read.Name == nameof(IMessageSearch.LexicalAsync));
+        reads.ShouldContain(r => r.Owner.DeclaringType == typeof(HybridSearchService) && r.Read.Name == nameof(IMessageSearch.ListAsync));
         reads.ShouldContain(r => r.Owner.DeclaringType == typeof(SummarizerService) && r.Read.DeclaringType == typeof(ISummaryStore));
         reads.ShouldContain(r => r.Owner.DeclaringType == typeof(SessionContextService) && r.Read.Name == nameof(ISummaryStore.ListAsync));
 
         reads.Where(r => !TakesPolicy(r.Owner) && !Exempt.Contains($"{r.Owner.DeclaringType!.FullName}.{r.Read.Name}"))
             .Select(r => $"{r.Owner.DeclaringType!.FullName}.{r.Owner.Name} calls {r.Read.DeclaringType!.Name}.{r.Read.Name}")
             .ShouldBeEmpty("memory reads outside a method that takes a VisibilityPolicy");
+    }
+
+    /// <summary>
+    /// Membership (membership-windows@1): every chat read that depends on membership goes through
+    /// <see cref="MessageSearchScope.PeerPerspective"/> inside <see cref="IMessageSearch"/>, so no type of the dialectic
+    /// namespaces touches a membership interval itself: no <see cref="MemberObservation"/>, and no <c>JoinedAt</c> or
+    /// <c>LeftAt</c> member of any type, in a signature, a field, a local or the IL.
+    /// </summary>
+    [Fact]
+    public void DialecticReadsNoMembershipWindows()
+    {
+        // The detector must see a membership read where one exists, or the rule would pass without checking anything.
+        ReferencesMembership(typeof(MemberObservation).GetMethod(nameof(MemberObservation.IsActiveAt))!).ShouldBeTrue();
+
+        var dialectic = typeof(DialecticService).Assembly.GetTypes()
+            .Where(t => t.Namespace is { } ns && (ns == DialecticNamespace || ns.StartsWith(DialecticNamespace + ".", StringComparison.Ordinal)))
+            .ToArray();
+        dialectic.ShouldContain(typeof(SessionHistoryReader));
+        dialectic.ShouldContain(typeof(GetConclusionContextTool));
+        dialectic.ShouldContain(t => IsGenerated(t), "the scan must include compiler-generated state machines and closures");
+
+        const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        var offenders = dialectic.SelectMany(type =>
+            type.GetFields(All).Where(field => MentionsMembership(field.FieldType)).Select(field => $"{type.FullName}.{field.Name}")
+                .Concat(type.GetMethods(All).Cast<MethodBase>().Concat(type.GetConstructors(All))
+                    .Where(ReferencesMembership)
+                    .Select(method => $"{type.FullName}.{method.Name}")));
+
+        offenders.ShouldBeEmpty("dialectic code reading membership windows directly instead of through PeerPerspective");
+    }
+
+    private static bool MentionsMembership(Type? type) =>
+        type is not null
+        && (type == typeof(MemberObservation)
+            || (type.HasElementType && MentionsMembership(type.GetElementType()))
+            || (type.IsGenericType && type.GetGenericArguments().Any(MentionsMembership)));
+
+    /// <summary>Whether <paramref name="method"/>'s signature, locals or IL name a membership interval.</summary>
+    private static bool ReferencesMembership(MethodBase method) =>
+        method.GetParameters().Any(p => MentionsMembership(p.ParameterType))
+        || (method is MethodInfo info && MentionsMembership(info.ReturnType))
+        || (method.GetMethodBody()?.LocalVariables.Any(local => MentionsMembership(local.LocalType)) ?? false)
+        || ReferencedMembers(method).Any(member => member switch
+        {
+            Type type => MentionsMembership(type),
+            FieldInfo field => MembershipMembers.Contains(field.Name) || MentionsMembership(field.DeclaringType) || MentionsMembership(field.FieldType),
+            MethodBase called => MembershipMembers.Contains(called.Name) || MentionsMembership(called.DeclaringType)
+                || (called is MethodInfo calledInfo && MentionsMembership(calledInfo.ReturnType))
+                || called.GetParameters().Any(p => MentionsMembership(p.ParameterType)),
+            _ => false,
+        });
+
+    /// <summary>Every method, field and type <paramref name="method"/>'s IL calls, loads, stores, constructs or names.</summary>
+    private static IEnumerable<MemberInfo> ReferencedMembers(MethodBase method)
+    {
+        var il = method.GetMethodBody()?.GetILAsByteArray();
+        if (il is null)
+        {
+            yield break;
+        }
+
+        var typeArguments = method.DeclaringType!.IsGenericType ? method.DeclaringType.GetGenericArguments() : null;
+        var methodArguments = method.IsGenericMethod ? method.GetGenericArguments() : null;
+        var position = 0;
+        while (position < il.Length)
+        {
+            var value = il[position] == 0xFE ? (short)(0xFE00 | il[position + 1]) : il[position];
+            var code = OpCodesByValue[value];
+            position += code.Size;
+            if (code.OperandType is OperandType.InlineMethod or OperandType.InlineField or OperandType.InlineType or OperandType.InlineTok)
+            {
+                yield return method.Module.ResolveMember(BitConverter.ToInt32(il, position), typeArguments, methodArguments)!;
+            }
+
+            position += OperandSize(code.OperandType, il, position);
+        }
     }
 
     /// <summary>

@@ -18,12 +18,14 @@
 # SQL, Key Vault, Entra, Azure, auth or telemetry setting cannot redirect or break the in-memory, offline run. That
 # includes the builds: building src/Nachos.Api runs its OpenAPI document generation, which starts the application's
 # startup code. Variables not on the lists below are dropped (unset; the signing secret never reaches a command line).
-#   * API and CLI (runtime) steps see: PATH, HOME, DOTNET_ROOT, LANG, LC_ALL, TMPDIR, DOTNET_CLI_TELEMETRY_OPTOUT=1,
+#   * API and CLI (runtime) steps see: PATH, HOME, DOTNET_ROOT, LANG, LC_ALL, TMPDIR, TEMP, TMP (the last two are what
+#     Windows Git Bash gives dotnet for scratch space), DOTNET_CLI_TELEMETRY_OPTOUT=1,
 #     DOTNET_NOLOGO=1, plus the synthetic settings this script sets itself (ASPNETCORE_ENVIRONMENT, ASPNETCORE_URLS,
 #     Nachos__Auth__*; the CLI gets only the signing secret variable).
 #   * build steps (dotnet build, dotnet msbuild -getProperty) see the runtime list plus, only when set, package-feed
 #     access: HTTP_PROXY, HTTPS_PROXY, NO_PROXY, ALL_PROXY and their lower-case forms, SSL_CERT_FILE, SSL_CERT_DIR,
-#     REQUESTS_CA_BUNDLE, NUGET_PACKAGES, NUGET_HTTP_CACHE_PATH, DOTNET_NUGET_SIGNATURE_VERIFICATION, DOTNET_CLI_HOME.
+#     REQUESTS_CA_BUNDLE, NUGET_PACKAGES, NUGET_HTTP_CACHE_PATH, DOTNET_NUGET_SIGNATURE_VERIFICATION, DOTNET_CLI_HOME,
+#     and on Git Bash the Windows profile directories needed by NuGet.
 #     Never Nachos__*, ConnectionStrings__*, SQLAZURECONNSTR_*, SQLCONNSTR_*, AZURE_*, ASPNETCORE_*, DOTNET_ENVIRONMENT,
 #     DOTNET_STARTUP_HOOKS, APPLICATIONINSIGHTS_* or OTEL_*.
 #   * builds also never reuse shared build servers, MSBuild worker nodes or the Roslyn compiler server
@@ -95,7 +97,7 @@ fail() { echo "error: $*" >&2; exit 1; }
 # $1 names the extra variables to keep, space separated. Variables are unset rather than passed to `env -i` so that
 # the signing secret never appears on a command line, and exported shell functions are dropped too.
 hermetic_exec() {
-  local keep=" PATH HOME DOTNET_ROOT DOTNET_CLI_TELEMETRY_OPTOUT DOTNET_NOLOGO LANG LC_ALL TMPDIR $1 "
+  local keep=" PATH HOME DOTNET_ROOT DOTNET_CLI_TELEMETRY_OPTOUT DOTNET_NOLOGO LANG LC_ALL TMPDIR TEMP TMP $1 "
   shift
   local name
   for name in $(compgen -e); do
@@ -110,6 +112,13 @@ hermetic_exec() {
 
 # What a build step may additionally see (package-feed access only), when the caller has it set.
 build_environment="HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy no_proxy all_proxy SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE NUGET_PACKAGES NUGET_HTTP_CACHE_PATH DOTNET_NUGET_SIGNATURE_VERIFICATION DOTNET_CLI_HOME"
+venv_python="$work_dir/venv/bin/python"
+case "$(uname -s)" in
+  MINGW*|MSYS*)
+    build_environment+=" USERPROFILE APPDATA LOCALAPPDATA ProgramData"
+    venv_python="$work_dir/venv/Scripts/python.exe"
+    ;;
+esac
 
 # Build once; the output paths are asked of MSBuild rather than guessed. Builds never reuse shared build servers, MSBuild
 # worker nodes or the Roslyn compiler server: a worker started earlier keeps the environment it was started with, so
@@ -226,10 +235,21 @@ status=0
 python_dir="$repo_root/test/conformance/python"
 typescript_dir="$repo_root/test/conformance/typescript"
 
+# The suites append one JSON line per SDK call to NACHOS_SDK_RESULTS. A caller-supplied path is passed through
+# unchanged (not truncated, printed or deleted); otherwise the launcher owns an empty file in its work directory,
+# which the EXIT trap removes with the directory.
+sdk_results_owned=0
+if [[ -z "${NACHOS_SDK_RESULTS:-}" ]]; then
+  NACHOS_SDK_RESULTS="$work_dir/sdk-results.jsonl"
+  : > "$NACHOS_SDK_RESULTS"
+  sdk_results_owned=1
+fi
+export NACHOS_SDK_RESULTS
+
 echo "== Python (honcho-ai) ==" >&2
 if python3 -m venv "$work_dir/venv" &&
-   "$work_dir/venv/bin/python" -m pip install -q --disable-pip-version-check --require-hashes -r "$python_dir/requirements.lock"; then
-  (cd "$python_dir" && set -a && . "$env_file" && set +a && "$work_dir/venv/bin/python" -m pytest -rs) || status=1
+   "$venv_python" -m pip install -q --disable-pip-version-check --require-hashes -r "$python_dir/requirements.lock"; then
+  (cd "$python_dir" && set -a && . "$env_file" && set +a && "$venv_python" -m pytest -rs) || status=1
 else
   echo "error: installing the Python suite failed" >&2; status=1
 fi
@@ -239,6 +259,12 @@ if (cd "$typescript_dir" && npm ci --ignore-scripts --no-audit --no-fund --silen
   (cd "$typescript_dir" && set -a && . "$env_file" && set +a && node --test --test-reporter=spec) || status=1
 else
   echo "error: installing the TypeScript suite failed" >&2; status=1
+fi
+
+# Printed even when a suite failed; the suites' exit status is kept.
+if ((sdk_results_owned)); then
+  echo "== SDK call records =="
+  cat "$NACHOS_SDK_RESULTS" || true
 fi
 
 exit "$status"

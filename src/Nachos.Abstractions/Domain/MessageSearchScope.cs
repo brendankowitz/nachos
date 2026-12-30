@@ -18,8 +18,8 @@ public abstract record MessageSearchScope
 
     /// <summary>
     /// What one peer could have seen: a message is in scope when the peer has a membership of the message's session and
-    /// either sent the message itself or the membership has <c>JoinedAt &lt;= CreatedAt &lt; (LeftAt ?? forever)</c>.
-    /// Another peer's message outside the window is never in scope.
+    /// either sent the message itself or one of the membership's windows holds the message's <c>Seq</c> (spec §9.4
+    /// entries 18-19). Another peer's message outside every window is never in scope, whatever its <c>CreatedAt</c>.
     /// </summary>
     public sealed record PeerPerspective(string PeerName) : MessageSearchScope;
 }

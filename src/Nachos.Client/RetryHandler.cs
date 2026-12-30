@@ -90,9 +90,12 @@ namespace Nachos.Client;
 /// arrived, and which carries the <see cref="NachosExceptionData.RetryAfter"/> entry and message suffix when that
 /// response had a parseable <c>Retry-After</c>. A request that is never retried is sent as is, so its attempt timeout
 /// bounds only the time to response headers; its body is streamed to <see cref="HttpClient"/> after this handler
-/// returns. The caller's cancellation always wins: if the caller's token has fired, the cancellation surfaces with
-/// that token (the same instance, or a rebuilt one of the same type when its cause had to be sanitized; see above) and
-/// is never retried or reported as a timeout.
+/// returns. Chat (a route template ending in <c>chat</c>) is exempt and runs with no attempt timer, in both its JSON
+/// and its streamed form: it runs a model, so its headers can legitimately arrive after any attempt timeout, and a
+/// call that is never retried would only be failed by cutting it. Only the caller's token and
+/// <see cref="HttpClient.Timeout"/> bound it (below). The caller's cancellation always wins: if the caller's token has
+/// fired, the cancellation surfaces with that token (the same instance, or a rebuilt one of the same type when its
+/// cause had to be sanitized; see above) and is never retried or reported as a timeout.
 /// </para>
 /// <para>
 /// <b>Failure text.</b> Every exception that leaves this handler goes through <see cref="SecretRedaction.Sanitize"/>:
@@ -105,7 +108,11 @@ namespace Nachos.Client;
 /// </para>
 /// <para>
 /// <see cref="HttpClient.Timeout"/> (100 s unless changed) bounds the whole call, retries and backoff included, and
-/// is never retried: it cancels the token this handler receives, which counts as the caller's cancellation.
+/// is never retried: it cancels the token this handler receives, which counts as the caller's cancellation. It runs
+/// until <see cref="HttpClient"/>'s send returns: with <see cref="HttpCompletionOption.ResponseContentRead"/> that
+/// includes the body, with <see cref="HttpCompletionOption.ResponseHeadersRead"/> (as
+/// <see cref="NachosHttpClient.StreamChatAsync"/> sends) only the headers, so a streamed body is bounded by the
+/// caller's token alone.
 /// </para>
 /// <para>
 /// The request body is buffered once and every attempt is a fresh copy of the original request with the same headers,
@@ -234,8 +241,10 @@ public sealed class RetryHandler : DelegatingHandler
         if (!IsRetryable(request))
         {
             // Sent once, as is: the attempt timeout bounds the time to response headers only, because the body is
-            // streamed to HttpClient after this handler returns.
-            using var once = new AttemptScope(_timeProvider, _attemptTimeout, cancellationToken);
+            // streamed to HttpClient after this handler returns. Chat is exempt: it runs a model, so its headers can
+            // legitimately arrive after any attempt timeout, and cutting a call that is never retried only fails it.
+            var timeout = IsChat(request) ? Timeout.InfiniteTimeSpan : _attemptTimeout;
+            using var once = new AttemptScope(_timeProvider, timeout, cancellationToken);
             try
             {
                 return await base.SendAsync(request, once.Token).ConfigureAwait(false);
@@ -371,6 +380,9 @@ public sealed class RetryHandler : DelegatingHandler
     private static bool IsRetryable(HttpRequestMessage request) =>
         request.Options.TryGetValue(RouteTemplate, out var template) &&
         RetryClassifier.IsRetryable(request.Method, template, HasIdempotencyKey(request));
+
+    private static bool IsChat(HttpRequestMessage request) =>
+        request.Options.TryGetValue(RouteTemplate, out var template) && RetryClassifier.IsChat(template);
 
     private static bool HasIdempotencyKey(HttpRequestMessage request) =>
         request.Headers.TryGetValues(IdempotencyKeyHeader, out var values) &&

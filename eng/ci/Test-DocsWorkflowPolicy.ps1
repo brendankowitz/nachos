@@ -16,7 +16,7 @@ $fixture = Join-Path $root "artifacts/ci/docs-policy/$([guid]::NewGuid().ToStrin
 $workflows = Join-Path $fixture '.github/workflows'
 New-Item -ItemType Directory -Path $workflows -Force | Out-Null
 try {
-    foreach ($name in @('ci.yml', 'docs-validate.yml', 'docs-site.yml')) {
+    foreach ($name in @('ci.yml', 'docs-validate.yml', 'docs-site.yml', 'evals-live.yml')) {
         Copy-Item (Join-Path $root ".github/workflows/$name") $workflows
     }
     $path = Join-Path $workflows 'docs-site.yml'

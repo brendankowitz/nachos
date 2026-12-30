@@ -128,8 +128,11 @@ How a message becomes a conclusion is in [Memory formation](/nachos/concepts/mem
 
 ## Membership windows
 
-Whether a peer counts as present is decided by its membership window at the time each message is
-sent.
+Membership windows follow message arrival order (`Seq`), not `created_at`. Each window
+includes its opening sequence and excludes its closing sequence. A roster join starts at
+the session's next `Seq`; joining by appending starts at the peer's first message in that
+batch. Leaving closes the window at the next `Seq`. Rejoining opens a new window without
+discarding earlier windows.
 
 ```mermaid
 sequenceDiagram
@@ -141,14 +144,28 @@ sequenceDiagram
   Bob->>S: m2
   S->>Carol: m2 observed: Carol's view of Bob
   Note over S,Carol: Carol leaves
-  Bob->>S: m3
-  Note over S,Carol: Carol's view of Bob and Carol's search: m2 only
+  Bob->>S: m3 (backdated)
+  Note over S,Carol: Carol rejoins
+  Bob->>S: m4
+  Note over S,Carol: Carol's search can see Bob's m2 and m4, not m1 or m3
 ```
 
-The same window limits peer-perspective [search](/nachos/concepts/search/): a peer finds messages of
-its sessions sent while it was a member. Because a peer has one membership per session, joining
-again moves `JoinedAt` forward, and messages from an earlier window drop out of that peer's search.
-Conclusions already formed stay.
+Peer-perspective [search](/nachos/concepts/search/) and the message reads in
+[dialectic chat](/nachos/concepts/dialectic-chat/#what-a-chat-can-read) use the
+same windows. Another peer's message that arrives during a gap stays hidden even
+if it is backdated into an earlier window. A message that arrives inside a window
+stays visible even if backdated before the join. The observer's **own** messages
+in sessions they belong or belonged to are visible regardless of the window, but
+a session allowlist still applies.
+
+**Legacy SQL sessions.** Until the first M4 membership change or append, a session
+from an earlier build still uses the timestamp boundary: `JoinedAt <= created_at`,
+and `created_at < LeftAt` if the peer left. On that first write, Nachos freezes
+those timestamps and records the session's next `Seq` as the boundary. Messages
+below it keep the frozen timestamp rule, including its legacy backdating behavior;
+messages at or above it use sequence windows. New M4 sessions use sequence windows
+from `Seq` 1. See [Schema upgrades](/nachos/guides/schema-upgrades/#roll-out-m4-to-an-existing-sql-database)
+for the required rollout.
 
 ## Peer cards
 

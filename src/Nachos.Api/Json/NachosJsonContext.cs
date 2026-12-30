@@ -57,4 +57,12 @@ namespace Nachos.Api.Json;
 [JsonSerializable(typeof(Summary))]
 [JsonSerializable(typeof(Job))]
 [JsonSerializable(typeof(Page<Job>))]
+[JsonSerializable(typeof(DialecticOptions))]
+[JsonSerializable(typeof(DialecticResponse))]
+[JsonSerializable(typeof(DialecticStreamFrame))]
+[JsonSerializable(typeof(DialecticDelta))]
+[JsonSerializable(typeof(Evidence))]
+[JsonSerializable(typeof(EvidenceObservation))]
+[JsonSerializable(typeof(EvidenceMessageRef))]
+[JsonSerializable(typeof(EvidenceToolCall))]
 public partial class NachosJsonContext : JsonSerializerContext;

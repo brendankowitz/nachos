@@ -48,8 +48,9 @@ public interface ISessionStore
 
     /// <summary>
     /// Makes the peers active members (creating the peers if needed) and sets each one's config from the argument.
-    /// A peer that previously left is reactivated in place: <c>LeftAt = null</c>, <c>JoinedAt = now</c>, config from
-    /// the argument; a duplicate membership row is never created.
+    /// A peer that previously left is reactivated in place, config from the argument, and a new membership window opens
+    /// at the session's next <c>Seq</c>; its earlier windows are kept and a duplicate membership row is never created.
+    /// An active member keeps its open window.
     /// </summary>
     /// <exception cref="NotFoundException">The session does not exist.</exception>
     /// <exception cref="ConflictException">The workspace or the session is being deleted.</exception>
@@ -61,7 +62,7 @@ public interface ISessionStore
 
     /// <summary>
     /// Makes exactly the listed peers the active members: listed peers are added or reactivated as in
-    /// <see cref="AddPeersAsync"/>, and active members not listed get <c>LeftAt = now</c>.
+    /// <see cref="AddPeersAsync"/>, and active members not listed leave as in <see cref="RemovePeersAsync"/>.
     /// </summary>
     /// <exception cref="NotFoundException">The session does not exist.</exception>
     /// <exception cref="ConflictException">The workspace or the session is being deleted.</exception>
@@ -72,7 +73,8 @@ public interface ISessionStore
         CancellationToken ct);
 
     /// <summary>
-    /// Sets <c>LeftAt = now</c> on each named active member. Naming a peer that is not an active member is an
+    /// Each named active member leaves: its open membership window closes before the session's next <c>Seq</c> (a window
+    /// that holds no message is dropped). Naming a peer that is not an active member is an
     /// idempotent no-op.
     /// </summary>
     /// <exception cref="NotFoundException">The session does not exist.</exception>

@@ -49,7 +49,7 @@ public sealed class RequestShapeTests
             .ToArray();
 
         missing.ShouldBeEmpty();
-        typeof(INachosClient).GetMethods().Length.ShouldBe(40);
+        typeof(INachosClient).GetMethods().Length.ShouldBe(42);
     }
 
     [Fact]
@@ -898,6 +898,122 @@ public sealed class RequestShapeTests
         var ex = await Should.ThrowAsync<Exception>(() => client.ListPeersAsync("w1", null, null, new PageRequest()));
 
         ex.ShouldBeAssignableTo<System.Text.Json.JsonException>();
+    }
+
+    private const string ChatOptionsJson =
+        """{"query":"what does bob drink?","reasoning_level":"medium","stream":false,"response_format":{"type":"object"},"include_evidence":true,"session_id":"s1","target":"bob","filters":{"session_id":["s1"]}}""";
+
+    /// <summary>The manifest requires no Evidence member and only some nested ones; the omitted ones read as empty.</summary>
+    private const string SparseEvidenceJson =
+        """{"conclusions":[{"id":"c1","content":"likes tea","observer_id":"alice","observed_id":"bob","level":"explicit","created_at":"2026-10-08T12:00:00Z"}],"tool_calls":[{"tool_name":"search_conclusions"}]}""";
+
+    private static DialecticOptions ChatOptions(bool stream) => new(
+        "what does bob drink?", "medium", stream, new JsonObject { ["type"] = "object" }, IncludeEvidence: true,
+        SessionId: "s1", Target: "bob", Filters: new JsonObject { ["session_id"] = new JsonArray("s1") });
+
+    [Fact]
+    public async Task ChatAsync_Shape()
+    {
+        var (response, request) = await Send(
+            c => c.ChatAsync("w1", "alice", ChatOptions(stream: false)),
+            HttpStatusCode.OK,
+            $$"""{"content":"tea","evidence":{{SparseEvidenceJson}}}""");
+
+        AssertRequest(request, "POST", P + "/chat", "/v3/workspaces/w1/peers/alice/chat", ChatOptionsJson);
+        response.Content.ShouldBe("tea");
+        var evidence = response.Evidence.ShouldNotBeNull();
+        AssertSparseEvidence(evidence);
+    }
+
+    [Fact]
+    public async Task ChatAsync_NullContent_NoEvidence()
+    {
+        var (response, _) = await Send(c => c.ChatAsync("w1", "alice", new DialecticOptions("q")), HttpStatusCode.OK,
+            """{"content":null}""");
+
+        response.Content.ShouldBeNull();
+        response.Evidence.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task StreamChatAsync_Shape()
+    {
+        var stub = new StubHandler((_, _) => Sse(
+            "data: {\"delta\":{\"content\":\"te\"},\"done\":false}\n\n" +
+            "data: {\"delta\":{\"content\":\"a\"},\"done\":false}\n\n" +
+            "data: {\"done\":true,\"evidence\":" + SparseEvidenceJson + "}\n\n"));
+        var client = new NachosHttpClient(new HttpClient(stub), Options);
+
+        var frames = await Collect(client.StreamChatAsync("w1", "alice", ChatOptions(stream: true)));
+
+        stub.Requests.Count.ShouldBe(1);
+        AssertRequest(stub.Requests[0], "POST", P + "/chat", "/v3/workspaces/w1/peers/alice/chat",
+            ChatOptionsJson.Replace("\"stream\":false", "\"stream\":true", StringComparison.Ordinal));
+        frames.Count.ShouldBe(3);
+        frames[0].Delta.ShouldNotBeNull().Content.ShouldBe("te");
+        frames[1].Delta.ShouldNotBeNull().Content.ShouldBe("a");
+        frames[..2].ShouldAllBe(frame => !frame.Done && frame.Evidence == null);
+        frames[2].Done.ShouldBeTrue();
+        frames[2].Delta.ShouldBeNull();
+        AssertSparseEvidence(frames[2].Evidence.ShouldNotBeNull());
+    }
+
+    [Fact]
+    public async Task ChatAsync_ForcesStreamFalse()
+    {
+        var (_, request) = await Send(c => c.ChatAsync("w1", "alice", new DialecticOptions("q", Stream: true)),
+            HttpStatusCode.OK, """{"content":"a"}""");
+
+        JsonNode.Parse(request.Body!)!["stream"]!.GetValue<bool>().ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task StreamChatAsync_ForcesStreamTrue()
+    {
+        var stub = new StubHandler((_, _) => Sse("data: {\"done\":true}\n\n"));
+        var client = new NachosHttpClient(new HttpClient(stub), Options);
+
+        var frames = await Collect(client.StreamChatAsync("w1", "alice", new DialecticOptions("q", Stream: false)));
+
+        JsonNode.Parse(stub.Requests.Single().Body!)!["stream"]!.GetValue<bool>().ShouldBeTrue();
+        frames.Single().Done.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task StreamChatAsync_ErrorStatus_IsMappedBeforeAnyFrame()
+    {
+        var stub = new StubHandler((_, _) => StubHandler.Json(HttpStatusCode.NotFound,
+            """{"type":"about:blank","title":"Not Found","status":404,"detail":"Session not found."}"""));
+        var client = new NachosHttpClient(new HttpClient(stub), Options);
+
+        await Should.ThrowAsync<NotFoundException>(() => Collect(client.StreamChatAsync("w1", "alice", new DialecticOptions("q"))));
+    }
+
+    private static void AssertSparseEvidence(Evidence evidence)
+    {
+        var conclusion = evidence.Conclusions.Single();
+        conclusion.Content.ShouldBe("likes tea");
+        conclusion.SessionId.ShouldBeNull();
+        conclusion.SourceIds.ShouldNotBeNull().ShouldBeEmpty();
+        evidence.Messages.ShouldNotBeNull().ShouldBeEmpty();
+        var toolCall = evidence.ToolCalls.Single();
+        toolCall.ToolName.ShouldBe("search_conclusions");
+        toolCall.ToolInput.ShouldNotBeNull().ShouldBeEmpty();
+        evidence.ReasoningTraceId.ShouldBeNull();
+    }
+
+    private static HttpResponseMessage Sse(string body) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(body, System.Text.Encoding.UTF8, "text/event-stream") };
+
+    private static async Task<List<DialecticStreamFrame>> Collect(IAsyncEnumerable<DialecticStreamFrame> frames)
+    {
+        var collected = new List<DialecticStreamFrame>();
+        await foreach (var frame in frames)
+        {
+            collected.Add(frame);
+        }
+
+        return collected;
     }
 
     [Fact]

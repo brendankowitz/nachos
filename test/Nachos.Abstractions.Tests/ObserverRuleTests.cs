@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Observation;
 using Shouldly;
 using Xunit;
@@ -56,6 +57,79 @@ public sealed class ObserverRuleTests
         ];
 
         ObserverRule.Resolve(sender, members, At).ShouldBe(["bob", "joined-exactly", "left-later", "never-left"]);
+    }
+
+    [Theory]
+    [MemberData(nameof(Combinations))]
+    public void Resolve_BySeq_CombinesObserveMeAndObserveOthers(
+        bool? peerObserveMe, bool? sessionObserveMe, bool? aliceObservesOthers, string[] expected)
+    {
+        var sender = new PeerObservation("bob", peerObserveMe, sessionObserveMe);
+
+        ObserverRule.Resolve(sender, [new MemberWindow("alice", aliceObservesOthers, 1, null), new MemberWindow("bob", true, 1, null)], 1L)
+            .ShouldBe(expected);
+    }
+
+    [Fact]
+    public void Resolve_BySeq_OnlyMembersWhoseWindowHoldsTheSeqObserve()
+    {
+        var sender = new PeerObservation("bob", null, null);
+        MemberWindow[] windows =
+        [
+            new("joins-later", true, 6, null),
+            new("joined-exactly", true, 5, null),
+            new("left-exactly", true, 1, 5),
+            new("left-later", true, 1, 6),
+            new("earlier-window-only", true, 1, 3),
+            new("rejoined", true, 1, 3),
+            new("rejoined", true, 4, null),
+            new("not-observing", false, 1, null),
+        ];
+
+        ObserverRule.Resolve(sender, windows, 5L).ShouldBe(["bob", "joined-exactly", "left-later", "rejoined"]);
+    }
+
+    [Fact]
+    public void Resolve_BySeq_IsOrdinalSortedAndDistinct()
+    {
+        var sender = new PeerObservation("b", null, null);
+
+        ObserverRule.Resolve(
+                sender,
+                [new MemberWindow("a", true, 1, 2), new MemberWindow("B", true, 1, null), new MemberWindow("a", true, 2, null), new MemberWindow("b", true, 1, null)],
+                2L)
+            .ShouldBe(["B", "a", "b"]);
+    }
+
+    [Theory]
+    [InlineData(0L, null)]
+    [InlineData(-1L, null)]
+    [InlineData(3L, 3L)]
+    [InlineData(3L, 2L)]
+    public void MemberWindow_RejectsAnEmptyOrInvalidRange(long fromSeq, long? toSeq) =>
+        Should.Throw<ArgumentOutOfRangeException>(() => new MemberWindow("a", true, fromSeq, toSeq));
+
+    [Fact]
+    public void MemberWindow_IsHalfOpen()
+    {
+        var window = new MemberWindow("a", null, 3, 5);
+
+        window.IsActiveAt(2).ShouldBeFalse();
+        window.IsActiveAt(3).ShouldBeTrue();
+        window.IsActiveAt(4).ShouldBeTrue();
+        window.IsActiveAt(5).ShouldBeFalse();
+        new MemberWindow("a", null, 3, null).IsActiveAt(long.MaxValue).ShouldBeTrue();
+    }
+
+    [Fact]
+    public void SenderJoin_JoinSeq_IsTheSeqOfTheSendersFirstMessageInTheBatch()
+    {
+        NewMessage[] batch = [new("bob", "1", 1, null, null), new("alice", "2", 1, null, null), new("bob", "3", 1, null, null)];
+
+        SenderJoin.JoinSeq(batch, "bob", 10).ShouldBe(10);
+        SenderJoin.JoinSeq(batch, "alice", 10).ShouldBe(11);
+        Should.Throw<ArgumentException>(() => SenderJoin.JoinSeq(batch, "carol", 10));
+        Should.Throw<ArgumentException>(() => SenderJoin.JoinSeq(batch, "Bob", 10));
     }
 
     [Fact]

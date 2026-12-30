@@ -45,7 +45,9 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
         if (peers is { Count: > 0 })
         {
             await WriteAdmission.LockSessionAsync(db, workspaceName, name, session.Id, ct);
-            await Upserts.ActivateMembersAsync(db, new SessionKey(workspaceId, session.Id), peers, now, ct);
+            var key = new SessionKey(workspaceId, session.Id);
+            await MembershipWindows.FenceAsync(db, key, at: null, ct);
+            await Upserts.ActivateMembersAsync(db, key, peers, now, ct);
         }
 
         await transaction.CommitAsync(ct);
@@ -127,6 +129,7 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
 
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var session = await WriteAdmission.AdmitSessionForMembershipAsync(db, workspaceName, sessionName, ct);
+        await MembershipWindows.FenceAsync(db, session, at: null, ct);
         await Upserts.ActivateMembersAsync(db, session, peers, runtime.Clock.GetUtcNow(), ct);
         await transaction.CommitAsync(ct);
     }
@@ -144,9 +147,12 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
         var now = runtime.Clock.GetUtcNow();
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var session = await WriteAdmission.AdmitSessionForMembershipAsync(db, workspaceName, sessionName, ct);
+        await MembershipWindows.FenceAsync(db, session, at: null, ct);
         await Upserts.ActivateMembersAsync(db, session, peers, now, ct);
 
         // Every listed peer is now an active member, so "not listed" is "not among the given names".
+        var names = new JsonArray([.. peers.Keys.Select(key => (JsonNode)key)]).ToJsonString();
+        await MembershipWindows.CloseAsync(db, session, names, exceptNamed: true, ct);
         await db.Database.ExecuteSqlRawAsync(
             """
             UPDATE m SET LeftAt = @now
@@ -161,7 +167,7 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
                 SqlParameters.Time("@now", now),
                 SqlParameters.Long("@workspace", session.WorkspaceId),
                 SqlParameters.Long("@session", session.SessionId),
-                SqlParameters.LongText("@names", new JsonArray([.. peers.Keys.Select(key => (JsonNode)key)]).ToJsonString()),
+                SqlParameters.LongText("@names", names),
             ],
             ct);
         await transaction.CommitAsync(ct);
@@ -175,6 +181,9 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
 
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var session = await WriteAdmission.AdmitSessionForMembershipAsync(db, workspaceName, sessionName, ct);
+        await MembershipWindows.FenceAsync(db, session, at: null, ct);
+        var names = new JsonArray([.. peerNames.Select(name => (JsonNode)name)]).ToJsonString();
+        await MembershipWindows.CloseAsync(db, session, names, exceptNamed: false, ct);
         await db.Database.ExecuteSqlRawAsync(
             """
             UPDATE m SET LeftAt = @now
@@ -189,7 +198,7 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
                 SqlParameters.Time("@now", runtime.Clock.GetUtcNow()),
                 SqlParameters.Long("@workspace", session.WorkspaceId),
                 SqlParameters.Long("@session", session.SessionId),
-                SqlParameters.LongText("@names", new JsonArray([.. peerNames.Select(name => (JsonNode)name)]).ToJsonString()),
+                SqlParameters.LongText("@names", names),
             ],
             ct);
         await transaction.CommitAsync(ct);
@@ -285,9 +294,10 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
 
         try
         {
+            // Fenced at 1: a new session has no timestamp membership to keep (Sessions.MembershipFenceSeq).
             var inserted = await db.Sessions
                 .FromSqlRaw(
-                    "INSERT dbo.Sessions (WorkspaceId, Name, LifecycleState, Metadata, Configuration, CreatedAt) OUTPUT inserted.* VALUES (@workspace, @name, 0, @metadata, @configuration, @now)",
+                    "INSERT dbo.Sessions (WorkspaceId, Name, LifecycleState, Metadata, Configuration, CreatedAt, MembershipFenceSeq) OUTPUT inserted.* VALUES (@workspace, @name, 0, @metadata, @configuration, @now, 1)",
                     SqlParameters.Long("@workspace", workspaceId),
                     SqlParameters.Text("@name", name),
                     SqlParameters.LongText("@metadata", metadata),

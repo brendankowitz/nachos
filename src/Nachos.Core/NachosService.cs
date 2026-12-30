@@ -7,6 +7,7 @@ using Nachos.Abstractions.Json;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Configuration;
 using Nachos.Core.Context;
+using Nachos.Core.Dialectic;
 using Nachos.Core.Jobs;
 using Nachos.Core.Keys;
 using Nachos.Core.Memory;
@@ -31,6 +32,7 @@ public sealed partial class NachosService(
     HybridSearchService search,
     SessionContextService sessionContext,
     JobService jobs,
+    DialecticService dialectic,
     MessageChunker? chunker = null) : INachosClient
 {
     public async Task<Workspace> GetOrCreateWorkspaceAsync(string id, JsonObject? metadata = null,

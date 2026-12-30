@@ -11,6 +11,9 @@ internal sealed class RecordingLogs
 {
     public ConcurrentQueue<(LogLevel Level, string Message)> Entries { get; } = new();
 
+    /// <summary>The exceptions passed with those entries.</summary>
+    public ConcurrentQueue<Exception> Exceptions { get; } = new();
+
     public IReadOnlyList<string> At(LogLevel level) => [.. Entries.Where(e => e.Level == level).Select(e => e.Message)];
 }
 
@@ -26,6 +29,10 @@ internal sealed class RecordingLogger<T>(RecordingLogs logs) : ILogger<T>
         if (IsEnabled(logLevel))
         {
             logs.Entries.Enqueue((logLevel, formatter(state, exception)));
+            if (exception is not null)
+            {
+                logs.Exceptions.Enqueue(exception);
+            }
         }
     }
 }
