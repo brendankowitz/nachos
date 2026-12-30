@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Server;
 using Nachos.Abstractions;
@@ -222,9 +223,9 @@ public sealed class McpReadToolTests
         }
     }
 
-    private static AuthHost WithModel(ScriptedChatClient model)
+    private static AuthHost WithModel(ScriptedChatClient model, LogCapture? logs = null)
     {
-        var host = McpHost.Create();
+        var host = McpHost.Create(logs: logs);
         var services = host.ServicesOverride!;
         host.ServicesOverride = collection =>
         {
@@ -246,6 +247,47 @@ public sealed class McpReadToolTests
         result.GetProperty("structuredContent").GetRawText().ShouldBe(
             """{"workspace_id":"A","peer_id":"p1","target":"p1","session_id":null,"content":"p1 likes tea."}""");
         model.Requests.ShouldHaveSingleItem().Messages.ShouldContain(message => message.Text.Contains("What does p1 drink?", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("blank", 502, "unavailable: The model gave no usable answer. Try again, or word the request differently.")]
+    [InlineData("filtered", 502, "unavailable: The model gave no usable answer. Try again, or word the request differently.")]
+    [InlineData("unreachable", 503, "unavailable: A service this call depends on is unavailable. Try again later.")]
+    [InlineData("refused", 422, "invalid: The model provider's content filter refused this request.")]
+    [InlineData("broken", 500, "internal: The call failed unexpectedly.")]
+    public async Task AChatWithoutAnAnswer_SaysWhy(string failure, int rest, string expected)
+    {
+        var logs = new LogCapture();
+        using var host = WithModel(Failing(), logs);
+        await host.SeedAll();
+        logs.Entries.Clear();
+
+        var result = await Call(host, "peer_chat", new() { ["workspace_id"] = "A", ["peer_id"] = "p1", ["query"] = "tea?" });
+
+        Code(result).ShouldBe(expected);
+        // REST has logged it, and the tool adds nothing.
+        logs.Entries.Count(entry => entry.Level >= LogLevel.Error).ShouldBe(rest == 500 ? 1 : 0);
+        logs.Entries.Where(entry => entry.Category.StartsWith("Nachos.Mcp", StringComparison.Ordinal)).ShouldBeEmpty();
+
+        using var again = WithModel(Failing());
+        await again.SeedAll();
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/v3/workspaces/A/peers/p1/chat")
+        {
+            Content = new StringContent("""{"query":"tea?"}""", Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new("Bearer", AuthHost.Key("admin"));
+        using var response = await again.Http.SendAsync(request);
+        ((int)response.StatusCode).ShouldBe(rest);
+
+        ScriptedChatClient Failing() => failure switch
+        {
+            "blank" => new ScriptedChatClient().EnqueueText(" "),
+            "filtered" => new ScriptedChatClient().EnqueueResponse(new(new ChatMessage(ChatRole.Assistant, "")) { FinishReason = ChatFinishReason.ContentFilter }),
+            "unreachable" => new ScriptedChatClient().EnqueueFailure(new HttpRequestException("secret")),
+            // What the pipeline makes of a provider's refusal.
+            "refused" => new ScriptedChatClient().EnqueueFailure(new NachosValidationException("The model provider's content filter refused this request.")),
+            _ => new ScriptedChatClient().EnqueueFailure(new HttpRequestException("secret", null, System.Net.HttpStatusCode.BadRequest)),
+        };
     }
 
     [Fact]

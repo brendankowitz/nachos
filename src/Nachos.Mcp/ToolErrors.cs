@@ -53,6 +53,9 @@ internal static partial class ToolErrors
         // The server's own text stays out of every 5xx.
         ServiceUnavailableException or HttpRequestException { StatusCode: HttpStatusCode.ServiceUnavailable } =>
             Unanswered("unavailable", "A service this call depends on is unavailable.", "Try again later.", advice),
+        // Only a model's reply that is no answer: blank or filtered.
+        HttpRequestException { StatusCode: HttpStatusCode.BadGateway } =>
+            Unanswered("unavailable", "The model gave no usable answer.", "Try again, or word the request differently.", advice),
         HttpRequestException { StatusCode: >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError } =>
             ToolResult.Error("invalid", error.Message),
         HttpRequestException { StatusCode: >= HttpStatusCode.InternalServerError } => Internal(advice),

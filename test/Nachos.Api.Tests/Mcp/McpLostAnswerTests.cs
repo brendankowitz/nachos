@@ -143,7 +143,7 @@ public sealed class McpLostAnswerTests
 
     public static TheoryData<string, string> Failures => new()
     {
-        { "busy", "unavailable" }, { "too large", "too_large" }, { "503", "unavailable" }, { "service", "unavailable" },
+        { "busy", "unavailable" }, { "too large", "too_large" }, { "503", "unavailable" }, { "502", "unavailable" }, { "service", "unavailable" },
         { "500", "internal" }, { "unreadable", "internal" }, { "unexpected", "internal" },
     };
 
@@ -152,6 +152,7 @@ public sealed class McpLostAnswerTests
         "busy" => new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "secret", statusCode: System.Net.HttpStatusCode.ServiceUnavailable),
         "too large" => new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "secret"),
         "503" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.ServiceUnavailable),
+        "502" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.BadGateway),
         "service" => new ServiceUnavailableException("secret"),
         "500" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.InternalServerError),
         "unreadable" => new JsonException("secret"),
