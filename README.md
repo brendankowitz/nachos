@@ -286,7 +286,7 @@ flowchart LR
   end
   Api[Nachos.Api<br/>REST /v3 and auth]
   Core[Nachos.Core<br/>services, validation, config]
-  Worker[Nachos.Worker<br/>queue consumer and reconciler]
+  Worker[Nachos.Worker<br/>queue consumer, dream scheduler and reconciler]
   Store{{IMemoryStore}}
   Mem[(InMemory)]
   Sql[(SQL Server)]
@@ -328,13 +328,13 @@ A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScr
 
 | Limit | What you will see |
 | --- | --- |
-| Tokenizer | `token_count` uses an interim `Microsoft.ML.Tokenizers` o200k counter in ordinary-text mode. Special-token spellings such as `<\|endoftext\|>` count as ordinary text. The embedded vocabulary is checked against a pinned SHA-256 and fails closed if it is missing or altered. Quadratic work per pre-token segment, ignored cancellation, and supplementary-Unicode parity remain a release gate: [#10](https://github.com/brendankowitz/nachos/issues/10). |
+| Tokenizer | `token_count` counts `o200k_base` tokens as tiktoken 0.14.0 does, with Nachos's own managed counter. It is computed when the message or summary is written and is not recomputed, so rows from earlier builds keep their old counts. Special-token spellings such as `<\|endoftext\|>` count as ordinary text. The embedded vocabulary is checked against a pinned SHA-256 and fails closed if it is missing or altered. The release gate for the tokenizer is tracked in [#10](https://github.com/brendankowitz/nachos/issues/10). |
 | SQL filters | A metadata key longer than 4000 UTF-16 code units, or a single filter with more than 2000 SQL parameters, is rejected with `422`. A pathological unmergeable filter, or a long `contains` / `icontains` operand over repetitive text, can hit the 30 second command timeout and surface as `500` rather than `422`: [#18](https://github.com/brendankowitz/nachos/issues/18). |
 | Pre-release schema | The version stays `1` until the first release. For an existing database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` with the M5 CLI before starting any M5 host. See [Upgrade to M5](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#upgrade-to-m5), and the [M4 rollout guide](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#roll-out-m4-to-an-existing-sql-database) for older changes that also require `--approve-reviewed`. |
 
 ## Third-party licenses
 
-[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime and `Microsoft.SqlServer.Types`. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime, `Microsoft.SqlServer.Types`, the tokenizer and its Unicode 16.0.0 data. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
 
 ## Roadmap
 
