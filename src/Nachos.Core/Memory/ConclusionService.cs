@@ -71,13 +71,15 @@ public sealed partial class ConclusionService(
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(policy);
-        var text = chunker is null ? query : chunker.FirstChunk(query, ct);
-        if (text is null)
+        if (string.IsNullOrWhiteSpace(query))
         {
+            // No rows, but a workspace that does not exist is still said to be missing, as with any other query.
+            _ = await store.Workspaces.GetAsync(workspaceName, ct).ConfigureAwait(false)
+                ?? throw new NotFoundException($"Workspace '{workspaceName}' not found.");
             return [];
         }
 
-        var vector = await QueryEmbedding.EmbedAsync(embeddings, text, ct).ConfigureAwait(false);
+        var vector = await QueryEmbedding.EmbedAsync(embeddings, chunker?.FirstChunk(query, ct) ?? query, ct).ConfigureAwait(false);
         var matches = await store.Conclusions.QueryAsync(workspaceName, vector, topK, maxDistance, policy.Restrict(filter), ct)
             .ConfigureAwait(false);
         return [.. matches.Select(m => m.Conclusion).Where(policy.Allows)];

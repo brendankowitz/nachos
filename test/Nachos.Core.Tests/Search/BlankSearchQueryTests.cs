@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Core.Configuration;
 using Nachos.Core.Llm;
@@ -83,6 +84,31 @@ public sealed class BlankSearchQueryTests : IAsyncLifetime, IDisposable
         peer.Representation.ShouldBe(representation.Representation);
         session.PeerRepresentation.ShouldNotBeNull().ShouldContain("alice likes lemons");
         _generator.Inputs.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task ABlankQuery_DoesNotHideAMissingWorkspace()
+    {
+        await Should.ThrowAsync<NotFoundException>(() => Service.SearchWorkspaceAsync("nope", new WorkspaceMessageSearchOptions(Blank)));
+        await Should.ThrowAsync<NotFoundException>(() => Service.QueryConclusionsAsync("nope", new ConclusionQuery(Blank)));
+    }
+
+    [Fact]
+    public async Task WithoutAnEmbeddingGenerator_ABlankQueryIsStillAnswered()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
+        services.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
+        services.AddNachos(builder => builder.UseInMemory());
+        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+        using var scope = provider.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<NachosService>();
+        await service.GetOrCreateWorkspaceAsync(W);
+        await service.GetOrCreatePeerAsync(W, "alice");
+
+        (await service.QueryConclusionsAsync(W, new ConclusionQuery(Blank))).ShouldBeEmpty();
+        (await service.GetRepresentationAsync(W, "alice", new PeerRepresentationGet(SearchQuery: Blank)))
+            .ShouldBe(await service.GetRepresentationAsync(W, "alice", new PeerRepresentationGet()));
     }
 
     [Fact]

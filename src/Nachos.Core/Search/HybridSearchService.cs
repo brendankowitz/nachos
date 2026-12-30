@@ -33,7 +33,7 @@ public sealed class HybridSearchService(
 
     /// <summary>
     /// The <paramref name="limit"/> best visible messages of <paramref name="request"/> for <paramref name="query"/>. A
-    /// blank query finds nothing and calls nothing. A query with no word (<see cref="LexicalQuery.Terms"/>) skips lexical
+    /// blank query finds nothing and reads only that the workspace exists. A query with no word (<see cref="LexicalQuery.Terms"/>) skips lexical
     /// retrieval. Lexical retrieval reads the whole query; vector retrieval embeds only its first chunk when there is a
     /// chunker.
     /// </summary>
@@ -48,6 +48,9 @@ public sealed class HybridSearchService(
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         if (string.IsNullOrWhiteSpace(query))
         {
+            // No rows, but a workspace that does not exist is still said to be missing, as with any other query.
+            _ = await store.Workspaces.GetAsync(request.WorkspaceName, ct).ConfigureAwait(false)
+                ?? throw new NotFoundException($"Workspace '{request.WorkspaceName}' not found.");
             return [];
         }
 
