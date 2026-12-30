@@ -19,7 +19,8 @@ namespace Nachos.Core.Tests.Dialectic;
 public sealed class DialecticBudgetTests
 {
     private static readonly JsonObject Tea = new() { ["q"] = "tea" };
-    private static readonly string StoredInstruction = new('i', 20_000);
+    // Over today's token limit (one token a character here) and within the character limit, so it is counted.
+    private static readonly string StoredInstruction = new('i', 15_000);
 
     [Fact]
     public void EmptyResult_IsTheRenderedEmptyWrapper()
@@ -438,6 +439,31 @@ public sealed class DialecticBudgetTests
         var card = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem())["peer_card"].ShouldNotBeNull();
         card.AsArray().Select(entry => entry!.GetValue<string>()).ShouldBe(["drinks tea"]);
         counter.Counted.ShouldNotContain(text => text.Contains(oversized, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("custom_instructions")]
+    [InlineData("dialectic")]
+    public async Task StoredInstructionOverTheCharacterLimit_IsRefusedUncounted(string setting)
+    {
+        var counter = new RecordingCharCounter();
+        using var f = await new DialecticFixture(counter).SeedAsync();
+        // Within any token budget, so only the character limit can refuse it.
+        var instruction = new string('i',
+            f.Nachos.Deriver.MaxCustomInstructionsTokens * InputLimits.MaxInstructionCharactersPerToken + 1);
+        f.Nachos.Dialectic.MaxInputTokens = 200_000;
+        await f.Memory.Store.Workspaces.UpdateAsync(MemoryFixture.W, null, setting == "dialectic"
+            ? new JsonObject { ["dialectic"] = new JsonObject { ["custom_instructions"] = instruction } }
+            : new JsonObject { ["custom_instructions"] = instruction }, CancellationToken.None);
+
+        var thrown = await Should.ThrowAsync<InvalidOperationException>(() => f.AnswerAsync());
+
+        thrown.Message.ShouldContain("Nachos:Deriver:MaxCustomInstructionsTokens");
+        f.Chat.Requests.ShouldBeEmpty();
+        counter.Counted.ShouldNotContain(text => text.Contains(instruction, StringComparison.Ordinal));
+        var logged = f.Memory.Logs.At(LogLevel.Error).ShouldHaveSingleItem();
+        logged.ShouldContain("custom_instructions");
+        logged.ShouldContain("workspace");
     }
 
     [Theory]

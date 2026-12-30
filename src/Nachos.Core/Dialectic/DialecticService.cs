@@ -747,8 +747,26 @@ public sealed partial class DialecticService
             }
             .Where(instruction => !string.IsNullOrWhiteSpace(instruction.Value.Value))
             .Select(instruction => new Instruction(instruction.Setting, instruction.Value.Source, instruction.Value.Value!,
-                _tokenCounter.Count(instruction.Value.Value!))),
+                CountInstruction(instruction.Setting, instruction.Value.Source, instruction.Value.Value!))),
     ];
+
+    /// <summary>
+    /// The tokens of a stored instruction. Its characters are checked first, as a write checks them: counting a very long
+    /// text stored before that limit, or by another writer, can take time that grows with the square of its length.
+    /// </summary>
+    private int CountInstruction(string setting, string source, string text)
+    {
+        var maxCharacters = (long)_maxInstructionTokens * InputLimits.MaxInstructionCharactersPerToken;
+        if (!InputLimits.Exceeds(text, (int)Math.Min(maxCharacters, int.MaxValue)))
+        {
+            return _tokenCounter.Count(text);
+        }
+
+        LogStoredInstructionTooLong(setting, source, maxCharacters);
+        throw new InvalidOperationException(
+            $"A stored custom instruction is longer than the {maxCharacters} characters that " +
+            "Nachos:Deriver:MaxCustomInstructionsTokens allows. Shorten the instruction.");
+    }
 
     private static IReadOnlyCollection<string> ToolNames(ReasoningLevel level, DialecticLevelOptions options) =>
         options.Tools ?? (level == ReasoningLevel.Minimal ? DialecticToolNames.Minimal : DialecticToolNames.All);
@@ -803,6 +821,9 @@ public sealed partial class DialecticService
 
     [GeneratedRegex(@"^## Retry\r?$", RegexOptions.Multiline)]
     private static partial Regex RetrySection();
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "The stored {Setting} at the {Level} level is over the {MaxCharacters} characters that Nachos:Deriver:MaxCustomInstructionsTokens allows; dialectic requests are refused until it is shortened.")]
+    private partial void LogStoredInstructionTooLong(string setting, string level, long maxCharacters);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "The stored {Setting} at the {Level} level is {Tokens} tokens, over today's Nachos:Deriver:MaxCustomInstructionsTokens of {Limit}; a dialectic request did not fit Nachos:Dialectic:MaxInputTokens with it.")]
     private partial void LogStoredInstructionOverLimit(string setting, string level, int tokens, int limit);
