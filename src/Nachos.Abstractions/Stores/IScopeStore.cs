@@ -53,6 +53,20 @@ public interface IScopeStore
     Task<Page<SessionRecord>> ListSessionsAsync(
         string workspaceName, string name, PageRequest page, CancellationToken ct);
 
+    /// <summary>
+    /// The workspace's sessions that are members of <paramref name="memberOf"/>, or of no scope when it is null, in the
+    /// session list's order and with its filters.
+    /// </summary>
+    /// <exception cref="NotFoundException">The named scope does not exist.</exception>
+    Task<Page<SessionRecord>> FilterSessionsAsync(
+        string workspaceName, string? memberOf, FilterNode? filter, PageRequest page, CancellationToken ct);
+
+    /// <summary>
+    /// The scopes each named session is a current member of, ordinally. A session in none, or unknown, has no entry.
+    /// </summary>
+    Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> ListScopeNamesAsync(
+        string workspaceName, IReadOnlyCollection<string> sessionNames, CancellationToken ct);
+
     /// <summary>The backfill of each current member, without sessions being deleted, by session name, ordinally.</summary>
     /// <exception cref="NotFoundException">The scope does not exist.</exception>
     Task<IReadOnlyList<ScopeBackfillStatus>> ListBackfillsAsync(string workspaceName, string name, CancellationToken ct);

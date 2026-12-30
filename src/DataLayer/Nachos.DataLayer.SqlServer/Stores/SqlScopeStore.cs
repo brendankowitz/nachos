@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -155,6 +156,57 @@ internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
             ct);
     }
 
+    public async Task<Page<SessionRecord>> FilterSessionsAsync(
+        string workspaceName, string? memberOf, FilterNode? filter, PageRequest page, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        var (where, parameters) = SqlFilterCompiler.Compile(filter, ResourceKind.Session, "t");
+        await using var db = await runtime.OpenAsync(ct);
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
+        var membership = "NOT EXISTS (SELECT 1 FROM dbo.ScopeSessions AS m WHERE m.WorkspaceId = @workspace AND m.SessionId = t.Id AND m.RemovedAt IS NULL)";
+        var scoped = new List<SqlParameter> { SqlParameters.Long("@workspace", workspaceId) };
+        if (memberOf is not null)
+        {
+            var scope = await FindAsync(db, workspaceId, memberOf, ct) ?? throw NotFound(workspaceName, memberOf);
+            membership = "t.LifecycleState <> 2 AND EXISTS (SELECT 1 FROM dbo.ScopeSessions AS m WHERE m.ScopeId = @scope AND m.SessionId = t.Id AND m.RemovedAt IS NULL)";
+            scoped.Add(SqlParameters.Long("@scope", scope.Id));
+        }
+
+        var rows = db.Sessions
+            .FromSqlRaw(
+                string.Concat("SELECT * FROM dbo.Sessions AS t WHERE t.WorkspaceId = @workspace AND ", membership, " AND ", where),
+                [.. scoped, .. parameters])
+            .AsNoTracking();
+        return await Paging.ToFilteredPageAsync(
+            rows, page, SqlSessionStore.InCreationOrder, session => session.ToRecord(workspaceName), ct);
+    }
+
+    public async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> ListScopeNamesAsync(
+        string workspaceName, IReadOnlyCollection<string> sessionNames, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(sessionNames);
+        await using var db = await runtime.OpenAsync(ct);
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
+        var rows = await db.Database
+            .SqlQueryRaw<ScopeNameRow>(
+                """
+                SELECT s.Name AS SessionName, t.Name AS ScopeName
+                FROM OPENJSON(@names) WITH (Name nvarchar(512) '$') AS n
+                JOIN dbo.Sessions AS s ON s.WorkspaceId = @workspace AND s.Name = n.Name AND DATALENGTH(s.Name) = DATALENGTH(n.Name)
+                JOIN dbo.ScopeSessions AS m ON m.WorkspaceId = s.WorkspaceId AND m.SessionId = s.Id AND m.RemovedAt IS NULL
+                JOIN dbo.Scopes AS t ON t.Id = m.ScopeId
+                WHERE s.LifecycleState <> 2
+                """,
+                SqlParameters.LongText("@names", JsonSerializer.Serialize(sessionNames.Distinct(StringComparer.Ordinal))),
+                SqlParameters.Long("@workspace", workspaceId))
+            .ToListAsync(ct);
+        return rows.GroupBy(row => row.SessionName, StringComparer.Ordinal).ToDictionary(
+            group => group.Key,
+            group => (IReadOnlyList<string>)[.. group.Select(row => row.ScopeName).Order(StringComparer.Ordinal)],
+            StringComparer.Ordinal);
+    }
+
     public async Task<IReadOnlyList<ScopeBackfillStatus>> ListBackfillsAsync(
         string workspaceName, string name, CancellationToken ct)
     {
@@ -306,6 +358,13 @@ internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
         public SessionEntity Session { get; set; } = null!;
 
         public DateTimeOffset AddedAt { get; set; }
+    }
+
+    private sealed class ScopeNameRow
+    {
+        public string SessionName { get; set; } = string.Empty;
+
+        public string ScopeName { get; set; } = string.Empty;
     }
 
     private sealed class BackfillRow

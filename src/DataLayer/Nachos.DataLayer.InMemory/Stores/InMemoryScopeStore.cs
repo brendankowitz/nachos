@@ -114,6 +114,70 @@ internal sealed class InMemoryScopeStore(InMemoryState state) : IScopeStore
             },
             ct);
 
+    public Task<Page<SessionRecord>> FilterSessionsAsync(
+        string workspaceName, string? memberOf, FilterNode? filter, PageRequest page, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                var workspace = state.RequireWorkspace(workspaceName);
+                var prepared = InMemoryFilterEvaluator.Prepare(filter);
+                lock (workspace.Gate)
+                {
+                    IEnumerable<SessionEntry> sessions;
+                    if (memberOf is null)
+                    {
+                        var scoped = workspace.Scopes.Values
+                            .SelectMany(scope => scope.Members.Where(member => member.Value.RemovedAt is null).Select(member => member.Key))
+                            .ToHashSet(StringComparer.Ordinal);
+                        sessions = workspace.Sessions.Values.Where(session => !scoped.Contains(session.Record.Name));
+                    }
+                    else
+                    {
+                        sessions = Current(workspace, Require(workspace, memberOf)).Select(member => member.Session);
+                    }
+
+                    var rows = sessions
+                        .Where(session => session.Matches(prepared))
+                        .OrderBy(session => session.Record.CreatedAt)
+                        .ThenBy(session => session.Order);
+                    return Paging.ToPage(rows, page, session => JsonCopy.Out(session.Record));
+                }
+            },
+            ct);
+
+    public Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> ListScopeNamesAsync(
+        string workspaceName, IReadOnlyCollection<string> sessionNames, CancellationToken ct) =>
+        state.Run<IReadOnlyDictionary<string, IReadOnlyList<string>>>(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(sessionNames);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+                    foreach (var name in sessionNames.Distinct(StringComparer.Ordinal))
+                    {
+                        if (!workspace.Sessions.TryGetValue(name, out var session) || session.IsDeleting)
+                        {
+                            continue;
+                        }
+
+                        var scopes = workspace.Scopes.Values
+                            .Where(scope => scope.Members.TryGetValue(name, out var member) && member.RemovedAt is null)
+                            .Select(scope => scope.Name)
+                            .Order(StringComparer.Ordinal)
+                            .ToArray();
+                        if (scopes.Length > 0)
+                        {
+                            result.Add(name, scopes);
+                        }
+                    }
+
+                    return result;
+                }
+            },
+            ct);
+
     public Task<IReadOnlyList<ScopeBackfillStatus>> ListBackfillsAsync(
         string workspaceName, string name, CancellationToken ct) =>
         state.Run<IReadOnlyList<ScopeBackfillStatus>>(
