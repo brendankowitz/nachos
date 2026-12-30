@@ -600,10 +600,8 @@ public sealed partial class DialecticService
         var before = budget.Remaining;
         var limit = _settings.MaxToolCallsPerRound;
         var overLimit = $"at most {limit} tool calls run in one round; this call was not run";
-        // A call that may run is reserved at the longer of the two answers it can get without running.
-        var mayRun = _tokenCounter.Count(BoundDialecticTool.NotRunResult) > _tokenCounter.Count(BoundDialecticTool.EmptyResult)
-            ? BoundDialecticTool.NotRunResult
-            : BoundDialecticTool.EmptyResult;
+        // A call that may run is reserved at the longest answer it can get without sending a row.
+        var mayRun = BoundDialecticTool.LongestResultWithoutRows(_tokenCounter);
         var planned = calls.Select((call, index) =>
         {
             // A call that will not run is answered with a fixed error; one that may run is held until it does.
