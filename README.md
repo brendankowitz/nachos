@@ -76,6 +76,13 @@ See [Dialectic chat and reasoning levels](https://brendankowitz.github.io/nachos
 
 See [Dreaming](https://brendankowitz.github.io/nachos/concepts/dreaming/).
 
+### 🔧 MCP server
+
+- **Memory as tools.** An MCP client can use the same memory at `/mcp` on the API, or through `nachos mcp` on your machine. The API authorizes every call with the caller's own key.
+- **Deletes and dreams are off** until you turn them on.
+
+See [Connect an MCP client](https://brendankowitz.github.io/nachos/guides/mcp/).
+
 ### 🧩 Embeddable .NET library
 
 - In-process hosting with `AddNachos` and a scoped `INachosClient`.
