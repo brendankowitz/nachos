@@ -444,7 +444,7 @@ forward, even when the clock has not advanced.
   - `test/Nachos.Core.Tests/Dreaming/DreamAgentLoopTests.cs`: `AReadAndADeleteInOneReplyDoNotCountAsRead`
   - `test/Nachos.Core.Tests/Dreaming/OmniHandlerTests.cs`: `CardConflictIsPartiallySucceeded`
   - `test/Nachos.Core.Tests/Dreaming/DreamEvidenceHandlerTests.cs`: `TheRemovalCapCoversBothOmniSpecialists`, `TheTotalRemovalCapCoversBothOmniSpecialists`, `ACoveringRefreshDropsAnyNumberOfEntriesThatLostEvidence`
-  - `test/Nachos.Core.Tests/Dreaming/CardRefreshHandlerTests.cs`: `AConclusionChangedSinceTheModelReadItCannotBeDeleted`
+  - `test/Nachos.Core.Tests/Dreaming/CardRefreshHandlerTests.cs`: `AConclusionChangedSinceTheModelReadItCannotBeDeleted`, `RebuildStartsFromAnEmptyCard`
   - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitKeepsATargetEnrichedSinceItsDeletionWasStaged`, `CommitSkipsATombstoneWhoseReplacementIsGone`, `CommitLeavesTheCardWhenASourceIsGone`, `CardWriteWithStaleExpectedTimestampIsDropped`, `EveryCardWriteMovesUpdatedAtForward`, `CardWrittenWithoutTheClockAdvancingIsNotOverwrittenByADream`, `ClearingLostEntriesMovesUpdatedAtForward`
   - `test/Nachos.Core.Tests/Dreaming/PeerCardCreateTests.cs`: `OmniWithoutCreateOffersNoCardToolAndSucceeds`
 - **Providers:** Both for the commit checks. In-memory for the others.
