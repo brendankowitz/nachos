@@ -109,6 +109,18 @@ no `Model` of its own is given the chat deployment, but a profile configured wit
 run's environment) keeps it, and the agents routed to that profile call that deployment instead. The results record the
 guarded deployments in `model_deployments`, and what actually answered in `usage[].model`.
 
+**A live run is public.** This repository is public, so
+[any signed-in GitHub user can download](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+the `evals-live-results` artifact, and can read the run's logs. The results hold the answers, the token counts and the
+deployment and model names. The logs show the endpoint, the deployment names and the Azure client, tenant and subscription
+IDs, because the workflow reads them as variables, which
+[GitHub renders unmasked](https://docs.github.com/en/actions/concepts/workflows-and-actions/variables); a failed run can
+also print a provider's error message. GitHub
+[redacts secrets from workflow logs](https://docs.github.com/en/actions/concepts/security/secrets), without guaranteeing
+it, and that does nothing for the files in an artifact. The reviewed workflow reads no secrets, so keeping a value out of
+the logs takes storing it as a secret and changing the workflow and its reviewed profile to read it. Use names you are
+content to publish.
+
 The owner runs it by dispatching `.github/workflows/evals-live.yml` from `main` (inputs `corpora`, default `all`, and `levels`,
 default `low`). Its single job runs in the `azure-live` GitHub environment.
 

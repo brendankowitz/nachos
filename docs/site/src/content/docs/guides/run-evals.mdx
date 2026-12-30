@@ -43,6 +43,18 @@ invalid arguments and `3` if live mode is refused.
 `NACHOS_EVALS_LIVE_APPROVED` or create, store or rotate its credentials. The owner's live
 run uses Azure OpenAI and a model judge to score answers and derived explicit conclusions.
 
+**A live run is public.** This repository is public, so
+[any signed-in GitHub user can download](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+the `evals-live-results` artifact, and can read the run's logs. The results hold the answers, the token counts and the
+deployment and model names. The logs show the endpoint, the deployment names and the Azure client, tenant and subscription
+IDs, because the workflow reads them as variables, which
+[GitHub renders unmasked](https://docs.github.com/en/actions/concepts/workflows-and-actions/variables); a failed run can
+also print a provider's error message. GitHub
+[redacts secrets from workflow logs](https://docs.github.com/en/actions/concepts/security/secrets), without guaranteeing
+it, and that does nothing for the files in an artifact. The reviewed workflow reads no secrets, so keeping a value out of
+the logs takes storing it as a secret and changing the workflow and its reviewed profile to read it. Use names you are
+content to publish.
+
 Before any dispatch, the owner configures the `azure-live` environment in repository
 **Settings > Environments**:
 
