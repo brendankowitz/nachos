@@ -14,8 +14,9 @@ internal static class OutputPipe
         {
             new Thread(() =>
             {
-                // No event is asked for, so only an error, which is always reported, ends the wait.
-                if (Libc.Wait(descriptor, Libc.Events.None) is not null)
+                // No event is asked for, so only an error ends the wait. A system may also answer that it cannot watch this kind
+                // of descriptor (POLLNVAL). That says nothing about the reader, so the watch is over without a result.
+                if (Libc.Wait(descriptor, Libc.Events.None) is { } found && (found & (Libc.Events.Error | Libc.Events.HungUp)) != 0)
                 {
                     closed.SetResult();
                 }

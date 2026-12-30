@@ -70,4 +70,15 @@ public sealed partial class StandardStreamTests
 
         await closed.WaitAsync(Limit);
     }
+
+    // As a system may answer for a terminal or a device: it cannot tell, which is not that the reader is gone.
+    [Fact]
+    public async Task TheWatchOfWhatCannotBeWatched_NeverEnds()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        var closed = OutputPipe.Closed(int.MaxValue);
+
+        (await Task.WhenAny(closed, Task.Delay(TimeSpan.FromSeconds(0.5)))).ShouldNotBe(closed);
+    }
 }
