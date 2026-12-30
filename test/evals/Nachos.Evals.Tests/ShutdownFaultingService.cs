@@ -13,9 +13,20 @@ internal sealed class ShutdownFaultingService(bool workFaults, bool stopFails) :
     public const string WorkFault = "the work failed once it was asked to stop";
     public const string StopFault = "the stop failed";
 
+    private readonly TaskCompletionSource _workBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool _disposed;
 
     public bool Disposed => _disposed;
+
+    /// <summary>
+    /// Returns once the work has begun. On .NET 10 a <see cref="BackgroundService"/> stopped before its work was scheduled
+    /// cancels it unrun, so it would never fault.
+    /// </summary>
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await base.StartAsync(cancellationToken).ConfigureAwait(false);
+        await _workBegan.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
@@ -34,6 +45,7 @@ internal sealed class ShutdownFaultingService(bool workFaults, bool stopFails) :
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        _workBegan.TrySetResult();
         await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         if (workFaults)
         {
