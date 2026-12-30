@@ -54,6 +54,10 @@ database instead.
    `--approve-reviewed` only after you have reviewed and accepted them.
 4. Start the M4 API and worker only after the upgrade succeeds.
 
+Do not run an older build against an upgraded database, not even to roll back:
+its purge does not know the `SessionPeerWindows` table and would fail on that
+table's foreign key.
+
 The pre-release schema version remains `1`. The startup gate does not deploy
 changes just because a version-1 database is missing M4 objects; it refuses a
 database missing an expected table. Do not skip the manual upgrade based on the
