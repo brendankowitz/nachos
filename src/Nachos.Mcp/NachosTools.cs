@@ -96,6 +96,7 @@ internal sealed class NachosTools(ToolClient client)
                 ["token_count"] = message.TokenCount,
                 ["content"] = message.Content,
             })]),
-        }, "messages", "peer_representation", "summary", "peer_card");
+            // Oldest first, and the newest matter most for going on with the session.
+        }, new("messages", KeepsEnd: true), "peer_representation", "summary", "peer_card");
     }
 }

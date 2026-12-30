@@ -21,30 +21,36 @@ internal static class ToolResult
     // The result is JSON for a model, never markup, so text outside ASCII is not worth escaping (it would cost six times its length).
     private static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
+    /// <summary>A member that may be shortened. A list loses its last entries, or its first when it keeps its end.</summary>
+    internal readonly record struct Part(string Name, bool KeepsEnd = false)
+    {
+        public static implicit operator Part(string name) => new(name);
+    }
+
     /// <param name="data">The result.</param>
     /// <param name="trimmable">
     /// The members to shorten when the result is over <see cref="MaxCharacters"/>, the most expendable first. Each keeps an
     /// equal share, so that one huge member does not empty the others. Everything else must be small (ids and counts), so
     /// that shortening these always makes it fit.
     /// </param>
-    public static CallToolResult Success(JsonObject data, params string[] trimmable) => Create(data, trimmable, isError: false);
+    public static CallToolResult Success(JsonObject data, params Part[] trimmable) => Create(data, trimmable, isError: false);
 
     public static CallToolResult Error(string code, string detail) =>
         Create(new JsonObject { ["code"] = code, ["detail"] = detail }, ["detail"], isError: true);
 
-    private static CallToolResult Create(JsonObject data, string[] trimmable, bool isError)
+    private static CallToolResult Create(JsonObject data, Part[] trimmable, bool isError)
     {
         var text = data.ToJsonString(Json);
         if (text.Length > MaxCharacters)
         {
             data["truncated"] = true;
             // At their longest for now, so that shortening leaves room for them.
-            data["cut"] = new JsonObject(trimmable.Select(name => KeyValuePair.Create(name, (JsonNode?)Characters)));
-            data["omitted"] = new JsonObject(trimmable.Select(name => KeyValuePair.Create(name, (JsonNode?)int.MaxValue)));
+            data["cut"] = new JsonObject(trimmable.Select(part => KeyValuePair.Create(part.Name, (JsonNode?)Characters)));
+            data["omitted"] = new JsonObject(trimmable.Select(part => KeyValuePair.Create(part.Name, (JsonNode?)int.MaxValue)));
             JsonObject cut = [], omitted = [];
             // One share more than there are members, for everything else.
             var share = MaxCharacters / (trimmable.Length + 1);
-            foreach (var name in trimmable)
+            foreach (var (name, keepsEnd) in trimmable)
             {
                 var excess = Math.Min(Length(data) - MaxCharacters, Length(data[name]) - share);
                 if (excess <= 0)
@@ -53,7 +59,7 @@ internal static class ToolResult
                 }
 
                 cut[name] = Characters;
-                if (Trim(data, name, excess) is > 0 and var dropped)
+                if (Trim(data, name, excess, keepsEnd) is > 0 and var dropped)
                 {
                     omitted[name] = dropped;
                 }
@@ -86,17 +92,15 @@ internal static class ToolResult
 
     /// <summary>Shortens one member by at least <paramref name="excess"/> characters of JSON, or as far as it goes.</summary>
     /// <returns>How many entries were dropped from the member.</returns>
-    private static int Trim(JsonObject owner, string name, int excess)
+    private static int Trim(JsonObject owner, string name, int excess, bool keepsEnd = false)
     {
         var dropped = 0;
         switch (owner[name])
         {
             case JsonArray list:
-                // Messages are oldest first and the newest matter most; any other list keeps its start.
-                var fromStart = name == "messages";
                 while (excess > 0 && list.Count > 1)
                 {
-                    var index = fromStart ? 0 : list.Count - 1;
+                    var index = keepsEnd ? 0 : list.Count - 1;
                     excess -= Length(list[index]) + 1;
                     list.RemoveAt(index);
                     dropped++;

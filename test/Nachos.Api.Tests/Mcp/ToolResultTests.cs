@@ -83,13 +83,32 @@ public sealed class ToolResultTests
     {
         var messages = new JsonArray([.. Enumerable.Range(0, 100).Select(i => Message(i, new string('x', 1_000)))]);
         var json = Read(ToolResult.Success(new JsonObject { ["peer_representation"] = "kept", ["messages"] = messages },
-            "messages", "peer_representation"));
+            new("messages", KeepsEnd: true), "peer_representation"));
 
         var ids = json.GetProperty("messages").EnumerateArray().Select(m => m.GetProperty("id").GetString()).ToArray();
         ids.Length.ShouldBeInRange(50, 60);
         Lost(json).ShouldBe($"messages:{100 - ids.Length} messages:chars");
         ids.ShouldBe(Enumerable.Range(100 - ids.Length, ids.Length).Select(i => $"m{i}"));
         json.GetProperty("peer_representation").GetString().ShouldBe("kept");
+    }
+
+    // The tool decides, not the name of the member.
+    [Theory]
+    [InlineData("messages", false)]
+    [InlineData("messages", true)]
+    [InlineData("conclusions", false)]
+    [InlineData("conclusions", true)]
+    public void AList_LosesItsLastEntries_UnlessTheToolKeepsItsEnd(string name, bool keepsEnd)
+    {
+        var entries = new JsonArray([.. Enumerable.Range(0, 100).Select(i => Message(i, new string('x', 1_000)))]);
+        var data = new JsonObject { [name] = entries };
+
+        var json = Read(keepsEnd ? ToolResult.Success(data, new ToolResult.Part(name, KeepsEnd: true)) : ToolResult.Success(data, name));
+
+        var ids = json.GetProperty(name).EnumerateArray().Select(entry => entry.GetProperty("id").GetString()).ToArray();
+        ids.Length.ShouldBeInRange(25, 60);
+        ids.ShouldBe(Enumerable.Range(keepsEnd ? 100 - ids.Length : 0, ids.Length).Select(i => $"m{i}"));
+        Lost(json).ShouldBe($"{name}:{100 - ids.Length} {name}:chars");
     }
 
     [Fact]
@@ -101,7 +120,7 @@ public sealed class ToolResultTests
             ["peer_representation"] = new string('\u0002', 100_000),
             ["peer_card"] = new JsonArray(new string('a', 100_000), new string('b', 100_000)),
             ["messages"] = new JsonArray(Message(1, new string('x', 100_000)), Message(2, new string('y', 100_000))),
-        }, "messages", "peer_representation", "summary", "peer_card"));
+        }, new("messages", KeepsEnd: true), "peer_representation", "summary", "peer_card"));
 
         Lost(json).ShouldBe("messages:1 peer_card:1 messages:chars peer_representation:chars summary:chars peer_card:chars");
         json.GetProperty("messages").EnumerateArray().Single().GetProperty("id").GetString().ShouldBe("m2");
@@ -127,7 +146,7 @@ public sealed class ToolResultTests
     {
         for (var size = ToolResult.MaxCharacters - 300; size < ToolResult.MaxCharacters + 300; size++)
         {
-            string[] parts = ["messages", "peer_representation", "summary", "peer_card"];
+            ToolResult.Part[] parts = [new("messages", KeepsEnd: true), "peer_representation", "summary", "peer_card"];
             var data = new JsonObject
             {
                 ["messages"] = new JsonArray([.. Enumerable.Range(0, 15).Select(i => Message(i, new string('x', 1_000)))]),
@@ -154,7 +173,7 @@ public sealed class ToolResultTests
         using var host = McpHost.Create();
         await using var mcp = await host.Connect(AuthHost.Key("admin"));
 
-        mcp.ServerInstructions.ShouldNotBeNull().ShouldContain("messages lose the oldest first");
+        mcp.ServerInstructions.ShouldNotBeNull().ShouldContain("session_get_context lose the oldest first, every other list its last entries");
         foreach (var member in new[] { "\"truncated\"", "\"cut\"", "\"omitted\"" }) mcp.ServerInstructions.ShouldContain(member);
         (await mcp.ListToolsAsync()).Single(tool => tool.Name == "session_get_context").Description.ShouldContain("the oldest messages are left out first");
     }
@@ -184,7 +203,7 @@ public sealed class ToolResultTests
         {
             ["peer_representation"] = new string('r', 500_000),
             ["messages"] = messages,
-        }, "messages", "peer_representation"));
+        }, new("messages", KeepsEnd: true), "peer_representation"));
 
         json.GetProperty("messages").GetArrayLength().ShouldBeInRange(15, 25);
         json.GetProperty("messages").EnumerateArray().Last().GetProperty("id").GetString().ShouldBe("m99");
