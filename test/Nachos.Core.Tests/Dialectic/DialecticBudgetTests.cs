@@ -142,15 +142,15 @@ public sealed class DialecticBudgetTests
         var arguments = new JsonObject { ["q"] = new string('a', 300) };
         var reserve = DialecticPrompts.Measure(counter,
             DialecticPrompts.Round([(DialecticToolNames.SearchMessages, arguments), (DialecticToolNames.GrepMessages, arguments)],
-                BoundDialecticTool.EmptyResult));
-        // Each call's empty result is reserved; running a call replaces it with its actual result.
-        var empty = counter.Count(BoundDialecticTool.EmptyResult);
+                BoundDialecticTool.NotRunResult));
+        // Each call is reserved at its "not run" text; running a call replaces it with its actual result.
+        var held = counter.Count(BoundDialecticTool.NotRunResult);
         var firstGrowth = counter.Count(new JsonObject
         {
             ["conclusions"] = new JsonArray(),
             ["messages"] = new JsonArray([.. firstRows.Select(JsonNode (m) => ToolProjection.Message(m))]),
-        }.ToJsonString(DialecticPrompts.ModelText)) - empty;
-        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - empty;
+        }.ToJsonString(DialecticPrompts.ModelText)) - held;
+        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - held;
         // Above the reserve: room for every row of the first result, and one token less than the error then needs.
         var spare = firstGrowth + errorGrowth - 1;
         firstGrowth.ShouldBeGreaterThan(0);
@@ -209,14 +209,14 @@ public sealed class DialecticBudgetTests
             (DialecticToolNames.GetMessagesByDateRange, arguments),
             (DialecticToolNames.GrepMessages, arguments),
         ];
-        var reserve = DialecticPrompts.Measure(counter, DialecticPrompts.Round(calls, BoundDialecticTool.EmptyResult));
-        var empty = counter.Count(BoundDialecticTool.EmptyResult);
+        var reserve = DialecticPrompts.Measure(counter, DialecticPrompts.Round(calls, BoundDialecticTool.NotRunResult));
+        var held = counter.Count(BoundDialecticTool.NotRunResult);
         int Growth(MessageRecord[] rows) => counter.Count(new JsonObject
         {
             ["conclusions"] = new JsonArray(),
             ["messages"] = new JsonArray([.. rows.Select(JsonNode (m) => ToolProjection.Message(m))]),
-        }.ToJsonString(DialecticPrompts.ModelText)) - empty;
-        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - empty;
+        }.ToJsonString(DialecticPrompts.ModelText)) - held;
+        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - held;
         // Both successful calls return every row; the third call's argument error is one token over what is left.
         f.Nachos.Dialectic.MaxInputTokens =
             prompts.Fixed(counter, DialecticPrompts.Document(DialecticFixture.Query, "low", null), f.Tools, PadFixedPart(f))
@@ -248,8 +248,8 @@ public sealed class DialecticBudgetTests
         f.Tools.AddRange([search, grep]);
         var arguments = new JsonObject { ["q"] = new string('a', 300) };
         (string, JsonObject)[] calls = [(DialecticToolNames.SearchMessages, arguments), (DialecticToolNames.GrepMessages, arguments)];
-        var round = DialecticPrompts.Round(calls, BoundDialecticTool.EmptyResult);
-        var jsonAlone = DialecticPrompts.Measure(counter, [round[0]]) + 2 * counter.Count(BoundDialecticTool.EmptyResult);
+        var round = DialecticPrompts.Round(calls, BoundDialecticTool.NotRunResult);
+        var jsonAlone = DialecticPrompts.Measure(counter, [round[0]]) + 2 * counter.Count(BoundDialecticTool.NotRunResult);
         var asMessages = DialecticPrompts.Measure(counter, round);
         var remaining = asMessages - 1;
         jsonAlone.ShouldBeLessThanOrEqualTo(remaining);
@@ -450,8 +450,39 @@ public sealed class DialecticBudgetTests
         }
 
         search.Received.ShouldHaveSingleItem();
-        f.Chat.Requests[^1].Messages.Single(m => m.Role == ChatRole.Tool)
-            .Contents.OfType<FunctionResultContent>().Count().ShouldBe(3);
+        // Not an empty result, which the model could read as "nothing is stored".
+        var results = f.Chat.Requests[^1].Messages.Single(m => m.Role == ChatRole.Tool)
+            .Contents.OfType<FunctionResultContent>().Select(r => (string)r.Result!).ToList();
+        results.Count.ShouldBe(3);
+        results.Skip(1).ShouldAllBe(r => r == """{"error":"this call was not run: the input budget is used up"}""");
+    }
+
+    /// <summary>Every call of a round is reserved at its "not run" text, the longer of the two it can be answered with unrun.</summary>
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(-1, 0)]
+    public async Task RoundReservesEveryCallAtTheNotRunText(int slack, int executed)
+    {
+        var counter = new CharTokenCounter();
+        var prompts = await DialecticPrompts.CaptureAsync();
+        using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
+        // A prefetched row, so that there is evidence to synthesize from whether or not the round is admitted.
+        var row = await f.Memory.AddAsync("likes tea");
+        var messages = Enumerable.Range(0, 40).Select(i => ToolKit.Message($"m{i}", new string('m', 100))).ToList();
+        var search = new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult([], messages));
+        f.Tools.Add(search);
+        var fixedTokens = prompts.Fixed(counter, DialecticPrompts.Document(DialecticFixture.Query, "low", null), f.Tools, PadFixedPart(f))
+            + DialecticPrompts.RowTokens(counter, row);
+        (string, JsonObject)[] calls = [.. Enumerable.Repeat((DialecticToolNames.SearchMessages, Tea), 3)];
+        var reserve = DialecticPrompts.Measure(counter, DialecticPrompts.Round(calls, BoundDialecticTool.NotRunResult));
+        f.Nachos.Dialectic.MaxInputTokens = fixedTokens + reserve + slack;
+        f.Chat.EnqueueToolCalls(calls).EnqueueText("answer");
+
+        await f.AnswerAsync();
+
+        search.Received.Count.ShouldBe(executed);
+        f.Chat.Requests.ShouldAllBe(request => DialecticPrompts.Measure(counter, request) <= f.Nachos.Dialectic.MaxInputTokens);
+        f.Chat.Requests[^1].Messages.Count(m => m.Role == ChatRole.Tool).ShouldBe(executed);
     }
 
     [Fact]

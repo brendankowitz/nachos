@@ -27,6 +27,12 @@ public sealed class BoundDialecticTool : AIFunction
     public const string EmptyResult = """{"conclusions":[],"messages":[]}""";
 
     /// <summary>
+    /// The answer to a call that was not run because the input budget is used up. An error, so that the model does not
+    /// read it as "nothing is stored".
+    /// </summary>
+    public const string NotRunResult = """{"error":"this call was not run: the input budget is used up"}""";
+
+    /// <summary>
     /// The result that tells the model why its call failed: <c>{"error": message}</c> as compact JSON text. The tool
     /// loop sends it for every failed call (an argument error here, an unknown tool or unparsable arguments there) and
     /// charges it; a normal result never has an <c>error</c> property.

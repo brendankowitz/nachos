@@ -571,12 +571,16 @@ public sealed partial class DialecticService
         var before = budget.Remaining;
         var limit = _settings.MaxToolCallsPerRound;
         var overLimit = $"at most {limit} tool calls run in one round; this call was not run";
+        // A call that may run is reserved at the longer of the two answers it can get without running.
+        var mayRun = _tokenCounter.Count(BoundDialecticTool.NotRunResult) > _tokenCounter.Count(BoundDialecticTool.EmptyResult)
+            ? BoundDialecticTool.NotRunResult
+            : BoundDialecticTool.EmptyResult;
         var planned = calls.Select((call, index) =>
         {
-            // A call that will not run is answered with a fixed error; one that will is held at the empty result until it runs.
+            // A call that will not run is answered with a fixed error; one that may run is held until it does.
             var tool = call.Exception is null && index < limit ? offered.GetValueOrDefault(call.Name) : null;
             var held = tool is not null
-                ? BoundDialecticTool.EmptyResult
+                ? mayRun
                 : BoundDialecticTool.ErrorResult(
                     index >= limit ? overLimit : call.Exception is not null ? InvalidArguments : UnknownTool);
             return (Call: call, Tool: tool, Held: held);
@@ -593,8 +597,12 @@ public sealed partial class DialecticService
         {
             chat.ToolCalls++;
             var result = held;
-            // Once the budget has cut a result, the rest of the round keeps the empty result it was held at.
-            if (tool is not null && !budget.ToolResultCut && budget.Remaining > 0)
+            if (tool is not null && budget.ToolResultCut)
+            {
+                // Within what the call was reserved at; the round's total is set below.
+                result = BoundDialecticTool.NotRunResult;
+            }
+            else if (tool is not null)
             {
                 budget.Refund(_tokenCounter.Count(held));
                 result = ModelInputRendering.ResultJson(
