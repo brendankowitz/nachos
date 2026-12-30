@@ -74,6 +74,27 @@ public sealed class McpCommandTests
         (await error).ShouldNotContain("directory");
     }
 
+    // The hook stands for a library that writes to the console.
+    [Fact]
+    public async Task WhatElseIsWrittenToTheConsole_GoesToStandardError()
+    {
+        using var process = Process.Start(new ProcessStartInfo("dotnet",
+            [Path.Combine(AppContext.BaseDirectory, "Nachos.Cli.dll"), "mcp", "--server", "http://127.0.0.1:9"])
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            Environment = { ["NACHOS_API_KEY"] = "a-good-key", ["DOTNET_STARTUP_HOOKS"] = typeof(StartupHook).Assembly.Location },
+        })!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        process.StandardInput.Close();
+
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(1));
+
+        process.ExitCode.ShouldBe(0, await error);
+        (await error).ShouldContain(StartupHook.Line);
+        (await output).ShouldBeEmpty();
+    }
+
     // Both the log and this command's own lines, after what is there and before what is written later.
     [Fact]
     public async Task AFileAsStandardError_IsAddedToAtItsEnd()
