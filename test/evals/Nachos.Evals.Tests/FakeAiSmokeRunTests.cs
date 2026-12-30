@@ -130,7 +130,8 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         await using var fake = EvalHost.Create(new ConfigurationBuilder().Build(), "judge-failure-fake", EvalHost.FakeAI);
         var provider = new FailingJudgeClient(fake.ChatClients, error);
         Action<NachosBuilder> liveAI(LiveSettings _) => nachos => nachos.UseFakeAI().UseChatClient((_, _) => provider);
-        var output = Path.Combine(_directory, failure);
+        // A colon is not allowed in a Windows directory name.
+        var output = Path.Combine(_directory, failure.Replace(':', '-'));
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["AzureOpenAI:Endpoint"] = "https://eval-judge-failure.invalid/",
