@@ -39,7 +39,10 @@ public static class NachosMcpServiceCollectionExtensions
             .WithRequestFilters(filters => filters.AddCallToolFilter(ToolErrors.Filter).AddCallToolFilter(ToolArguments.Filter));
     }
 
-    /// <summary>Every method marked as a tool, in any type and of any visibility, so that none is left out silently.</summary>
+    /// <summary>
+    /// Every method marked as a tool, in any type and of any visibility, so that none is left out silently. Its parameter
+    /// names are the argument names on the wire.
+    /// </summary>
     internal static IEnumerable<MethodInfo> ToolMethods(Assembly assembly) =>
         assembly.GetTypes().SelectMany(type => type.GetMethods(BindingFlags.DeclaredOnly |
                 BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))

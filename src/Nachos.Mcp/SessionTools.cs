@@ -9,58 +9,14 @@ using Nachos.Abstractions.Contracts;
 
 namespace Nachos.Mcp;
 
-/// <summary>The MCP tools, written once against <see cref="INachosClient"/>. Method parameters are the wire argument names.</summary>
-internal sealed class NachosTools(ToolClient client)
+/// <summary>The tools about sessions.</summary>
+internal sealed class SessionTools(ToolClient client)
 {
-    private const string Workspace = "/v3/workspaces/{workspace_id}";
     private const int DefaultContextTokens = 4_000;
     private const int MaxContextTokens = 20_000;
 
-    [McpServerTool(Name = "workspace_queue_status", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [RestRoute("GET", Workspace + "/queue/status")]
-    [Description("Shows how much of a workspace's background reasoning is done: total, completed, in-progress and pending work items, overall and per session. Use it to check whether recent messages have been processed into memory yet.")]
-    public async Task<CallToolResult> WorkspaceQueueStatusAsync(
-        [Description("The workspace id.")] string workspace_id,
-        [Description("Count only work for this observing peer.")] string? observer_id = null,
-        [Description("Count only work on messages this peer sent.")] string? sender_id = null,
-        [Description("Count only work in this session.")] string? session_id = null,
-        CancellationToken cancellationToken = default)
-    {
-        var status = await client.CallAsync(c =>
-            c.GetQueueStatusAsync(workspace_id, observer_id, sender_id, session_id, cancellationToken)).ConfigureAwait(false);
-        return ToolResult.Success(new JsonObject
-        {
-            ["workspace_id"] = workspace_id,
-            ["total_work_units"] = status.TotalWorkUnits,
-            ["completed_work_units"] = status.CompletedWorkUnits,
-            ["in_progress_work_units"] = status.InProgressWorkUnits,
-            ["pending_work_units"] = status.PendingWorkUnits,
-            ["sessions"] = JsonSerializer.SerializeToNode(status.Sessions),
-        }, "sessions");
-    }
-
-    [McpServerTool(Name = "peer_get_card", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [RestRoute("GET", Workspace + "/peers/{peer_id}/card")]
-    [Description("Reads a peer card: a short list of lasting facts. By default these are the facts the peer holds about itself; set target to read what the peer holds about another peer. peer_card is null when no card exists yet.")]
-    public async Task<CallToolResult> PeerGetCardAsync(
-        [Description("The workspace id.")] string workspace_id,
-        [Description("The peer whose view is read.")] string peer_id,
-        [Description("The peer the facts are about; peer_id itself when omitted.")] string? target = null,
-        CancellationToken cancellationToken = default)
-    {
-        var response = await client.CallAsync(c => c.GetPeerCardAsync(workspace_id, peer_id, target, cancellationToken))
-            .ConfigureAwait(false);
-        return ToolResult.Success(new JsonObject
-        {
-            ["workspace_id"] = workspace_id,
-            ["peer_id"] = peer_id,
-            ["target"] = target ?? peer_id,
-            ["peer_card"] = JsonSerializer.SerializeToNode(response.PeerCard),
-        }, "peer_card");
-    }
-
     [McpServerTool(Name = "session_get_context", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [RestRoute("GET", Workspace + "/sessions/{session_id}/context")]
+    [RestRoute("GET", Routes.Session + "/context")]
     [Description("Loads what is needed to continue a session within a token budget: its most recent messages and a summary of earlier ones. Set peer_target to add what is known about that peer (a representation and a card). When the result is too long, the oldest messages are left out first, and omitted.messages says how many.")]
     public async Task<CallToolResult> SessionGetContextAsync(
         [Description("The workspace id.")] string workspace_id,
