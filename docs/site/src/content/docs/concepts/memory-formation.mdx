@@ -125,6 +125,8 @@ A summary the model did not finish (it hit its output limit, or the content filt
 saved: the unit fails and is retried like any other, and the earlier summary stays. For the output
 limit, the error names the setting to raise, `Nachos:Summary:MaxTokensShort` or
 `Nachos:Summary:MaxTokensLong`.
+A short and a long summary that fall due together are saved together: if one is cut on every attempt, the
+other is not saved either, and the next summary that falls due catches up.
 
 ## Planned: dreaming
 
