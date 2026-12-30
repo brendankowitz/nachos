@@ -62,6 +62,19 @@ public sealed class NachosChatClients : IDisposable
     /// <exception cref="InvalidOperationException">A profile of the chain is not configured, or appears twice.</exception>
     internal void CheckProfile(string profileName) => ResolveChain(profileName);
 
+    /// <summary>
+    /// Checks the profile <c>Llm:Agents:{agent}</c> names, and its fallback chain, as <see cref="CheckProfile"/> does. An
+    /// agent with no entry is not checked.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">A profile of the chain is not configured, or appears twice.</exception>
+    internal void CheckAgent(string agent)
+    {
+        if (_options.Agents.TryGetValue(agent, out var profile))
+        {
+            CheckProfile(profile);
+        }
+    }
+
     public void Dispose()
     {
         lock (_gate)

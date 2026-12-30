@@ -388,6 +388,30 @@ public sealed class ChatEndpointTests : ChatApiTest
     }
 
     [Theory]
+    [InlineData("dialectic")]
+    [InlineData("deriver")]
+    [InlineData("summarizer")]
+    public void AnAgentMappedToAProfileThatDoesNotExist_StopsStartup(string agent)
+    {
+        Services = services =>
+        {
+            services.RemoveAll<NachosChatClients>();
+            services.AddSingleton(new NachosChatClients(
+                new LlmOptions
+                {
+                    Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() },
+                    Agents = { [agent] = "no-such-profile" },
+                },
+                _ => new ScriptedChatClient(), NullLogger.Instance));
+        };
+
+        var error = Should.Throw<OptionsValidationException>(() => CreateClient());
+
+        error.Message.ShouldContain($"Llm:Agents:{agent}");
+        error.Message.ShouldContain("no-such-profile");
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task NoChatModel_503(bool stream)
