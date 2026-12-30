@@ -84,14 +84,14 @@ internal sealed class WorkspaceTools(ToolClient client)
     [RestRoute("POST", Routes.Workspace + "/schedule_dream")]
     [OffByDefault(ToolSwitch.Dreams)]
     [IfUnanswered("workspace_queue_status counts a dream as pending or in progress until it has run. Repeating the call queues nothing more until then, and another dream after that.")]
-    [Description("Schedules a dream: a model reasons over what one peer knows about another, or about itself. It runs later, in the background, and costs tokens. It can add conclusions, delete conclusions and rewrite the peer card. The same dream is not queued again while it waits or runs. The result says that the request was accepted, not that the dream has run.")]
+    [Description("Schedules a dream: a model reasons over what one peer knows about another, or about itself. It runs later, in the background, and costs tokens. It can add conclusions, delete conclusions and rewrite the peer card. One dream at most waits for each dream_type, observer and observed, and another request joins it: requests for different sessions become one for all sessions, and a request for one session changes nothing if the waiting dream is for all. A request made while such a dream runs queues nothing. The result says that the request was accepted, not that the dream has run.")]
     public async Task<CallToolResult> WorkspaceScheduleDreamAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("omni reasons over the conclusions and then updates the peer card; card_refresh only updates the peer card."), AllowedValues("omni", "card_refresh")] string dream_type,
         [Description("The peer whose knowledge it is.")] string observer,
         [Description("The peer that the knowledge is about. Leave it out for what the observer knows about itself.")] string? observed = null,
         [Description("Writes the peer card anew from the conclusions there are now, instead of updating it. Only for card_refresh.")] bool rebuild = false,
-        [Description("Dream only about this session.")] string? session_id = null,
+        [Description("Read only this session's messages and, for omni, its recent conclusions. A search in the conclusions still finds those of every session.")] string? session_id = null,
         CancellationToken cancellationToken = default)
     {
         var type = dream_type switch
@@ -102,16 +102,14 @@ internal sealed class WorkspaceTools(ToolClient client)
         };
         await client.CallAsync(c => c.ScheduleDreamAsync(workspace_id, type, observer, observed, rebuild, session_id, cancellationToken))
             .ConfigureAwait(false);
-        var data = new JsonObject
+        // No session, because the dream that is waiting may be for all of them.
+        return ToolResult.Success(new()
         {
-            ["workspace_id"] = workspace_id, ["dream_type"] = dream_type, ["observer"] = observer, ["observed"] = observed ?? observer,
-        };
-        if (session_id is not null)
-        {
-            data["session_id"] = session_id;
-        }
-
-        data["accepted"] = true;
-        return ToolResult.Success(data);
+            ["workspace_id"] = workspace_id,
+            ["dream_type"] = dream_type,
+            ["observer"] = observer,
+            ["observed"] = observed ?? observer,
+            ["accepted"] = true,
+        });
     }
 }

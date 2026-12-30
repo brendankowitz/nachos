@@ -73,7 +73,7 @@ public sealed partial class McpMatrixTests
         ["conclusion_delete"] = (rest, args) => Pick(args, "workspace_id", "conclusion_id"),
         ["workspace_schedule_dream"] = (rest, args) => Join(Pick(args, "workspace_id", "dream_type", "observer"),
             new() { ["observed"] = (args["observed"] ?? args["observer"])!.DeepClone() },
-            args.ContainsKey("session_id") ? Pick(args, "session_id") : [], new() { ["accepted"] = true }),
+            new() { ["accepted"] = true }),
         ["conclusion_create"] = (rest, args) => Join(Pick(args, "workspace_id"), new() { ["conclusions"] = Each(rest[0], "id", "created_at") }),
     };
 

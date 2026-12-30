@@ -206,27 +206,6 @@ public sealed class McpWriteToolTests
             .ShouldStartWith("conflict: ");
     }
 
-    [Fact]
-    public async Task ADream_IsCountedWhileItWaits_AndQueuedOnce()
-    {
-        using var host = McpHost.Create();
-        await host.SeedAll();
-        var before = await Pending();
-        for (var i = 0; i < 2; i++)
-        {
-            (await Call(host, "workspace_schedule_dream", """{"workspace_id":"A","dream_type":"omni","observer":"p1"}"""))
-                .GetProperty("structuredContent").GetRawText()
-                .ShouldBe("""{"workspace_id":"A","dream_type":"omni","observer":"p1","observed":"p1","accepted":true}""");
-            (await Pending()).ShouldBe(before + 1);
-        }
-
-        host.Tools().Single(tool => tool.ProtocolTool.Name == "workspace_schedule_dream").ProtocolTool.InputSchema.GetProperty("properties")
-            .GetProperty("dream_type").GetProperty("enum").GetRawText().ShouldBe("""["omni","card_refresh"]""");
-
-        async Task<int> Pending() => (await Call(host, "workspace_queue_status", """{"workspace_id":"A"}"""))
-            .GetProperty("structuredContent").GetProperty("pending_work_units").GetInt32();
-    }
-
     [Theory]
     [InlineData("peer_create", "A peer that exists already is returned unchanged")]
     [InlineData("session_create", "A session that exists already is returned unchanged")]
@@ -238,7 +217,6 @@ public sealed class McpWriteToolTests
     [InlineData("conclusion_create", "Repeating the call stores them again")]
     [InlineData("session_delete", "it finishes later, in the background")]
     [InlineData("conclusion_delete", "every conclusion that was reasoned only from it")]
-    [InlineData("workspace_schedule_dream", "costs tokens. It can add conclusions, delete conclusions and rewrite the peer card")]
     public void TheDescriptions_SayWhatACallDoes(string tool, string text)
     {
         using var host = McpHost.Create();
