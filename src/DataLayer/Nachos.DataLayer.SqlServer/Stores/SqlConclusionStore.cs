@@ -296,6 +296,24 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         }
 
         var targets = await ResolveTargetsAsync(db, workspaceId, changes.Corroborations, changes.CorroborationSources, replacements, ct);
+
+        // A scope that no longer holds the session takes nothing from a derivation of it.
+        if (lease.Items is [{ TaskType: WorkTaskType.Representation, SessionName: { } derived }, ..]
+            && (inserts.Any(c => ScopeRecord.IsObserverName(c.Source.ObserverName))
+                || targets.Any(t => ScopeRecord.IsObserverName(t.ObserverName))))
+        {
+            var session = await Lookups.RequireSessionAsync(db, changes.WorkspaceName, derived, ct);
+            var held = await ScopeObservers.OfSessionAsync(db, session.WorkspaceId, session.SessionId, ct);
+            bool Lapsed(string observer) => ScopeRecord.IsObserverName(observer) && !held.Contains(observer);
+
+            var dropped = targets.Where(t => Lapsed(t.ObserverName) && t.Replacement is not null)
+                .Select(t => t.Replacement!.ConclusionId)
+                .ToHashSet(StringComparer.Ordinal);
+            inserts.RemoveAll(c => Lapsed(c.Source.ObserverName));
+            targets.RemoveAll(t => Lapsed(t.ObserverName));
+            replacements.RemoveAll(r => dropped.Contains(r.ConclusionId));
+        }
+
         // A tombstone is never undone, so a target already gone here stays gone; one that goes later is caught by its update.
         var found = targets.Where(t => t.Replacement is not null).Select(t => t.Replacement!.ConclusionId).ToHashSet(StringComparer.Ordinal);
         RequireReplaced([.. replacements.Select(r => r.ConclusionId).Where(id => !found.Contains(id))]);
@@ -880,7 +898,9 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         var live = await db.Database
             .SqlQueryRaw<TargetRow>(
                 """
-                SELECT c.Id, c.PublicId, c.CollectionId FROM dbo.Conclusions AS c
+                SELECT c.Id, c.PublicId, c.CollectionId, p.Name AS ObserverName FROM dbo.Conclusions AS c
+                JOIN dbo.Collections AS col ON col.Id = c.CollectionId
+                JOIN dbo.Peers AS p ON p.Id = col.ObserverPeerId
                 JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
                 WHERE c.WorkspaceId = @workspace AND c.DeletedAt IS NULL
                 """,
@@ -897,7 +917,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
                 var increment = corroborated.TryGetValue(row.PublicId, out var count) ? count : replacementCount;
                 var replacement = replacements.LastOrDefault(r => string.Equals(r.ConclusionId, row.PublicId, StringComparison.Ordinal));
                 var sources = corroborated.ContainsKey(row.PublicId) ? corroborationSources?.GetValueOrDefault(row.PublicId) : null;
-                return new Target(row.Id, row.CollectionId, increment, replacement, sources);
+                return new Target(row.Id, row.CollectionId, row.ObserverName, increment, replacement, sources);
             }),
         ];
     }
@@ -1055,7 +1075,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
     private sealed record References(long CollectionId, long? SessionId);
 
-    private sealed record Target(long Id, long CollectionId, int Increment, OwnedReplacement? Replacement, IReadOnlyList<string>? Sources);
+    private sealed record Target(long Id, long CollectionId, string ObserverName, int Increment, OwnedReplacement? Replacement, IReadOnlyList<string>? Sources);
 
     private sealed record TombstonedRow(long Id, long CollectionId);
 
@@ -1063,7 +1083,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
     private sealed record CollectionRow(int NewExplicitCount, DateTimeOffset? LastActivityAt, DateTimeOffset? LastDreamAt, DateTimeOffset CreatedAt);
 
-    private sealed record TargetRow(long Id, string PublicId, long CollectionId);
+    private sealed record TargetRow(long Id, string PublicId, long CollectionId, string ObserverName);
 
     private sealed record SourceRow(long Id, string PublicId);
 

@@ -231,6 +231,12 @@ internal sealed class InMemoryScopeStore(InMemoryState state) : IScopeStore
                         .OrderBy(session => session.Order)
                         .ToList();
                     var scope = Require(workspace, name);
+                    if (!removes && sessions.Any(session => !scope.Holds(session.Record.Name)
+                        && workspace.Scopes.Values.Count(other => other.Holds(session.Record.Name)) >= ScopeRecord.MaxScopesPerSession))
+                    {
+                        throw new NachosValidationException($"A session is in at most {ScopeRecord.MaxScopesPerSession} scopes.");
+                    }
+
                     var now = state.Clock.GetUtcNow();
                     var changed = false;
                     foreach (var session in sessions)

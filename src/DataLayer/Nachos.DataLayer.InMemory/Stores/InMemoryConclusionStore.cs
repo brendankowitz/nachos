@@ -160,7 +160,8 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 var replacements = changes.Replacements
                     .Select(r => (r.ConclusionId, r.Content, Embedding: VectorMath.OwnOptional(r.Embedding, nameof(changes))))
                     .ToList();
-                var corroborated = changes.Corroborations.ToHashSet(StringComparer.Ordinal);
+                var corroborations = changes.Corroborations.ToList();
+                var corroborated = corroborations.ToHashSet(StringComparer.Ordinal);
                 var corroborationSources = (changes.CorroborationSources ?? new Dictionary<string, IReadOnlyList<string>>())
                     .Where(pair => corroborated.Contains(pair.Key) && pair.Value.Count > 0)
                     .Select(pair => (ConclusionId: pair.Key, MessageIds: pair.Value.ToArray()))
@@ -178,6 +179,22 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                             return;
                         }
 
+                        // A scope that no longer holds the session takes nothing from a derivation of it.
+                        if (DerivedSession(lease) is { } derived)
+                        {
+                            bool Lapsed(string observer) => ScopeRecord.IsObserverName(observer)
+                                && !workspace.Scopes.Values.Any(scope =>
+                                    ScopeRecord.ObserverName(scope.Name) == observer && scope.Holds(derived));
+                            bool LapsedTarget(string id) => workspace.Conclusions.GetValueOrDefault(id) is { } target
+                                && Lapsed(target.Record.ObserverName);
+
+                            inserts.RemoveAll(c => Lapsed(c.Source.ObserverName));
+                            corroborations.RemoveAll(LapsedTarget);
+                            corroborated.RemoveWhere(LapsedTarget);
+                            corroborationSources.RemoveAll(pair => LapsedTarget(pair.ConclusionId));
+                            replacements.RemoveAll(r => LapsedTarget(r.ConclusionId));
+                        }
+
                         RequireReferences(workspace, inserts);
                         RequireReplacementTargets(
                             replacements.Select(r => r.ConclusionId),
@@ -187,7 +204,7 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                         var touched = inserted.Select(c => (c.ObserverName, c.ObservedName)).ToHashSet();
 
                         // A replacement is a re-derivation, counted once unless the same id is already corroborated.
-                        var rederived = changes.Corroborations
+                        var rederived = corroborations
                             .Concat(replacements.Select(r => r.ConclusionId).Where(id => !corroborated.Contains(id)));
                         foreach (var id in rederived)
                         {
@@ -369,6 +386,10 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
     /// True when the derivation writes under a resource being deleted: the workspace, a session of the lease's items (one
     /// already removed counts), or a session an insert names. Its result is then discarded (spec §13.1).
     /// </summary>
+    // The session whose messages the lease derives, or null for other work.
+    private static string? DerivedSession(WorkLease lease) =>
+        lease.Items is [{ TaskType: WorkTaskType.Representation, SessionName: { } session }, ..] ? session : null;
+
     private static bool IsUnderDeletion(WorkspaceEntry workspace, WorkLease lease, List<OwnedConclusion> inserts) =>
         workspace.IsDeleting
         || lease.Items.Select(item => item.SessionName).OfType<string>()

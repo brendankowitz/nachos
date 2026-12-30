@@ -22,6 +22,9 @@ internal sealed class ScopeEntry(string name, JsonObject metadata, DateTimeOffse
     public long PurgedRevision { get; set; }
 
     public Dictionary<string, ScopeMembership> Members { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>Whether the session is a current member.</summary>
+    public bool Holds(string sessionName) => Members.TryGetValue(sessionName, out var member) && member.RemovedAt is null;
 }
 
 /// <summary>A session's membership of a scope. A removed one is kept, so its generation goes on counting.</summary>

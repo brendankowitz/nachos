@@ -284,9 +284,13 @@ public sealed partial class DeriverService : IWorkHandler
 
         var candidates = targets.Concat(context).OrderBy(message => message.Seq).ToList();
         var visible = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal);
+        var all = candidates.Select(message => message.PublicId).ToHashSet(StringComparer.Ordinal);
         foreach (var observer in targetIds.SelectMany(id => batch.WorkOf(id).Observers).Distinct(StringComparer.Ordinal))
         {
-            visible[observer] = await ReadVisibleAsync(batch, observer, candidates, ct).ConfigureAwait(false);
+            // A scope's observer is no member, so no window applies: it reads all of a session its scope held.
+            visible[observer] = ScopeRecord.IsObserverName(observer)
+                ? all
+                : await ReadVisibleAsync(batch, observer, candidates, ct).ConfigureAwait(false);
         }
 
         return ExtractionPlan.Create(batch, targets, context, visible, ContextMessages);

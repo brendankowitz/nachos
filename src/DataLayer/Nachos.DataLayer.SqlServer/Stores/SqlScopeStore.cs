@@ -297,8 +297,21 @@ internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
     }
 
     // The generation of the membership that began, or null when the session already was a member.
-    private static async Task<int?> JoinAsync(NachosDbContext db, Membership membership, CancellationToken ct) =>
-        (await db.Database
+    private static async Task<int?> JoinAsync(NachosDbContext db, Membership membership, CancellationToken ct)
+    {
+        // Counted under the session's exclusive lock, so no other add can pass the cap with this one.
+        var others = await db.Database
+            .SqlQueryRaw<int>(
+                "SELECT COUNT(*) AS [Value] FROM dbo.ScopeSessions WHERE WorkspaceId = @workspace AND SessionId = @session AND ScopeId <> @scope AND RemovedAt IS NULL",
+                membership.Parameters())
+            .ToListAsync(ct);
+        if (others.Single() >= ScopeRecord.MaxScopesPerSession)
+        {
+            // A current member of this scope is one of the cap's, so the others never reach it.
+            throw new NachosValidationException($"A session is in at most {ScopeRecord.MaxScopesPerSession} scopes.");
+        }
+
+        return (await db.Database
             .SqlQueryRaw<int>(
                 """
                 DECLARE @next BIGINT = (SELECT NextMessageSeq FROM dbo.Sessions WHERE Id = @session);
@@ -315,8 +328,9 @@ internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
                 """,
                 membership.Parameters())
             .ToListAsync(ct))
-        .Cast<int?>()
-        .SingleOrDefault();
+            .Cast<int?>()
+            .SingleOrDefault();
+    }
 
     // The generation of the membership that ended, or null when there was none.
     private static async Task<int?> LeaveAsync(NachosDbContext db, Membership membership, CancellationToken ct) =>

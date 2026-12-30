@@ -13,11 +13,18 @@ public sealed record ScopeRecord(
     /// <summary>The longest name: with <see cref="ObserverPrefix"/> it is the longest peer name a store holds.</summary>
     public const int MaxNameLength = 506;
 
+    /// <summary>The most scopes a session is in at once: each adds a collection write to every derivation of it.</summary>
+    public const int MaxScopesPerSession = 100;
+
     /// <summary>The prefix of a scope's observer peer. A peer id on the wire cannot hold '.', so no request names one.</summary>
     public const string ObserverPrefix = "scope.";
 
     /// <summary>The name of the peer that observes <paramref name="scopeName"/>'s sessions.</summary>
     public static string ObserverName(string scopeName) => ObserverPrefix + scopeName;
+
+    /// <summary>Whether <paramref name="peerName"/> is the name of a scope's observer.</summary>
+    public static bool IsObserverName(string peerName) =>
+        peerName is not null && peerName.StartsWith(ObserverPrefix, StringComparison.Ordinal);
 }
 
 /// <summary>Where the copy of a member session's memory into its scope stands.</summary>
