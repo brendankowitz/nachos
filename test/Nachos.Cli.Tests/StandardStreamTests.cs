@@ -57,6 +57,31 @@ public sealed partial class StandardStreamTests
         lines.ShouldBe(expected.Select(text => $"Warning: category: {text}"));
     }
 
+    // Of a write that is larger than its free space such a pipe takes a part.
+    [Fact]
+    public async Task AWriteThatIsTakenInParts_IsMadeWhole()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var (read, write) = Pipe();
+        fcntl((int)write.DangerousGetHandle(), SetFlags, NonBlocking).ShouldBe(0);
+        var bytes = new byte[1_000_000];
+        new Random(1).NextBytes(bytes);
+
+        var writing = Task.Run(() =>
+        {
+            using (write) Libc.WriteAll((int)write.DangerousGetHandle(), bytes);
+        });
+        using var written = new MemoryStream();
+        await Task.Run(() =>
+        {
+            using var reader = new FileStream(read, FileAccess.Read, bufferSize: 0);
+            reader.CopyTo(written);
+        }).WaitAsync(Limit);
+        await writing.WaitAsync(Limit);
+
+        written.ToArray().AsSpan().SequenceEqual(bytes).ShouldBeTrue($"{written.Length} bytes");
+    }
+
     [Fact]
     public async Task TheWatchOfAPipe_EndsWhenItsReaderIsGone()
     {
