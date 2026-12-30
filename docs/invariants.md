@@ -109,7 +109,8 @@ rejoins keeps its earlier windows. Messages that others sent in the gaps stay hi
 
 On the chat and session context routes, a peer key may ask only from its own perspective, and may name only sessions
 where it is an active member. On the context route, a session key may name only its own session.
-A peer key may also use the read routes in `MemberReadRoutes` for a session where its peer is an active member.
+A peer key may also use the read routes in `MemberReadRoutes` for a session where its peer is an active member. Of
+these, the `peers/{peer_id}/config` route is allowed only for the key's own peer.
 
 - **Enforced by**
   - `src/Nachos.Api/Auth/RouteRequirements.cs`: `For`
@@ -171,13 +172,19 @@ derivation commit together with the completion of its work items.
 
 ### INV-10: Once a session or workspace is marked for deletion, new API writes to it are refused, and late derivation, summary and session-scoped dream results are discarded.
 
+When the workspace is marked, the results of every dream are discarded.
+
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Storage/WriteAdmission.cs`: `AdmitWorkspaceAsync`, `AdmitSessionAsync`, `AdmitWorkerAsync`
-  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDeletionStore.cs`: `BeginDeleteSessionAsync`, `BeginDeleteWorkspaceAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Storage/WorkspaceEntry.cs`: `RequireNotDeleting`, `RequireWritableSession`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryConclusionStore.cs`: `IsUnderDeletion`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemorySummaryStore.cs`: `SaveAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `IsUnderDeletion`
 - **Proved by**
   - `test/Nachos.Testing/DeletionContractTests.cs`: `WritesUnderDeleting_Throw`, `WritesUnderDeletingWorkspace_Throw`, `WorkerCommitsUnderDeleting_AreDiscardedAndCompleted`
   - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitUnderDeletingResourceIsDiscarded`
-- **Providers:** Both.
+  - `test/Nachos.Core.Tests/Dreaming/OmniHandlerTests.cs`: `DeletionMidRunEndsBeforeInduction`
+- **Providers:** Both for the store tests. In-memory for the omni dream test.
 - **Limit:** a dream that is not limited to one session belongs to the workspace, so it can still commit while a session
   is being deleted. Deleting one conclusion of that session is also still allowed.
 
@@ -223,7 +230,8 @@ dreams or reasoning are disabled. Deleting the workspace does remove its cards. 
   - `test/Nachos.Testing/DeletionContractTests.cs`: `PurgeEnqueuesOneDelayedCardRefreshPerPair`, `DirectTombstoneCascadesAndEnqueuesRefresh`
   - `test/Nachos.Core.Tests/Dreaming/PeerCardCreateTests.cs`: `CardRefreshWithoutCreateIsCancelledDisabled`
 - **Providers:** Both for the queued refresh. In-memory for the cancelled refresh.
-- **Limit:** that the card is unchanged right after a session purge or a conclusion delete. No test covers this directly.
+- **Limit:** the tests do not check the card right after a session purge or a conclusion delete. No test covers this
+  directly.
 
 ## Schema
 
@@ -302,8 +310,9 @@ create and one with a newer schema version. Data loss needs a separate, explicit
 
 It reaches a model in user or tool messages, or inside the model's own earlier replies.
 
-Custom instructions are different. The deriver, the summarizer and chat put the ones set on a workspace or session in the
-system message. The deriver sends the ones set on a single message as data in the user message.
+Custom instructions are different. The deriver, the summarizer and chat put the ones set in the deployment defaults, on a
+workspace or on a session in the system message. The deriver sends the ones set on a single message as data in the user
+message. Dreams use none.
 
 - **Enforced by**
   - `src/Nachos.Core/Deriver/DeriverService.cs`: `Transcript`
