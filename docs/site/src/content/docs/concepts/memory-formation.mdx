@@ -121,6 +121,11 @@ transient SQL failure (such as a deadlock or failover) and a model authorization
 do not use up attempts: the unit is released and retries for as long as the outage lasts. [Run the
 worker](/nachos/guides/run-the-worker/) shows how to redrive dead-lettered work.
 
+A summary the model did not finish (it hit its output limit, or the content filter cut it) is not
+saved: the unit fails and is retried like any other, and the earlier summary stays. For the output
+limit, the error names the setting to raise, `Nachos:Summary:MaxTokensShort` or
+`Nachos:Summary:MaxTokensLong`.
+
 ## Planned: dreaming
 
 The commit already keeps two counters on each (observer, observed) collection: how many new

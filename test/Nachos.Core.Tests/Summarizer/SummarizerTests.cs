@@ -100,6 +100,47 @@ public sealed class SummarizerTests : IDisposable
         (await _fixture.QueueAsync()).Completed.ShouldBe(0);
     }
 
+    [Theory]
+    [InlineData("length", SummaryKind.Short, "Nachos:Summary:MaxTokensShort (now 1000)")]
+    [InlineData("length", SummaryKind.Long, "Nachos:Summary:MaxTokensLong (now 4000)")]
+    [InlineData("content_filter", SummaryKind.Short, "content filter")]
+    public async Task ACutAnswer_SavesNothing_AndSaysWhatToDo(string reason, SummaryKind cut, string advice)
+    {
+        await _fixture.SeedAsync();
+        await _fixture.SayAsync(8, longEvery: 8);
+        ChatResponse Answer(SummaryKind kind) => new(new ChatMessage(ChatRole.Assistant, "Alice said that the"))
+        {
+            FinishReason = kind == cut ? new ChatFinishReason(reason) : ChatFinishReason.Stop,
+        };
+        _fixture.Chat.EnqueueResponse(Answer(SummaryKind.Short)).EnqueueResponse(Answer(SummaryKind.Long));
+        var lease = await _fixture.AcquireAsync();
+
+        var error = await Should.ThrowAsync<InvalidOperationException>(() => _fixture.HandleAsync(lease));
+
+        error.Message.ShouldContain(advice);
+        error.Message.ShouldNotContain("Alice said");
+        (await _fixture.Store.Summaries.ListAsync(WorkspaceId, SessionId, Ct)).ShouldBeEmpty();
+        (await _fixture.QueueAsync()).Completed.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData("stop")]
+    [InlineData(null)]
+    public async Task AWholeAnswer_IsSaved(string? reason)
+    {
+        await _fixture.SeedAsync();
+        await _fixture.SayAsync(4);
+        _fixture.Chat.EnqueueResponse(new ChatResponse(new ChatMessage(ChatRole.Assistant, "Alice said so."))
+        {
+            FinishReason = reason is null ? null : new ChatFinishReason(reason),
+        });
+
+        await _fixture.HandleAsync(await _fixture.AcquireAsync());
+
+        (await _fixture.Store.Summaries.GetAsync(WorkspaceId, SessionId, SummaryKind.Short, Ct))
+            .ShouldNotBeNull().Content.ShouldBe("Alice said so.");
+    }
+
     [Fact]
     public async Task InputBoundedToNewest()
     {
