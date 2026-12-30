@@ -45,6 +45,7 @@ never widen it.
   - `test/Nachos.Core.Tests/Memory/VisibilityNegativeTests.cs`: `Representation_AllowlistedSession_ExcludesOthers`, `Representation_EmptyAllowlist_FailsClosed`, `Card_OmittedUnderAllowlist`, `Context_RequestNarrowing_NeverWidensAccess`
   - `test/Nachos.Core.Tests/Search/SearchVisibilityNegativeTests.cs`: `EmptyAllowlist_FailsClosed`, `Allowlist_NarrowsWorkspaceSearch`
   - `test/Nachos.Core.Tests/Dialectic/MessageToolVisibilityNegativeTests.cs`: `MessageTools_ConfinedToAllowlist`, `EmptyAllowlist_ReadsNothing`
+  - `test/Nachos.Core.Tests/Dialectic/DialecticVisibilityNegativeTests.cs`: `Allowlist_NoHigherLevelPrefetch`, `Allowlist_NoCard`, `Allowlist_NoReasoningChainTool`, `EmptyAllowlist_ContentNull_NoModelCall`
   - `test/Nachos.Core.Tests/Dreaming/DreamToolsVisibilityTests.cs`: `EveryReadToolFiltersThroughPolicy`
 - **Providers:** In-memory.
 - **Limit:** on the session context route, an empty `sessions` value means that no list was given. A list there narrows the
@@ -68,18 +69,32 @@ rejoins keeps its earlier windows. Messages that others sent in the gaps stay hi
 
 ## Isolation
 
-### INV-3: A read for one observer and observed pair returns only that pair's conclusions, and a dream neither cites nor directly deletes a conclusion of another pair.
+### INV-3: A read for one observer and observed pair returns only that pair's conclusions, and a dream reads, cites, replaces and writes only the conclusions and card of its own pair in its own workspace.
+
+This covers representations, the chat tools and the dream tools. The message tools show a chat or a dream only what its
+observer could have seen (INV-2). When a dream is limited to one session, its `search_messages` and
+`get_recent_conclusions` tools show only that session.
+
+Tombstones follow support, not pairs (INV-11). When a dream deletes a conclusion of its pair, a conclusion of another pair
+that rested only on it is tombstoned too.
 
 - **Enforced by**
   - `src/Nachos.Core/Memory/ConclusionCollection.cs`: `Filter`
-  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `LockLiveSourcesAsync`
-  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `IsSupported`
+  - `src/Nachos.Core/Dialectic/Tools/GetReasoningChainTool.cs`: `InvokeAsync`
+  - `src/Nachos.Core/Dialectic/Tools/GetConclusionContextTool.cs`: `InvokeAsync`
+  - `src/Nachos.Core/Dreaming/Tools/DeleteConclusionsTool.cs`: `FindAsync`
+  - `src/Nachos.Core/Dreaming/Tools/UpdatePeerCardTool.cs`: `FindAsync`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `TombstoneAsync`, `CreateAsync`, `LockLiveSourcesAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `Apply`, `IsSupported`
 - **Proved by**
+  - `test/Nachos.Testing/DreamIsolationContractTests.cs`: `ReadToolsReturnOnlyThePairsConclusions`, `ASessionScopeOrARestrictedPolicyNeverShowsAnotherSession`, `NoMutationToolAcceptsAnotherPairsOrWorkspacesConclusion`, `SearchMessagesShowsOnlyWhatTheObserverSawWhileAMember`, `CommitRefusesEveryForeignTargetAndSource`, `CommitRefusesAForeignReplacementAndCardSource`, `CommitWritesOnlyThePairsRowsAndCard`, `CommitRefusesARequestThatIsNotItsLeases`
+  - `test/Nachos.Core.Tests/Dreaming/DreamToolsScopeTests.cs`: `SearchMessagesAndRecentConclusionsFilterBySession`
+  - `test/Nachos.Core.Tests/Dialectic/GetReasoningChainToolTests.cs`: `ConclusionOfAnotherPair_IsUnavailableToBothTools`
   - `test/Nachos.Testing/ConclusionChainContractTests.cs`: `DerivedFromIsCollectionScoped`
   - `test/Nachos.Testing/MemoryContractTests.cs`: `FindNearest_RespectsThresholdAndSession`, `FindExact_MatchesLevelContentAndSession`
-  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitDropsCreatedRowWithSourceFromAnotherCollection`, `CommitIgnoresTombstoneIdFromAnotherCollection`
+  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitDropsCreatedRowWithSourceFromAnotherCollection`
   - `test/Nachos.Api.Tests/Auth/ScopeMatrixTests.cs`: `Chat_PeerKey_TargetOtherPeer_ObserverPerspectiveOnly`
-- **Providers:** Both for the store tests. In-memory for the HTTP test.
+- **Providers:** Both for the tests in `test/Nachos.Testing`. In-memory for the others.
 
 ### INV-4: An id from another workspace behaves like an id that does not exist, for reads and for writes.
 
@@ -157,7 +172,8 @@ different session. A record expires after 24 hours.
 ### INV-9: A worker whose lease on a work unit was released, or taken over by another worker, cannot commit results for that unit.
 
 A commit checks the lease's fencing token. A work unit has at most one lease holder at a time. The results of a
-derivation commit together with the completion of its work items.
+derivation commit together with the completion of its work items. A dream whose work item was purged meanwhile cannot commit
+either.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlWorkQueue.cs`: `RequireHeldAsync`, `TakeLeaseAsync`
@@ -166,6 +182,7 @@ derivation commit together with the completion of its work items.
   - `test/Nachos.Testing/WorkQueueContractTests.cs`: `StaleFencingToken_WriteRejected`, `ExpiredLease_IsReclaimedWithNewFencingToken`, `ReleasedLease_RejectsFurtherWrites`, `Acquire_Concurrent_OneOwnerPerUnit`
   - `test/Nachos.Testing/MemoryContractTests.cs`: `CommitDerivation_IsAtomicWithCompletion`
   - `test/Nachos.Testing/DeletionPurgeContractTests.cs`: `Purge_StaleFencingToken_Rejected`
+  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitWithLostLeaseWritesNothing`, `CommitOfItemPurgedUnderHeldLeaseThrowsLeaseLost`
 - **Providers:** Both.
 
 ## Deletion
@@ -214,22 +231,32 @@ conflict.
   - `test/Nachos.Testing/DeletionContractTests.cs`: `DeleteSession_Repeat_ReturnsSameJob`, `DeleteWorkspace_ActiveSessions_Conflicts`
 - **Providers:** Both.
 
-### INV-13: Deleting a session or a conclusion never edits a peer card; it queues a card refresh for each observer and observed pair that lost a conclusion.
+### INV-13: Deleting a session or a conclusion does not itself edit a peer card; it queues a card refresh for each observer and observed pair that lost a conclusion.
 
 Do not tell users that deletion removes what a card learned. The card stays as it was until that
 refresh, a later dream or a card update writes it. The refresh is cancelled when `peer_card.create` is `false`, or when
 dreams or reasoning are disabled. Deleting the workspace does remove its cards. See the
 [deletion guide](site/src/content/docs/guides/delete-data.mdx).
 
+The card write of that refresh is refused when the card changed meanwhile, or when a conclusion it cites is gone. The
+refresh is then queued again, at most three times (`DreamCommit.MaxCardConflictRequeues`). When the write of the last one is
+refused too, the store removes, without the model, only the entries whose recorded sources include a deleted conclusion. It
+keeps the others, queues one new refresh and reports the reason `card_cleared`. If no entry lost a source, the card stays as
+it is and nothing is queued. An entry written through the API has no recorded source, so this never removes it.
+
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDeletionStore.cs`: `PurgeBatchAsync`, whose only step on `PeerCards` is in the workspace purge
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDeletionStore.cs`: `PurgeBatchAsync`, in the same way
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlConclusionStore.cs`: `TombstoneAsync`, `CascadeAndRefreshAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryConclusionStore.cs`: `TombstoneAsync`, `CascadeAndRefresh`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `RefusedDeletionRefreshAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `RefusedDeletionRefresh`
+  - `src/Nachos.Abstractions/Domain/CardProvenance.cs`: `Lost`, `Merge`, `Supersede`, `Retain`
 - **Proved by**
   - `test/Nachos.Testing/DeletionContractTests.cs`: `PurgeEnqueuesOneDelayedCardRefreshPerPair`, `DirectTombstoneCascadesAndEnqueuesRefresh`
   - `test/Nachos.Core.Tests/Dreaming/PeerCardCreateTests.cs`: `CardRefreshWithoutCreateIsCancelledDisabled`
-- **Providers:** Both for the queued refresh. In-memory for the cancelled refresh.
+  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `DeletionRefreshWithCardConflictIsRequeuedUpToTheLimit`, `ExhaustedDeletionRefreshDropsOnlyTheEntriesThatLostEvidence`, `ExhaustedDeletionRefreshKeepsACardTheApiWrote`, `ASupersededSourceMovesToItsReplacement`
+- **Providers:** Both for the queued refresh and the refused card write. In-memory for the cancelled refresh.
 - **Limit:** the tests do not check the card right after a session purge or a conclusion delete. No test covers this
   directly.
 
@@ -256,7 +283,8 @@ run time, because a database project that contains them does not deploy to a ser
 Safe means additive or replaceable, for example a new table, a new nullable column at the end of a table, or a changed
 procedure or view. Drops, table rebuilds,
 database option changes and anything the classifier does not recognise are refused. So are a database that Nachos did not
-create and one with a newer schema version. Data loss needs a separate, explicit permission.
+create and one with a newer schema version. Data loss needs a separate, explicit permission. A deployment leaves an index
+that the schema does not define in place.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Schema/SchemaGate.cs`: `EnsureAsync`
@@ -272,18 +300,20 @@ create and one with a newer schema version. Data loss needs a separate, explicit
 
 ## Budgets and limits
 
-### INV-16: A session context never holds more content tokens than requested, and a chat request that cannot fit its input budget fails before any model call.
+### INV-16: A session context never holds more content tokens than requested, a chat request that cannot fit its input budget fails before any model call, and a dream charges what it sends to its own input budget.
 
 - **Enforced by**
   - `src/Nachos.Core/Context/SessionContextService.cs`: `GetContextAsync`, `Enforce`
   - `src/Nachos.Core/Context/ContextBudget.cs`: `TryReserve`
   - `src/Nachos.Core/Dialectic/InputBudget.cs`: `TryCharge`
+  - `src/Nachos.Core/Dreaming/DreamAgentLoop.cs`: `RunAsync`, `RunRoundAsync`
 - **Proved by**
   - `test/Nachos.Core.Tests/Context/SessionContextBudgetTests.cs`: `NeverExceedsBudget`, `NeverExceedsBudget_RegisteredCounter`, `FinalGuard_CounterThatDisagreesWithItself_StillWithinBudget_AndLogs`
   - `test/Nachos.Core.Tests/Dialectic/DialecticBudgetTests.cs`: `FixedPartTooLarge_422_NoModelCall`, `BudgetExhaustion_EndsLoop`
+  - `test/Nachos.Core.Tests/Dreaming/DreamAgentLoopTests.cs`: `ChargesInputBudget`
 - **Providers:** In-memory.
 
-### INV-17: The size limits on message batches, message content, chat queries and chat allowlists are checked before the costly work that follows them.
+### INV-17: The size limits on messages, queries, peer cards, custom instructions and chat allowlists are checked before the costly work that follows them.
 
 | Input | Limit | Checked before |
 |---|---|---|
@@ -291,18 +321,29 @@ create and one with a newer schema version. Data loss needs a separate, explicit
 | Content of one message | 25,000 characters | Counting its tokens, writing |
 | Chat query | 10,000 characters | Building the model request |
 | Sessions in a chat allowlist | 100 | Membership lookups |
+| Query of a message search or a semantic read | 10,000 characters | Tokenizing, embedding |
+| Peer card set through the API | 100 entries, 2,000 characters in each, 40,000 in all | Counting tokens, writing |
+| One custom instruction | 8 characters for each token of `Deriver:MaxCustomInstructionsTokens` | Counting its tokens |
+| Distinct custom instructions of one request | 100,000 characters in all | Counting their tokens |
+
+A session context also takes only the leading entries of a stored card that fit the card limits, because a card stored before
+the limits, or by another writer, can be larger.
 
 - **Enforced by**
-  - `src/Nachos.Core/Validation/RequestValidator.cs`: `ValidateMessages`
+  - `src/Nachos.Core/Validation/InputLimits.cs`: `InputLimits`, the values for queries, cards and instructions
+  - `src/Nachos.Core/Validation/RequestValidator.cs`: `ValidateMessages`, `ValidateInstructions`
+  - `src/Nachos.Core/NachosService.Memory.cs`: `CheckQueryLength`, `ValidateCardSize`
   - `src/Nachos.Core/Dialectic/DialecticRequestReader.cs`: `CheckQuery`
   - `src/Nachos.Core/Dialectic/SessionAllowlist.cs`: `CheckRaw`
 - **Proved by**
   - `test/Nachos.Core.Tests/MessageServiceTests.cs`: `BatchAndContentAndInstructionBudgets_AreCheckedBeforeAppend`, `InvalidEnvelopeShape_HasNoAppend`
+  - `test/Nachos.Core.Tests/InputLimitTests.cs`: `QueryOverTheLimit_IsRefusedUntokenized`, `CardOverALimit_IsRefused`, `SessionContext_UsesOnlyTheLeadingEntriesThatFit_AndCountsNoOther`, `Instructions_AreRefusedOverTheCharacterLimit_Uncounted`, `DistinctInstructions_OfARequest_HaveATotalLimit`
   - `test/Nachos.Core.Tests/Dialectic/DialecticRequestReaderTests.cs`: `QueryBounds_422`
   - `test/Nachos.Api.Tests/Auth/ScopeMatrixTests.cs`: `Chat_PeerKey_Over100DuplicateEntries_422BeforeMembership`
-- **Providers:** In-memory for the allowlist test. None for the others, which use test doubles or no store.
-- **Limit:** the tests do not check that the message limits run before token counting, or the query limit before the model
-  request. No test covers this directly.
+- **Providers:** In-memory for the allowlist test and `InputLimitTests`. None for the others, which use test doubles or no
+  store.
+- **Limit:** the tests do not check that the message count and content limits run before token counting, or the chat query
+  limit before the model request. No test covers this directly.
 
 ## Text from users and models
 
@@ -333,6 +374,27 @@ message. Dreams use none.
 The deriver drops a fact unless all its sources are target messages of the batch. A dream can cite or delete only live
 conclusions of its own pair that its visibility policy shows, and can call only the tools its agent was offered.
 
+A dream can delete a conclusion only when all of this holds:
+
+- A read tool of the same run showed the whole conclusion to the model, and its text has not changed since.
+- Another conclusion replaces it. That one is live, explicit, has no sources of its own, is newer, and is not itself being
+  deleted in the run.
+- The run does not cite the conclusion in any other role.
+
+A new or changed card entry, and the removal of an entry, also need such an explicit conclusion as evidence. An omni dream
+cannot empty a card that has entries. These caps limit what one run can undo:
+
+| Option | Default | Limits |
+|---|---|---|
+| `Dream:MaxDeletionsPerSpecialist` | 25 | Conclusions one specialist may delete |
+| `Dream:MaxTargetsPerReplacement` | 3 | Conclusions one replacement may replace, and card entries one conclusion may justify removing |
+| `Dream:MaxCardRemovalsPerRun` | 10 | Card entries one run may remove or change; the two specialists of an omni dream share it |
+
+A card refresh that follows a deletion may drop the entries that lost their evidence outside the card caps. A rebuild
+starts from an empty card, so the card caps do not apply to it. The commit checks again, in its own transaction, that
+each replacement and each cited card source is still live and that each target's text is unchanged. It skips a deletion
+that fails this check, and it writes the card whole or not at all.
+
 - **Enforced by**
   - `src/Nachos.Core/Deriver/DeriverService.cs`: `Validate`, `BuildChangesAsync`
   - `src/Nachos.Core/Dreaming/DreamToolset.cs`: `For`
@@ -341,17 +403,54 @@ conclusions of its own pair that its visibility policy shows, and can call only 
   - `src/Nachos.Core/Dreaming/Tools/CreateInductiveConclusionsTool.cs`: `CreateInductiveConclusionsTool`
   - `src/Nachos.Core/Dreaming/Tools/DeleteConclusionsTool.cs`: `DeleteConclusionsTool`
   - `src/Nachos.Core/Dreaming/Tools/UpdatePeerCardTool.cs`: `UpdatePeerCardTool`
+  - `src/Nachos.Core/Dreaming/DreamStagedChanges.cs`: `Tombstone`, `SetCard`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `TombstoneAsync`, `AreLiveAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `Apply`
 - **Proved by**
   - `test/Nachos.Core.Tests/Deriver/DeriverTests.cs`: `InvalidSourceIds_FactDropped`, `FactReachesOnlyObserversOfEverySourceMessage`
-  - `test/Nachos.Core.Tests/Dreaming/DreamMutationToolTests.cs`: `DeductiveRequiresExistingSource`, `SourcesFromAnotherCollectionAreRejected`, `TombstonedSourcesAreRejected`, `EachAgentIsOfferedExactlyItsTools`
+  - `test/Nachos.Core.Tests/Dreaming/DreamMutationToolTests.cs`: `DeductiveRequiresExistingSource`, `SourcesFromAnotherCollectionAreRejected`, `TombstonedSourcesAreRejected`, `EachAgentIsOfferedExactlyItsTools`, `DeleteOverCapIsRejected`
+  - `test/Nachos.Core.Tests/Dreaming/DreamEvidenceToolTests.cs`: `DeletingAConclusionTheRunNeverReadIsRejected`, `AConclusionReadOnlyInPartCannotBeDeleted`, `DeletionWithoutValidReplacementIsRejected`, `OneReplacementSupersedesAtMostTheConfiguredTargetsAcrossTheRun`, `RemovingACardEntryNeedsTheConclusionThatReplacesIt`, `OneConclusionJustifiesAtMostTheConfiguredCardRemovals`, `OneRunRemovesAtMostTheConfiguredNumberOfCardEntries`, `OmniDreamCannotEmptyACardThatHasEntries`
+  - `test/Nachos.Core.Tests/Dreaming/DreamEvidenceHandlerTests.cs`: `TheRemovalCapCoversBothOmniSpecialists`, `TheTotalRemovalCapCoversBothOmniSpecialists`, `ACoveringRefreshDropsAnyNumberOfEntriesThatLostEvidence`
+  - `test/Nachos.Core.Tests/Dreaming/CardRefreshHandlerTests.cs`: `AConclusionChangedSinceTheModelReadItCannotBeDeleted`
+  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitKeepsATargetEnrichedSinceItsDeletionWasStaged`, `CommitSkipsATombstoneWhoseReplacementIsGone`, `CommitLeavesTheCardWhenASourceIsGone`
   - `test/Nachos.Core.Tests/Dreaming/PeerCardCreateTests.cs`: `OmniWithoutCreateOffersNoCardToolAndSucceeds`
+- **Providers:** Both for the commit checks. In-memory for the others.
+
+### INV-23: One model reply runs at most the configured number of tool calls, none after a tool result was cut for the input budget, and none when the provider's content filter stopped the reply.
+
+A call that does not run gets a fixed error, so a dream stages nothing for it. A filtered reply that asks for tools ends the
+chat request or the dream specialist. The limits are `Dialectic:MaxToolCallsPerRound` and `Dream:MaxToolCallsPerRound`, both
+16 by default. See [ADR-0005](adr/adr-0005-nachos-owns-the-tool-loops.md).
+
+- **Enforced by**
+  - `src/Nachos.Core/Dialectic/DialecticService.cs`: `RunToolLoopAsync`, `RunRoundAsync`
+  - `src/Nachos.Core/Dreaming/DreamAgentLoop.cs`: `RunAsync`, `RunRoundAsync`
+- **Proved by**
+  - `test/Nachos.Core.Tests/Dialectic/DialecticToolLoopTests.cs`: `CallsOverTheRoundLimit_AreAnsweredWithAnErrorAndNotRun`
+  - `test/Nachos.Core.Tests/Dialectic/DialecticBudgetTests.cs`: `AfterTheBudgetCutsAResult_NoFurtherCallOfTheRoundRuns`
+  - `test/Nachos.Core.Tests/Dialectic/DialecticServiceTests.cs`: `AToolCallReplyTheProviderFiltered_IsAModelFailure`
+  - `test/Nachos.Core.Tests/Dreaming/DreamAgentLoopTests.cs`: `CallsPastTheRoundLimitAreAnsweredWithoutRunning`, `AStagingCallPastTheRoundLimitStagesNothing`, `CallsAfterACutResultAreAnsweredWithoutRunning`, `ToolCallsOfAFilteredReplyRunNothingAndFailTheSpecialist`
+- **Providers:** In-memory.
+
+### INV-24: The evidence of a chat answer lists only conclusions and messages that were sent to the model.
+
+A row that a budget cut left out is not evidence. A round of tool calls that did not fit is dropped whole: its rows are left
+out, but the calls that ran are still listed.
+
+- **Enforced by**
+  - `src/Nachos.Core/Dialectic/EvidenceCollector.cs`: `CommitRound`, `DiscardRound`
+  - `src/Nachos.Core/Dialectic/Tools/BoundDialecticTool.cs`: `BoundDialecticTool`
+- **Proved by**
+  - `test/Nachos.Core.Tests/Dialectic/EvidenceCollectorTests.cs`: `DiscardedRound_KeepsExecutedCalls_DropsRows`
+  - `test/Nachos.Core.Tests/Dialectic/DialecticBudgetTests.cs`: `Evidence_ExcludesUnsuppliedRows`, `RoundNotFitting_DroppedWhole`
 - **Providers:** In-memory.
 
 ## Errors and secrets
 
 ### INV-20: Unexpected errors and failed jobs do not show exception text to API callers, and the client and CLI remove the credentials they were given from the errors they show.
 
-A 500 response has a fixed text. A failed job stores and lists a fixed text, with at most the exception's type name.
+A 500 response has a fixed text. A failed job stores and lists a fixed text, with at most the exception's type name. When the
+chat model is unreachable (503) or gives no usable answer (502), the response does not repeat the provider's error text.
 
 - **Enforced by**
   - `src/Nachos.Api/Errors/NachosExceptionHandler.cs`: `TryHandleAsync`
@@ -360,10 +459,11 @@ A 500 response has a fixed text. A failed job stores and lists a fixed text, wit
   - `src/Nachos.Cli/Redaction.cs`: `Scrub`, `ConnectionStringTokens`
 - **Proved by**
   - `test/Nachos.Api.Tests/TransportBoundaryTests.cs`: `ExceptionMapping_PreservesExpectedStatusAndHidesServerDetails`
+  - `test/Nachos.Api.Tests/ChatEndpointTests.cs`: `ModelFailure_Status`
   - `test/Nachos.Core.Tests/Deletion/DeletionServiceTests.cs`: `DeadLettered_LeavesDeleting`
   - `test/Nachos.Client.Tests/TransportRedactionTests.cs`: `EchoedBearer_InAMalformedResponse_NeverReachesExceptionsOrLogs`
   - `test/Nachos.Cli.Tests/ConnectionStringDisclosureTests.cs`: `ConnectionStringTokens_AreRedactedFromAnyRuntimeMessage_AnyCase`, `PasswordWithUnescapedSemicolon_IsNotEchoed_RealProcess`, `UnreachableWellFormedConnection_GivesAUsefulNetworkError_WithoutTheStringsContents_RealProcess`
-- **Providers:** In-memory for the job test. None for the others.
+- **Providers:** In-memory for the job and chat tests. None for the others.
 
 ## Unsupported scopes and embedding models
 
