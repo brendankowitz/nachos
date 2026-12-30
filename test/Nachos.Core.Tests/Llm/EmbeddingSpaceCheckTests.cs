@@ -500,6 +500,24 @@ public sealed class EmbeddingSpaceCheckTests
         error.Message.ShouldContain("Embeddings:RequestDimensions");
     }
 
+    /// <summary>The host logs what startup throws, so a provider's failure that the cancellation caused is left out.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AStartupCancelledDuringTheProbe_ThrowsTheCancellationWithoutTheProvidersException(bool wrapped)
+    {
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        var failure = new HttpRequestException("canary-text");
+        var check = Check(new ThrowingGenerator(wrapped ? new OperationCanceledException("canary-text", failure) : failure));
+
+        var error = await Should.ThrowAsync<OperationCanceledException>(() => check.StartAsync(cancelled.Token));
+
+        error.CancellationToken.ShouldBe(cancelled.Token);
+        error.InnerException.ShouldBeNull();
+        error.ToString().ShouldNotContain("canary-text");
+    }
+
     [Fact]
     public async Task CancelledStartup_StillPropagates()
     {

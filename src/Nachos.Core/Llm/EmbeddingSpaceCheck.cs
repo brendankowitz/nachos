@@ -224,7 +224,12 @@ public sealed partial class EmbeddingSpaceCheck(
             embeddings = await ungated.GenerateAsync(["nachos embedding dimension probe"], cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            // Without the provider's exception, as below.
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (Exception exception)
         {
             if (!ProviderFailure.IsTransient(exception, cancellationToken) && !ProviderFailure.IsAuthorizationFailure(exception))
             {
