@@ -477,7 +477,7 @@ public sealed partial class DeriverService : IWorkHandler
         var embeddings = new Dictionary<string, ReadOnlyMemory<float>?>(StringComparer.Ordinal);
         foreach (var contents in facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).Chunk(MaxEmbeddingInputs))
         {
-            var vectors = await RequestEmbeddingsAsync(contents, ct).ConfigureAwait(false);
+            var vectors = await EmbedOrSplitAsync(workUnitKey, contents, ct).ConfigureAwait(false);
             foreach (var (content, vector) in contents.Zip(vectors))
             {
                 embeddings.Add(content, vector);
@@ -492,7 +492,7 @@ public sealed partial class DeriverService : IWorkHandler
 
         if (refused == embeddings.Count)
         {
-            await EmbeddingRequests.GenerateAsync(_embeddings, [EmbeddingRequests.ProbeText], ct).ConfigureAwait(false);
+            await RequestEmbeddingsAsync(workUnitKey, [EmbeddingRequests.ProbeText], ct).ConfigureAwait(false);
         }
 
         LogFactsRefused(workUnitKey, refused, embeddings.Count);
@@ -504,11 +504,12 @@ public sealed partial class DeriverService : IWorkHandler
     /// input can make it refuse them all. Any failure that is not a refusal propagates.
     /// </summary>
     /// <returns>The vectors in the order of <paramref name="contents"/>; null for a content refused alone.</returns>
-    private async Task<IReadOnlyList<ReadOnlyMemory<float>?>> RequestEmbeddingsAsync(string[] contents, CancellationToken ct)
+    private async Task<IReadOnlyList<ReadOnlyMemory<float>?>> EmbedOrSplitAsync(
+        string workUnitKey, string[] contents, CancellationToken ct)
     {
         try
         {
-            var vectors = await EmbeddingRequests.GenerateAsync(_embeddings, contents, ct).ConfigureAwait(false);
+            var vectors = await RequestEmbeddingsAsync(workUnitKey, contents, ct).ConfigureAwait(false);
             return [.. vectors.Select(vector => (ReadOnlyMemory<float>?)vector)];
         }
         catch (Exception refusal) when (ProviderFailure.IsInputRefusal(refusal))
@@ -523,10 +524,25 @@ public sealed partial class DeriverService : IWorkHandler
         var alone = new List<ReadOnlyMemory<float>?>(contents.Length);
         foreach (var content in contents)
         {
-            alone.AddRange(await RequestEmbeddingsAsync([content], ct).ConfigureAwait(false));
+            alone.AddRange(await EmbedOrSplitAsync(workUnitKey, [content], ct).ConfigureAwait(false));
         }
 
         return alone;
+    }
+
+    /// <summary>One embedding request: the vector of each of <paramref name="contents"/>, in their order.</summary>
+    private async Task<IReadOnlyList<ReadOnlyMemory<float>>> RequestEmbeddingsAsync(
+        string workUnitKey, string[] contents, CancellationToken ct)
+    {
+        var embeddings = await _embeddings.GenerateAsync(contents, cancellationToken: ct).ConfigureAwait(false);
+        if (embeddings.Count != contents.Length || embeddings.Any(e => e.Vector.Length != VectorSpace.Dimensions))
+        {
+            throw new InvalidOperationException(
+                $"The embedding generator returned {embeddings.Count} vectors for {contents.Length} facts of work unit " +
+                $"'{workUnitKey}', or vectors that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration.");
+        }
+
+        return [.. embeddings.Select(embedding => embedding.Vector)];
     }
 
     /// <summary>

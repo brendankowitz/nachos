@@ -463,7 +463,7 @@ public sealed class DeriverVisibilityTests
         fixture.Embeddings.ShortAnswerOnCall = 2;
         var lease = await fixture.AcquireAsync();
 
-        (await Should.ThrowAsync<InvalidOperationException>(() => fixture.HandleAsync(lease))).Message.ShouldContain("63 vectors for 64 texts");
+        (await Should.ThrowAsync<InvalidOperationException>(() => fixture.HandleAsync(lease))).Message.ShouldContain("63 vectors for 64 facts");
 
         (await fixture.ConclusionsAsync("alice")).ShouldBeEmpty();
         (await fixture.ConclusionsAsync("carol")).ShouldBeEmpty();
