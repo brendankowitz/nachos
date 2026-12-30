@@ -38,8 +38,7 @@ public sealed partial class SessionContextService(
     PeerContextService peerContext,
     RepresentationBuilder representations,
     ITokenCounter tokenCounter,
-    ILogger<SessionContextService>? logger = null,
-    MessageChunker? chunker = null)
+    ILogger<SessionContextService>? logger = null)
 {
     // Long first: it covers more of the session for its tokens.
     private static readonly SummaryKind[] PreferredSummaries = [SummaryKind.Long, SummaryKind.Short];
@@ -120,8 +119,7 @@ public sealed partial class SessionContextService(
             return ("", 0);
         }
 
-        var query = peers.Query with { SearchQuery = EmbeddableText(peers.Query.SearchQuery, ct) };
-        var ranked = await representations.RankAsync(workspaceName, peers.ObserverName, peers.ObservedName, policy, query, ct)
+        var ranked = await representations.RankAsync(workspaceName, peers.ObserverName, peers.ObservedName, policy, peers.Query, ct)
             .ConfigureAwait(false);
         var whole = Render(ranked.Count);
         if (whole.Tokens <= limit)
@@ -154,13 +152,6 @@ public sealed partial class SessionContextService(
             return (text, tokenCounter.Count(text, ct));
         }
     }
-
-    /// <summary>
-    /// The search query as it is embedded: only its first chunk when the embedding model's chunker is registered, because
-    /// the model rejects a longer input as a client error, which no retry can fix.
-    /// </summary>
-    private string? EmbeddableText(string? searchQuery, CancellationToken ct) =>
-        searchQuery is null ? null : chunker?.FirstChunk(searchQuery, ct) ?? searchQuery;
 
     private async Task<SummaryRecord?> ReserveSummaryAsync(
         string workspaceName, string sessionName, VisibilityPolicy policy, ContextBudget budget, CancellationToken ct)

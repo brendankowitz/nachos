@@ -650,7 +650,7 @@ internal sealed class DialecticFixture : IDisposable
     {
         var store = DecorateStore(Memory.Store);
         IEmbeddingGenerator<string, Embedding<float>>? embeddings = WithEmbeddings ? Memory.Embeddings : null;
-        var representations = new RepresentationBuilder(store, embeddings);
+        var representations = new RepresentationBuilder(store, embeddings, Chunker);
         var options = Microsoft.Extensions.Options.Options.Create(Nachos);
         if (WithChat)
         {
@@ -663,7 +663,7 @@ internal sealed class DialecticFixture : IDisposable
             new ConclusionService(store, null, embeddings), new DialecticToolset(Tools, Counter, embeddings),
             new ConfigurationResolver(options, Counter), options,
             new SessionHistoryReader(store, new HybridSearchService(store, options, embeddings), options, Counter),
-            new RecordingLogger<DialecticService>(Memory.Logs), _chatClients, embeddings, Chunker);
+            new RecordingLogger<DialecticService>(Memory.Logs), _chatClients, embeddings);
     }
 
     public NachosService CreateNachosService() => NachosServiceFactory.Create(Memory.Store, Counter,

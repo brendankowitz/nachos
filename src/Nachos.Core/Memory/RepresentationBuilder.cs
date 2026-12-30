@@ -23,7 +23,8 @@ namespace Nachos.Core.Memory;
 /// </remarks>
 public sealed class RepresentationBuilder(
     IMemoryStore store,
-    IEmbeddingGenerator<string, Embedding<float>>? embeddings = null)
+    IEmbeddingGenerator<string, Embedding<float>>? embeddings = null,
+    MessageChunker? chunker = null)
 {
     /// <summary>The Markdown representation <paramref name="observerName"/> holds of <paramref name="observedName"/>.</summary>
     public async Task<string> BuildAsync(
@@ -40,7 +41,8 @@ public sealed class RepresentationBuilder(
 
     /// <summary>
     /// The conclusions <see cref="BuildAsync"/> would render, best-ranked first, so a caller can render fewer of them
-    /// without reading again.
+    /// without reading again. A long search query is embedded as its first chunk alone, because the model rejects a longer
+    /// input as a client error, which no retry can fix.
     /// </summary>
     public async Task<RankedRepresentation> RankAsync(
         string workspaceName,
@@ -56,7 +58,8 @@ public sealed class RepresentationBuilder(
         var sources = new List<IReadOnlyList<ConclusionRecord>>(3);
         if (query.SearchQuery is not null)
         {
-            var vector = await QueryEmbedding.EmbedAsync(embeddings, query.SearchQuery, ct).ConfigureAwait(false);
+            var text = chunker?.FirstChunk(query.SearchQuery, ct) ?? query.SearchQuery;
+            var vector = await QueryEmbedding.EmbedAsync(embeddings, text, ct).ConfigureAwait(false);
             var matches = await store.Conclusions.QueryAsync(
                 workspaceName, vector, query.SearchTopK, query.SearchMaxDistance, filter, ct).ConfigureAwait(false);
             sources.Add([.. matches.Select(m => m.Conclusion)]);

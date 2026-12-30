@@ -84,12 +84,11 @@ public sealed partial class DialecticService
     private readonly ILogger _logger;
     private readonly NachosChatClients? _chatClients;
     private readonly IEmbeddingGenerator<string, Embedding<float>>? _embeddings;
-    private readonly MessageChunker? _chunker;
     private readonly SessionHistoryReader _sessionHistory;
 
     /// <summary>
     /// Without <paramref name="chatClients"/> every chat is a 503; without <paramref name="embeddings"/> the prefetch is
-    /// newest first rather than ranked by the query, which <paramref name="chunker"/> cuts to its first embeddable chunk.
+    /// newest first rather than ranked by the query.
     /// </summary>
     public DialecticService(
         IMemoryStore store,
@@ -103,8 +102,7 @@ public sealed partial class DialecticService
         SessionHistoryReader sessionHistory,
         ILogger<DialecticService>? logger = null,
         NachosChatClients? chatClients = null,
-        IEmbeddingGenerator<string, Embedding<float>>? embeddings = null,
-        MessageChunker? chunker = null)
+        IEmbeddingGenerator<string, Embedding<float>>? embeddings = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(tokenCounter);
@@ -127,7 +125,6 @@ public sealed partial class DialecticService
         _logger = logger ?? NullLogger<DialecticService>.Instance;
         _chatClients = chatClients;
         _embeddings = embeddings;
-        _chunker = chunker;
         _sessionHistory = sessionHistory;
     }
 
@@ -404,7 +401,7 @@ public sealed partial class DialecticService
     {
         var take = request.Level == ReasoningLevel.Minimal ? MinimalPrefetch : Prefetch;
         // Without a generator the reads are newest first; with one, the query's first chunk ranks them, as in S/context.
-        var search = _embeddings is null ? null : _chunker?.FirstChunk(request.Query, ct) ?? request.Query;
+        var search = _embeddings is null ? null : request.Query;
         var explicitRows = await RankAsync(request, LevelIs(ConclusionLevelNames.Explicit), take, search, ct).ConfigureAwait(false);
         IReadOnlyList<ConclusionRecord> higherRows = request.Policy.SessionAllowlist is null
             ? await RankAsync(request, LevelIn(ConclusionLevelNames.Deductive, ConclusionLevelNames.Inductive,
