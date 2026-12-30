@@ -86,10 +86,10 @@ internal sealed class DeriverFixture : IDisposable
     private static CancellationToken Ct => CancellationToken.None;
 
     /// <summary>Runs the registered representation handler in a scope of its own, as a worker would.</summary>
-    public async Task HandleAsync(WorkLease lease)
+    public async Task HandleAsync(WorkLease lease, CancellationToken ct = default)
     {
         using var scope = _provider.CreateScope();
-        await Handler(scope.ServiceProvider).HandleAsync(lease, Ct);
+        await Handler(scope.ServiceProvider).HandleAsync(lease, ct);
     }
 
     /// <summary>The handler, from a scope that lives as long as the fixture.</summary>

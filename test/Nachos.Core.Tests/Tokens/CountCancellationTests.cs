@@ -1,3 +1,7 @@
+using System.Text.Json.Nodes;
+using Nachos.Abstractions.Domain;
+using Nachos.Core.Dialectic.Tools;
+using Nachos.Core.Tests.Dialectic;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Core.Context;
@@ -58,6 +62,68 @@ public sealed class CountCancellationTests
         counter.Expect(cancel.Token);
 
         await fixture.HandleAsync(lease, cancel.Token);
+
+        counter.ShouldHaveCountedUnderTheTokenOnly();
+    }
+
+    [Fact]
+    public async Task Deriver_CountsUnderTheCallersToken()
+    {
+        var counter = new TokenRecordingCounter();
+        using var fixture = new DeriverFixture(counter: counter);
+        await fixture.SeedAsync();
+        var message = await fixture.SayAsync("alice", "I moved to Paris last year.");
+        fixture.Facts(("Alice lives in Paris.", [message.PublicId]));
+        var lease = await fixture.AcquireAsync();
+        using var cancel = new CancellationTokenSource();
+        counter.Expect(cancel.Token);
+
+        await fixture.HandleAsync(lease, cancel.Token);
+
+        counter.ShouldHaveCountedUnderTheTokenOnly();
+    }
+
+    /// <summary>
+    /// Custom instructions, a tool's rows and a tool's argument error, plus the card (seen only without a session) and the
+    /// session history (read only with one).
+    /// </summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("S1")]
+    public async Task Dialectic_CountsUnderTheCallersToken(string? session)
+    {
+        var counter = new TokenRecordingCounter();
+        using var f = new DialecticFixture(counter);
+        await f.SeedAsync();
+        await f.SetCardAsync("likes tea");
+        await f.Memory.PostAsync("alice", "I like tea");
+        await f.Memory.Store.Workspaces.UpdateAsync(MemoryFixture.W, null,
+            new JsonObject { ["custom_instructions"] = "Answer briefly." }, default);
+        f.Tools.Add(new StubTool(DialecticToolNames.SearchMessages,
+            (_, _) => new ToolResult([], [ToolKit.Message("m1", "alice drinks tea")])));
+        f.Tools.Add(new StubTool(DialecticToolNames.SearchConclusions, (_, _) => throw new ToolArgumentException("bad")));
+        f.Chat
+            .EnqueueToolCall(DialecticToolNames.SearchMessages, new JsonObject())
+            .EnqueueToolCall(DialecticToolNames.SearchConclusions, new JsonObject())
+            .EnqueueText("tea");
+        using var cancel = new CancellationTokenSource();
+        counter.Expect(cancel.Token);
+
+        await f.AnswerAsync(DialecticFixture.Ask(sessionId: session), cancel.Token);
+
+        counter.ShouldHaveCountedUnderTheTokenOnly();
+    }
+
+    [Fact]
+    public async Task CreatingMessages_CountsUnderTheCallersToken()
+    {
+        var counter = new TokenRecordingCounter();
+        using var f = new DialecticFixture(counter);
+        await f.SeedAsync();
+        using var cancel = new CancellationTokenSource();
+        counter.Expect(cancel.Token);
+
+        await f.CreateNachosService().CreateMessagesAsync(MemoryFixture.W, "S1", [new MessageCreate("I like tea", "alice")], ct: cancel.Token);
 
         counter.ShouldHaveCountedUnderTheTokenOnly();
     }
