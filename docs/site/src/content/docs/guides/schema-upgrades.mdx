@@ -77,10 +77,15 @@ An M4 CLI does not know them.
 ## Lease tokens
 
 A later build adds the `FencingTokens` table (additive and auto-safe) and
-deletes a work unit's lease row when the lease ends. Earlier builds count tokens
-on the row and expect it to stay, so **drain every old worker before you start a
-new one**. The queue is durable, and API replicas can roll as usual: they lease
-no work units from the queue. With the in-memory provider there is nothing to do.
+deletes a work unit's lease row when the lease ends. Its API and worker hosts
+refuse a database without the table, so before you start any of them, with the
+**new** CLI run `nachos schema report`, review it, and run `nachos schema upgrade`.
+
+Earlier builds count tokens on the lease row and expect it to stay, so **drain
+every old worker before you start a new one**. The queue is durable. API replicas
+can roll as usual: they lease no queued work. The one lease they take, to maintain
+the full-text index, only guards steps that check the catalog first and are safe
+to repeat. With the in-memory provider there is nothing to do.
 
 ## Every upgrade
 

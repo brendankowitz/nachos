@@ -30,7 +30,8 @@ namespace Nachos.Core.Worker;
 /// (<see cref="IWorkQueue.ReleaseAsync"/>) with the attempt given back and the same backoff, stepped by the unit's
 /// consecutive transient failures. Transient are a model-provider failure that retrying can fix (HTTP 408, 429 or 5xx, a
 /// connection error or a provider timeout), a store failure the store reports as transient
-/// (<see cref="IMemoryStore.IsTransientFailure"/>: a deadlock, a database failover), and a model-provider authorization
+/// (<see cref="IMemoryStore.IsTransientFailure"/>: a deadlock, a database failover), a <see cref="ServiceUnavailableException"/>
+/// that says when to retry (a query while the embedding model is still unchecked), and a model-provider authorization
 /// failure (HTTP 401 or 403, a token that cannot be acquired). The last is usually a misconfiguration, but it is also what
 /// a new role assignment returns until it propagates, and dead-lettering work for that would lose it. An outage therefore
 /// does not dead-letter work, as long as the store can record the release (when it cannot, the lease expires and the
@@ -258,7 +259,9 @@ public sealed partial class QueueConsumerService : BackgroundService
     }
 
     private bool IsTransient(Exception failure, CancellationToken ct) =>
-        ProviderFailure.IsTransient(failure, ct) || ProviderFailure.IsAuthorizationFailure(failure) || _store.IsTransientFailure(failure);
+        ProviderFailure.IsTransient(failure, ct) || ProviderFailure.IsAuthorizationFailure(failure) || _store.IsTransientFailure(failure)
+        // "Retry shortly", for example a query before the embedding model is checked: no provider failure is behind it.
+        || failure is ServiceUnavailableException { RetryAfter: not null };
 
     /// <summary>
     /// Counts one more consecutive transient failure of the unit, and forgets every unit not seen for
