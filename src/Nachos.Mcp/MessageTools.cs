@@ -65,7 +65,7 @@ internal sealed class MessageTools(ToolClient client)
         }
 
         MessageCreate[] batch = [.. ToolInputs.Entries(messages, "messages")
-            .Select(message => new MessageCreate(message.Content, message.PeerId, message.Metadata, CreatedAt: message.CreatedAt))];
+            .Select(message => new MessageCreate(message.Content, message.PeerId, message.Metadata, CreatedAt: message.Moment()))];
         var stored = await client.CallAsync(c => c.CreateMessagesAsync(workspace_id, session_id, batch, idempotency_key, cancellationToken))
             .ConfigureAwait(false);
         return Listing.Entries(new() { ["workspace_id"] = workspace_id, ["session_id"] = session_id }, "messages", stored, message => new()

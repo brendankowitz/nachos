@@ -476,10 +476,9 @@ public sealed class McpWriteTextTests
         var result = await Ok(host, "message_add",
             new JsonObject { ["workspace_id"] = "A", ["session_id"] = "s1", ["messages"] = new JsonArray(message) }.ToJsonString());
 
-        // Without an offset, DateTimeOffset.Parse takes the time zone of this process, which is the server's.
         result.GetProperty("messages")[0].GetProperty("created_at").GetDateTimeOffset()
-            .ShouldBe(time is null ? now : DateTimeOffset.Parse(time, CultureInfo.InvariantCulture));
-        Text(host, "message_add", "messages.created_at").ShouldEndWith("; now when omitted. A time without an offset is read in the server's time zone.");
+            .ShouldBe(time is null ? now : DateTimeOffset.Parse(time, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal));
+        Text(host, "message_add", "messages.created_at").ShouldEndWith("; now when omitted. A time without an offset is UTC.");
     }
 
     /// <summary>What the texts say of a batch is what REST accepts, and its result gives an id for each entry, in order.</summary>

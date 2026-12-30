@@ -37,7 +37,16 @@ internal sealed record MessageInput(
     [property: JsonPropertyName("peer_id"), Description("The peer who said it. A peer that does not exist is created, and it becomes a member of the session.")] string PeerId,
     [property: JsonPropertyName("content"), Description("The text, at most 25,000 characters.")] string Content,
     [property: JsonPropertyName("metadata"), Description("An object to store with the message.")] JsonObject? Metadata = null,
-    [property: JsonPropertyName("created_at"), Description("When it was said, as an ISO 8601 time such as 2026-01-01T12:00:00Z; now when omitted. A time without an offset is read in the server's time zone.")] DateTimeOffset? CreatedAt = null);
+    [property: JsonPropertyName("created_at"), Description("When it was said, as an ISO 8601 time such as 2026-01-01T12:00:00Z; now when omitted. A time without an offset is UTC.")] DateTime? CreatedAt = null)
+{
+    /// <summary>
+    /// The moment that <see cref="CreatedAt"/> names. A DateTime still knows whether its text had an offset; a DateTimeOffset
+    /// would have taken the time zone of this process, which over stdio is the user's and over HTTP the server's.
+    /// </summary>
+    public DateTimeOffset? Moment() => CreatedAt is { } time
+        ? new(time.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(time, DateTimeKind.Utc) : time.ToUniversalTime())
+        : null;
+}
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 internal sealed record ConclusionInput(
