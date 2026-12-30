@@ -24,7 +24,8 @@ try {
     $output = Get-Content $log -Raw
     Assert-CiSdkResult $output
     Assert-CiSdkCallRecord -Path $callRecords -Expected (Join-Path $conformance 'sdk-expected-calls.json') `
-        -Exceptions (Join-Path $conformance 'sdk-exceptions.json')
+        -Exceptions (Join-Path $conformance 'sdk-exceptions.json') `
+        -Scenarios (Join-Path $conformance 'sdk-expected-scenarios.json')
     if (Select-String -Path (Join-Path $conformance 'python/test_smoke.py') -Pattern '@pytest\.mark\.xfail' -Quiet) {
         throw 'Salsa must remove the empty-list xfail after the API fix; CI cannot admit it.'
     }
