@@ -93,11 +93,20 @@ A later build adds the `DreamRuns` table with its index, and six nullable column
 and two indexes to `Conclusions`: `DreamCreatedRunId`, `DreamDeletedRunId`,
 `DreamReplacedById`, `DreamDeleteCause`, `RestorableUntil` and `PinnedAt`. The last
 two are not used yet. The change is additive and auto-safe, and no existing row is
-rewritten; building the two indexes reads the whole `Conclusions` table. Its API and
-worker hosts refuse a database without the table, so before you start any of them,
-with the **new** CLI run `nachos schema report`, review it, and run
-`nachos schema upgrade`. A dream that began on an earlier build finishes on the new
-one; its run holds only what the new build committed.
+rewritten; building the two indexes reads the whole `Conclusions` table.
+
+Drain and stop **all** older API and worker revisions first, and do not run them
+beside the new build. Then, before you start any new API or worker, with the **new**
+CLI run `nachos schema report`, review it, and run `nachos schema upgrade`. The new
+hosts refuse a database without the table. A dream that began on an earlier build
+finishes on the new one; its run holds only what the new build committed.
+
+Do not run an older build against an upgraded database, not even to roll back:
+
+- Its workspace purge does not know the `DreamRuns` table and would fail on that
+  table's foreign key, so the workspace's deletion can end up dead-lettered.
+- An older worker that takes over a dream commits its changes without recording
+  them in the run or marking the conclusions.
 
 ## Every upgrade
 

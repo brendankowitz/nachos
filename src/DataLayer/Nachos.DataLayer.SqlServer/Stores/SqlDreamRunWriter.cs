@@ -61,7 +61,7 @@ internal sealed class SqlDreamRunWriter(
     /// <summary>Ends the item's run, if any of its commits, this one included, recorded one.</summary>
     public async Task CompleteAsync(DreamOutcome outcome, DateTimeOffset now, CancellationToken ct) =>
         await db.Database.ExecuteSqlRawAsync(
-            "UPDATE dbo.DreamRuns SET CompletedAt = @now, Outcome = @outcome WHERE WorkItemId = @item",
+            "UPDATE r SET CompletedAt = @now, Outcome = @outcome FROM dbo.DreamRuns AS r WITH (FORCESEEK) WHERE r.WorkItemId = @item",
             [
                 SqlParameters.Time("@now", now),
                 SqlParameters.Byte("@outcome", (byte)outcome),
