@@ -5,6 +5,7 @@ using Shouldly;
 
 namespace Nachos.Core.Tests.Llm;
 
+[Collection("Nachos.Llm activity source")]
 public sealed class EmbeddingTelemetryTests
 {
     [Fact]

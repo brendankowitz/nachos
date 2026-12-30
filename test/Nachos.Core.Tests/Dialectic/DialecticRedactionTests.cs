@@ -8,6 +8,7 @@ using Shouldly;
 namespace Nachos.Core.Tests.Dialectic;
 
 /// <summary>A chat's spans and logs name what happened, never what was said: no argument, message or exception text.</summary>
+[Collection("Nachos.Llm activity source")]
 public sealed class DialecticRedactionTests
 {
     private const string Canary = "canary";
