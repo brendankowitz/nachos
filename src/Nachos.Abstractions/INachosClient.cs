@@ -79,7 +79,52 @@ public interface INachosClient
         JsonObject? metadata = null,
         SessionConfiguration? configuration = null,
         IReadOnlyDictionary<string, SessionPeerConfig>? peers = null,
+        IReadOnlyList<string>? scopes = null,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists the workspace's sessions as <see cref="ListSessionsAsync"/> does, narrowed or annotated by scope membership.
+    /// </summary>
+    /// <exception cref="NotFoundException">The named scope does not exist.</exception>
+    Task<Page<Session>> ListSessionsByScopeAsync(
+        string workspaceId, JsonObject? filters, SessionScopeOptions options, PageRequest page, CancellationToken ct = default);
+
+    /// <summary>
+    /// Returns the scope, creating it if missing. <paramref name="metadata"/> replaces an existing scope's metadata only
+    /// when given.
+    /// </summary>
+    /// <exception cref="ConflictException">A peer already has the scope's reserved name.</exception>
+    Task<ScopeCreation> GetOrCreateScopeAsync(
+        string workspaceId, string id, JsonObject? metadata = null, CancellationToken ct = default);
+
+    /// <exception cref="NotFoundException">The scope does not exist.</exception>
+    Task<Scope> GetScopeAsync(string workspaceId, string id, CancellationToken ct = default);
+
+    /// <summary>Lists scopes in creation order (reversed when <see cref="PageRequest.Reverse"/>).</summary>
+    Task<Page<Scope>> ListScopesAsync(
+        string workspaceId, JsonObject? filters, bool includeSessionCount, PageRequest page, CancellationToken ct = default);
+
+    /// <summary>Makes up to 100 existing sessions members, all or none. A current member is left as it is.</summary>
+    /// <exception cref="NotFoundException">The scope or a session does not exist.</exception>
+    Task AddScopeSessionsAsync(
+        string workspaceId, string scopeId, IReadOnlyList<string> sessionIds, CancellationToken ct = default);
+
+    /// <summary>Ends up to 100 memberships, all or none. A session that is not a member is ignored.</summary>
+    /// <exception cref="NotFoundException">The scope or a session does not exist.</exception>
+    Task RemoveScopeSessionsAsync(
+        string workspaceId, string scopeId, IReadOnlyList<string> sessionIds, CancellationToken ct = default);
+
+    /// <summary>Ends one session's membership; a session that is not a member is ignored.</summary>
+    /// <exception cref="NotFoundException">The scope or the session does not exist.</exception>
+    Task RemoveScopeSessionAsync(string workspaceId, string scopeId, string sessionId, CancellationToken ct = default);
+
+    /// <summary>Lists the member sessions, the longest-standing member first (the newest when reversed).</summary>
+    /// <exception cref="NotFoundException">The scope does not exist.</exception>
+    Task<Page<Session>> ListScopeSessionsAsync(
+        string workspaceId, string scopeId, PageRequest page, CancellationToken ct = default);
+
+    /// <exception cref="NotFoundException">The scope does not exist.</exception>
+    Task<ScopeStatus> GetScopeStatusAsync(string workspaceId, string scopeId, CancellationToken ct = default);
 
     /// <summary>Lists the workspace's sessions in creation order (reversed when <see cref="PageRequest.Reverse"/>).</summary>
     Task<Page<Session>> ListSessionsAsync(

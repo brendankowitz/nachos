@@ -28,6 +28,7 @@ public sealed partial class ScopeMatrixTests
     internal const string S = W + "/sessions/{session_id}";
     internal const string M = S + "/messages";
     internal const string C = W + "/conclusions";
+    internal const string Q = W + "/scopes/{scope_id}";
     internal sealed record Route(string Method, string Template, string? Body, string Level, int Status = 200);
     internal static readonly Route[] Implemented =
     [
@@ -88,6 +89,16 @@ public sealed partial class ScopeMatrixTests
         // peer- or session-scoped key does not. A manual dream is a workspace write, so it is a workspace route (the
         // RouteRequirements default for an unlisted POST is admin, which would lock out workspace keys).
         new("POST", W + "/schedule_dream", """{"dream_type":"omni","observer":"p1"}""", "workspace", 204),
+        // M6 scope rows. Honcho's scopes docs: "Every scopes route ... requires a workspace-level or admin key. A scope's
+        // membership can exceed any single peer's own session membership, so peer- and session-scoped keys are rejected."
+        new("POST", W + "/scopes", """{"id":"fresh"}""", "workspace", 201),
+        new("POST", W + "/scopes/list", "{}", "workspace"),
+        new("GET", Q, null, "workspace"),
+        new("POST", Q + "/sessions", """{"session_ids":["s1"]}""", "workspace", 204),
+        new("POST", Q + "/sessions/list", null, "workspace"),
+        new("POST", Q + "/sessions/remove", """{"session_ids":["s1"]}""", "workspace", 204),
+        new("DELETE", Q + "/sessions/{session_id}", null, "workspace", 204),
+        new("GET", Q + "/status", null, "workspace"),
     ];
 
     internal static Route[] AllRoutes()
@@ -597,7 +608,7 @@ public sealed partial class ScopeMatrixTests
         template == "/v3/keys" ? template + "?workspace_id=A" : Parameter().Replace(template, match => match.Value switch
         {
             "{workspace_id}" => "A", "{peer_id}" => "p1", "{session_id}" => "s1",
-            "{message_id}" => message, _ => "missing",
+            "{message_id}" => message, "{scope_id}" => "team", _ => "missing",
         });
 
     [GeneratedRegex(@"\{[^}]+\}")]

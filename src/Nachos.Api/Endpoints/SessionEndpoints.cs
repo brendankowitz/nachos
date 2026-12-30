@@ -23,26 +23,20 @@ internal static class SessionEndpoints
             {
                 throw RequestBody.Invalid(["body", "scopes"], "At most 100 scopes are allowed.", "too_long");
             }
-            if (scopes is { Length: > 0 })
-            {
-                return NotImplementedEndpoints.Response();
-            }
             return TypedResults.Ok(await client.GetOrCreateSessionAsync(workspace_id, id,
                 body.Object("metadata"), body.Optional("configuration", NachosJsonContext.Default.SessionConfiguration, strict: true),
-                body.Peers("peers"), http.RequestAborted));
-        }).Accepts<SessionCreate>("application/json").Produces<Session>().Produces<ErrorResponse>(501)
-            .WithDescription("M1 staging deferral: nonempty scopes return 501 before any mutation. " +
-                "Omitted, null or empty scopes are accepted; named-scope creation remains M6.");
+                body.Peers("peers"), scopes, http.RequestAborted));
+        }).Accepts<SessionCreate>("application/json").Produces<Session>()
+            .WithDescription("Each scope named is created if missing, before the session, which then joins it.");
         group.MapPost("/list", async (string workspace_id, HttpContext http, INachosClient client) =>
         {
             using var body = await RequestBody.ReadAsync(http.Request, allowEmpty: true);
-            RejectScopeOptions(http.Request, body.Root);
-            return TypedResults.Ok(await client.ListSessionsAsync(workspace_id, body.Object("filters"),
-                PagingParameters.Read(http.Request), http.RequestAborted));
+            return TypedResults.Ok(await client.ListSessionsByScopeAsync(workspace_id, body.Object("filters"),
+                ReadScopeOptions(http.Request, body.Root), PagingParameters.Read(http.Request), http.RequestAborted));
         }).Accepts<WorkspaceSessionGet>("application/json").Produces<Page<Session>>().WithPaging()
             .WithQuery(new QueryParameter(IncludeScopes, JsonSchemaType.Boolean))
-            .WithDescription("Scope membership is M6: a non-null scope, in_no_scope true or include_scopes true is a 422; " +
-                "the defaults are accepted.");
+            .WithDescription("scope lists one scope's sessions and in_no_scope true the sessions in none; they cannot be " +
+                "combined. include_scopes true gives each session the names of its scopes.");
         group.MapPut("/{session_id}", async (string workspace_id, string session_id, HttpContext http, INachosClient client) =>
         {
             using var body = await RequestBody.ReadAsync(http.Request);
@@ -93,29 +87,27 @@ internal static class SessionEndpoints
             }).Accepts<SessionPeerConfig>("application/json").Produces(204);
     }
 
-    // Each option narrows or annotates the list by scope membership. Ignoring one would answer a different question
-    // than the caller asked, so only the defaults (no scope, false, false) are accepted until scopes land.
-    private static void RejectScopeOptions(HttpRequest request, JsonElement body)
+    private static SessionScopeOptions ReadScopeOptions(HttpRequest request, JsonElement body)
     {
-        if (QueryParameters.Boolean(request, IncludeScopes) == true)
+        string? scope = null;
+        if (body.TryGetProperty("scope", out var named) && named.ValueKind != JsonValueKind.Null)
         {
-            throw RequestValidationException.Unsupported(["query", IncludeScopes]);
+            scope = named.ValueKind == JsonValueKind.String
+                ? named.GetString()
+                : throw RequestBody.Invalid(["body", "scope"], "Input should be a string.", "string_type");
         }
-        if (body.TryGetProperty("scope", out var scope) && scope.ValueKind != JsonValueKind.Null)
+
+        var inNoScope = false;
+        if (body.TryGetProperty("in_no_scope", out var none))
         {
-            throw RequestValidationException.Unsupported(["body", "scope"]);
-        }
-        if (body.TryGetProperty("in_no_scope", out var inNoScope))
-        {
-            switch (inNoScope.ValueKind)
+            inNoScope = none.ValueKind switch
             {
-                case JsonValueKind.False:
-                    break;
-                case JsonValueKind.True:
-                    throw RequestValidationException.Unsupported(["body", "in_no_scope"]);
-                default:
-                    throw RequestBody.Invalid(["body", "in_no_scope"], "Input should be a valid boolean.", "bool_type");
-            }
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => throw RequestBody.Invalid(["body", "in_no_scope"], "Input should be a valid boolean.", "bool_type"),
+            };
         }
+
+        return new SessionScopeOptions(scope, inNoScope, QueryParameters.Boolean(request, IncludeScopes) == true);
     }
 }

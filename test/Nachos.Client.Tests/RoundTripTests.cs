@@ -420,6 +420,40 @@ public sealed class RoundTripTests
                 await s.Do("both jobs, newest first", c => c.ListJobsAsync("w", new PageRequest(1, 1, Reverse: true)));
             }),
         new(
+            "scopes",
+            [
+                nameof(INachosClient.GetOrCreateScopeAsync), nameof(INachosClient.GetScopeAsync),
+                nameof(INachosClient.ListScopesAsync), nameof(INachosClient.AddScopeSessionsAsync),
+                nameof(INachosClient.RemoveScopeSessionsAsync), nameof(INachosClient.RemoveScopeSessionAsync),
+                nameof(INachosClient.ListScopeSessionsAsync), nameof(INachosClient.GetScopeStatusAsync),
+                nameof(INachosClient.ListSessionsByScopeAsync),
+            ],
+            async s =>
+            {
+                await s.Do("workspace", c => c.GetOrCreateWorkspaceAsync("w"));
+                await s.Do("session", c => c.GetOrCreateSessionAsync("w", "s"));
+                await s.Do("in scopes", c => c.GetOrCreateSessionAsync("w", "t", scopes: ["team", "other"]));
+                await s.Do("make", c => c.GetOrCreateScopeAsync("w", "new", new JsonObject { ["a"] = 1 }));
+                await s.Do("find", c => c.GetOrCreateScopeAsync("w", "new"));
+                await s.DoInvalidBodyId("bad name", "a.b", "string_pattern_mismatch", c => c.GetOrCreateScopeAsync("w", "a.b"));
+                await s.Do("get", c => c.GetScopeAsync("w", "team"));
+                await s.Do("get missing", c => c.GetScopeAsync("w", "absent"));
+                await s.Do("list", c => c.ListScopesAsync("w", null, false, FirstPage));
+                await s.Do("list counted", c => c.ListScopesAsync("w", null, true, FirstPage));
+                await s.Do("add", c => c.AddScopeSessionsAsync("w", "team", ["s"]));
+                await s.Do("add missing", c => c.AddScopeSessionsAsync("w", "team", ["s", "absent"]));
+                await s.Do("add nothing", c => c.AddScopeSessionsAsync("w", "team", []));
+                await s.Do("members", c => c.ListScopeSessionsAsync("w", "team", new PageRequest(Reverse: true)));
+                await s.Do("status", c => c.GetScopeStatusAsync("w", "team"));
+                await s.Do("of a scope", c => c.ListSessionsByScopeAsync("w", null, new SessionScopeOptions("team"), FirstPage));
+                await s.Do("of none", c => c.ListSessionsByScopeAsync("w", null, new SessionScopeOptions(InNoScope: true), FirstPage));
+                await s.Do("named", c => c.ListSessionsByScopeAsync("w", null, new SessionScopeOptions(IncludeScopes: true), FirstPage));
+                await s.Do("both", c => c.ListSessionsByScopeAsync("w", null, new SessionScopeOptions("team", true), FirstPage));
+                await s.Do("remove", c => c.RemoveScopeSessionsAsync("w", "team", ["s"]));
+                await s.Do("remove one", c => c.RemoveScopeSessionAsync("w", "team", "t"));
+                await s.Do("empty", c => c.ListScopeSessionsAsync("w", "team", FirstPage));
+            }),
+        new(
             "schedule dream",
             [nameof(INachosClient.ScheduleDreamAsync)],
             async s =>
@@ -710,34 +744,12 @@ public sealed class RoundTripTests
         harness.Wire.Requests.ShouldBe(["POST /v3/keys?workspace_id=w"]);
     }
 
-    [Fact]
-    public async Task NonEmptySessionScopes_Is501_OnARetryableRoute_AndNotRetried()
-    {
-        // INachosClient cannot send scopes, so the request goes through the same named pipeline by hand, carrying the
-        // retryable get-or-create route template.
-        using var harness = new RoundTripHarness();
-        await harness.Http.GetOrCreateWorkspaceAsync("w");
-        using var http = harness.CreatePipelineClient();
-        using var request = new HttpRequestMessage(HttpMethod.Post, "v3/workspaces/w/sessions")
-        {
-            Content = new StringContent("""{"id":"s","scopes":["team"]}""", Encoding.UTF8, "application/json"),
-        };
-        request.Options.Set(RetryHandler.RouteTemplate, "/v3/workspaces/{workspace_id}/sessions");
-
-        using var response = await http.SendAsync(request);
-
-        response.StatusCode.ShouldBe(HttpStatusCode.NotImplemented);
-        harness.Wire.Requests.ShouldBe(["POST /v3/workspaces", "POST /v3/workspaces/w/sessions"]);
-        (await harness.Http.ListSessionsAsync("w", null, FirstPage)).Total.ShouldBe(0);
-    }
-
     /// <summary>
-    /// An invalid body id together with non-empty <c>scopes</c>: the located schema error comes first, the 501 of the
-    /// staged scopes gap is never reached, and nothing is stored. <see cref="INachosClient"/> cannot send scopes, so
-    /// the request goes through the named pipeline by hand and the response through the client's own mapping.
+    /// An invalid body id together with non-empty <c>scopes</c>: the located schema error comes first, and nothing is stored.
+    /// The request goes through the named pipeline by hand and the response through the client's own mapping.
     /// </summary>
     [Fact]
-    public async Task InvalidSessionId_WithNonEmptyScopes_IsTheLocatedSchemaError_NotThe501()
+    public async Task InvalidSessionId_WithNonEmptyScopes_IsTheLocatedSchemaError()
     {
         using var harness = new RoundTripHarness();
         await harness.Http.GetOrCreateWorkspaceAsync("w");

@@ -43,6 +43,13 @@ public sealed partial class WireCoverageTests : ApiTest
         "GET /v3/workspaces/{workspace_id}/jobs",
         "POST /v3/workspaces/{workspace_id}/peers/{peer_id}/chat",
         "POST /v3/workspaces/{workspace_id}/schedule_dream",
+        "POST /v3/workspaces/{workspace_id}/scopes", "POST /v3/workspaces/{workspace_id}/scopes/list",
+        "GET /v3/workspaces/{workspace_id}/scopes/{scope_id}",
+        "POST /v3/workspaces/{workspace_id}/scopes/{scope_id}/sessions",
+        "POST /v3/workspaces/{workspace_id}/scopes/{scope_id}/sessions/list",
+        "POST /v3/workspaces/{workspace_id}/scopes/{scope_id}/sessions/remove",
+        "DELETE /v3/workspaces/{workspace_id}/scopes/{scope_id}/sessions/{session_id}",
+        "GET /v3/workspaces/{workspace_id}/scopes/{scope_id}/status",
     };
 
     /// <summary>The routes M2 implemented: exactly these left the 501 list (plan Task 8).</summary>
@@ -83,13 +90,25 @@ public sealed partial class WireCoverageTests : ApiTest
         ("POST", "/v3/workspaces/{workspace_id}/schedule_dream"),
     ];
 
+    /// <summary>The scope routes: exactly these left the 501 list with scopes.</summary>
+    private static readonly (string Method, string Path)[] ScopeRoutes =
+    [
+        ("POST", "/v3/workspaces/{workspace_id}/scopes"), ("POST", "/v3/workspaces/{workspace_id}/scopes/list"),
+        ("GET", "/v3/workspaces/{workspace_id}/scopes/{scope_id}"),
+        ("POST", "/v3/workspaces/{workspace_id}/scopes/{scope_id}/sessions"),
+        ("POST", "/v3/workspaces/{workspace_id}/scopes/{scope_id}/sessions/list"),
+        ("POST", "/v3/workspaces/{workspace_id}/scopes/{scope_id}/sessions/remove"),
+        ("DELETE", "/v3/workspaces/{workspace_id}/scopes/{scope_id}/sessions/{session_id}"),
+        ("GET", "/v3/workspaces/{workspace_id}/scopes/{scope_id}/status"),
+    ];
+
     [Fact]
-    public void ImplementedSet_IsM1PlusExactlyTheM2M3M4AndM5Pairs()
+    public void ImplementedSet_IsM1PlusExactlyTheM2M3M4M5AndScopePairs()
     {
         // M1 implemented 22 manifest routes plus the grants extension; every other manifest route must still answer 501
         // (EveryManifestRoute_IsMapped).
-        Implemented.Count.ShouldBe(23 + M2Routes.Length + M3Routes.Length + M4Routes.Length + M5Routes.Length);
-        M2Routes.Concat(M3Routes).Concat(M4Routes).Concat(M5Routes).ShouldAllBe(route => Implemented.Contains(route.Method + " " + route.Path));
+        Implemented.Count.ShouldBe(23 + M2Routes.Length + M3Routes.Length + M4Routes.Length + M5Routes.Length + ScopeRoutes.Length);
+        M2Routes.Concat(M3Routes).Concat(M4Routes).Concat(M5Routes).Concat(ScopeRoutes).ShouldAllBe(route => Implemented.Contains(route.Method + " " + route.Path));
         var manifest = Routes().Select(route => (string)route[0] + " " + (string)route[1]).ToHashSet(StringComparer.Ordinal);
         Implemented.Where(route => !Extensions.Contains(route)).ShouldAllBe(route => manifest.Contains(route));
         Extensions.ShouldAllBe(route => !manifest.Contains(route));
@@ -98,7 +117,7 @@ public sealed partial class WireCoverageTests : ApiTest
     public static TheoryData<string, string> ImplementedMemoryRouteData()
     {
         var data = new TheoryData<string, string>();
-        foreach (var (method, path) in M2Routes.Concat(M3Routes).Concat(M4Routes).Concat(M5Routes).Where(route => !Extensions.Contains(route.Method + " " + route.Path)))
+        foreach (var (method, path) in M2Routes.Concat(M3Routes).Concat(M4Routes).Concat(M5Routes).Concat(ScopeRoutes).Where(route => !Extensions.Contains(route.Method + " " + route.Path)))
         {
             data.Add(method, path);
         }

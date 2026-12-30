@@ -4,7 +4,7 @@ using Shouldly;
 namespace Nachos.Api.Tests;
 
 /// <summary>
-/// Honcho 3.6.0 options whose features Nachos lacks (cursor pagination; scopes are M6) fail closed with a 422 instead of
+/// Honcho 3.6.0 options whose features Nachos lacks (cursor pagination; a scope read option) fail closed with a 422 instead of
 /// being ignored, while their default values are accepted.
 /// </summary>
 public sealed class UnsupportedOptionTests : ApiTest
@@ -31,16 +31,6 @@ public sealed class UnsupportedOptionTests : ApiTest
             Unsupported(await Send(new HttpMethod(method), path + query, method == "GET" ? null : "{}", 422), "query", "cursor");
         }
         await Send(new HttpMethod(method), path, method == "GET" ? null : "{}");
-    }
-
-    [Theory]
-    [InlineData("?include_scopes=true", "{}", "query", "include_scopes")]
-    [InlineData("", """{"scope":"team"}""", "body", "scope")]
-    [InlineData("", """{"in_no_scope":true}""", "body", "in_no_scope")]
-    public async Task SessionList_ScopeOptions_Are422(string query, string body, string source, string option)
-    {
-        await SeedSession();
-        Unsupported(await Post(W + "/sessions/list" + query, body, 422), source, option);
     }
 
     public static TheoryData<string, string, object[]> ConclusionFilters() => new()
