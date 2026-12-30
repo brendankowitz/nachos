@@ -53,11 +53,26 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
     internal static SqlParameter SourcesParameter(IReadOnlyDictionary<string, IReadOnlyList<string>> sources) =>
         new("@sources", SqlDbType.NVarChar, -1) { Value = sources.Count == 0 ? DBNull.Value : JsonSerializer.Serialize(sources) };
 
-    private static IReadOnlyDictionary<string, IReadOnlyList<string>> ReadSources(string? stored) =>
-        stored is null
-            ? CardProvenance.None
-            : (JsonSerializer.Deserialize<Dictionary<string, string[]>>(stored) ?? [])
-                .ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string>)pair.Value, StringComparer.Ordinal);
+    // The column's CHECK admits any JSON object. A value of another shape means no sources are known, so it neither fails
+    // the card read nor marks an entry as having lost its evidence.
+    private static IReadOnlyDictionary<string, IReadOnlyList<string>> ReadSources(string? stored)
+    {
+        if (stored is null)
+        {
+            return CardProvenance.None;
+        }
+
+        try
+        {
+            return (JsonSerializer.Deserialize<Dictionary<string, string?[]?>>(stored) ?? [])
+                .Where(pair => pair.Value is { Length: > 0 } ids && ids.All(id => id is not null))
+                .ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string>)pair.Value!, StringComparer.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return CardProvenance.None;
+        }
+    }
 
     /// <remarks>
     /// One transaction behind the workspace's S lock (spec §13.1). Concurrent first sets race on the unique key; the loser

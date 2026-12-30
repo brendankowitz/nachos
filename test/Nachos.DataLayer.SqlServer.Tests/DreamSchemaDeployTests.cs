@@ -60,4 +60,33 @@ public sealed class DreamSchemaDeployTests(SqlServerFixture fixture)
         (await ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM dbo.PeerCards WHERE EntrySources IS NULL")).ShouldBe(1);
         (await deployer.ReportAsync(default)).HasPendingChanges.ShouldBeFalse();
     }
+
+    /// <summary>A stored value of the wrong shape: the card still reads, with no source for that entry.</summary>
+    [Theory]
+    [InlineData("""{"IDENTITY: Al":"x"}""")]
+    [InlineData("""{"IDENTITY: Al":7}""")]
+    [InlineData("""{"IDENTITY: Al":[7]}""")]
+    [InlineData("""{"IDENTITY: Al":null}""")]
+    [InlineData("""{"IDENTITY: Al":[null]}""")]
+    [InlineData("""{"IDENTITY: Al":[]}""")]
+    [InlineData("[]")]
+    [InlineData("7")]
+    [InlineData("null")]
+    [InlineData("not json")]
+    [InlineData("")]
+    public async Task AMalformedCardSourcesValueReadsAsNoSources(string stored)
+    {
+        var database = await SqlTestDatabase.CreateAsync(fixture);
+        var store = database.CreateStore(TimeProvider.System);
+        await store.Workspaces.GetOrCreateAsync("w", null, null, default);
+        await store.Peers.GetOrCreateAsync("w", "p", null, null, default);
+        await store.PeerCards.SetAsync("w", "p", "p", ["IDENTITY: Al"], PeerCardAuthor.Api, default);
+        await ExecuteAsync(database.ConnectionString, $"UPDATE dbo.PeerCards SET EntrySources = '{stored}';");
+
+        var card = await store.PeerCards.GetAsync("w", "p", "p", default);
+
+        card.ShouldNotBeNull();
+        card.Entries.ShouldBe(["IDENTITY: Al"]);
+        card.EntrySources.ShouldBeEmpty();
+    }
 }

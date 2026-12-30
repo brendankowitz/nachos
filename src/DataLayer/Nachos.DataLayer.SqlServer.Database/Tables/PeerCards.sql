@@ -9,6 +9,8 @@ CREATE TABLE [dbo].[PeerCards]
     [UpdatedBy]      TINYINT        NOT NULL,     -- 0 = api, 1 = dream
     -- A JSON object, entry text to source conclusion ids; NULL or an unknown text is an entry written through the API.
     -- Nullable and last, so adding it is a metadata-only, auto-safe change.
+    -- No ISJSON CHECK, unlike the other JSON columns (ADR-0011): a constraint added to an existing table makes the upgrade
+    -- need review. The reader takes any value of another shape to mean that no sources are known.
     [EntrySources]   NVARCHAR (MAX) NULL,
 
     CONSTRAINT [PK_PeerCards] PRIMARY KEY CLUSTERED ([Id]),
