@@ -62,9 +62,40 @@ public sealed class ProviderFailureTests
         ProviderFailure.IsAuthorizationFailure(exception).ShouldBe(authorization, name);
     }
 
+    public static TheoryData<string, Exception, bool> InputRefusalCases => new()
+    {
+        { "http 400", new HttpRequestException("bad", null, HttpStatusCode.BadRequest), true },
+        { "client result 413", new ClientResultException(StatusResponse(413)), true },
+        { "wrapped 422", new InvalidOperationException("wrapper", new HttpRequestException("bad", null, HttpStatusCode.UnprocessableEntity)), true },
+        { "http 401", new HttpRequestException("auth", null, HttpStatusCode.Unauthorized), false },
+        { "http 403", new HttpRequestException("rbac", null, HttpStatusCode.Forbidden), false },
+        { "http 404", new HttpRequestException("no deployment", null, HttpStatusCode.NotFound), false },
+        { "http 408", new HttpRequestException("slow", null, HttpStatusCode.RequestTimeout), false },
+        { "http 429", new HttpRequestException("throttled", null, HttpStatusCode.TooManyRequests), false },
+        { "http 500", new HttpRequestException("error", null, HttpStatusCode.InternalServerError), false },
+        { "connection", new HttpRequestException("refused"), false },
+        { "timeout", new TimeoutException(), false },
+        { "wrong shape", new EmbeddingShapeException("one vector for two texts"), false },
+        {
+            // The token service answers a refused token request with a 400 of its own.
+            "token request refused with 400",
+            Azure(
+                "Azure.Identity.AuthenticationFailedException, Azure.Identity",
+                new HttpRequestException("invalid_client", null, HttpStatusCode.BadRequest)),
+            false
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(InputRefusalCases))]
+    public void IsInputRefusal_ClassifiesProviderFailures(string name, Exception exception, bool refusal)
+    {
+        ProviderFailure.IsInputRefusal(exception).ShouldBe(refusal, name);
+    }
+
     /// <summary>By name: Azure.Core and Azure.Identity both define these types, so a compile-time reference is ambiguous.</summary>
-    private static Exception Azure(string typeName) =>
-        (Exception)Activator.CreateInstance(Type.GetType(typeName, throwOnError: true)!, "no token")!;
+    private static Exception Azure(string typeName, Exception? inner = null) =>
+        (Exception)Activator.CreateInstance(Type.GetType(typeName, throwOnError: true)!, "no token", inner)!;
 
     private static PipelineResponse StatusResponse(int status)
     {

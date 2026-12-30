@@ -34,8 +34,8 @@ namespace Nachos.Core.Worker;
 /// failure that would fail any input ends the step for the tick instead: the service failing (429, 503, a gateway error,
 /// a timeout, a connection error; not 500, which one input can provoke) or a misconfigured generator (401, 403, 404,
 /// vectors of the wrong number or size). Such failures never count. Any other failure counts only when another
-/// embedding of the tick succeeded, or when the service rejected that input (HTTP 400) and then embedded a short fixed
-/// probe text, so a setting that makes every request a 400 cannot fail the whole backlog. During an outage
+/// embedding of the tick succeeded, or when the service rejected that input (HTTP 400, 413 or 422) and then embedded a short
+/// fixed probe text, so a setting that makes every request a 400 cannot fail the whole backlog. During an outage
 /// nothing counts. A conclusion with
 /// <see cref="ReconcilerOptions.EmbeddingMaxAttempts"/> counted failures, at most one per tick, is marked failed and
 /// leaves the backlog (until its content is replaced). Failure counts live in memory and restart with the lease holder.
@@ -52,9 +52,6 @@ public sealed partial class ReconcilerService : BackgroundService
 {
     /// <summary>Bounds one tick's embedding work, so the other steps run even under a large backlog.</summary>
     private const int MaxBatchesPerTick = 100;
-
-    /// <summary>Embedded when every input of a tick was rejected, to tell bad inputs from a generator that rejects all.</summary>
-    private const string ProbeText = "embedding health check";
 
     private readonly IMemoryStore _store;
     private readonly TimeProvider _clock;
@@ -325,7 +322,7 @@ public sealed partial class ReconcilerService : BackgroundService
             // A batch with failures that saved nothing is worth reading past only if the generator rejected its inputs and
             // is shown to work. Otherwise it may be failing everything, and reading on would count the whole backlog.
             if (added.Count > 0 && embedded == before
-                && !(added.All(f => IsRejection(f.Error))
+                && !(added.All(f => ProviderFailure.IsInputRefusal(f.Error))
                      && (generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false))))
             {
                 break;
@@ -339,13 +336,13 @@ public sealed partial class ReconcilerService : BackgroundService
 
         // When nothing was embedded, a rejection may be of the request (a setting the model refuses) rather than of the
         // input, so it counts only once the probe has been embedded: a configuration mistake must not fail the backlog.
-        if (embedded == 0 && failures.Any(f => IsRejection(f.Error)))
+        if (embedded == 0 && failures.Any(f => ProviderFailure.IsInputRefusal(f.Error)))
         {
             generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false);
         }
 
         var counted = failures
-            .Where(f => !IsBatchWide(f.Error, ct) && (embedded > 0 || (IsRejection(f.Error) && generatorWorks == true)))
+            .Where(f => !IsBatchWide(f.Error, ct) && (embedded > 0 || (ProviderFailure.IsInputRefusal(f.Error) && generatorWorks == true)))
             .ToList();
         if (counted.Count < failures.Count)
         {
@@ -389,13 +386,13 @@ public sealed partial class ReconcilerService : BackgroundService
         }
     }
 
-    /// <summary>Whether the generator embeds <see cref="ProbeText"/>.</summary>
+    /// <summary>Whether the generator embeds <see cref="EmbeddingRequests.ProbeText"/>.</summary>
     private static async Task<bool> ProbeAsync(IEmbeddingGenerator<string, Embedding<float>> generator, CancellationToken ct)
     {
         try
         {
-            var probe = await generator.GenerateAsync([ProbeText], cancellationToken: ct).ConfigureAwait(false);
-            return probe.Count == 1 && probe[0].Vector.Length == VectorSpace.Dimensions;
+            await EmbeddingRequests.GenerateAsync(generator, [EmbeddingRequests.ProbeText], ct).ConfigureAwait(false);
+            return true;
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
@@ -413,7 +410,7 @@ public sealed partial class ReconcilerService : BackgroundService
         IReadOnlyList<ReadOnlyMemory<float>> vectors;
         try
         {
-            vectors = await GenerateAsync(generator, pending, ct).ConfigureAwait(false);
+            vectors = await EmbeddingRequests.GenerateAsync(generator, [.. pending.Select(p => p.Content)], ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -455,7 +452,7 @@ public sealed partial class ReconcilerService : BackgroundService
             ReadOnlyMemory<float> vector;
             try
             {
-                vector = (await GenerateAsync(generator, [item], ct).ConfigureAwait(false))[0];
+                vector = (await EmbeddingRequests.GenerateAsync(generator, [item.Content], ct).ConfigureAwait(false))[0];
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -472,13 +469,6 @@ public sealed partial class ReconcilerService : BackgroundService
     }
 
     /// <summary>
-    /// True when the service refused this input (HTTP 400, which includes content-filter refusals), as opposed to being
-    /// unavailable.
-    /// </summary>
-    private static bool IsRejection(Exception exception) =>
-        ProviderFailure.StatusOf(exception) == (int)HttpStatusCode.BadRequest;
-
-    /// <summary>
     /// True when the failure is not of one input but would fail any: the service failed (a transient failure such as 429,
     /// 503, a gateway error, a timeout or a connection error, but not HTTP 500, which one input can provoke), or the
     /// generator is misconfigured (401 or 403, 404 for a missing deployment, or vectors of the wrong number or size).
@@ -490,21 +480,6 @@ public sealed partial class ReconcilerService : BackgroundService
         ProviderFailure.IsAuthorizationFailure(exception) ||
         ProviderFailure.StatusOf(exception) == (int)HttpStatusCode.NotFound ||
         exception is EmbeddingShapeException;
-
-    /// <exception cref="EmbeddingShapeException">The generator returned the wrong number or size of vectors.</exception>
-    private static async Task<IReadOnlyList<ReadOnlyMemory<float>>> GenerateAsync(
-        IEmbeddingGenerator<string, Embedding<float>> generator, IReadOnlyList<PendingEmbedding> pending, CancellationToken ct)
-    {
-        var embeddings = await generator.GenerateAsync(pending.Select(p => p.Content), cancellationToken: ct).ConfigureAwait(false);
-        if (embeddings.Count != pending.Count || embeddings.Any(e => e.Vector.Length != VectorSpace.Dimensions))
-        {
-            throw new EmbeddingShapeException(
-                $"The embedding generator returned {embeddings.Count} vectors for {pending.Count} conclusions, or vectors " +
-                $"that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration.");
-        }
-
-        return [.. embeddings.Select(e => e.Vector)];
-    }
 
     private async Task SaveAsync(PendingEmbedding pending, ReadOnlyMemory<float> vector, CancellationToken ct)
     {
@@ -533,9 +508,6 @@ public sealed partial class ReconcilerService : BackgroundService
     }
 
     private sealed record EmbeddingOutcome(int Embedded, int Failed, int MarkedFailed);
-
-    /// <summary>The generator answered with vectors of the wrong number or size: its configuration, not an input.</summary>
-    private sealed class EmbeddingShapeException(string message) : InvalidOperationException(message);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "No embedding generator is registered; the reconciler will not embed pending conclusions or message chunks.")]
     private partial void LogNoGenerator();

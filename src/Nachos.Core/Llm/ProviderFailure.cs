@@ -79,6 +79,17 @@ internal static class ProviderFailure
         }
     }
 
+    /// <summary>
+    /// True when an embedding provider refused the request for what it contains: HTTP 400 (which includes content-filter
+    /// refusals and inputs over the model's limit), 413 or 422. A setting the model does not support is refused the same
+    /// way, so a refusal is of the input only if the generator embeds something else (<see cref="EmbeddingRequests.ProbeText"/>).
+    /// </summary>
+    public static bool IsInputRefusal(Exception exception) =>
+        StatusOf(exception) is (int)HttpStatusCode.BadRequest
+            or (int)HttpStatusCode.RequestEntityTooLarge
+            or (int)HttpStatusCode.UnprocessableEntity
+        && !IsAuthorizationFailure(exception);
+
     /// <summary>The HTTP status of the first exception in the chain that carries one, or null.</summary>
     public static int? StatusOf(Exception exception)
     {

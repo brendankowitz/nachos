@@ -127,12 +127,15 @@ public sealed class ReconcilerTests
         (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Select(p => p.Content).ShouldBe(["one", "two", "three"], ignoreOrder: true);
     }
 
-    [Fact]
-    public async Task RejectedConclusion_AloneInTheBacklog_IsMarkedFailedAfterTheAllowedTicks()
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge)]
+    [InlineData(HttpStatusCode.UnprocessableEntity)]
+    public async Task RejectedConclusion_AloneInTheBacklog_IsMarkedFailedAfterTheAllowedTicks(HttpStatusCode status)
     {
         await using var fixture = new WorkerFixture(handlerType: null);
         await fixture.SeedAsync();
-        var generator = new SelectiveEmbeddings { Rejected = { "poison" } };
+        var generator = new SelectiveEmbeddings { Rejected = { "poison" }, RejectedStatus = status };
         await InsertAsync(fixture.Store, "alice likes tea", "poison");
 
         await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingMaxAttempts = 3);
@@ -765,7 +768,7 @@ public sealed class ReconcilerTests
     }
 
     /// <summary>
-    /// Deterministic embeddings that fail any call containing a <see cref="Rejected"/> text with HTTP 400, an
+    /// Deterministic embeddings that fail any call containing a <see cref="Rejected"/> text with <see cref="RejectedStatus"/>, an
     /// <see cref="Erroring"/> text with HTTP 500, or an <see cref="Unavailable"/> text with HTTP 503, and every call with
     /// <see cref="DownStatus"/> while <see cref="IsDown"/>.
     /// </summary>
@@ -778,6 +781,8 @@ public sealed class ReconcilerTests
         public HashSet<string> Erroring { get; } = new(StringComparer.Ordinal);
 
         public HashSet<string> Unavailable { get; } = new(StringComparer.Ordinal);
+
+        public HttpStatusCode RejectedStatus { get; init; } = HttpStatusCode.BadRequest;
 
         public volatile bool IsDown;
 
@@ -795,7 +800,7 @@ public sealed class ReconcilerTests
             Calls.Enqueue(texts);
             if (texts.Any(Rejected.Contains))
             {
-                throw new HttpRequestException("input rejected", null, HttpStatusCode.BadRequest);
+                throw new HttpRequestException("input rejected", null, RejectedStatus);
             }
 
             if (texts.Any(Erroring.Contains))
