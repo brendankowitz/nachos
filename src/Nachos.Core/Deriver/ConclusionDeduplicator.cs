@@ -42,8 +42,8 @@ public sealed partial class ConclusionDeduplicator
     /// <summary>
     /// Deduplicates <paramref name="facts"/> against the collection of <paramref name="observerName"/> about
     /// <paramref name="observedName"/>, restricted to <paramref name="sessionName"/>.
+    /// The facts come in the order they were stated, and those with the same content have the same embedding.
     /// </summary>
-    /// <param name="facts">In the order they were stated; facts with the same content have the same embedding.</param>
     public async Task<DeduplicationResult> DeduplicateAsync(
         string workspaceName,
         string observerName,
