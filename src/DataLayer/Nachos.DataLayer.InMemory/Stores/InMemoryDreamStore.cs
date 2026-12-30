@@ -303,8 +303,14 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             if (current?.UpdatedAt == commit.ExpectedCardUpdatedAt)
             {
                 var replaces = request.Type == DreamType.CardRefresh && DreamPayload.CoversDeletion(item.Payload);
-                workspace.PeerCards[(observer, observed)] =
-                    new PeerCardRecord(workspace.Name, observer, observed, entries, now, PeerCardAuthor.Dream)
+                workspace.PeerCards[(observer, observed)] = InMemoryPeerCardStore.Out(
+                    new PeerCardRecord(
+                        workspace.Name,
+                        observer,
+                        observed,
+                        entries,
+                        PeerCardRecord.NextUpdatedAt(now, current?.UpdatedAt),
+                        PeerCardAuthor.Dream)
                     {
                         EntrySources = CardProvenance.Merge(
                             current?.Entries ?? [],
@@ -312,7 +318,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                             entries,
                             commit.CardEntrySources,
                             ids => replaces && !ids.All(IsLiveHere)),
-                    };
+                    });
             }
             else
             {
@@ -396,7 +402,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         workspace.PeerCards[pair] = card with
         {
             Entries = kept,
-            UpdatedAt = now,
+            UpdatedAt = PeerCardRecord.NextUpdatedAt(now, card.UpdatedAt),
             UpdatedBy = PeerCardAuthor.Dream,
             EntrySources = CardProvenance.Retain(card.Entries, card.EntrySources, kept),
         };
@@ -499,7 +505,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
 
     private static PeerCardRecord? CardOf(WorkspaceEntry workspace, DreamRequest request) =>
         workspace.PeerCards.TryGetValue((request.ObserverName, request.ObservedName), out var card)
-            ? card with { Entries = [.. card.Entries] }
+            ? InMemoryPeerCardStore.Out(card)
             : null;
 
     private static DateTimeOffset? Latest(DateTimeOffset? first, DateTimeOffset? second) =>

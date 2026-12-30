@@ -1070,6 +1070,121 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         Describe(await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldBe(Describe(concurrent));
     }
 
+    /// <summary>A card's <c>UpdatedAt</c> is its revision: every write moves it, whatever the clock says.</summary>
+    [Fact]
+    public async Task EveryCardWriteMovesUpdatedAtForward()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        var first = (await SetCardAsync(store, workspace, "one")).UpdatedAt;
+        var sameTime = (await SetCardAsync(store, workspace, "two")).UpdatedAt;
+        clock.AdjustTime(clock.GetUtcNow() - TimeSpan.FromHours(1));
+        var earlier = (await SetCardAsync(store, workspace, "three")).UpdatedAt;
+        clock.AdjustTime(Start);
+        var lease = await BegunOmniAsync(store, workspace);
+
+        var dreamed = (await store.Dreams.CommitAsync(lease, Omni(workspace), CardWrite(["four"], earlier, complete: false), Ct))
+            .Card.ShouldNotBeNull().UpdatedAt;
+
+        first.ShouldBe(Start);
+        new[] { first, sameTime, earlier, dreamed }.ShouldBe([first, first.AddTicks(1), first.AddTicks(2), first.AddTicks(3)]);
+        (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().UpdatedAt.ShouldBe(dreamed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CardWrittenWithoutTheClockAdvancingIsNotOverwrittenByADream(bool clockWentBack)
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        var read = await SetCardAsync(store, workspace, "likes tea");
+        var lease = await BegunRefreshAsync(store, workspace);
+        if (clockWentBack)
+        {
+            clock.AdjustTime(clock.GetUtcNow() - TimeSpan.FromMinutes(1));
+            await SetCardAsync(store, workspace, "likes water");
+            clock.AdjustTime(clock.GetUtcNow() + TimeSpan.FromMinutes(1));
+        }
+
+        await SetCardAsync(store, workspace, "likes coffee");
+
+        var result = await store.Dreams.CommitAsync(
+            lease, Refresh(workspace), CardWrite(["likes green tea"], read.UpdatedAt, complete: false), Ct);
+
+        result.CardConflict.ShouldBeTrue();
+        (await CardEntriesAsync(store, workspace)).ShouldBe(["likes coffee"]);
+    }
+
+    [Fact]
+    public async Task ClearingLostEntriesMovesUpdatedAtForward()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a", "b");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["a"]), ("B", ids["b"]));
+        await store.Conclusions.TombstoneAsync(workspace, ids["a"], Ct);
+        clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        await UpToLastAttemptAsync(store, clock, workspace);
+        var (lease, request) = await BegunRefreshAsync(store);
+        clock.AdjustTime(Start);
+        var read = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().UpdatedAt;
+
+        var result = await store.Dreams.CommitAsync(lease, request, SourceGone(read), Ct);
+
+        result.CardCleared.ShouldBeTrue();
+        result.Card.ShouldNotBeNull().UpdatedAt.ShouldBeGreaterThan(read);
+    }
+
+    /// <summary>A card is changed only by a write, not through an object a caller passed in or got back.</summary>
+    [Fact]
+    public async Task EditingACardPassedInOrReturnedChangesNothingStored()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a");
+        string[] cited = [ids["a"]];
+        var lease = await BegunOmniAsync(store, workspace);
+        var committed = (await store.Dreams.CommitAsync(
+            lease,
+            Omni(workspace),
+            CardWrite(["A"], null, complete: true) with
+            {
+                CardEntrySources = new Dictionary<string, IReadOnlyList<string>> { ["A"] = cited },
+                CardSourceIds = [ids["a"]],
+            },
+            Ct)).Card.ShouldNotBeNull();
+
+        cited[0] = "changed";
+        Spoil(committed);
+        Spoil((await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull());
+        Spoil(await SetCardAsync(store, workspace, "A"));
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        var next = await LeaseDreamAsync(store);
+        Spoil((await store.Dreams.BeginAsync(next, Gates, Ct)).Snapshot.ShouldNotBeNull().Card.ShouldNotBeNull());
+
+        (await CardEntriesAsync(store, workspace)).ShouldBe(["A"]);
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["a"]}"]);
+
+        static void Spoil(PeerCardRecord card)
+        {
+            if (card.Entries is string[] { Length: > 0 } array)
+            {
+                array[0] = "changed";
+            }
+
+            foreach (var list in card.EntrySources.Values.OfType<string[]>())
+            {
+                list[0] = "changed";
+            }
+
+            if (card.EntrySources is Dictionary<string, IReadOnlyList<string>> sources)
+            {
+                sources.Clear();
+            }
+        }
+    }
+
     [Fact]
     public async Task CommitReturnsPostCommitCardForInduction()
     {

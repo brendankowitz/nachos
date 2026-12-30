@@ -130,12 +130,22 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
             SqlParameters.Time("@now", now),
             SqlParameters.Byte("@by", (byte)updatedBy),
         ];
+        // In SQL, so it also moves past a card another writer inserted since the read above found none.
         const string Update = """
-            UPDATE dbo.PeerCards SET Entries = @entries, EntrySources = @sources, UpdatedAt = @now, UpdatedBy = @by
+            UPDATE dbo.PeerCards SET Entries = @entries, EntrySources = @sources,
+                UpdatedAt = CASE WHEN @now > UpdatedAt THEN @now ELSE DATEADD(NANOSECOND, 100, UpdatedAt) END,
+                UpdatedBy = @by
+            OUTPUT inserted.UpdatedAt AS [Value]
             WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer AND ObservedPeerId = @observed
             """;
+        async Task<DateTimeOffset?> UpdateAsync(IReadOnlyDictionary<string, IReadOnlyList<string>> sources) =>
+            (await db.Database.SqlQueryRaw<DateTimeOffset>(Update, Parameters(sources)).ToListAsync(ct))
+                .Select(value => (DateTimeOffset?)value)
+                .SingleOrDefault();
+
         var retained = await RetainedAsync();
-        if (await db.Database.ExecuteSqlRawAsync(Update, Parameters(retained), ct) == 0)
+        var updatedAt = await UpdateAsync(retained);
+        if (updatedAt is null)
         {
             try
             {
@@ -146,16 +156,20 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
                     """,
                     Parameters(retained),
                     ct);
+                updatedAt = now;
             }
             catch (Exception ex) when (SqlErrors.IsUniqueViolation(ex))
             {
                 retained = await RetainedAsync();
-                await db.Database.ExecuteSqlRawAsync(Update, Parameters(retained), ct);
+                updatedAt = await UpdateAsync(retained);
             }
         }
 
         await transaction.CommitAsync(ct);
-        return new PeerCardRecord(workspaceName, observerName, observedName, [.. owned], now, updatedBy) { EntrySources = retained };
+        return new PeerCardRecord(workspaceName, observerName, observedName, [.. owned], updatedAt!.Value, updatedBy)
+        {
+            EntrySources = retained,
+        };
     }
 
     private static async Task<long> RequirePeerIdAsync(
