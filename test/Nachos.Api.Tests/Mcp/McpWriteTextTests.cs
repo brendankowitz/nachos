@@ -1,7 +1,10 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
+using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Work;
 using Nachos.Api.Tests.Auth;
@@ -34,6 +37,9 @@ public sealed class McpWriteTextTests
     private static bool IsError(JsonElement result) => result.TryGetProperty("isError", out var error) && error.GetBoolean();
 
     private static string Text(AuthHost host, string tool) => host.Tools().Single(t => t.ProtocolTool.Name == tool).ProtocolTool.Description!;
+
+    private static string Advice(AuthHost host, string tool) =>
+        host.Tools().Single(t => t.ProtocolTool.Name == tool).Metadata.OfType<IfUnansweredAttribute>().Single().Advice;
 
     /// <summary>The schema of an argument, or of a member of the entries of a list: "messages.content".</summary>
     private static JsonElement Schema(AuthHost host, string tool, string argument)
@@ -255,6 +261,186 @@ public sealed class McpWriteTextTests
             .Where(session => session.GetProperty("id").GetString() == "s1").Select(session => (bool?)session.GetProperty("is_active").GetBoolean()).SingleOrDefault();
     }
 
-    private static string Advice(AuthHost host, string tool) =>
-        host.Tools().Single(t => t.ProtocolTool.Name == tool).Metadata.OfType<IfUnansweredAttribute>().Single().Advice;
+    /// <summary>Those who draw conclusions from what this peer says in s1, as the queued work names them.</summary>
+    private static async Task<IReadOnlyList<string>> Observers(AuthHost host, string speaker)
+    {
+        while (await Next(host, WorkTaskType.Representation) is { } earlier) await host.Store.WorkQueue.CompleteAsync(earlier, default);
+        await Ok(host, "message_add", $$"""{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"{{speaker}}","content":"x"}]}""");
+        if (await Next(host, WorkTaskType.Representation) is not { } lease) return [];
+        await host.Store.WorkQueue.CompleteAsync(lease, default);
+        return RepresentationPayload.Read(lease.Items.ShouldHaveSingleItem().Payload).Observers;
+    }
+
+    // p1 and p2 are members; what the tools say about a member that exists already is what p2 gets.
+    [Theory]
+    [InlineData("session_create")]
+    [InlineData("session_add_peers")]
+    public async Task TheObserveSettings_ReplaceTheOnesAMemberHas_AndHaveTheDefaultsTheTextsName(string tool)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+
+        await Give("""{"peer_id":"p2","observe_me":false,"observe_others":true}""");
+        (await Observers(host, "p1")).ShouldBe(["p1", "p2"]);
+        (await Observers(host, "p2")).ShouldBeEmpty();
+
+        await Give("""{"peer_id":"p2"}""");
+        (await Observers(host, "p1")).ShouldBe(["p1"]);
+        (await Observers(host, "p2")).ShouldBe(["p2"]);
+        Text(host, tool).ShouldContain("For a peer that is a member already, the observe settings you give replace the ones it has in this session, "
+            + "and a setting you leave out goes back to its default.");
+        Text(host, tool, "peers.observe_others").ShouldEndWith("; false when omitted.");
+
+        await host.Rest(AuthHost.Key("admin")).UpdatePeerAsync("A", "p2", configuration: new() { ["observe_me"] = false });
+        await Give("""{"peer_id":"p2","observe_me":true}""");
+        (await Observers(host, "p2")).ShouldBeEmpty();
+        Text(host, tool, "peers.observe_me").ShouldEndWith("; true when omitted, but always off if the peer's own configuration turns it off.");
+
+        Task Give(string peer) => Ok(host, tool, $$"""{"workspace_id":"A","session_id":"s1","peers":[{{peer}}]}""");
+    }
+
+    [Fact]
+    public async Task ASessionThatExists_KeepsItsMetadata_AndGetsThePeers()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var before = await Session();
+
+        var result = await Ok(host, "session_create",
+            """{"workspace_id":"A","session_id":"s1","metadata":{"replaced":true},"peers":[{"peer_id":"p3"}]}""");
+
+        (await Session()).GetRawText().ShouldBe(before.GetRawText());
+        before.GetProperty("metadata").GetRawText().ShouldContain("seeded-value");
+        result.GetProperty("created_at").GetDateTimeOffset().ShouldBe(before.GetProperty("created_at").GetDateTimeOffset());
+        (await Members(host)).ShouldContain("p3");
+        Text(host, "session_create").ShouldContain("A session that exists already keeps its metadata, whatever you give; "
+            + "created_at shows when it was created. The peers you give become its members in both cases.");
+
+        await Ok(host, "session_create", """{"workspace_id":"A","session_id":"fresh","peers":[{"peer_id":"p3"}]}""");
+        (await Members(host, "fresh")).ShouldBe(["p3"]);
+
+        async Task<JsonElement> Session() => (await host.Send("POST", "/v3/workspaces/A/sessions/list", "{}", AuthHost.Key("admin"), 200))
+            .GetProperty("items").EnumerateArray().Single(session => session.GetProperty("id").GetString() == "s1");
+    }
+
+    private static async Task<string[]> Members(AuthHost host, string session = "s1") =>
+        [.. (await Ok(host, "session_list_peers", $$"""{"workspace_id":"A","session_id":"{{session}}"}""")).GetProperty("peers").EnumerateArray()
+            .Select(peer => peer.GetProperty("id").GetString()!)];
+
+    [Fact]
+    public async Task AfterAMembershipIsLost_TheMembersShowIt_ButNotTheirSettings()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var before = await Settings();
+
+        await Ok(host, "session_add_peers", """{"workspace_id":"A","session_id":"s1","peers":[{"peer_id":"p1","observe_others":true}]}""");
+
+        (await Settings()).ShouldBe(before);
+        foreach (var tool in new[] { "session_create", "session_add_peers" })
+        {
+            Advice(host, tool).ShouldMatch("session_list_peers shows? .*members, but not their observe settings. Repeating the call is safe: it changes nothing more.$");
+        }
+
+        async Task<string> Settings() => (await Ok(host, "session_list_peers", """{"workspace_id":"A","session_id":"s1"}""")).GetRawText();
+    }
+
+    [Fact]
+    public async Task APeerThatIsRemoved_LeavesItsPast()
+    {
+        using var host = McpHost.Create();
+        var seeded = await host.SeedAll();
+        await Ok(host, "session_add_peers", """{"workspace_id":"A","session_id":"s1","peers":[{"peer_id":"p2"}]}""");
+        await Ok(host, "message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p2","content":"said by p2"}]}""");
+        var seen = await Seen();
+        seen.ShouldContain("said by p2");
+
+        // p3 is not a member.
+        await Ok(host, "session_remove_peers", """{"workspace_id":"A","session_id":"s1","peer_ids":["p1","p2","p3"]}""");
+        await Ok(host, "message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p3","content":"said later"}]}""");
+
+        (await Members(host)).ShouldBe(["p3"]);
+        (await Exists(host, seeded.Conclusion1)).ShouldBeTrue();
+        (await Ok(host, "message_list", """{"workspace_id":"A","session_id":"s1"}""")).GetRawText().ShouldContain("said by p2");
+        // As a member it saw what was sent then, and it still sees that and no more.
+        (await Seen()).ShouldBe(seen);
+        Text(host, "session_remove_peers").ShouldContain("A peer's past stays: its messages, what was concluded from them, "
+            + "and its view of the messages sent while it was a member. A peer that is not a member is ignored.");
+
+        async Task<string> Seen() => string.Join('\n', (await Ok(host, "peer_search", """{"workspace_id":"A","peer_id":"p2","query":"said"}"""))
+            .GetProperty("messages").EnumerateArray().Select(message => message.GetProperty("content").GetString()).Order(StringComparer.Ordinal));
+    }
+
+    private static string Message(string session, string content, string? key) =>
+        $$"""{"workspace_id":"A","session_id":"{{session}}","messages":[{"peer_id":"p1","content":"{{content}}"}]{{(key is null ? "" : $",\"idempotency_key\":\"{key}\"")}}}""";
+
+    private static async Task<long> Messages(AuthHost host) =>
+        (await host.Rest(AuthHost.Key("admin")).ListMessagesAsync("A", "s1", null, new())).Total;
+
+    [Fact]
+    public async Task AnIdempotencyKey_NamesOneCallInTheWorkspace_ForAsLongAsTheTextSays()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        using var host = McpHost.Create();
+        host.UseClock(clock);
+        await host.SeedAll();
+        var text = Text(host, "message_add", "idempotency_key");
+        var (longest, hours) = (Number(text, @"1 to (\d+) ASCII characters"), Number(text, @"Within (\d+) hours, the same call with the same key stores nothing more and gives the same result; another call with that key is refused\."));
+        var key = new string('k', longest);
+        var stored = await Messages(host);
+
+        var first = await Ok(host, "message_add", Message("s1", "x", key));
+        clock.Advance(TimeSpan.FromHours(hours) - TimeSpan.FromSeconds(1));
+
+        (await Ok(host, "message_add", Message("s1", "x", key))).GetRawText().ShouldBe(first.GetRawText());
+        (await Messages(host)).ShouldBe(stored + 1);
+        (await Refusal(Message("s1", "y", key))).ShouldBe("invalid");
+        (await Refusal(Message("s2", "x", key))).ShouldBe("invalid");
+        (await Refusal(Message("s1", "x", key + "k"))).ShouldBe("invalid");
+        text.ShouldContain("names this call and no other in the workspace.");
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await Ok(host, "message_add", Message("s1", "x", key));
+        (await Messages(host)).ShouldBe(stored + 2);
+
+        // Without a key each call stores its messages.
+        for (var i = 0; i < 2; i++) await Ok(host, "message_add", Message("s1", "x", null));
+        (await Messages(host)).ShouldBe(stored + 4);
+        Text(host, "message_add").ShouldContain("Repeating the call stores the messages twice, unless both calls have the same idempotency_key.");
+
+        async Task<string?> Refusal(string arguments) =>
+            (await Call(host, "message_add", arguments)).GetProperty("structuredContent").GetProperty("code").GetString();
+    }
+
+    /// <summary>The number a text gives where <paramref name="pattern"/> has its group.</summary>
+    private static int Number(string text, string pattern)
+    {
+        var match = Regex.Match(text, pattern);
+        match.Success.ShouldBeTrue($"\"{text}\" does not say \"{pattern}\"");
+        return int.Parse(match.Groups[1].Value, NumberStyles.AllowThousands, CultureInfo.InvariantCulture);
+    }
+
+    [Theory]
+    [InlineData("2020-01-02T12:00:00Z")]
+    [InlineData("2020-01-02T12:00:00+05:00")]
+    [InlineData("2020-01-02T12:00:00")]
+    [InlineData("2020-07-02")]
+    [InlineData(null)]
+    public async Task ATimeOfAMessage_IsReadAsItsTextSays(string? time)
+    {
+        var now = new DateTimeOffset(2031, 2, 3, 4, 5, 6, TimeSpan.Zero);
+        using var host = McpHost.Create();
+        host.UseClock(new FakeTimeProvider(now));
+        await host.SeedAll();
+        var message = new JsonObject { ["peer_id"] = "p1", ["content"] = "x" };
+        if (time is not null) message["created_at"] = time;
+
+        var result = await Ok(host, "message_add",
+            new JsonObject { ["workspace_id"] = "A", ["session_id"] = "s1", ["messages"] = new JsonArray(message) }.ToJsonString());
+
+        // Without an offset, DateTimeOffset.Parse takes the time zone of this process, which is the server's.
+        result.GetProperty("messages")[0].GetProperty("created_at").GetDateTimeOffset()
+            .ShouldBe(time is null ? now : DateTimeOffset.Parse(time, CultureInfo.InvariantCulture));
+        Text(host, "message_add", "messages.created_at").ShouldEndWith("; now when omitted. A time without an offset is read in the server's time zone.");
+    }
 }

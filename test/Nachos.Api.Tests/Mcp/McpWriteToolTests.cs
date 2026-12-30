@@ -191,10 +191,6 @@ public sealed class McpWriteToolTests
 
     [Theory]
     [InlineData("peer_create", "A peer that exists already is returned unchanged")]
-    [InlineData("session_create", "A session that exists already is returned unchanged")]
-    [InlineData("session_create", "The peers you give become its members in both cases")]
-    [InlineData("session_add_peers", "the observe settings you give replace the ones it has")]
-    [InlineData("session_remove_peers", "A peer's past stays")]
     [InlineData("peer_set_card", "Entries you leave out are gone")]
     [InlineData("message_add", "Repeating the call stores the messages twice, unless both calls have the same idempotency_key")]
     [InlineData("conclusion_create", "Repeating the call stores them again")]

@@ -54,7 +54,7 @@ internal sealed class MessageTools(ToolClient client)
         [Description("The workspace id.")] string workspace_id,
         [Description("The session id.")] string session_id,
         [Description("The messages, 1 to 100.")] MessageInput[] messages,
-        [Description("A text of your choice, 1 to 255 ASCII characters, that names this call. Within 24 hours, the same call with the same key stores nothing more and gives the same result; another call with that key is refused.")] string? idempotency_key = null,
+        [Description("A text of your choice, 1 to 255 ASCII characters, that names this call and no other in the workspace. Within 24 hours, the same call with the same key stores nothing more and gives the same result; another call with that key is refused.")] string? idempotency_key = null,
         CancellationToken cancellationToken = default)
     {
         // Such a text cannot be a header, which is how REST takes the key. The other rules are REST's to apply.

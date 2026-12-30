@@ -64,7 +64,7 @@ public sealed partial class McpMatrixTests
             new() { ["messages"] = Each(rest[0], [.. MessageFields, "session_id"]) }),
         ["peer_create"] = (rest, args) => Join(Pick(args, "workspace_id", "peer_id"), Pick(rest[0], "created_at")),
         ["peer_set_card"] = (rest, args) => Join(Pick(args, "workspace_id", "peer_id"), Target(args)),
-        ["session_create"] = (rest, args) => Join(Pick(args, "workspace_id", "session_id"), Pick(rest[0], "is_active", "created_at")),
+        ["session_create"] = (rest, args) => Join(Pick(args, "workspace_id", "session_id"), Pick(rest[0], "created_at")),
         ["session_add_peers"] = (rest, args) => Pick(args, "workspace_id", "session_id"),
         ["session_remove_peers"] = (rest, args) => Pick(args, "workspace_id", "session_id"),
         ["message_add"] = (rest, args) => Join(Pick(args, "workspace_id", "session_id"),

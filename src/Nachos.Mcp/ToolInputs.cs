@@ -13,7 +13,7 @@ namespace Nachos.Mcp;
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 internal sealed record SessionPeerInput(
     [property: JsonPropertyName("peer_id"), Description("The peer id. A peer that does not exist is created.")] string PeerId,
-    [property: JsonPropertyName("observe_me"), Description("Whether conclusions are drawn about this peer from what it says in the session; true unless the peer itself says otherwise.")] bool? ObserveMe = null,
+    [property: JsonPropertyName("observe_me"), Description("Whether conclusions are drawn about this peer from what it says in the session; true when omitted, but always off if the peer's own configuration turns it off.")] bool? ObserveMe = null,
     [property: JsonPropertyName("observe_others"), Description("Whether this peer draws conclusions about the other peers of the session; false when omitted.")] bool? ObserveOthers = null)
 {
     /// <exception cref="NachosValidationException">An entry is null, or two name the same peer; REST refuses both.</exception>
@@ -37,7 +37,7 @@ internal sealed record MessageInput(
     [property: JsonPropertyName("peer_id"), Description("The peer who said it. A peer that does not exist is created, and it becomes a member of the session.")] string PeerId,
     [property: JsonPropertyName("content"), Description("The text, at most 25,000 characters.")] string Content,
     [property: JsonPropertyName("metadata"), Description("An object to store with the message.")] JsonObject? Metadata = null,
-    [property: JsonPropertyName("created_at"), Description("When it was said, as an ISO 8601 time with an offset, such as 2026-01-01T12:00:00Z; now when omitted.")] DateTimeOffset? CreatedAt = null);
+    [property: JsonPropertyName("created_at"), Description("When it was said, as an ISO 8601 time such as 2026-01-01T12:00:00Z; now when omitted. A time without an offset is read in the server's time zone.")] DateTimeOffset? CreatedAt = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 internal sealed record ConclusionInput(

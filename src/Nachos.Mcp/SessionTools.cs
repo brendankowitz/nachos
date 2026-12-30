@@ -95,8 +95,8 @@ internal sealed class SessionTools(ToolClient client)
 
     [McpServerTool(Name = "session_create", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Workspace + "/sessions")]
-    [IfUnanswered("session_list and session_list_peers show the session and its members. Repeating the call changes nothing more.")]
-    [Description("Makes sure that a session exists, and returns it. A session that exists already is returned unchanged, whatever metadata you give; created_at shows when it was created. The peers you give become its members in both cases, as with session_add_peers.")]
+    [IfUnanswered("session_list and session_list_peers show the session and its members, but not their observe settings. Repeating the call is safe: it changes nothing more.")]
+    [Description("Makes sure that a session exists, and returns it. A session that exists already keeps its metadata, whatever you give; created_at shows when it was created. The peers you give become its members in both cases. For a peer that is a member already, the observe settings you give replace the ones it has in this session, and a setting you leave out goes back to its default.")]
     public async Task<CallToolResult> SessionCreateAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The session id: 1 to 512 letters, digits, underscores or hyphens.")] string session_id,
@@ -112,14 +112,13 @@ internal sealed class SessionTools(ToolClient client)
         {
             ["workspace_id"] = workspace_id,
             ["session_id"] = session.Id,
-            ["is_active"] = session.IsActive,
             ["created_at"] = session.CreatedAt,
         });
     }
 
     [McpServerTool(Name = "session_add_peers", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Session + "/peers")]
-    [IfUnanswered("session_list_peers shows the members. Repeating the call changes nothing more.")]
+    [IfUnanswered("session_list_peers shows the members, but not their observe settings. Repeating the call is safe: it changes nothing more.")]
     [Description("Adds peers to a session. For a peer that is a member already, the observe settings you give replace the ones it has in this session, and a setting you leave out goes back to its default.")]
     public async Task<CallToolResult> SessionAddPeersAsync(
         [Description("The workspace id.")] string workspace_id,
