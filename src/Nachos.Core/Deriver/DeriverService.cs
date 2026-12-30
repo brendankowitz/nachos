@@ -330,12 +330,13 @@ public sealed partial class DeriverService : IWorkHandler
             - costs.Of(system)
             - costs.OfEnvelope(target, instructions);
         var included = extraction.Targets.Select(message => (message.Seq, Entry: Entry(message, isTarget: true))).ToList();
-        remaining -= included.Sum(e => costs.Of(e.Entry));
+        // Each entry after the first brings the comma before it.
+        remaining -= included.Sum(e => costs.Of(e.Entry)) + included.Count - 1;
 
         foreach (var message in extraction.Context.OrderByDescending(message => message.Seq))
         {
             var entry = Entry(message, isTarget: false);
-            var cost = costs.Of(entry);
+            var cost = costs.Of(entry) + 1;
             if (cost > remaining)
             {
                 break;
