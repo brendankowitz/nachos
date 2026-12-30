@@ -220,6 +220,21 @@ against the subset below. If nothing is read, `content` is still `null`.
   not, because the fault is the caller's schema or the model's output, not the server.
 - A structured answer is buffered, validated, and then sent as a single delta when streaming.
 
+## How the model's reply ends
+
+Nachos reads the provider's finish reason on every answering call.
+
+- A reply the provider filtered (`content_filter`), or one with empty or blank text
+  however it ended, is a model failure. It is reported as a provider error is: `500`,
+  or, once a stream has sent its first frame, a connection closed without the terminal
+  frame. It is not retried.
+- A text answer cut at the output limit (`length`) is returned as far as it got, with
+  `200`. Nachos logs a warning without the content and records the outcome `truncated`
+  in its metrics and span.
+- A structured answer cut at the output limit is a model failure, never an invalid
+  document.
+- A reply with no finish reason is accepted.
+
 ## Evidence
 
 With `"include_evidence": true` the response is

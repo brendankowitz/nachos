@@ -69,16 +69,15 @@ public sealed class DialecticPinTests
     }
 
     [Fact]
-    public async Task EmptySynthesisStream_OnlyTerminalFrame()
+    public async Task EmptySynthesisStream_IsAModelFailure_AndNoFallback()
     {
         using var f = Fixture(out var primary, out var fallback);
         await ReadyAsync(f);
         primary.EnqueueToolCall(DialecticToolNames.SearchMessages, Tea).EnqueueStream();
 
-        var frames = await f.StreamAsync(DialecticFixture.Ask(level: "minimal"));
+        // The link answered, with nothing: a failure of the request, not one to fall back from.
+        await Should.ThrowAsync<InvalidOperationException>(() => f.StreamAsync(DialecticFixture.Ask(level: "minimal")));
 
-        frames.ShouldHaveSingleItem().Done.ShouldBeTrue();
-        frames[0].Delta.ShouldBeNull();
         primary.Requests.Count.ShouldBe(2);
         fallback.Requests.ShouldBeEmpty();
     }

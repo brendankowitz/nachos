@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text.Encodings.Web;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -157,18 +158,21 @@ public sealed partial class DialecticService
         if (format is not null)
         {
             content = await SynthesizeStructuredAsync(synthesis, format, chat, ct).ConfigureAwait(false);
-        }
-        else if (gathered.EarlyAnswer is { } early)
-        {
-            content = early;
+            chat.Outcome = DialecticTelemetry.Answered;
         }
         else
         {
-            RequireFits(synthesis);
-            content = (await synthesis.Pipeline.GetResponseAsync(synthesis.Input, synthesis.Options, ct).ConfigureAwait(false)).Text;
+            var answer = gathered.EarlyAnswer;
+            if (answer is null)
+            {
+                RequireFits(synthesis);
+                answer = await synthesis.Pipeline.GetResponseAsync(synthesis.Input, synthesis.Options, ct).ConfigureAwait(false);
+            }
+
+            content = answer.Text;
+            Complete(chat, request.Level, answer.FinishReason, content);
         }
 
-        chat.Outcome = DialecticTelemetry.Answered;
         return new DialecticAnswer(content, gathered.Evidence.ToEvidence());
     }
 
@@ -194,28 +198,47 @@ public sealed partial class DialecticService
         if (format is not null)
         {
             yield return Delta(await SynthesizeStructuredAsync(synthesis, format, chat, ct).ConfigureAwait(false));
+            chat.Outcome = DialecticTelemetry.Answered;
         }
         else if (gathered.EarlyAnswer is { } early)
         {
-            if (early.Length > 0)
-            {
-                yield return Delta(early);
-            }
+            Complete(chat, request.Level, early.FinishReason, early.Text);
+            yield return Delta(early.Text);
         }
         else
         {
             RequireFits(synthesis);
+            // Blank text is held back until text that is not blank follows, so a blank answer fails before the first frame.
+            var held = new StringBuilder();
+            var sent = false;
+            ChatFinishReason? reason = null;
             await foreach (var update in synthesis.Pipeline.GetStreamingResponseAsync(synthesis.Input, synthesis.Options, ct)
                                .ConfigureAwait(false))
             {
-                if (update.Text is { Length: > 0 } text)
+                reason = update.FinishReason ?? reason;
+                if (update.Text is not { Length: > 0 } text || reason == ChatFinishReason.ContentFilter)
                 {
-                    yield return Delta(text);
+                    continue;
                 }
+
+                if (!sent && string.IsNullOrWhiteSpace(text))
+                {
+                    held.Append(text);
+                    continue;
+                }
+
+                sent = true;
+                yield return Delta(held.Append(text).ToString());
+                held.Clear();
+            }
+
+            Complete(chat, request.Level, reason, sent ? null : "");
+            if (held.Length > 0)
+            {
+                yield return Delta(held.ToString());
             }
         }
 
-        chat.Outcome = DialecticTelemetry.Answered;
         yield return Terminal(gathered.Evidence);
     }
 
@@ -307,7 +330,7 @@ public sealed partial class DialecticService
         options.AdditionalProperties![FallbackPin.PropertyKey] = new FallbackPin();
         options.MaxOutputTokens = level.MaxOutputTokens;
         var pipeline = level.Profile is { } profile ? chatClients.ForProfile(profile) : chatClients.ForAgent(AgentName);
-        string? earlyAnswer = null;
+        ChatResponse? earlyAnswer = null;
         if (tools.Count > 0)
         {
             options.Tools = [.. tools];
@@ -509,8 +532,8 @@ public sealed partial class DialecticService
     }
 
     /// <summary>Step 6: one model call per round until an answer without calls, the level's cap, or a round that does not fit.</summary>
-    /// <returns>The early answer, or null when the last call asked for tools.</returns>
-    private async Task<string?> RunToolLoopAsync(
+    /// <returns>The reply that answered early, or null when the last call asked for tools.</returns>
+    private async Task<ChatResponse?> RunToolLoopAsync(
         IChatClient pipeline,
         List<ChatMessage> transcript,
         ChatOptions options,
@@ -534,7 +557,12 @@ public sealed partial class DialecticService
                     transcript.Add(reply);
                 }
 
-                return reply.Text;
+                return response;
+            }
+
+            if (response.FinishReason == ChatFinishReason.ContentFilter)
+            {
+                throw ModelFailure(response.FinishReason);
             }
 
             var toolMessage = await RunRoundAsync(reply, calls, offered, context, chat, ct).ConfigureAwait(false);
@@ -644,7 +672,7 @@ public sealed partial class DialecticService
         Synthesis synthesis, ResponseFormatSchema format, DialecticTelemetry.ChatScope chat, CancellationToken ct)
     {
         RequireFits(synthesis);
-        var answer = (await synthesis.Pipeline.GetResponseAsync(synthesis.Input, synthesis.Options, ct).ConfigureAwait(false)).Text;
+        var answer = await StructuredAttemptAsync(synthesis, synthesis.Input, ct).ConfigureAwait(false);
         var verdict = format.Validate(answer);
         if (verdict is StructuredOutputResult.Invalid invalid)
         {
@@ -656,7 +684,7 @@ public sealed partial class DialecticService
             ];
             if (Fits(retry, out _))
             {
-                answer = (await synthesis.Pipeline.GetResponseAsync(retry, synthesis.Options, ct).ConfigureAwait(false)).Text;
+                answer = await StructuredAttemptAsync(synthesis, retry, ct).ConfigureAwait(false);
                 verdict = format.Validate(answer);
             }
         }
@@ -669,6 +697,44 @@ public sealed partial class DialecticService
         chat.Outcome = DialecticTelemetry.StructuredInvalid;
         throw new NachosValidationException("The model's answer did not match response_format.");
     }
+
+    /// <summary>One structured synthesis call; a reply the model did not finish is a failure, not an invalid document.</summary>
+    private static async Task<string> StructuredAttemptAsync(
+        Synthesis synthesis, IReadOnlyList<ChatMessage> input, CancellationToken ct)
+    {
+        var response = await synthesis.Pipeline.GetResponseAsync(input, synthesis.Options, ct).ConfigureAwait(false);
+        var reason = response.FinishReason;
+        return reason == ChatFinishReason.ContentFilter || reason == ChatFinishReason.Length
+            || string.IsNullOrWhiteSpace(response.Text)
+            ? throw ModelFailure(reason)
+            : response.Text;
+    }
+
+    /// <summary>
+    /// Sets the outcome of a text answer by how the model ended it. A missing reason is accepted.
+    /// <paramref name="text"/> is null when text that is not blank has already been sent.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The provider filtered the answer, or it is empty or blank.</exception>
+    private void Complete(DialecticTelemetry.ChatScope chat, ReasoningLevel level, ChatFinishReason? reason, string? text)
+    {
+        if (reason == ChatFinishReason.ContentFilter || (text is not null && string.IsNullOrWhiteSpace(text)))
+        {
+            throw ModelFailure(reason);
+        }
+
+        if (reason == ChatFinishReason.Length)
+        {
+            LogAnswerCut(level);
+            chat.Outcome = DialecticTelemetry.Truncated;
+            return;
+        }
+
+        chat.Outcome = DialecticTelemetry.Answered;
+    }
+
+    /// <summary>The same failure to a caller as a provider error: 500, or a stream that ends without its terminal frame.</summary>
+    private static InvalidOperationException ModelFailure(ChatFinishReason? reason) =>
+        new($"The model returned no usable answer (finish reason: {reason?.Value ?? "none"}).");
 
     /// <summary>
     /// Budget item 5: the synthesis and its retry offer no tools, so each is decided by recounting the complete request
@@ -856,6 +922,9 @@ public sealed partial class DialecticService
     [GeneratedRegex(@"^## Retry\r?$", RegexOptions.Multiline)]
     private static partial Regex RetrySection();
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "A dialectic answer at the {Level} level was cut at the model's output limit and returned as it is.")]
+    private partial void LogAnswerCut(ReasoningLevel level);
+
     [LoggerMessage(Level = LogLevel.Error, Message = "The stored {Setting} at the {Level} level is over the {MaxCharacters} characters that Nachos:Deriver:MaxCustomInstructionsTokens allows; dialectic requests are refused until it is shortened.")]
     private partial void LogStoredInstructionTooLong(string setting, string level, long maxCharacters);
 
@@ -870,7 +939,7 @@ public sealed partial class DialecticService
     private sealed record Synthesis(IChatClient Pipeline, IReadOnlyList<ChatMessage> Input, ChatOptions Options);
 
     /// <summary>What the flow gathered before the answer; the synthesis is null only when an empty allowlist ended it before any read.</summary>
-    private sealed record Gathered(EvidenceCollector Evidence, string? EarlyAnswer, Synthesis? Synthesis);
+    private sealed record Gathered(EvidenceCollector Evidence, ChatResponse? EarlyAnswer, Synthesis? Synthesis);
 
     /// <summary>
     /// The first user message (step 5): the query, the peers, the level and the admitted entries, always rendering every
