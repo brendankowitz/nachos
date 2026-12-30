@@ -94,7 +94,9 @@ public interface IConclusionStore
     /// delete wins. Any exception leaves everything unchanged, including the lease and its items.
     /// </remarks>
     /// <exception cref="ArgumentException">An item of the lease belongs to another workspace than the changes.</exception>
-    /// <exception cref="LeaseLostException">The lease is no longer held.</exception>
+    /// <exception cref="LeaseLostException">
+    /// The lease is no longer held, or an item it claimed has been cancelled since.
+    /// </exception>
     /// <exception cref="NotFoundException">An insert names a peer or session that does not exist.</exception>
     Task CommitDerivationAsync(WorkLease lease, DerivationChanges changes, CancellationToken ct);
 
@@ -103,6 +105,7 @@ public interface IConclusionStore
     /// <c>TimesDerived = 1</c> and a new public id; one without an embedding is pending.
     /// </summary>
     /// <exception cref="NotFoundException">A conclusion names a peer or session that does not exist.</exception>
+    /// <exception cref="ConflictException">The workspace, or a session a conclusion names, is being deleted.</exception>
     Task<IReadOnlyList<ConclusionRecord>> InsertAsync(
         string workspaceName, IReadOnlyList<NewConclusion> conclusions, CancellationToken ct);
 

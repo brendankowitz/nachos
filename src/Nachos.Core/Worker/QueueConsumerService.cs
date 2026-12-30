@@ -20,7 +20,8 @@ namespace Nachos.Core.Worker;
 /// While a handler runs its lease is renewed every third of <see cref="DeriverOptions.LeaseDuration"/>. A handler that
 /// returns has completed the unit. One that throws has its exception logged here, once, and the lease failed with an
 /// exponential, jittered retry delay; items on their <see cref="DeriverOptions.MaxAttempts"/>th attempt are dead-lettered.
-/// A lost lease (<see cref="LeaseLostException"/>) ends the unit without failing it, since it has a new owner.
+/// A lost lease (<see cref="LeaseLostException"/>) ends the unit without failing it: it has a new owner, or items it
+/// claimed are gone and its lease is left to expire.
 /// </para>
 /// <para>
 /// A transient failure is not the unit's fault, so it consumes no attempt: the unit is released
@@ -244,11 +245,11 @@ public sealed partial class QueueConsumerService : BackgroundService
         var delay = Backoff.Delay(_options.RetryDelay, _options.MaxRetryDelay, attempts);
         if (deadLettered > 0)
         {
-            LogHandlerFailedFinal(failure, lease.WorkUnitKey, attempts, deadLettered);
+            LogHandlerFailedFinal(failure, lease.WorkUnitKey, ItemIds(lease), attempts, deadLettered);
         }
         else
         {
-            LogHandlerFailed(failure, lease.WorkUnitKey, attempts, delay);
+            LogHandlerFailed(failure, lease.WorkUnitKey, ItemIds(lease), attempts, delay);
         }
 
         await FailAsync(lease, Describe(failure), delay, _deriver.MaxAttempts).ConfigureAwait(false);
@@ -341,7 +342,9 @@ public sealed partial class QueueConsumerService : BackgroundService
 
     private readonly record struct TransientStreak(int Count, DateTimeOffset LastFailedAt);
 
-    private static string Describe(Exception exception) => $"{exception.GetType().FullName}: {exception.Message}";
+    // The recorded error is listed by GET W/jobs, so it names only the failure's type: an exception message can carry a
+    // server name, a connection string or user content. The full exception is logged where the failure is handled.
+    private static string Describe(Exception exception) => $"handler_failed: {exception.GetType().FullName}";
 
     /// <returns>False when <paramref name="ct"/> was cancelled.</returns>
     private async Task<bool> DelayAsync(TimeSpan delay, CancellationToken ct)
@@ -366,11 +369,15 @@ public sealed partial class QueueConsumerService : BackgroundService
     [LoggerMessage(Level = LogLevel.Warning, Message = "Leasing work for {Owner} failed; retrying after the idle delay.")]
     private partial void LogAcquireFailed(Exception exception, string owner);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Work unit {WorkUnitKey} failed on attempt {Attempt}; retrying in {RetryDelay}.")]
-    private partial void LogHandlerFailed(Exception exception, string workUnitKey, int attempt, TimeSpan retryDelay);
+    // The work item ids are the job ids GET W/jobs lists, whose error holds only the failure type.
+    private static string ItemIds(WorkLease lease) =>
+        string.Join(',', lease.Items.Select(item => item.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)));
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Work unit {WorkUnitKey} failed on attempt {Attempt}, the last for {DeadLettered} of its items; dead-lettering them.")]
-    private partial void LogHandlerFailedFinal(Exception exception, string workUnitKey, int attempt, int deadLettered);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Work unit {WorkUnitKey} (items {WorkItemIds}) failed on attempt {Attempt}; retrying in {RetryDelay}.")]
+    private partial void LogHandlerFailed(Exception exception, string workUnitKey, string workItemIds, int attempt, TimeSpan retryDelay);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Work unit {WorkUnitKey} (items {WorkItemIds}) failed on attempt {Attempt}, the last for {DeadLettered} of its items; dead-lettering them.")]
+    private partial void LogHandlerFailedFinal(Exception exception, string workUnitKey, string workItemIds, int attempt, int deadLettered);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The lease on work unit {WorkUnitKey} was lost; it has a new owner, so it is not failed.")]
     private partial void LogLeaseLost(string workUnitKey);

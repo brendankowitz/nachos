@@ -9,6 +9,7 @@ using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
 using Nachos.Core.Llm;
+using Nachos.Core.Memory;
 using Nachos.Core.Worker;
 using Shouldly;
 
@@ -39,25 +40,140 @@ public sealed class ReconcilerTests
     }
 
     [Fact]
-    public async Task RejectedConclusion_CountsInTicksThatEmbedSomething_ThenIsMarkedFailed()
+    public async Task EmbedsPendingChunks()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings();
+        await AppendAsync(fixture.Store, [["first chunk", "second chunk"], ["third chunk"]]);
+        (await fixture.Store.Embeddings.CountPendingAsync(PendingEmbeddingKind.MessageChunk, Ct)).ShouldBe(3);
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, Interval);
+
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).ShouldBeEmpty();
+        generator.Calls.Single().ShouldBe(["first chunk", "second chunk", "third chunk"], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task BacklogGauges_SplitConclusionsFromMessageChunks()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        await InsertAsync(fixture.Store, "pending conclusion");
+        await AppendAsync(fixture.Store, [["one", "two"]]);
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator: null);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, Interval);
+
+        Gauge(fixture.Metrics, "nachos.conclusions.embedding_pending").ShouldBe([1]);
+        Gauge(fixture.Metrics, "nachos.messages.embedding_pending").ShouldBe([2]);
+    }
+
+    [Fact]
+    public async Task BackfillsChunksForUnchunkedMessages()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var chunker = SmallChunker();
+        var longContent = string.Join(' ', Enumerable.Range(0, 120).Select(i => $"word{i}"));
+        await AppendUnchunkedAsync(fixture.Store, "short message", longContent, "   ");
+        (await fixture.Store.Embeddings.ListUnchunkedMessagesAsync(10, Ct)).Count.ShouldBe(2);
+
+        // No generator: the chunks stay pending, where they can be inspected.
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator: null, chunker: chunker);
+        await Pump.UntilAsync(fixture.Clock, async () => (await fixture.Store.Embeddings.ListUnchunkedMessagesAsync(10, Ct)).Count == 0, Interval);
+
+        (await fixture.Store.Embeddings.ListUnchunkedMessagesAsync(10, Ct)).ShouldBeEmpty();
+        var pending = await fixture.Store.Embeddings.ListPendingAsync(100, Ct);
+        var expected = chunker.Chunk(longContent);
+        expected.Count.ShouldBeGreaterThan(1);
+        pending.Where(p => p.Content == "short message").ShouldHaveSingleItem().ChunkIndex.ShouldBe(0);
+        pending.Where(p => p.Content != "short message").OrderBy(p => p.ChunkIndex).Select(p => p.Content).ShouldBe(expected);
+    }
+
+    [Fact]
+    public async Task FailingBackfill_DoesNotStopTheOtherSteps()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        await AppendUnchunkedAsync(fixture.Store, "one");
+        fixture.Store.FailBackfill = true;
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator: null, chunker: SmallChunker());
+        // A count is an idempotency purge, the step just before the backfill, so at two counts the first tick has run every
+        // step, its backfill included.
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 2, Interval);
+
+        Gauge(fixture.Metrics, "nachos.queue.eligible_units").ShouldNotBeEmpty();
+        fixture.Logs.At(LogLevel.Error).ShouldContain(m => m.StartsWith("Chunking unchunked messages failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task BackfillIsBoundedPerTick_AndIdempotent()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        await AppendUnchunkedAsync(fixture.Store, "one", "two", "three");
+
+        await using var reconciler = await StartAsync(
+            fixture, fixture.Store, generator: null, options => options.BackfillBatch = 2, SmallChunker());
+        await Pump.UntilAsync(fixture.Clock, async () => (await fixture.Store.Embeddings.ListUnchunkedMessagesAsync(10, Ct)).Count < 3, Interval / 10);
+        (await fixture.Store.Embeddings.ListUnchunkedMessagesAsync(10, Ct)).Count.ShouldBe(1);
+
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 4, Interval);
+
+        (await fixture.Store.Embeddings.ListUnchunkedMessagesAsync(10, Ct)).ShouldBeEmpty();
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Select(p => p.Content).ShouldBe(["one", "two", "three"], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task RejectedConclusion_AloneInTheBacklog_IsMarkedFailedAfterTheAllowedTicks()
     {
         await using var fixture = new WorkerFixture(handlerType: null);
         await fixture.SeedAsync();
         var generator = new SelectiveEmbeddings { Rejected = { "poison" } };
         await InsertAsync(fixture.Store, "alice likes tea", "poison");
 
-        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingMaxAttempts = 2);
-        // Tick 1: the batch fails, then each conclusion alone; tea is saved, so the poison's rejection counts.
-        // The ticks after retry the poison alone: a rejection of everything with nothing embedded does not count.
-        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 4, Interval);
-        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Single().Content.ShouldBe("poison");
-
-        // With another conclusion embedded in the same tick, the second rejection counts and marks it failed.
-        await InsertAsync(fixture.Store, "alice owns a cat");
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingMaxAttempts = 3);
+        // Tick 1 saves the tea, so the rejection counts. Later ticks hold the poison alone: the generator embeds the
+        // probe, so those rejections count too.
         await Pump.UntilAsync(fixture.Clock, async () => (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Count == 0, Interval);
+
         generator.Calls.Take(2).ShouldBe([["alice likes tea", "poison"], ["alice likes tea"]]);
-        (await QueryAsync(fixture.Store, "alice owns a cat")).Select(m => m.Conclusion.Content)
-            .ShouldBe(["alice owns a cat", "alice likes tea"], ignoreOrder: true);
+        generator.Calls.Count(call => call is ["poison"]).ShouldBe(3);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(16)]
+    public async Task RejectedRowsAtTheHead_DoNotHoldBackTheRows_BehindThem(int batchSize)
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        string[] bad = [.. Enumerable.Range(0, 64).Select(i => $"poison {i}")];
+        var generator = new SelectiveEmbeddings();
+        foreach (var content in bad)
+        {
+            generator.Rejected.Add(content);
+        }
+
+        await InsertAsync(fixture.Store, bad);
+        fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        await fixture.Store.Workspaces.GetOrCreateAsync("other", null, null, Ct);
+        await fixture.Store.Peers.GetOrCreateAsync("other", "alice", null, null, Ct);
+        await fixture.Store.Conclusions.InsertAsync(
+            "other", [new NewConclusion("alice", "alice", null, ConclusionLevel.Explicit, "alice likes tea", null, [], null)], Ct);
+
+        await using var reconciler = await StartAsync(
+            fixture, fixture.Store, generator, options => options.EmbeddingBatchSize = batchSize);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, Interval);
+
+        generator.Calls.ShouldContain(call => call.SequenceEqual(new[] { "alice likes tea" }));
+        (await fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Count.ShouldBe(64);
+
+        // The generator works, so the rejections count and the rows leave the backlog as failed.
+        await Pump.UntilAsync(fixture.Clock, async () => (await fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Count == 0, Interval);
     }
 
     [Fact]
@@ -115,6 +231,33 @@ public sealed class ReconcilerTests
         generator.IsDown = false;
         await Pump.UntilAsync(fixture.Clock, async () => (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Count == 0, Interval);
         (await QueryAsync(fixture.Store, "alice owns a cat")).Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task ServiceThatStartsFailingEverything_AfterASuccess_CostsOneBatch()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        string[] failing = [.. Enumerable.Range(0, 80).Select(i => $"flaky {i}")];
+        var generator = new SelectiveEmbeddings();
+        foreach (var content in failing)
+        {
+            generator.Erroring.Add(content);
+        }
+
+        await InsertAsync(fixture.Store, "one", "two", "three", "four");
+        fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        await InsertAsync(fixture.Store, failing);
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options =>
+        {
+            options.EmbeddingBatchSize = 4;
+            options.EmbeddingMaxAttempts = 1;
+        });
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, Interval);
+
+        // The four that embedded and the one batch of four that failed have left the backlog.
+        (await fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Count.ShouldBe(76);
     }
 
     [Fact]
@@ -191,7 +334,7 @@ public sealed class ReconcilerTests
             fixture, fixture.Store, generator: null, options => options.TombstoneRetention = TimeSpan.Zero);
         await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, TimeSpan.Zero);
 
-        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Single().ConclusionId.ShouldBe(created[0].PublicId);
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Single().SourceId.ShouldBe(created[0].PublicId);
         (await fixture.Inner.Conclusions.PurgeTombstonesAsync(TimeSpan.Zero, Ct)).ShouldBe(0);
     }
 
@@ -276,6 +419,103 @@ public sealed class ReconcilerTests
 
         // The second listing returned the same batch, so the step stopped rather than embed it again.
         generator.Calls.ShouldBe([["a", "b"]]);
+    }
+
+    [Fact]
+    public async Task ASaveThatDoesNotTake_DoesNotCountARejectedRowTwiceInATick()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings { Rejected = { "poison" } };
+        await InsertAsync(fixture.Store, "a", "poison");
+        fixture.Store.DropEmbeddingSaves = true;
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options =>
+        {
+            options.EmbeddingBatchSize = 2;
+            options.EmbeddingMaxAttempts = 2;
+        });
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, Interval);
+
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Count.ShouldBe(2);
+    }
+
+    /// <summary>Every request a 400, or full batches of 500: nothing is worth reading past, so nothing further is sent.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task GeneratorFailingEverything_IsNotSentTheNextBatch(HttpStatusCode status)
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings { IsDown = true, DownStatus = status };
+        await InsertAsync(fixture.Store, "a", "b", "c");
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingBatchSize = 1);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 2, Interval);
+
+        generator.Calls.ShouldNotContain(call => call.SequenceEqual(new[] { "b" }));
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Count.ShouldBe(3);
+    }
+
+    [Fact]
+    public async Task ABatchThatEmbedsSomething_IsReadPast()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings { Erroring = { "flaky" } };
+        await InsertAsync(fixture.Store, "tea", "flaky", "cat");
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingBatchSize = 2);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, Interval);
+
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Select(p => p.Content).ShouldBe(["flaky"]);
+    }
+
+    [Fact]
+    public async Task TheProbe_IsSentOnceATick()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings { Rejected = { "p1", "p2" } };
+        await InsertAsync(fixture.Store, "p1", "p2");
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingBatchSize = 1);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 2, Interval);
+
+        generator.Calls.Take(4).ShouldBe([["p1"], ["embedding health check"], ["p2"], ["p1"]]);
+    }
+
+    [Fact]
+    public async Task WithNothingEmbedded_OnlyTheRejectionCounts_NotAServerErrorBesideIt()
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings { Rejected = { "poison" }, Erroring = { "flaky" } };
+        await InsertAsync(fixture.Store, "poison", "flaky");
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingMaxAttempts = 1);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 2, Interval);
+
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Select(p => p.Content).ShouldBe(["flaky"]);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task RejectionsAlone_EscalateOnlyWhenTheProbeFailsToo(bool everythingRejected, bool escalates)
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings { IsDown = everythingRejected, DownStatus = HttpStatusCode.BadRequest };
+        generator.Rejected.Add("poison");
+        await InsertAsync(fixture.Store, "poison");
+
+        await using var reconciler = await StartAsync(
+            fixture, fixture.Store, generator, options => options.FailedEmbeddingTicksBeforeError = 1);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 2, Interval);
+
+        (Escalations(fixture).Count > 0).ShouldBe(escalates);
     }
 
     [Fact]
@@ -406,7 +646,8 @@ public sealed class ReconcilerTests
         WorkerFixture fixture,
         IMemoryStore store,
         IEmbeddingGenerator<string, Embedding<float>>? generator,
-        Action<ReconcilerOptions>? configure = null)
+        Action<ReconcilerOptions>? configure = null,
+        MessageChunker? chunker = null)
     {
         var options = new ReconcilerOptions { Interval = Interval };
         configure?.Invoke(options);
@@ -417,10 +658,29 @@ public sealed class ReconcilerTests
             fixture.Services.GetRequiredService<IServiceScopeFactory>(),
             fixture.Metrics,
             new RecordingLogger<ReconcilerService>(fixture.Logs),
-            generator);
+            generator,
+            chunker);
         await service.StartAsync(Ct);
         return new Running(service);
     }
+
+    private static MessageChunker SmallChunker() => new(EmbeddingChunking.Cl100kBase(), chunkTokens: 40);
+
+    /// <summary>Appends one message per entry of <paramref name="chunks"/>, each with those chunks.</summary>
+    private static Task<IReadOnlyList<MessageRecord>> AppendAsync(ObservedStore store, IReadOnlyList<IReadOnlyList<string>> chunks) =>
+        store.Messages.AppendAsync(
+            Workspace,
+            WorkerFixture.SessionId,
+            new MessageAppend([.. chunks.Select((_, i) => new NewMessage("alice", $"message {i}", 2, null, null))], Chunks: chunks),
+            Ct);
+
+    /// <summary>Appends messages with no chunks, as before chunking existed.</summary>
+    private static Task<IReadOnlyList<MessageRecord>> AppendUnchunkedAsync(ObservedStore store, params string[] contents) =>
+        store.Messages.AppendAsync(
+            Workspace,
+            WorkerFixture.SessionId,
+            new MessageAppend([.. contents.Select(content => new NewMessage("alice", content, 2, null, null))]),
+            Ct);
 
     private static Task<IReadOnlyList<ConclusionRecord>> InsertAsync(ObservedStore store, params string[] contents) =>
         store.Conclusions.InsertAsync(

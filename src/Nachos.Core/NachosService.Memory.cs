@@ -46,6 +46,7 @@ public sealed partial class NachosService
             throw Invalid(["body", "query"], "Input should be a valid string", "string_type");
         }
 
+        CheckQueryLength(query.Query, "body", "query");
         CheckCount(query.TopK, "body", "top_k");
         CheckDistance(query.Distance, "body", "distance");
         var filter = FilterParser.Parse(query.Filters, ResourceKind.Conclusion);
@@ -93,6 +94,7 @@ public sealed partial class NachosService
             }
         }
 
+        ValidateCardSize(entries);
         var card = await peerContext.SetCardAsync(workspaceId, peerId, observed, entries, ct).ConfigureAwait(false);
         return new(card.Entries);
     }
@@ -211,11 +213,48 @@ public sealed partial class NachosService
     private static RepresentationQuery ReadRepresentationQuery(string source, int? maxConclusions, bool? includeMostFrequent,
         string? searchQuery, int? searchTopK, double? searchMaxDistance, FilterNode? filter)
     {
+        if (searchQuery is not null)
+        {
+            CheckQueryLength(searchQuery, source, "search_query");
+        }
+
         CheckCount(maxConclusions, source, "max_conclusions");
         CheckCount(searchTopK, source, "search_top_k");
         CheckDistance(searchMaxDistance, source, "search_max_distance");
         return new(maxConclusions ?? RepresentationQuery.DefaultMaxConclusions, includeMostFrequent ?? false, searchQuery,
             searchTopK ?? RepresentationQuery.DefaultSearchTopK, searchMaxDistance, filter);
+    }
+
+    private static void CheckQueryLength(string query, string source, string field)
+    {
+        if (InputLimits.Exceeds(query, InputLimits.MaxQueryCharacters))
+        {
+            throw Invalid([source, field], $"String should have at most {InputLimits.MaxQueryCharacters} characters",
+                "string_too_long");
+        }
+    }
+
+    private static void ValidateCardSize(string[] entries)
+    {
+        if (entries.Length > InputLimits.MaxPeerCardEntries)
+        {
+            throw Invalid(["body", "peer_card"], $"List should have at most {InputLimits.MaxPeerCardEntries} items", "too_long");
+        }
+
+        for (var index = 0; index < entries.Length; index++)
+        {
+            if (InputLimits.Exceeds(entries[index], InputLimits.MaxPeerCardEntryCharacters))
+            {
+                throw Invalid(["body", "peer_card", index],
+                    $"String should have at most {InputLimits.MaxPeerCardEntryCharacters} characters", "string_too_long");
+            }
+        }
+
+        if (InputLimits.LeadingCardEntries(entries).Count != entries.Length)
+        {
+            throw Invalid(["body", "peer_card"],
+                $"The card should have at most {InputLimits.MaxPeerCardCharacters} characters in all", "too_long");
+        }
     }
 
     private static void CheckCount(int? value, string source, string field)
@@ -258,5 +297,11 @@ public sealed partial class NachosService
         new([new ValidationError(location, message, type)]);
 
     private static Conclusion Map(ConclusionRecord row) => new(row.PublicId, row.Content, row.ObserverName,
-        row.ObservedName, row.SessionName, ConclusionLevelNames.Of(row.Level), row.TimesDerived, row.SourceIds, row.CreatedAt);
+        row.ObservedName, row.SessionName, ConclusionLevelNames.Of(row.Level), row.TimesDerived, row.SourceIds, row.CreatedAt,
+        SourceMessageIds(row));
+
+    // The deriver records the messages it cited in the conclusion's provenance; conclusions created through the API
+    // carry none, which the wire reports as null.
+    private static IReadOnlyList<string>? SourceMessageIds(ConclusionRecord row) =>
+        row.InternalMetadata["source_message_ids"] is JsonArray ids ? [.. ids.Select(id => id!.GetValue<string>())] : null;
 }
