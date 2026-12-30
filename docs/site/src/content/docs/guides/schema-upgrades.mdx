@@ -66,10 +66,13 @@ version stamp or rely on Development auto-deployment for this rollout.
 ## Upgrade to M5
 
 M5 adds the column `PeerCards.EntrySources` and the index
-`IX_Collections_DreamDue`. M5 hosts read the column on every card request, so
-upgrade before you start any M5 API or worker: with the **M5** CLI, run
-`nachos schema report`, review it, then run `nachos schema upgrade`. Both changes
-are additive and auto-safe. An M4 CLI does not know them.
+`IX_Collections_DreamDue`. M5 hosts require the column: they read it on every card
+request. Drain and stop **all** older API and worker revisions first, and do not run
+them beside M5: an older revision writes a card without updating its recorded
+sources, so a later deletion refresh can drop an entry it should keep. Then, before
+you start any M5 API or worker, with the **M5** CLI run `nachos schema report`,
+review it, and run `nachos schema upgrade`. Both changes are additive and auto-safe.
+An M4 CLI does not know them.
 
 Report and upgrade leave indexes the schema does not define in place, including
 the full-text index on `dbo.Messages` that the runtime creates itself. An upgrade

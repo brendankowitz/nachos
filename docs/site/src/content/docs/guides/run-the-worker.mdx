@@ -30,12 +30,13 @@ With SQL Server, give the API the same Azure OpenAI settings as the worker (see 
   changes that aren't auto-safe, follow the reviewed path in
   [Schema upgrades](/nachos/guides/schema-upgrades/). The schema version stays `1`
   before the first release, so a version stamp alone does not establish M4 readiness.
-- **The M5 schema.** M5 adds two things to the M4 schema: the required column
-  `PeerCards.EntrySources`, which every card read and write uses, and the index
+- **The M5 schema.** M5 adds two things to the M4 schema: the column
+  `PeerCards.EntrySources`, which M5 hosts require for every card read and write, and the index
   `IX_Collections_DreamDue` on `dbo.Collections`, which the scheduler's candidate scan uses. An
-  M4 database does not serve an M5 host. Both changes are additive and auto-safe. With the M5
-  CLI, run `nachos schema report`, review it, then run `nachos schema upgrade` before you start
-  any M5 host, API or worker. See
+  M4 database does not serve an M5 host. Both changes are additive and auto-safe. First drain
+  and stop **all** older API and worker revisions. Then, with the M5 CLI, run
+  `nachos schema report`, review it, and run `nachos schema upgrade` before you start any M5
+  host, API or worker. See
   [Upgrade to M5](/nachos/guides/schema-upgrades/#upgrade-to-m5).
 - The same connection string the API uses: `Nachos:SqlServer:ConnectionString`, or
   Aspire's `ConnectionStrings:nachos`. The canonical key wins.
