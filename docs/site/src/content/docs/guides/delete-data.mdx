@@ -54,6 +54,10 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1 -w "%{htt
   entry your application wrote with `PUT .../card`, including one it read, reworded and sent back,
   **stays** after the related memory is deleted: your application must remove that text itself.
   Cards written before entry sources were recorded count as written by the application.
+- **Text can also stay in two other cases.** A dream replaced conclusion A with B before A's session
+  was purged, so the entry rests on B and text learned only from A may stay; or the card refresh
+  finished without its model writing the card. Read the card after deleting and remove such text with
+  `PUT .../card`.
 - A session-scoped [dream](/nachos/concepts/dreaming/) that has started cannot commit once the
   purge has fenced it out, and a pending dream scoped to the session is removed with the
   session's other work. Only dreams scoped to the session are fenced: an unscoped dream of one of

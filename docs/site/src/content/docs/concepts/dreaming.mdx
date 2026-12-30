@@ -319,6 +319,11 @@ Deletion keeps dreamed conclusions honest.
   count as written by the application. Supersession is followed, but only so far: if a dream
   replaced conclusion A with B and B is later deleted, the entries that rested on A have lost
   their evidence.
+- **Text can stay after a purge in two cases.** A dream replaces conclusion A with B and A's
+  session is purged: the entry now rests on B, so text learned only from A may stay. And a card
+  refresh the deletion caused can finish without its model writing the card at all, which leaves
+  every entry as it was. In both cases, read the card after deleting and remove such text with
+  `PUT .../card`.
 - Deletion does not erase peer card entries by itself; only a refresh that may write the card can
   change them. The exception is a refresh whose card write is refused four times in a row: the
   entries that lost evidence are then removed, the others kept, and one fresh refresh queued
