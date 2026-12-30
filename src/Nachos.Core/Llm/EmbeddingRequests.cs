@@ -34,19 +34,19 @@ internal static class EmbeddingRequests
     /// Embeds <see cref="ProbeText"/>, and returns only if the generator works: its vector is one the store accepts, so all
     /// its components are finite too.
     /// </summary>
-    /// <exception cref="EmbeddingShapeException">The generator returned a vector the store does not accept.</exception>
-    public static async Task ProbeAsync(IEmbeddingGenerator<string, Embedding<float>> generator, CancellationToken ct)
+    /// <exception cref="EmbeddingShapeException">The generator returned the wrong number or size of vectors.</exception>
+    /// <exception cref="EmbeddingNotFiniteException">The vector has a NaN or infinite component.</exception>
+    public static async Task ProbeAsync(IEmbeddingGenerator<string, Embedding<float>> generator, CancellationToken ct) =>
+        RequireFinite((await GenerateAsync(generator, [ProbeText], ct).ConfigureAwait(false))[0]);
+
+    /// <exception cref="EmbeddingNotFiniteException"><paramref name="vector"/> has a NaN or infinite component.</exception>
+    public static void RequireFinite(ReadOnlyMemory<float> vector)
     {
-        var vectors = await GenerateAsync(generator, [ProbeText], ct).ConfigureAwait(false);
-        foreach (var component in vectors[0].Span)
+        foreach (var component in vector.Span)
         {
             if (!float.IsFinite(component))
             {
-                throw FailureReasons.With(
-                    new EmbeddingShapeException(
-                        "The embedding generator returned a vector with a component that is not a finite number for a fixed " +
-                        "probe text. Check the embedding model."),
-                    FailureReasons.VectorNotFinite);
+                throw FailureReasons.With(new EmbeddingNotFiniteException(), FailureReasons.VectorNotFinite);
             }
         }
     }

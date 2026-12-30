@@ -140,10 +140,11 @@ which is written but commented out until a run proves it works with the managed 
   ([table below](#why-a-check-failed)) and the stack. They never hold the exception's message, which
   can repeat the text sent to the model. Entries for failures that only the database can cause, such
   as leasing or releasing work, hold the whole exception.
-- An item the embedding model rejects (HTTP 400, 413 or 422) does not hold back the items behind
-  it. It is marked failed after `Reconciler:EmbeddingMaxAttempts` ticks in which the model worked: it
-  embedded another item, or a short probe text. If the probe fails too, the cause is taken to be
-  configuration or an outage and nothing is counted.
+- An item the embedding model rejects (HTTP 400, 413 or 422), or answers with a vector that holds
+  NaN or an infinite value, does not hold back the items behind it. It is marked failed after
+  `Reconciler:EmbeddingMaxAttempts` ticks in which the model worked: it embedded another item, or a
+  short probe text. If the probe fails too, the cause is taken to be configuration or an outage and
+  nothing is counted.
 - Any other failure of an item, such as HTTP 500 or 409, counts towards the same limit, but only in
   ticks in which another item was embedded. While nothing else is embedded, an item that always
   gets HTTP 500 stays pending without limit.
@@ -176,7 +177,7 @@ status, the SQL error number and the stack instead.
 | `answer_is_not_valid_json` | The deriver's answer was not the JSON it was asked for. | Point `Llm:Agents:deriver` at a profile whose model supports structured output. |
 | `summary_is_empty` | The model answered a summary request with no text. | Point `Llm:Agents:summarizer` at another profile if it repeats. |
 | `wrong_embedding_count_or_dimensions` | The embedding model returned the wrong number of vectors, or vectors that are not 1536 long. | Set `Embeddings:RequestDimensions` to 1536 if the model supports it; otherwise use a model with 1536 dimensions (`AzureOpenAI:EmbeddingDeployment`). |
-| `embedding_not_finite` | After the embedding model refused an input, it answered the short probe text with a vector that holds NaN or an infinite value. | Check the embedding deployment, and use another embedding model if it persists. |
+| `embedding_not_finite` | The embedding model returned a vector that holds NaN or an infinite value, for a stored item or for the short probe text sent to see whether the model works. | One item: no setting; it is marked failed after `Reconciler:EmbeddingMaxAttempts` ticks. Many items or a dead-lettered unit: check the embedding deployment, and use another embedding model if it persists. |
 | `malformed_work_item` | A queued item of the deriver lacks a field, has an unreadable payload or does not belong to its unit. | No setting: the item was not written by this version of Nachos. Look at its row in `dbo.WorkItems`. |
 
 ## Redrive dead-lettered work

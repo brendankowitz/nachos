@@ -34,9 +34,9 @@ namespace Nachos.Core.Worker;
 /// failure that would fail any input ends the step for the tick instead: the service failing (429, 503, a gateway error,
 /// a timeout, a connection error; not 500, which one input can provoke) or a misconfigured generator (401, 403, 404,
 /// vectors of the wrong number or size). Such failures never count. Any other failure counts only when another
-/// embedding of the tick succeeded, or when the service rejected that input (HTTP 400, 413 or 422) and then embedded a short
-/// fixed probe text, so a setting that makes every request a 400 cannot fail the whole backlog. During an outage
-/// nothing counts. A conclusion with
+/// embedding of the tick succeeded, or when the service rejected that input (HTTP 400, 413 or 422) or returned a vector with
+/// a NaN or infinite component for it, and then embedded a short fixed probe text, so a setting that makes every request a
+/// 400 cannot fail the whole backlog. During an outage nothing counts. A conclusion with
 /// <see cref="ReconcilerOptions.EmbeddingMaxAttempts"/> counted failures, at most one per tick, is marked failed and
 /// leaves the backlog (until its content is replaced). Failure counts live in memory and restart with the lease holder.
 /// From the <see cref="ReconcilerOptions.FailedEmbeddingTicksBeforeError"/>th consecutive tick in which embeddings
@@ -319,10 +319,10 @@ public sealed partial class ReconcilerService : BackgroundService
                 break;
             }
 
-            // A batch with failures that saved nothing is worth reading past only if the generator rejected its inputs and
+            // A batch with failures that saved nothing is worth reading past only if they are of its inputs and the generator
             // is shown to work. Otherwise it may be failing everything, and reading on would count the whole backlog.
             if (added.Count > 0 && embedded == before
-                && !(added.All(f => ProviderFailure.IsInputRefusal(f.Error))
+                && !(added.All(f => IsOfTheInput(f.Error))
                      && (generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false))))
             {
                 break;
@@ -335,14 +335,15 @@ public sealed partial class ReconcilerService : BackgroundService
         failures = failures.DistinctBy(f => FailureKey(f.Pending)).ToList();
 
         // When nothing was embedded, a rejection may be of the request (a setting the model refuses) rather than of the
-        // input, so it counts only once the probe has been embedded: a configuration mistake must not fail the backlog.
-        if (embedded == 0 && failures.Any(f => ProviderFailure.IsInputRefusal(f.Error)))
+        // input, and a vector that is not finite may be all the model returns, so it counts only once the probe has been
+        // embedded: a configuration mistake must not fail the backlog.
+        if (embedded == 0 && failures.Any(f => IsOfTheInput(f.Error)))
         {
             generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false);
         }
 
         var counted = failures
-            .Where(f => !IsBatchWide(f.Error, ct) && (embedded > 0 || (ProviderFailure.IsInputRefusal(f.Error) && generatorWorks == true)))
+            .Where(f => !IsBatchWide(f.Error, ct) && (embedded > 0 || (IsOfTheInput(f.Error) && generatorWorks == true)))
             .ToList();
         if (counted.Count < failures.Count)
         {
@@ -432,12 +433,13 @@ public sealed partial class ReconcilerService : BackgroundService
             return await EmbedOneByOneAsync(generator, pending, failures, ct).ConfigureAwait(false);
         }
 
+        var saved = 0;
         for (var i = 0; i < pending.Count; i++)
         {
-            await SaveAsync(pending[i], vectors[i], ct).ConfigureAwait(false);
+            saved += await TrySaveAsync(pending[i], vectors[i], failures, ct).ConfigureAwait(false) ? 1 : 0;
         }
 
-        return pending.Count;
+        return saved;
     }
 
     private async Task<int> EmbedOneByOneAsync(
@@ -461,8 +463,7 @@ public sealed partial class ReconcilerService : BackgroundService
                 continue;
             }
 
-            await SaveAsync(item, vector, ct).ConfigureAwait(false);
-            embedded++;
+            embedded += await TrySaveAsync(item, vector, failures, ct).ConfigureAwait(false) ? 1 : 0;
         }
 
         return embedded;
@@ -481,10 +482,37 @@ public sealed partial class ReconcilerService : BackgroundService
         ProviderFailure.StatusOf(exception) == (int)HttpStatusCode.NotFound ||
         exception is EmbeddingShapeException;
 
-    private async Task SaveAsync(PendingEmbedding pending, ReadOnlyMemory<float> vector, CancellationToken ct)
+    /// <summary>
+    /// True when the failure can be of the one input: the provider refused it, or returned a vector for it that is not
+    /// finite. It is, once the generator has embedded another text.
+    /// </summary>
+    private static bool IsOfTheInput(Exception exception) =>
+        ProviderFailure.IsInputRefusal(exception) || exception is EmbeddingNotFiniteException;
+
+    /// <returns>
+    /// False when the vector is not finite; the item is then added to <paramref name="failures"/>. The store's own failures
+    /// are thrown: they are not of the item.
+    /// </returns>
+    private async Task<bool> TrySaveAsync(
+        PendingEmbedding pending,
+        ReadOnlyMemory<float> vector,
+        List<(PendingEmbedding Pending, Exception Error)> failures,
+        CancellationToken ct)
     {
+        try
+        {
+            EmbeddingRequests.RequireFinite(vector);
+        }
+        catch (EmbeddingNotFiniteException ex)
+        {
+            LogEmbeddingFailed(pending.Kind, pending.SourceId, FailureTypes.Describe(ex));
+            failures.Add((pending, ex));
+            return false;
+        }
+
         await _store.Embeddings.SaveAsync(pending, vector, _embeddingModel, ct).ConfigureAwait(false);
         _embeddingFailures.Remove(FailureKey(pending));
+        return true;
     }
 
     private static (PendingEmbeddingKind Kind, string Workspace, string Source, int Chunk) FailureKey(PendingEmbedding pending) =>

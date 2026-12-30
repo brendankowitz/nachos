@@ -31,7 +31,7 @@ internal static class FailureReasons
     /// <summary>The wrong number or size of vectors.</summary>
     public const string WrongVectors = "wrong_embedding_count_or_dimensions";
 
-    /// <summary>A probe's vector with a component that is NaN or infinite.</summary>
+    /// <summary>A vector with a component that is NaN or infinite.</summary>
     public const string VectorNotFinite = "embedding_not_finite";
 
     public const string MalformedWorkItem = "malformed_work_item";
