@@ -102,7 +102,7 @@ public sealed partial class NachosService
                 }
             }
 
-            pending ??= messages.Select(m => new NewMessage(m.PeerId, m.Content, tokenCounter.Count(m.Content),
+            pending ??= messages.Select(m => new NewMessage(m.PeerId, m.Content, tokenCounter.Count(m.Content, ct),
                 m.Metadata, m.CreatedAt)).ToArray();
             chunks ??= chunker is null ? null : messages.Select(m => chunker.Chunk(m.Content)).ToArray();
             string? captured = null;

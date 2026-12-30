@@ -267,6 +267,67 @@ public sealed class DreamAgentLoopTests
     }
 
     [Fact]
+    public async Task AReadAndADeleteInOneReplyDoNotCountAsRead()
+    {
+        // The model writes both calls before it has seen either result.
+        using var kit = new DreamLoopKit();
+        using var f = await new MemoryFixture(kit.Counter).SeedAsync();
+        var old = await f.AddAsync("alice likes tea");
+        var newer = await f.AddAsync("alice likes coffee now");
+        var staged = new DreamStagedChanges();
+        var budget = new InputBudget(100_000);
+        List<AIFunction> tools =
+        [
+            .. DreamToolKit.Toolset(f).For(DreamAgentLoop.DeductionAgent, kit.Context, budget, []),
+            new DeleteConclusionsTool(f.Conclusions, kit.Context, staged, maxDeletions: 25),
+        ];
+        var deletion = DreamArgs.Deletions(DreamArgs.Deletion(old.PublicId, newer.PublicId));
+        kit.Chat.EnqueueToolCalls(
+                (DreamToolNames.GetRecentConclusions, new JsonObject()),
+                (DreamToolNames.DeleteConclusions, deletion))
+            .EnqueueToolCall(DreamToolNames.DeleteConclusions, (JsonObject)deletion.DeepClone())
+            .EnqueueText("done");
+
+        await kit.RunAsync(tools: tools, budget: budget);
+
+        ResultsSent(kit.Chat.Requests[1]).Last().ShouldBeOfType<string>().ShouldContain("has not been read");
+        // Once the read has been sent to the model, the same deletion is staged.
+        ResultsSent(kit.Chat.Requests[2]).ShouldHaveSingleItem().ShouldBeOfType<string>().ShouldNotContain("error");
+        staged.TombstonedConclusionIds.ShouldBe([old.PublicId]);
+    }
+
+    [Fact]
+    public async Task ACallNotRunAfterACutIsChargedOnlyItsOwnAnswer()
+    {
+        // The counter makes the longest answer without rows, which a call that may run is held at, longer than the answer of
+        // one that is not run; with the real one they cost the same.
+        using var kit = new DreamLoopKit();
+        kit.LoopCounter = new LongNoteCounter();
+        var budget = new InputBudget(100_000);
+        var cutting = new TestFunction(DreamLoopKit.Echo, _ =>
+        {
+            budget.ToolResultCut = true;
+            return "cut";
+        });
+        kit.Chat.EnqueueToolCalls(
+                (DreamLoopKit.Echo, new JsonObject { ["query"] = "a" }),
+                (DreamLoopKit.Echo, new JsonObject { ["query"] = "b" }))
+            .EnqueueText("done");
+
+        await kit.RunAsync(tools: [cutting], budget: budget);
+
+        var last = kit.Chat.Requests[^1];
+        ResultsSent(last).ShouldBe(["cut", NotRun]);
+        budget.Remaining.ShouldBe(
+            100_000 - ModelInputRendering.Count(kit.LoopCounter, last.Messages, kit.Chat.Requests[0].Options!.Tools));
+    }
+
+    private sealed class LongNoteCounter : ITokenCounter
+    {
+        public int Count(string text) => text.Length + (text.Contains("rows_left_out", StringComparison.Ordinal) ? 1_000 : 0);
+    }
+
+    [Fact]
     public async Task ChargesInputBudget()
     {
         using var kit = new DreamLoopKit();
@@ -566,6 +627,9 @@ internal sealed class DreamLoopKit : IDisposable
 
     public TiktokenTokenCounter Counter { get; } = new();
 
+    /// <summary>Counts for the loop instead of <see cref="Counter"/> when set before the first run.</summary>
+    public ITokenCounter? LoopCounter { get; set; }
+
     public DreamOptions Options { get; } = new();
 
     public List<string> Echoed { get; } = [];
@@ -579,7 +643,7 @@ internal sealed class DreamLoopKit : IDisposable
         _clients ??= new NachosChatClients(
             new LlmOptions { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } }, _ => Model ?? Chat,
             NullLogger.Instance);
-        return new DreamAgentLoop(_clients, Counter, Microsoft.Extensions.Options.Options.Create(Options));
+        return new DreamAgentLoop(_clients, LoopCounter ?? Counter, Microsoft.Extensions.Options.Options.Create(Options));
     }
 
     public AIFunction EchoTool() => new TestFunction(Echo, arguments =>

@@ -18,12 +18,12 @@ public sealed record AssembledContext(
     /// What counts against the budget (M3 D5): the content tokens of the representation, of each card entry, of the
     /// summary and of each message. The wire envelope and field names do not count.
     /// </summary>
-    public int ContentTokens(ITokenCounter counter)
+    public int ContentTokens(ITokenCounter counter, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(counter);
-        return (Representation is null ? 0 : counter.Count(Representation))
-            + (PeerCard?.Sum(counter.Count) ?? 0)
-            + (Summary is null ? 0 : counter.Count(Summary.Content))
-            + Messages.Sum(m => counter.Count(m.Content));
+        return (Representation is null ? 0 : counter.Count(Representation, cancellationToken))
+            + (PeerCard?.Sum(entry => counter.Count(entry, cancellationToken)) ?? 0)
+            + (Summary is null ? 0 : counter.Count(Summary.Content, cancellationToken))
+            + Messages.Sum(m => counter.Count(m.Content, cancellationToken));
     }
 }
