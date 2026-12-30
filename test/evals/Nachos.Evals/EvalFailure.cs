@@ -22,7 +22,10 @@ internal static class EvalFailure
     public const string UnusableAnswer = "unusable-answer";
     public const string UnreadableJudgeReply = "unreadable-judge-reply";
 
-    /// <summary>The category to record <paramref name="ex"/> under; null when it is not a model call's failure.</summary>
+    /// <summary>
+    /// The category to record <paramref name="ex"/> under; null when it is not a model call's failure. A client that retries
+    /// wraps its attempts, so what is not a failure itself is looked through to what it wraps, the last attempt first.
+    /// </summary>
     public static string? Category(Exception ex, CancellationToken ct) => ex switch
     {
         ModelAnswerException => UnusableAnswer,
@@ -30,7 +33,9 @@ internal static class EvalFailure
         _ when IsProviderTimeout(ex, ct) => ProviderUnavailable,
         ClientResultException or RequestFailedException => ProviderError,
         _ when IsAzureAuthenticationFailure(ex) => Authentication,
-        _ => null,
+        AggregateException many => many.InnerExceptions.Reverse().Select(inner => Category(inner, ct))
+            .FirstOrDefault(category => category is not null),
+        _ => ex.InnerException is { } inner ? Category(inner, ct) : null,
     };
 
     /// <summary>Whether the failed share is too large for the run's figures to mean anything.</summary>

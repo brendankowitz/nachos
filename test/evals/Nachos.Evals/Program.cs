@@ -87,7 +87,7 @@ internal static class Program
                     ? await ReportAsync(options, output, error, ct).ConfigureAwait(false)
                     : await RunEvalAsync(options, liveApproval, configuration, liveAI, addServices, output, error, ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (IsFailure(ex) || EvalFailure.IsProviderTimeout(ex, ct))
+        catch (Exception ex) when (IsFailure(ex) || EvalFailure.Category(ex, ct) is not null)
         {
             await error.WriteLineAsync($"error: {ex.Message}").ConfigureAwait(false);
             return Failed;

@@ -109,6 +109,9 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         "request-failed",
         "http-request",
         "http-timeout",
+        // What a retry policy throws when every attempt failed: the attempts' exceptions, wrapped.
+        "retried-client-result",
+        "retried-http-request",
     ];
 
     [Theory]
@@ -121,6 +124,8 @@ public sealed class FakeAiSmokeRunTests : IDisposable
             "client-result" => new ClientResultException(message),
             "request-failed" => new RequestFailedException(403, message),
             "http-request" => new HttpRequestException(message),
+            "retried-client-result" => Retried(new ClientResultException(message)),
+            "retried-http-request" => Retried(new HttpRequestException(message)),
             // How HttpClient, under the OpenAI and Azure SDK pipelines, reports a request that ran out of time.
             "http-timeout" => new TaskCanceledException(message, new TimeoutException(message)),
             // Azure.Identity and the newer Azure.Core both define the credential failures, so each is thrown in both forms.
@@ -161,10 +166,31 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         run.ToJson().ShouldNotContain(message);
     }
 
+    [Fact]
+    public async Task LiveRun_ARetriedProviderFailureOutsideAQuestion_ExitsFailedRatherThanCrashing()
+    {
+        Action<NachosBuilder> liveAI(LiveSettings _) => throw Retried(new HttpRequestException("down"));
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AzureOpenAI:Endpoint"] = "https://eval-retried.invalid/",
+            ["AzureOpenAI:ChatDeployment"] = "chat-deployment",
+            ["AzureOpenAI:EmbeddingDeployment"] = "embedding-deployment",
+        }).Build();
+
+        var exit = await Program.RunAsync(
+            ["--mode", "live", "--corpora-dir", CorpusTests.CorporaDirectory, "--corpus", "team-project", "--levels", "low",
+                "--out", Path.Combine(_directory, "retried")],
+            LiveGuard.ApprovalValue, configuration, liveAI, new StringWriter(), new StringWriter(), CancellationToken.None);
+
+        exit.ShouldBe(Program.Failed);
+    }
+
+    private static AggregateException Retried(Exception attempt) => new("Retry failed after 4 tries.", attempt, attempt);
+
     private static string Category(string failure) => failure switch
     {
-        "client-result" or "request-failed" => "provider-error",
-        "http-request" or "http-timeout" => "provider-unavailable",
+        "client-result" or "retried-client-result" or "request-failed" => "provider-error",
+        "http-request" or "retried-http-request" or "http-timeout" => "provider-unavailable",
         _ => "authentication",
     };
 
