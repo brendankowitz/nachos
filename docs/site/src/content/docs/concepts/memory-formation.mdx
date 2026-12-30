@@ -65,6 +65,10 @@ The numbered arrows follow these steps:
    the enabled ones are targets; a batch where every message is disabled is completed without
    calling a model.
 
+   An answer that the provider marks as filtered (`content_filter`) or cut off at the output limit
+   (`length`) is never stored, not even in part: the whole batch is tried again, and each try uses
+   up an attempt.
+
    Each observer gets facts only from a request whose messages it could read. An observer that
    joined late, or was away for a while, does not receive a detail from a message outside its
    [membership windows](/nachos/concepts/observation-model/#membership-windows), even when the
@@ -81,6 +85,15 @@ The numbered arrows follow these steps:
    `times_derived` is a Nachos extension). When the new fact is richer than the stored one, it
    replaces the conclusion's content. Existing conclusions are compared after extraction; they are
    not sent to the model.
+
+   A fact that the embedding model refuses (HTTP 400, 413 or 422, for example because it is too
+   long) is stored without a vector, for every observer, and costs the other facts of the batch
+   nothing. Lists and representations without a `search_query` include it, but semantic reads do
+   not, and only the same text is recognised as a duplicate of it. The reconciler tries to embed it
+   a few more times (`Reconciler:EmbeddingMaxAttempts`) and then leaves it as it is. To find
+   the refused facts, the worker first checks that the model still embeds a short test text, then
+   halves the refused request until each of them stands alone. If the model refuses the test text
+   too, or fails in any other way, nothing is stored and the batch is tried again.
 6. **Commit (11).** One transaction checks the fencing token, checks that the workspace and session
    are not being deleted, completes the work items, and writes the new conclusions, corroborations
    and replacements. A crash leaves either all of it or none of it, and a worker that lost its
@@ -117,7 +130,8 @@ sequenceDiagram
 ```
 
 A **reconciler** runs alongside the consumer. It embeds conclusions that were created
-without a vector (for example through the API while a model was unavailable) and message
+without a vector (for example through the API while a model was unavailable, or from a fact the
+model refused) and message
 chunks for [search](/nachos/concepts/search/), chunks messages stored before chunking existed, purges
 tombstoned conclusions, old completed queue items and expired idempotency keys after
 their retention period, reports the queue backlog gauges, and runs as a singleton

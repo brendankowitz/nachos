@@ -160,10 +160,10 @@ the job does not count as an attempt. A session's job that was still pending whe
 deleted completes with the error `superseded_by_workspace_deletion`.
 
 **`error` names only the failure type**, as `handler_failed: <exception type>` (for example
-`handler_failed: Microsoft.Data.SqlClient.SqlException`), never its message. The full reason is in
-the worker's logs, where each failure is logged as `Work unit {WorkUnitKey} (items
-{WorkItemIds}) failed on attempt {Attempt}…` with the exception. Match the log entry by the job's
-`id` (one of the work item ids) or by its work unit key, `deletion:{workspace}:{kind}:{id}`, for
+`handler_failed: Microsoft.Data.SqlClient.SqlException`), never its message. The worker's logs say
+more: each failure is logged as `Work unit {WorkUnitKey} (items {WorkItemIds}) failed on attempt
+{Attempt}…` with the exception types, the model provider's HTTP status, the SQL error number and the
+stack, but no exception message. Match the log entry by the job's `id` (one of the work item ids) or by its work unit key, `deletion:{workspace}:{kind}:{id}`, for
 example `deletion:demo:session:s1`.
 
 ## What deletion does not do

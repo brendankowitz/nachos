@@ -213,4 +213,37 @@ public sealed class ConclusionDeduplicatorTests
     [InlineData(" \t ", "")]
     public void Normalize_TrimsCollapsesWhitespaceAndComposes(string input, string expected) =>
         ConclusionDeduplicator.Normalize(input).ShouldBe(expected);
+
+    [Fact]
+    public async Task FactWithoutAnEmbedding_MatchesOnlyItsExactText()
+    {
+        await SeedAsync(Session);
+        var same = await ExistingAsync("Alice likes tea.", Vector(0));
+        await ExistingAsync("Alice likes cake.", Vector(2));
+
+        var result = await DeduplicateAsync(
+            new DerivedFact("Alice likes tea.", null, ["m1"]),
+            new DerivedFact("Alice likes tea, a lot.", null, ["m2"]),
+            new DerivedFact("Alice likes tea, a lot.", null, ["m3"]));
+
+        result.Corroborations.ShouldHaveSingleItem().ConclusionId.ShouldBe(same.PublicId);
+        result.Replacements.ShouldBeEmpty();
+        var insert = result.Inserts.ShouldHaveSingleItem();
+        insert.Embedding.ShouldBeNull();
+        insert.SourceMessageIds.ShouldBe(["m2", "m3"]);
+    }
+
+    /// <summary>In either order: neither fact is near one that has no vector.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FactsOfABatch_AreNotNearOneWithoutAnEmbedding(bool withoutFirst)
+    {
+        await SeedAsync(Session);
+        DerivedFact[] facts = [new("Alice likes tea.", null, ["m1"]), Fact("Alice likes green tea.", Vector(0), "m2")];
+
+        var result = await DeduplicateAsync(withoutFirst ? facts : [.. facts.Reverse()]);
+
+        result.Inserts.Count.ShouldBe(2);
+    }
 }
