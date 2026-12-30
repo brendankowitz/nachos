@@ -6,7 +6,7 @@ namespace Nachos.DataLayer.InMemory.Stores;
 
 /// <remarks>
 /// Every list is computed by brute force over the candidate messages, under the workspace gate, and every method reads
-/// the same candidates (<see cref="Matching"/>).
+/// the same candidates (<see cref="Matching"/>); a Seq range is cut out before its messages are tested.
 /// </remarks>
 internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearch
 {
@@ -79,11 +79,10 @@ internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearc
                 var filter = InMemoryFilterEvaluator.Prepare(request.Filter);
                 lock (workspace.Gate)
                 {
-                    var candidates = Matching(workspace, request.Scope, filter).Select(candidate => candidate.Message);
                     var ordered = window switch
                     {
-                        MessageWindow.Time time => InTime(candidates, time),
-                        MessageWindow.SeqRange range => InSeqRange(candidates, range),
+                        MessageWindow.Time time => InTime(Matching(workspace, request.Scope, filter).Select(candidate => candidate.Message), time),
+                        MessageWindow.SeqRange range => InSeqRange(workspace, request.Scope, filter, range),
                         _ => throw new ArgumentOutOfRangeException(nameof(window), window, "Unknown message window."),
                     };
                     return (IReadOnlyList<MessageRecord>)[.. ordered.Take(take).Select(message => JsonCopy.Out(message))];
@@ -99,10 +98,14 @@ internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearc
             : inWindow.OrderBy(m => m.CreatedAt).ThenBy(m => m.Seq).ThenBy(m => m.PublicId, StringComparer.Ordinal);
     }
 
-    private static IEnumerable<MessageRecord> InSeqRange(IEnumerable<MessageRecord> candidates, MessageWindow.SeqRange window)
+    private static IEnumerable<MessageRecord> InSeqRange(
+        WorkspaceEntry workspace, MessageSearchScope scope, PreparedFilter? filter, MessageWindow.SeqRange window)
     {
-        var inWindow = candidates.Where(m =>
-            string.Equals(m.SessionName, window.SessionName, StringComparison.Ordinal) && m.Seq >= window.FromSeq && m.Seq <= window.ToSeq);
+        var inWindow = Candidates(workspace, scope)
+            .Where(candidate => string.Equals(candidate.Session.Record.Name, window.SessionName, StringComparison.Ordinal))
+            .SelectMany(candidate => candidate.Session.Messages
+                .Where(m => m.Seq >= window.FromSeq && m.Seq <= window.ToSeq)
+                .Where(m => candidate.Visible(m) && InMemoryFilterEvaluator.Matches(filter, m)));
         return window.NewestFirst ? inWindow.OrderByDescending(m => m.Seq) : inWindow.OrderBy(m => m.Seq);
     }
 
