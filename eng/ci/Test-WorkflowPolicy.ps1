@@ -475,6 +475,11 @@ function Assert-SplitSliceGates {
     $ftsRun = ". ./eng/ci/Enter-CiEnvironment.ps1`nbash eng/ci/test-fts-image.sh`nif (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }"
     if ((BlockText $fts[0] 'run') -cne $ftsRun) { throw 'The FTS image check step must run the check and keep its exit code.' }
 }
+# The split gates and their mutations run only over ci.yml, so it must be there under that name.
+function Assert-CiWorkflowPresent {
+    param([string[]] $Names)
+    if ($Names -cnotcontains 'ci.yml') { throw '.github/workflows/ci.yml is missing or renamed; its final-job gates must be checked.' }
+}
 $total = 0
 $mutants = 0
 $variants = 0
@@ -483,6 +488,11 @@ $workflowFiles = @(Get-ChildItem -Path (Join-Path $workflowDirectory '*') -File 
 if ($workflowFiles.Name -cnotcontains $liveWorkflowFile) {
     throw ".github/workflows/$liveWorkflowFile is missing or renamed; the reviewed live-eval profile and its mutations must run."
 }
+Assert-CiWorkflowPresent $workflowFiles.Name
+Assert-Rejects 'ci.yml renamed' 'ci.yml is missing or renamed' {
+    Assert-CiWorkflowPresent @($workflowFiles.Name | ForEach-Object { $_ -creplace '^ci\.yml$', 'build.yml' })
+}
+$mutants++
 foreach ($workflowFile in $workflowFiles) {
     $file = $workflowFile.Name
     $reader = [IO.StringReader]::new((Get-Content -LiteralPath $workflowFile.FullName -Raw))
