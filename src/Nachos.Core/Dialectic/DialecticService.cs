@@ -569,13 +569,16 @@ public sealed partial class DialecticService
     {
         var budget = context.Budget;
         var before = budget.Remaining;
-        var planned = calls.Select(call =>
+        var limit = _settings.MaxToolCallsPerRound;
+        var overLimit = $"at most {limit} tool calls run in one round; this call was not run";
+        var planned = calls.Select((call, index) =>
         {
             // A call that will not run is answered with a fixed error; one that will is held at the empty result until it runs.
-            var tool = call.Exception is null ? offered.GetValueOrDefault(call.Name) : null;
+            var tool = call.Exception is null && index < limit ? offered.GetValueOrDefault(call.Name) : null;
             var held = tool is not null
                 ? BoundDialecticTool.EmptyResult
-                : BoundDialecticTool.ErrorResult(call.Exception is not null ? InvalidArguments : UnknownTool);
+                : BoundDialecticTool.ErrorResult(
+                    index >= limit ? overLimit : call.Exception is not null ? InvalidArguments : UnknownTool);
             return (Call: call, Tool: tool, Held: held);
         }).ToList();
         var reserve = new ChatMessage(ChatRole.Tool, [.. planned.Select(p => new FunctionResultContent(p.Call.CallId, p.Held))]);
@@ -590,7 +593,8 @@ public sealed partial class DialecticService
         {
             chat.ToolCalls++;
             var result = held;
-            if (tool is not null)
+            // Once the budget has cut a result, the rest of the round keeps the empty result it was held at.
+            if (tool is not null && !budget.ToolResultCut && budget.Remaining > 0)
             {
                 budget.Refund(_tokenCounter.Count(held));
                 result = ModelInputRendering.ResultJson(

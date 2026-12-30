@@ -74,6 +74,43 @@ public sealed class DialecticToolLoopTests
         f.Chat.Requests.ShouldAllBe(r => r.Options!.Tools != null);
     }
 
+    [Theory]
+    [InlineData(false, null, 16)]
+    [InlineData(true, null, 16)]
+    [InlineData(false, 2, 2)]
+    public async Task CallsOverTheRoundLimit_AreAnsweredWithAnErrorAndNotRun(bool streaming, int? configured, int limit)
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        if (configured is int value)
+        {
+            f.Nachos.Dialectic.MaxToolCallsPerRound = value;
+        }
+
+        var search = new StubTool(DialecticToolNames.SearchMessages);
+        f.Tools.Add(search);
+        // Identical calls count like any others.
+        var call = (DialecticToolNames.SearchMessages, new JsonObject { ["q"] = "tea" });
+        f.Chat.EnqueueToolCalls([.. Enumerable.Repeat(call, 40)]).EnqueueText("done");
+
+        if (streaming)
+        {
+            await f.StreamAsync(DialecticFixture.Ask(level: "medium"));
+        }
+        else
+        {
+            await f.AnswerAsync(DialecticFixture.Ask(level: "medium"));
+        }
+
+        search.Received.Count.ShouldBe(limit);
+        var next = f.Chat.Requests[1].Messages;
+        var results = next[^1].Contents.OfType<FunctionResultContent>().ToList();
+        results.Select(r => r.CallId).ShouldBe(next[^2].Contents.OfType<FunctionCallContent>().Select(c => c.CallId));
+        results.Count.ShouldBe(40);
+        results.Take(limit).ShouldAllBe(r => (string)r.Result! == BoundDialecticTool.EmptyResult);
+        results.Skip(limit).ShouldAllBe(r => (string)r.Result! == BoundDialecticTool.ErrorResult(
+            $"at most {limit} tool calls run in one round; this call was not run"));
+    }
+
     [Fact]
     public async Task EveryCallOfATurnAnswered()
     {

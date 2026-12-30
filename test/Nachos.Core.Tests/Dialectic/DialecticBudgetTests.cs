@@ -425,6 +425,35 @@ public sealed class DialecticBudgetTests
         logged.ShouldContain("workspace");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AfterTheBudgetCutsAResult_NoFurtherCallOfTheRoundRuns(bool streaming)
+    {
+        var counter = new CharTokenCounter();
+        var prompts = await DialecticPrompts.CaptureAsync();
+        using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
+        var messages = Enumerable.Range(0, 40).Select(i => ToolKit.Message($"m{i}", new string('m', 100))).ToList();
+        var search = new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult([], messages));
+        f.Tools.Add(search);
+        var fixedTokens = prompts.Fixed(counter, DialecticPrompts.Document(DialecticFixture.Query, "low", null), f.Tools, PadFixedPart(f));
+        f.Nachos.Dialectic.MaxInputTokens = fixedTokens + 2_500;
+        f.Chat.EnqueueToolCalls([.. Enumerable.Repeat((DialecticToolNames.SearchMessages, Tea), 3)]).EnqueueText("answer");
+
+        if (streaming)
+        {
+            await f.StreamAsync();
+        }
+        else
+        {
+            await f.AnswerAsync();
+        }
+
+        search.Received.ShouldHaveSingleItem();
+        f.Chat.Requests[^1].Messages.Single(m => m.Role == ChatRole.Tool)
+            .Contents.OfType<FunctionResultContent>().Count().ShouldBe(3);
+    }
+
     [Fact]
     public async Task StoredCardOverTheLimits_OnlyItsLeadingEntriesAreSentOrCounted()
     {

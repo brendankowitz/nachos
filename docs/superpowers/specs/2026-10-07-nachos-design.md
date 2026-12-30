@@ -370,6 +370,7 @@ Key defaults (parity values):
 | Chat query length | 1–10,000 chars |
 | Δ (M4) Dialectic model input per model call | 32,000 tokens (`Dialectic:MaxInputTokens`) |
 | Δ (M4) Dialectic session history | 4,000 tokens (`Dialectic:SessionHistoryTokens`) |
+| Δ (M4) Dialectic tool calls run per model reply | 16 (`Dialectic:MaxToolCallsPerRound`, 1–128) |
 | Δ (M4) Dialectic tool rounds, `minimal` / `low` / `medium` / `high` / `max` | 1 / 5 / 2 / 4 / 10 |
 | Search query length | ≤ 10,000 chars |
 | `PUT` card entries / per entry / total | 100 / 2,000 chars / 40,000 chars |
