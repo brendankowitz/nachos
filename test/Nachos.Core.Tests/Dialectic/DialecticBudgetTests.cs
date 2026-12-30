@@ -9,6 +9,7 @@ using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Tests.Memory;
 using Nachos.Core.Tokens;
+using Nachos.Core.Validation;
 using Nachos.Testing;
 using Shouldly;
 
@@ -65,7 +66,8 @@ public sealed class DialecticBudgetTests
         using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
         var large = await f.Memory.AddAsync(new string('z', 65_535));
         var small = await f.Memory.AddAsync("likes tea");
-        await f.SetCardAsync(new string('c', 20_000));
+        // Within the card's own limits, so it is the budget that leaves it out.
+        await f.SetCardAsync([.. Enumerable.Repeat(new string('c', 1_000), 20)]);
         var messages = Enumerable.Range(0, 40).Select(i => ToolKit.Message($"m{i}", new string('m', 100))).ToList();
         f.Tools.Add(new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult([], messages)));
         // The row fills well under half of what remains after the fixed part; then less than one result's cap is left.
@@ -420,6 +422,22 @@ public sealed class DialecticBudgetTests
         var logged = f.Memory.Logs.At(LogLevel.Error).ShouldHaveSingleItem();
         logged.ShouldContain("custom_instructions");
         logged.ShouldContain("workspace");
+    }
+
+    [Fact]
+    public async Task StoredCardOverTheLimits_OnlyItsLeadingEntriesAreSentOrCounted()
+    {
+        var counter = new RecordingCharCounter();
+        using var f = await new DialecticFixture(counter).SeedAsync();
+        var oversized = new string('c', InputLimits.MaxPeerCardEntryCharacters + 1);
+        await f.SetCardAsync("drinks tea", oversized, "likes rain");
+        f.Chat.EnqueueText("answer");
+
+        await f.AnswerAsync();
+
+        var card = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem())["peer_card"].ShouldNotBeNull();
+        card.AsArray().Select(entry => entry!.GetValue<string>()).ShouldBe(["drinks tea"]);
+        counter.Counted.ShouldNotContain(text => text.Contains(oversized, StringComparison.Ordinal));
     }
 
     [Theory]

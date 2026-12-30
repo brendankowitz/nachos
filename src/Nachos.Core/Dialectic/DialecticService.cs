@@ -18,6 +18,7 @@ using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
 using Nachos.Core.Tokens;
+using Nachos.Core.Validation;
 
 namespace Nachos.Core.Dialectic;
 
@@ -392,6 +393,12 @@ public sealed partial class DialecticService
             .ConfigureAwait(false);
         var card = await _peerContext.GetCardAsync(
             request.WorkspaceName, request.ObserverName, request.ObservedName, request.Policy, ct).ConfigureAwait(false);
+
+        // A card stored before the card limits, or by another writer, is cut to them before anything counts it.
+        if (card is not null)
+        {
+            card = InputLimits.LeadingCardEntries(card);
+        }
 
         var budget = context.Budget;
         var halfShare = budget.Remaining / 2;
