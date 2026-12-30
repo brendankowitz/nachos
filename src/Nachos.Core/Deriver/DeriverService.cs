@@ -199,10 +199,11 @@ public sealed partial class DeriverService : IWorkHandler
             ["target_peer"] = target,
             ["custom_instructions"] = RenderCustomInstructions(configuration),
         });
+        var costs = new TextCosts(_tokenCounter, ct);
         var facts = new List<ExtractedStatement>();
         foreach (var extraction in await PlanAsync(batch, targets, ct).ConfigureAwait(false))
         {
-            var transcript = BuildTranscript(extraction, target, MessageInstructions(batch, extraction.Targets), system, ct);
+            var transcript = BuildTranscript(extraction, target, MessageInstructions(batch, extraction.Targets), system, costs);
             var answer = await ExtractAsync(workUnitKey, batch.WorkspaceName, system, transcript, ct).ConfigureAwait(false);
             facts.AddRange(Validate(workUnitKey, answer, extraction.Targets).Select(fact => new ExtractedStatement(
                 fact.Content,
@@ -309,18 +310,18 @@ public sealed partial class DeriverService : IWorkHandler
     /// does not fit. The result is ordered by Seq but not necessarily contiguous.
     /// </summary>
     private string BuildTranscript(
-        Extraction extraction, string target, IReadOnlyList<string> instructions, string system, CancellationToken ct)
+        Extraction extraction, string target, IReadOnlyList<string> instructions, string system, TextCosts costs)
     {
         var remaining = _options.MaxInputTokens
-            - _tokenCounter.Count(system, ct)
-            - _tokenCounter.Count(Transcript(target, instructions, []), ct);
+            - costs.Of(system)
+            - costs.OfEnvelope(target, instructions);
         var included = extraction.Targets.Select(message => (message.Seq, Entry: Entry(message, isTarget: true))).ToList();
-        remaining -= included.Sum(e => Cost(e.Entry, ct));
+        remaining -= included.Sum(e => costs.Of(e.Entry));
 
         foreach (var message in extraction.Context.OrderByDescending(message => message.Seq))
         {
             var entry = Entry(message, isTarget: false);
-            var cost = Cost(entry, ct);
+            var cost = costs.Of(entry);
             if (cost > remaining)
             {
                 break;
@@ -347,8 +348,6 @@ public sealed partial class DeriverService : IWorkHandler
         entry["content"] = message.Content;
         return entry;
     }
-
-    private int Cost(JsonObject entry, CancellationToken ct) => _tokenCounter.Count(entry.ToJsonString(TranscriptJson), ct);
 
     /// <summary>
     /// The user message's JSON. Message-level instructions arrive with each message, from whoever posts it, so they travel
@@ -507,6 +506,33 @@ public sealed partial class DeriverService : IWorkHandler
         ["source_message_ids"] = new JsonArray([.. fact.SourceMessageIds.Select(id => JsonValue.Create(id))]),
         [VectorSpace.ModelMetadataKey] = _embeddingModel,
     };
+
+    /// <summary>
+    /// The tokens of one batch's texts. Extractions repeat the system prompt and most messages and instructions, so each
+    /// distinct text is counted once however many extractions show it.
+    /// </summary>
+    private sealed class TextCosts(ITokenCounter counter, CancellationToken ct)
+    {
+        private readonly Dictionary<string, int> _counted = new(StringComparer.Ordinal);
+
+        public int Of(string text)
+        {
+            if (!_counted.TryGetValue(text, out var tokens))
+            {
+                tokens = counter.Count(text, ct);
+                _counted.Add(text, tokens);
+            }
+
+            return tokens;
+        }
+
+        public int Of(JsonObject entry) => Of(entry.ToJsonString(TranscriptJson));
+
+        /// <summary>The user message without its entries. An empty instruction stands for the list that holds the others.</summary>
+        public int OfEnvelope(string target, IReadOnlyList<string> instructions) =>
+            Of(Transcript(target, instructions.Count == 0 ? [] : [string.Empty], []))
+            + instructions.Sum(text => Of(JsonValue.Create(text).ToJsonString(TranscriptJson)));
+    }
 
     /// <summary>A validated fact of one extraction, and the observers it reaches.</summary>
     private sealed record ExtractedStatement(string Content, IReadOnlyList<string> Sources, IReadOnlyList<string> Observers);

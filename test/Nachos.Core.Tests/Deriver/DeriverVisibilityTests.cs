@@ -236,6 +236,96 @@ public sealed class DeriverVisibilityTests
         recorder.Requests.ShouldAllBe(texts => texts.Sum(counter.Count) <= Budget);
     }
 
+    /// <summary>The lower bound is within one context message of the budget, so the instructions are not counted twice either.</summary>
+    [Fact]
+    public async Task MessageInstructions_CountAgainstMaxInputTokens()
+    {
+        const int Budget = 4000;
+        using var model = LisbonModel();
+        using var recorder = new RequestRecorder(model);
+        using var fixture = new DeriverFixture(configureOptions: o => o.Deriver.MaxInputTokens = Budget, chat: recorder);
+        await fixture.SeedAsync();
+        for (var i = 0; i < 10; i++)
+        {
+            await fixture.SayAsync("bob", $"{i} " + string.Join(' ', Enumerable.Repeat("old", 300)));
+        }
+
+        foreach (var topic in new[] { "home", "work" })
+        {
+            await fixture.SayAsync("alice", Assent, new DeriveIntent(
+                true, null, $"[{topic} {string.Join(' ', Enumerable.Repeat("only", 500))}]"));
+        }
+
+        await DeriveAsync(fixture);
+
+        model.Transcripts.ShouldHaveSingleItem().Messages.Count.ShouldBeInRange(3, 11);
+        var counter = fixture.Services.GetRequiredService<ITokenCounter>();
+        recorder.Requests.ShouldHaveSingleItem().Sum(counter.Count).ShouldBeInRange(Budget - 400, Budget);
+    }
+
+    /// <summary>
+    /// Views share most of the batch, so the counting must not grow with them. A target that is another target's context
+    /// is counted once in each role, because the two entries differ.
+    /// </summary>
+    [Theory]
+    [InlineData(3, 4, 1)]
+    [InlineData(5, 3, 2)]
+    public async Task SeveralViews_CountEachTextOnce(int joiners, int expectedCalls, int countsPerTarget)
+    {
+        var counter = new RecordingCounter();
+        using var model = new TranscriptChatClient(transcript => [Fact(Tea, transcript.TargetIds[^1])]);
+        using var fixture = new DeriverFixture(chat: model, counter: counter);
+        await fixture.SeedAsync();
+        await JoinOneByOneAsync(fixture, joiners);
+        await fixture.SayAsync("bob", "shared line");
+        for (var i = 0; i < 3; i++)
+        {
+            await fixture.SayAsync("alice", $"target {i}", new DeriveIntent(true, null, $"instruction {i}"));
+        }
+
+        var lease = await fixture.AcquireAsync();
+        using var cancel = new CancellationTokenSource();
+        counter.Expect(cancel.Token);
+        await fixture.HandleAsync(lease, cancel.Token);
+
+        model.Transcripts.Count.ShouldBe(expectedCalls);
+        model.Transcripts.ShouldAllBe(t => t.Contents.Contains("shared line"));
+        counter.Counted.ShouldBeUnique();
+        CountsOf("shared line").ShouldBe(1);
+        CountsOf("target 0").ShouldBe(countsPerTarget);
+        CountsOf("instruction 0").ShouldBe(1);
+
+        int CountsOf(string text) => counter.Counted.Count(counted => counted.Contains(text, StringComparison.Ordinal));
+    }
+
+    /// <summary>Counts as the default counter does, and fails a count without the expected token.</summary>
+    private sealed class RecordingCounter : ITokenCounter
+    {
+        private readonly TiktokenTokenCounter _inner = new();
+        private CancellationToken? _expected;
+
+        public List<string> Counted { get; } = [];
+
+        public void Expect(CancellationToken token)
+        {
+            Counted.Clear();
+            _expected = token;
+        }
+
+        public int Count(string text)
+        {
+            _expected.ShouldBeNull("counted without the caller's token");
+            return _inner.Count(text);
+        }
+
+        public int Count(string text, CancellationToken cancellationToken)
+        {
+            cancellationToken.ShouldBe(_expected.ShouldNotBeNull());
+            Counted.Add(text);
+            return _inner.Count(text, cancellationToken);
+        }
+    }
+
     // ---------------------------------------------------------------- counting
 
     [Fact]
