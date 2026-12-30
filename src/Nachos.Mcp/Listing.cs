@@ -12,10 +12,15 @@ internal static class Listing
     public const int MaxSize = 50;
     public const int DefaultLimit = 10;
 
+    /// <summary>REST's limit on a text to search with, which a test compares. Not for a GET route: see <see cref="InUrl"/>.</summary>
+    public const int MaxQueryCharacters = 10_000;
+
     public const string PageText = "The page to read, from 1.";
     public const string SizeText = "The most entries on a page.";
     public const string ReverseText = "Whether to list the newest first instead of the oldest.";
     public const string LimitText = "The most entries to return.";
+    /// <summary>For a text that REST takes in the URL, whose length the server limits as a whole and escaped.</summary>
+    public const string InUrl = " Up to 400 characters always fit; a far longer text can be refused.";
     public const string LongPage = " When the page is too long for one result, its last entries are left out and omitted says how many; ask with a smaller size to read them all.";
     public const string LongMatches = " When the result is too long, the weakest matches are left out first and omitted says how many.";
     // Exact for each resource, which a test compares with REST: an ignored field widens the answer, so a caller must know.

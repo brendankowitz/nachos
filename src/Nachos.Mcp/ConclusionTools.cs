@@ -35,7 +35,7 @@ internal sealed class ConclusionTools(ToolClient client)
     [Description("Finds the conclusions of a workspace closest in meaning to a text, closest first. Use filters to search what one peer holds (observer_id) or what is held about one peer (observed_id)." + Sources + Listing.LongMatches)]
     public async Task<CallToolResult> ConclusionQueryAsync(
         [Description("The workspace id.")] string workspace_id,
-        [Description("The text to compare the conclusions with.")] string query,
+        [Description("The text to compare the conclusions with."), MaxLength(Listing.MaxQueryCharacters)] string query,
         [Description(Listing.LimitText), Range(1, Listing.MaxSize)] int limit = Listing.DefaultLimit,
         [Description(Listing.ConclusionFilters)] JsonObject? filters = null,
         CancellationToken cancellationToken = default)

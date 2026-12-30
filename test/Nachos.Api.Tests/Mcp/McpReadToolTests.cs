@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -10,6 +11,7 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Filtering;
 using Nachos.Api.Tests.Auth;
 using Nachos.Core.Memory;
+using Nachos.Core.Validation;
 using Nachos.Testing;
 using Shouldly;
 
@@ -244,6 +246,80 @@ public sealed class McpReadToolTests
         result.GetProperty("structuredContent").GetRawText().ShouldBe(
             """{"workspace_id":"A","peer_id":"p1","target":"p1","session_id":null,"content":"p1 likes tea."}""");
         model.Requests.ShouldHaveSingleItem().Messages.ShouldContain(message => message.Text.Contains("What does p1 drink?", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ATextToSearchWith_MayBeAsLongAsItsSchemaSays()
+    {
+        using var host = McpHost.Create();
+        var seeded = await host.SeedAll();
+        var tools = With(host, "query").Select(tool => (Tool: tool, Argument: "query"))
+            .Concat(With(host, "search_query").Where(tool => !InUrl.Contains(tool.ProtocolTool.Name)).Select(tool => (Tool: tool, Argument: "search_query")))
+            .ToArray();
+        tools.Length.ShouldBe(6);
+        foreach (var (tool, argument) in tools)
+        {
+            var name = tool.ProtocolTool.Name;
+            var longest = Argument(tool, argument).GetProperty("maxLength").GetInt32();
+            longest.ShouldBe(InputLimits.MaxQueryCharacters, name);
+            var arguments = McpHost.Required(tool, seeded);
+
+            // Characters, not UTF-16 code units: the second has two.
+            foreach (var unit in new[] { "x", "\U0001F600" })
+            {
+                arguments[argument] = string.Concat(Enumerable.Repeat(unit, longest));
+                var code = Code(await Call(host, name, arguments));
+                if (name == "peer_chat" && unit != "x")
+                {
+                    // Not too many characters, but more than this server gives a model to read.
+                    code.ShouldStartWith("invalid: body.query: The query is too large for this deployment's model input limit");
+                }
+                else
+                {
+                    code.ShouldBe("ok", name);
+                }
+
+                arguments[argument] = string.Concat(Enumerable.Repeat(unit, longest + 1));
+                Code(await Call(host, name, arguments)).ShouldBe($"invalid: body.{argument}: String should have at most {longest} characters", name);
+            }
+        }
+    }
+
+    private static readonly string[] InUrl = ["peer_get_context", "session_get_context"];
+
+    [Fact]
+    public async Task ATextToSearchWith_ThatIsSentInTheUrl_FitsAsItsTextSays_WithTheLongestIds()
+    {
+        using var host = McpHost.Create();
+        string workspace = new('w', 512), session = new('s', 512), peer = new('p', 512), other = new('o', 512);
+        var admin = host.Rest(AuthHost.Key("admin"));
+        await admin.GetOrCreateWorkspaceAsync(workspace);
+        await admin.GetOrCreateSessionAsync(workspace, session, peers: new Dictionary<string, SessionPeerConfig> { [peer] = new(), [other] = new() });
+        var arguments = new Dictionary<string, JsonObject>
+        {
+            ["peer_get_context"] = new() { ["workspace_id"] = workspace, ["peer_id"] = peer, ["target"] = other, ["max_conclusions"] = 100 },
+            ["session_get_context"] = new()
+            {
+                ["workspace_id"] = workspace, ["session_id"] = session, ["tokens"] = 20_000, ["summary"] = false,
+                ["peer_target"] = peer, ["peer_perspective"] = other, ["limit_to_session"] = false,
+            },
+        };
+        foreach (var tool in With(host, "search_query").Where(tool => InUrl.Contains(tool.ProtocolTool.Name)))
+        {
+            var name = tool.ProtocolTool.Name;
+            var schema = Argument(tool, "search_query");
+            schema.TryGetProperty("maxLength", out _).ShouldBeFalse(name);
+            var fits = int.Parse(Regex.Match(schema.GetProperty("description").GetString()!, @"Up to (\d+) characters always fit; a far longer text can be refused\.$").Groups[1].Value, CultureInfo.InvariantCulture);
+            var call = arguments[name];
+            tool.ProtocolTool.InputSchema.GetProperty("properties").EnumerateObject().Select(property => property.Name)
+                .ShouldBe([.. call.Select(argument => argument.Key), "search_query"], ignoreOrder: true, name);
+
+            // No character takes more of a URL.
+            call["search_query"] = string.Concat(Enumerable.Repeat("\U0001F600", fits));
+            Code(await Call(host, name, call)).ShouldBe("ok", name);
+            call["search_query"] = new string('x', InputLimits.MaxQueryCharacters);
+            Code(await Call(host, name, call)).ShouldStartWith("invalid: ", Case.Sensitive, name);
+        }
     }
 
     // The two read alike to a caller unless the text tells them apart.

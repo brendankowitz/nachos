@@ -76,7 +76,7 @@ internal sealed class PeerTools(ToolClient client)
     public async Task<CallToolResult> PeerChatAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The peer whose knowledge answers.")] string peer_id,
-        [Description("The question, at most 10,000 characters.")] string query,
+        [Description("The question."), MaxLength(Listing.MaxQueryCharacters)] string query,
         [Description("The peer the question is about; peer_id itself when omitted.")] string? target = null,
         [Description("Use only what was said in this session.")] string? session_id = null,
         [Description("How much work goes into the answer: minimal, low, medium, high or max. More costs more tokens and time.")] string reasoning_level = "low",
@@ -101,7 +101,7 @@ internal sealed class PeerTools(ToolClient client)
         [Description("The workspace id.")] string workspace_id,
         [Description("The peer whose view is read.")] string peer_id,
         [Description("The peer the knowledge is about; peer_id itself when omitted.")] string? target = null,
-        [Description(SearchText)] string? search_query = null,
+        [Description(SearchText + Listing.InUrl)] string? search_query = null,
         [Description(MaxConclusionsText), Range(1, 100)] int? max_conclusions = null,
         CancellationToken cancellationToken = default)
     {
@@ -126,7 +126,7 @@ internal sealed class PeerTools(ToolClient client)
         [Description("The peer whose view is read.")] string peer_id,
         [Description("The peer the conclusions are about; peer_id itself when omitted.")] string? target = null,
         [Description("Use only what was stated in this session.")] string? session_id = null,
-        [Description(SearchText)] string? search_query = null,
+        [Description(SearchText), MaxLength(Listing.MaxQueryCharacters)] string? search_query = null,
         [Description(MaxConclusionsText), Range(1, 100)] int? max_conclusions = null,
         [Description(Listing.RepresentationFilters)] JsonObject? filters = null,
         CancellationToken cancellationToken = default)
@@ -150,7 +150,7 @@ internal sealed class PeerTools(ToolClient client)
     public async Task<CallToolResult> PeerSearchAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The peer whose sessions are searched.")] string peer_id,
-        [Description("The text to search for.")] string query,
+        [Description("The text to search for."), MaxLength(Listing.MaxQueryCharacters)] string query,
         [Description(Listing.LimitText), Range(1, Listing.MaxSize)] int limit = Listing.DefaultLimit,
         [Description(Listing.MessageFilters)] JsonObject? filters = null,
         CancellationToken cancellationToken = default)

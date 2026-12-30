@@ -70,7 +70,7 @@ internal sealed class WorkspaceTools(ToolClient client)
     [Description("Searches the messages of all sessions in a workspace by meaning and by words, best matches first. Message metadata is not included; message_get reads it." + Listing.LongMatches)]
     public async Task<CallToolResult> WorkspaceSearchAsync(
         [Description("The workspace id.")] string workspace_id,
-        [Description("The text to search for.")] string query,
+        [Description("The text to search for."), MaxLength(Listing.MaxQueryCharacters)] string query,
         [Description(Listing.LimitText), Range(1, Listing.MaxSize)] int limit = Listing.DefaultLimit,
         [Description(Listing.MessageFilters)] JsonObject? filters = null,
         CancellationToken cancellationToken = default)
