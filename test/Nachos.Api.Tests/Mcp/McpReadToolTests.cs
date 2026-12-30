@@ -7,6 +7,7 @@ using ModelContextProtocol.Server;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Tests.Auth;
+using Nachos.Core.Memory;
 using Nachos.Testing;
 using Shouldly;
 
@@ -186,6 +187,39 @@ public sealed class McpReadToolTests
         read.GetProperty("content").GetString().ShouldBe("");
         read.GetProperty("metadata").EnumerateObject().ShouldBeEmpty();
         read.TryGetProperty("truncated", out _).ShouldBeFalse();
+    }
+
+    // The tools do not send the number, so the text must follow REST's own default.
+    [Theory]
+    [InlineData("peer_get_context", "representation")]
+    [InlineData("peer_get_representation", "representation")]
+    [InlineData("session_get_context", "peer_representation")]
+    public async Task TheTexts_NameTheDefaultNumberOfConclusions(string name, string member)
+    {
+        const int Default = RepresentationQuery.DefaultMaxConclusions;
+        using var host = McpHost.Create();
+        var seeded = await host.SeedAll();
+        await host.Rest(AuthHost.Key("admin")).CreateConclusionsAsync("A",
+            [.. Enumerable.Range(0, Default + 5).Select(i => new ConclusionCreate($"fact {i}", "p1", "p1"))]);
+        var tool = host.Tools().Single(tool => tool.ProtocolTool.Name == name);
+        var arguments = McpHost.Required(tool, seeded);
+        if (name == "session_get_context") arguments["peer_target"] = "p1";
+
+        var result = (await Call(host, name, arguments)).GetProperty("structuredContent");
+
+        var lines = result.GetProperty(member).GetString()!.Split('\n').Where(line => line.StartsWith("- ", StringComparison.Ordinal)).ToArray();
+        lines.Length.ShouldBe(Default);
+        lines.ShouldContain(line => line.Contains($"fact {Default + 4}", StringComparison.Ordinal));
+        lines.ShouldNotContain(line => line.Contains("fact 4", StringComparison.Ordinal));
+        result.TryGetProperty("truncated", out _).ShouldBeFalse();
+        var description = tool.ProtocolTool.Description.ShouldNotBeNull();
+        description.ShouldContain("newest conclusions");
+        (Argument(tool, "max_conclusions") is { ValueKind: JsonValueKind.Object } maximum
+            ? maximum.GetProperty("description").GetString()!
+            : description).ShouldMatch($@"\b{Default}\b");
+        await using var mcp = await host.Connect(AuthHost.Key("admin"));
+        mcp.ServerInstructions.ShouldNotBeNull().ShouldNotContain("nothing was left out");
+        mcp.ServerInstructions.ShouldContain("the limits of the call still apply: size, limit, tokens and max_conclusions");
     }
 
     [Fact]

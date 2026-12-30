@@ -16,7 +16,7 @@ internal sealed class SessionTools(ToolClient client)
 
     [McpServerTool(Name = "session_get_context", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("GET", Routes.Session + "/context")]
-    [Description("Loads what is needed to continue a session within a token budget: its most recent messages and a summary of earlier ones. Set peer_target to add what is known about that peer (a representation and a card). When the result is too long, the oldest messages are left out first, and omitted.messages says how many.")]
+    [Description("Loads what is needed to continue a session within a token budget: its most recent messages and a summary of earlier ones. Set peer_target to add what is known about that peer (a representation of the newest conclusions, at most 25, and a card). When the result is too long, the oldest messages are left out first, and omitted.messages says how many.")]
     public async Task<CallToolResult> SessionGetContextAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The session id.")] string session_id,
@@ -24,8 +24,8 @@ internal sealed class SessionTools(ToolClient client)
         [Description("Whether to include the summary; included when omitted.")] bool? summary = null,
         [Description("The peer to describe alongside the messages.")] string? peer_target = null,
         [Description("The peer whose view of peer_target is used; peer_target itself when omitted. Needs peer_target.")] string? peer_perspective = null,
-        [Description("Adds the facts about peer_target closest to this text.")] string? search_query = null,
-        [Description("Whether the facts about peer_target come from this session only.")] bool? limit_to_session = null,
+        [Description("Puts the conclusions about peer_target closest to this text before the newest ones.")] string? search_query = null,
+        [Description("Whether the conclusions about peer_target come from this session only.")] bool? limit_to_session = null,
         CancellationToken cancellationToken = default)
     {
         var query = new SessionContextQuery(Listing.AtMost(MaxContextTokens, tokens, "tokens"), summary, search_query, peer_target, peer_perspective, LimitToSession: limit_to_session);

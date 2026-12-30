@@ -11,6 +11,10 @@ namespace Nachos.Mcp;
 /// <summary>The tools about one peer and what it knows.</summary>
 internal sealed class PeerTools(ToolClient client)
 {
+    // REST's own default, which a test compares.
+    private const string MaxConclusionsText = "The most conclusions in the representation; 25 when omitted.";
+    private const string SearchText = "Puts the conclusions closest to this text before the newest ones; both count towards max_conclusions.";
+
     [McpServerTool(Name = "peer_get_card", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("GET", Routes.Peer + "/card")]
     [Description("Reads a peer card: a short list of lasting facts. By default these are the facts the peer holds about itself; set target to read what the peer holds about another peer. peer_card is null when no card exists yet.")]
@@ -74,13 +78,13 @@ internal sealed class PeerTools(ToolClient client)
 
     [McpServerTool(Name = "peer_get_context", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("GET", Routes.Peer + "/context")]
-    [Description("Reads what a peer knows in one call: its representation (the conclusions drawn so far, as text) and its card (a short list of lasting facts). By default this is what the peer knows about itself; set target for what it knows about another peer.")]
+    [Description("Reads what a peer knows in one call: its representation (the newest conclusions it holds, as text, up to max_conclusions) and its card (a short list of lasting facts). By default this is what the peer knows about itself; set target for what it knows about another peer.")]
     public async Task<CallToolResult> PeerGetContextAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The peer whose view is read.")] string peer_id,
         [Description("The peer the knowledge is about; peer_id itself when omitted.")] string? target = null,
-        [Description("Adds the conclusions closest to this text.")] string? search_query = null,
-        [Description("The most conclusions in the representation."), Range(1, 100)] int? max_conclusions = null,
+        [Description(SearchText)] string? search_query = null,
+        [Description(MaxConclusionsText), Range(1, 100)] int? max_conclusions = null,
         CancellationToken cancellationToken = default)
     {
         var query = new PeerContextQuery(target, search_query, MaxConclusions: max_conclusions);
@@ -98,14 +102,14 @@ internal sealed class PeerTools(ToolClient client)
 
     [McpServerTool(Name = "peer_get_representation", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Peer + "/representation")]
-    [Description("Reads a peer's representation: the conclusions it holds about itself, or about target, as text. Unlike peer_get_context it can be narrowed to one session or by a filter, and it has no card. representation is empty when there are no conclusions.")]
+    [Description("Reads a peer's representation: the newest conclusions it holds about itself, or about target, as text, up to max_conclusions. Unlike peer_get_context it can be narrowed to one session or by a filter, and it has no card. representation is empty when there are no conclusions.")]
     public async Task<CallToolResult> PeerGetRepresentationAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The peer whose view is read.")] string peer_id,
         [Description("The peer the conclusions are about; peer_id itself when omitted.")] string? target = null,
         [Description("Use only what was stated in this session.")] string? session_id = null,
-        [Description("Adds the conclusions closest to this text.")] string? search_query = null,
-        [Description("The most conclusions in the representation."), Range(1, 100)] int? max_conclusions = null,
+        [Description(SearchText)] string? search_query = null,
+        [Description(MaxConclusionsText), Range(1, 100)] int? max_conclusions = null,
         [Description(Listing.ConclusionFilters)] JsonObject? filters = null,
         CancellationToken cancellationToken = default)
     {
