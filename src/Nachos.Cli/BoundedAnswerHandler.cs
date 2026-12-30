@@ -15,7 +15,7 @@ internal sealed class BoundedAnswerHandler(IOptions<McpServerOptions> server) : 
 {
     private readonly HashSet<(string Method, string Template)> _changing =
     [
-        .. server.Value.ToolCollection!.Where(tool => tool.ProtocolTool.Annotations is not { ReadOnlyHint: true })
+        .. server.Value.ToolCollection!.Where(tool => tool.ChangesSomething())
             .SelectMany(tool => tool.Metadata.OfType<RestRouteAttribute>()).Select(route => (route.Method, route.Template)),
     ];
 

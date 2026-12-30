@@ -10,6 +10,7 @@ using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
+using Nachos.Client;
 using Nachos.Core.Llm;
 using Nachos.Core.Validation;
 using Nachos.Mcp;
@@ -109,7 +110,7 @@ public sealed class McpLostAnswerTests
     }
 
     private static IEnumerable<McpServerTool> Changing(AuthHost host) =>
-        host.Tools().Where(tool => tool.ProtocolTool.Annotations!.ReadOnlyHint == false);
+        host.Tools().Where(tool => tool.ChangesSomething());
 
     // Ids are what is left of the answer, and those have a length too.
     [Fact]
@@ -227,6 +228,31 @@ public sealed class McpLostAnswerTests
 
         logs.Entries.Where(entry => entry.Level >= LogLevel.Warning).Select(entry => entry.Text.Split('|')[0])
             .ShouldBe(logged is null ? [] : [$"The MCP tool peer_list got no answer from Nachos: {logged}."]);
+    }
+
+    // A host tells the changing calls apart by the route that the client names in its request.
+    [Fact]
+    public async Task EveryToolThatChangesSomething_IsSentUnderTheRouteItDeclares()
+    {
+        var sent = new List<(string Method, string? Template)>();
+        using var host = McpHost.Create();
+        host.AnswerToolsWith(new ToolClient(new NachosHttpClient(new HttpClient(new Refusing(sent)), new() { BaseAddress = new("http://localhost") })));
+        foreach (var tool in Changing(host))
+        {
+            sent.Clear();
+            await Call(host, tool.ProtocolTool.Name, McpHost.Required(tool, new("m1", "m2", "c1", "c2")));
+
+            sent.ShouldBe(tool.Metadata.OfType<RestRouteAttribute>().Select(route => (route.Method, (string?)route.Template)), tool.ProtocolTool.Name);
+        }
+    }
+
+    private sealed class Refusing(List<(string Method, string? Template)> sent) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            sent.Add((request.Method.Method, request.Options.TryGetValue(RetryHandler.RouteTemplate, out var template) ? template : null));
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        }
     }
 
     [Fact]

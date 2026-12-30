@@ -63,16 +63,18 @@ internal static class McpHost
     /// <summary>The same, with an outcome for each method of the client.</summary>
     internal static void AnswerToolsWith(this AuthHost host, Func<string, Task> outcome)
     {
+        var client = DispatchProxy.Create<INachosClient, FixedClient>();
+        ((FixedClient)(object)client).Outcome = outcome;
+        host.AnswerToolsWith(new ToolClient(client));
+    }
+
+    internal static void AnswerToolsWith(this AuthHost host, ToolClient client)
+    {
         var services = host.ServicesOverride!;
         host.ServicesOverride = collection =>
         {
             services(collection);
-            collection.AddScoped(_ =>
-            {
-                var client = DispatchProxy.Create<INachosClient, FixedClient>();
-                ((FixedClient)(object)client).Outcome = outcome;
-                return new ToolClient(client);
-            });
+            collection.AddScoped(_ => client);
         };
     }
 

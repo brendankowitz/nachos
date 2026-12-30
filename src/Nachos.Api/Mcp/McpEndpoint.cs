@@ -42,9 +42,8 @@ internal static class McpEndpoint
             };
         }).WithRequestFilters(filters => filters.AddCallToolFilter(next => async (request, cancellationToken) =>
         {
-            // Without a match no tool runs. A tool that does not say it only reads is taken for one that changes something.
-            request.Services!.GetRequiredService<ToolCall>().Changes =
-                request.MatchedPrimitive is McpServerTool { ProtocolTool.Annotations: not { ReadOnlyHint: true } };
+            // Without a match no tool runs.
+            request.Services!.GetRequiredService<ToolCall>().Changes = request.MatchedPrimitive is McpServerTool tool && tool.ChangesSomething();
             try
             {
                 return await next(request, cancellationToken);
