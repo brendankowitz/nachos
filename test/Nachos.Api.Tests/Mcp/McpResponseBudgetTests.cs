@@ -134,7 +134,7 @@ public sealed class McpResponseBudgetTests
         logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Warning);
     }
 
-    // Otherwise calls that each hold a part refuse each other more easily.
+    // A refused call returns its part at once, so the others can use it.
     [Fact]
     public async Task ARefusedCall_GivesItsPartToTheOthersAtOnce()
     {
