@@ -52,6 +52,6 @@ internal static class ToolArguments
             clean.Append(Rune.IsLetterOrDigit(rune) || rune.Value is '_' or '-' or '.' ? rune.ToString() : "?");
         }
 
-        return clean.ToString();
+        return clean.Length > 0 ? clean.ToString() : "(empty)";
     }
 }

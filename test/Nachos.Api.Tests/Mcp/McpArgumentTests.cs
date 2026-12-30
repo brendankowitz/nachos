@@ -39,11 +39,15 @@ public sealed class McpArgumentTests
             var name = tool.ProtocolTool.Name;
             Volatile.Write(ref reached, 0);
             // The last one differs from a declared name in case only.
-            foreach (var argument in new[] { "sesion_id", "WORKSPACE_ID" })
+            foreach (var (argument, value, shown) in new[]
+            {
+                ("sesion_id", "x", "sesion_id"), ("sesion_id", null, "sesion_id"), ("", "x", "(empty)"),
+                (" workspace_id", "x", "?workspace_id"), ("WORKSPACE_ID", "x", "WORKSPACE_ID"),
+            })
             {
                 var arguments = McpHost.Required(tool);
-                arguments[argument] = "x";
-                ShouldBeInvalid(await Call(host, name, arguments), $"Unknown argument: {argument}.", name);
+                arguments[argument] = value;
+                ShouldBeInvalid(await Call(host, name, arguments), $"Unknown argument: {shown}.", name);
             }
 
             reached.ShouldBe(0, name);
@@ -63,6 +67,7 @@ public sealed class McpArgumentTests
     }
 
     [Theory]
+    [InlineData("Unknown arguments: a, (empty).", "a", "")]
     [InlineData("Unknown arguments: a, b.", "a", "b")]
     [InlineData("Unknown arguments: a, b, c.", "a", "b", "c")]
     [InlineData("Unknown arguments: a, b, c and 2 more.", "a", "b", "c", "d", "e")]
