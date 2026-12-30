@@ -37,7 +37,7 @@ internal sealed partial class NachosExceptionHandler(ILogger<NachosExceptionHand
         {
             if (status == 500)
             {
-                ServerFailure(logger, exception);
+                ServerFailure(logger, FailureTypes.Of(exception), FailureTypes.StatusOf(exception));
             }
             else if (status == 502)
             {
@@ -70,8 +70,10 @@ internal sealed partial class NachosExceptionHandler(ILogger<NachosExceptionHand
             new ErrorResponse(ReasonPhrases.GetReasonPhrase(status), "about:blank", ReasonPhrases.GetReasonPhrase(status), status),
             NachosJsonContext.Default.ErrorResponse, cancellationToken: context.RequestAborted);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Unhandled Nachos request failure.")]
-    private static partial void ServerFailure(ILogger logger, Exception exception);
+    // Not the exception: a model provider's message can echo what it was sent, and any request may reach a provider.
+    [LoggerMessage(Level = LogLevel.Error,
+        Message = "Unhandled Nachos request failure. Failure: {Failure}; provider status: {Status}.")]
+    private static partial void ServerFailure(ILogger logger, string failure, string status);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "A Nachos request failed because the model's reply was no answer. Failure: {Failure}; provider status: {Status}.")]

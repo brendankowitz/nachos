@@ -58,7 +58,11 @@ public sealed class TransportBoundaryTests : ApiTest
         if (status == 500)
         {
             json.RootElement.GetProperty("detail").GetString().ShouldBe("An unexpected error occurred.");
-            logs.Exceptions.ShouldContain(failure);
+            // Types only: a message can echo request content, so neither it nor the exception reaches the log.
+            logs.Exceptions.ShouldBeEmpty();
+            var logged = logs.Messages.ShouldHaveSingleItem();
+            logged.ShouldContain($"Failure: {failure.GetType().FullName}");
+            logged.ShouldNotContain("private");
         }
         else
         {
@@ -275,15 +279,20 @@ public sealed class TransportBoundaryTests : ApiTest
     private sealed class ErrorLog : ILoggerProvider, ILogger
     {
         public ConcurrentBag<Exception> Exceptions { get; } = [];
+        public ConcurrentBag<string> Messages { get; } = [];
         public ILogger CreateLogger(string categoryName) => this;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Error;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            if (logLevel >= LogLevel.Error && exception is not null)
+            if (logLevel >= LogLevel.Error)
             {
-                Exceptions.Add(exception);
+                Messages.Add(formatter(state, exception));
+                if (exception is not null)
+                {
+                    Exceptions.Add(exception);
+                }
             }
         }
         public void Dispose() { }
