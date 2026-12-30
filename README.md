@@ -44,7 +44,7 @@ A background worker turns messages into conclusions, peer representations and ro
 - **Where the worker runs.** With SQL Server, `Nachos.Worker` is its own host; replicas share the queue through leases. With the in-memory provider the API runs the loops itself, because another process cannot see in-memory state.
 - **Azure OpenAI or fake AI.** Set `AzureOpenAI:Endpoint` to use your own Azure OpenAI resource with managed identity or `az login` (`DefaultAzureCredential`; never a key). Without an endpoint every local (Development) host runs the **fake AI**, which copies each message into a conclusion with a deterministic embedding. It exercises the pipeline offline and is **not a memory-quality mode**. Outside Development a host without an endpoint refuses to start unless `Nachos:Ai:Mode=Fake` asks for the fake AI explicitly.
 - **Local embeddings.** `Nachos:Ai:Embeddings=Local` embeds in-process on the CPU with a small ONNX model (`bge-small-en-v1.5` by default, or `all-minilm-l6-v2`), fetched once with `nachos models fetch`, so embeddings need no paid service; chat still needs Azure OpenAI or the fake AI. A database is stamped with one embedding model and hosts refuse another until `nachos embeddings reset` re-embeds it. See the [local embeddings guide](https://brendankowitz.github.io/nachos/guides/local-embeddings/).
-- **SQL Server needs the M4 schema, and M5 adds one index.** For an existing pre-release database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` before starting M4 or later. The upgrade also creates M5's additive `IX_Collections_DreamDue` index, which is auto-safe. Follow the [M4 rollout guide](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#roll-out-m4-to-an-existing-sql-database).
+- **SQL Server needs the M4 schema, and M5 adds one index and one column.** For an existing pre-release database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` before starting M4 or later. The upgrade also makes M5's two additive changes, the `IX_Collections_DreamDue` index and the nullable column `PeerCards.EntrySources`. Both are auto-safe. Follow the [M4 rollout guide](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#roll-out-m4-to-an-existing-sql-database).
 
 See [Memory formation](https://brendankowitz.github.io/nachos/concepts/memory-formation/) and [Run the worker](https://brendankowitz.github.io/nachos/guides/run-the-worker/).
 
@@ -71,7 +71,7 @@ See [Dialectic chat and reasoning levels](https://brendankowitz.github.io/nachos
 
 - **Background reasoning.** A scheduler in the worker finds observer and observed pairs that are due, and an omni dream asks a chat model to draw deductions and inductions from stored conclusions. The workspace's `peer_card.create` overrides the deployment default: when it resolves to `false`, omni dreams cannot write the card and card-only refreshes are cancelled. The separate `dream.enabled` and `reasoning.enabled` switches enable or disable both dream types. A pair is due only when all three gates pass: enough new explicit conclusions (`Dream:MinNewExplicit`, 50 by default), enough idle time (`Dream:IdleMinutes`, 60) and enough time since the last dream (`Dream:MinIntervalHours`, 8). The count is the persisted `NewExplicitCount` of the pair's collection, not a fresh count of conclusions. Before the gates, a pair with a derivation still pending is not due.
 - **`schedule_dream`.** `POST /v3/workspaces/{id}/schedule_dream` queues a dream now (`omni` or `card_refresh`, optionally scoped to a session). A repeated request is deduplicated, a manual request promotes a dream that has not started, and the answer is `204`. The statuses are `422` for a bad body, `404` for an unknown workspace, `422` when dreaming is switched off, `409` when the workspace or session is being deleted, then `404` for an unknown peer or session. Under heavy contention the answer is a generic `500`, not a `409`.
-- **Deletion stays honest.** Deleting a conclusion or session tombstones what was built on it, with no round limit, and queues one delayed (five-minute) card refresh per affected pair. Deletion itself never erases card entries. The queued refresh counts as `Pending`; when `peer_card.create` is `false`, it ends without a model call and leaves the card unchanged. `W/jobs` lists deletion jobs only; a dream never appears there, and the dream-run routes (`dreams/list`, `dreams/{run_id}`) answer `501`.
+- **Deletion stays honest.** Deleting a conclusion or session tombstones what was built on it, with no round limit, and queues one delayed (five-minute) card refresh per affected pair. Deletion itself never erases card entries; the refresh rewrites the card later. If the card write of that refresh keeps being refused, for example because the card changed meanwhile, the last attempt removes only the entries whose recorded evidence was deleted. The queued refresh counts as `Pending`; when `peer_card.create` is `false`, it ends without a model call and leaves the card unchanged. `W/jobs` lists deletion jobs only; a dream never appears there, and the dream-run routes (`dreams/list`, `dreams/{run_id}`) answer `501`.
 - **Evidence.** The offline eval comparison is wiring evidence only: it measures no model quality and does not compare with M4. The live M4-versus-M5 comparison is **outstanding** and is a release prerequisite: a controlled comparison on matched scenarios with the same models and settings, which the current harness and the default live workflow and settings do not produce (a default live run does not schedule a dream) and which needs an owner-decided scenario set and procedure outside M5. Nothing here claims that dreaming improves answers.
 
 See [Dreaming](https://brendankowitz.github.io/nachos/concepts/dreaming/).
@@ -271,6 +271,8 @@ dotnet run --project src/Nachos.Cli -- --help
 | `grants add --connection <cs> --object-id <id> --role <Nachos.Admin\|Nachos.Workspace> [--workspace <id>]` | Grants a role (idempotent). |
 | `grants remove` (same options as `add`) | Removes a grant (idempotent). |
 | `grants list --connection <cs> [--object-id <id>]` | Prints grants as JSON. |
+| `embeddings reset --connection <cs> --model <id> [--batch-size <n>]` | Records another embedding model for the database and clears the stored vectors, so that the reconciler embeds again. Stop every API and worker first. |
+| `models fetch <model> [--dir <directory>]` | Downloads a local embedding model and checks its files against pinned hashes. |
 
 Run `--help` on any command for the full options. The API accepts a minted token when its signing ring contains the same key id and secret.
 
@@ -305,7 +307,7 @@ The [Architecture](https://brendankowitz.github.io/nachos/architecture/) page ha
 | Project | Role |
 | --- | --- |
 | [`Nachos.Abstractions`](src/Nachos.Abstractions) | Domain records, request and response contracts, `INachosClient`, store interfaces, filters. |
-| [`Nachos.Core`](src/Nachos.Core) | In-process `INachosClient`, validation, configuration resolution, key issuing, token counting, the LLM layer, the Deriver, the dialectic (chat) and the worker loops. |
+| [`Nachos.Core`](src/Nachos.Core) | In-process `INachosClient`, validation, configuration resolution, key issuing, token counting, the LLM layer, the Deriver, the dialectic (chat), dreaming and the worker loops. |
 | [`Nachos.Hosting`](src/Nachos.Hosting) | `AddNachos(...)`, the provider builder, and the AI and worker builders (`UseAzureOpenAI`, `UseFakeAI`, `AddNachosWorker`). |
 | [`Nachos.DataLayer.InMemory`](src/DataLayer/Nachos.DataLayer.InMemory) | Non-durable provider for tests and development. |
 | [`Nachos.DataLayer.SqlServer`](src/DataLayer/Nachos.DataLayer.SqlServer) | SQL Server provider and the `SchemaDeployer`. |
@@ -313,7 +315,7 @@ The [Architecture](https://brendankowitz.github.io/nachos/architecture/) page ha
 | [`Nachos.Api`](src/Nachos.Api) | ASP.NET Core minimal API for `/v3`, authentication and idempotency. |
 | [`Nachos.Client`](src/Nachos.Client) | HTTP implementation of `INachosClient`. |
 | [`Nachos.Cli`](src/Nachos.Cli) | The `nachos` bootstrap command line. |
-| [`Nachos.Worker`](src/Nachos.Worker) | Background host for the queue consumer (Deriver, summarizer, deletion jobs) and the reconciler; SQL Server only. |
+| [`Nachos.Worker`](src/Nachos.Worker) | Background host for the queue consumer (Deriver, summarizer, dreams, deletion jobs), the dream scheduler and the reconciler; SQL Server only. |
 | [`Nachos.AppHost`](src/Nachos.AppHost) | Aspire local-development host (SQL Server 2025, the API and the worker). |
 | [`Nachos.ServiceDefaults`](src/Nachos.ServiceDefaults) | OpenTelemetry, health checks, shared service defaults. |
 | [`infra/`](infra), [`azure.yaml`](azure.yaml) | Bicep and `azd` definitions for Azure Container Apps and Azure SQL. |
