@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.WebUtilities;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Json;
+using Nachos.Core.Llm;
 
 namespace Nachos.Api.Errors;
 
