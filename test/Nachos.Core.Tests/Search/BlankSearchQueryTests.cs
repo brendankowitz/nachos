@@ -5,8 +5,11 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
 using Nachos.Core.Configuration;
 using Nachos.Core.Llm;
+using Nachos.Core.Search;
+using Nachos.DataLayer.InMemory;
 using Nachos.Testing;
 using Shouldly;
 
@@ -91,6 +94,16 @@ public sealed class BlankSearchQueryTests : IAsyncLifetime, IDisposable
     {
         await Should.ThrowAsync<NotFoundException>(() => Service.SearchWorkspaceAsync("nope", new WorkspaceMessageSearchOptions(Blank)));
         await Should.ThrowAsync<NotFoundException>(() => Service.QueryConclusionsAsync("nope", new ConclusionQuery(Blank)));
+    }
+
+    [Fact]
+    public async Task AQueryWithoutWords_AndNoEmbeddingGenerator_DoesNotHideAMissingWorkspace()
+    {
+        var store = new InMemoryMemoryStore(TimeProvider.System);
+        var search = new HybridSearchService(store, Microsoft.Extensions.Options.Options.Create(new NachosOptions()));
+
+        await Should.ThrowAsync<NotFoundException>(() => search.SearchAsync(
+            new MessageSearchRequest("nope", new MessageSearchScope.Workspace(), null), "!!!", 10, VisibilityPolicy.Unrestricted, default));
     }
 
     [Fact]
