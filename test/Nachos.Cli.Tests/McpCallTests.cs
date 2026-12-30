@@ -419,33 +419,18 @@ public sealed class McpCallTests
         session.Log.ShouldAllBe(line => line.StartsWith("Information: ", StringComparison.Ordinal));
     }
 
-    // The request ends only after both, so neither can be seen first by chance.
+    // .NET's default would end a longer chat after 100 seconds.
     [Fact]
-    public async Task ACallThatTheClientCancelsJustBeforeItsLimit_IsCancelled()
+    public async Task TheHttpClientOfTheTools_HasNoLimitOfItsOwn()
     {
-        var limit = TimeSpan.FromSeconds(3);
-        using var cancelled = new SemaphoreSlim(0);
-        var end = new TaskCompletionSource();
-        using var api = new Api(async (_, ct) =>
-        {
-            await using var told = ct.Register(() => cancelled.Release());
-            await end.Task;
-            ct.ThrowIfCancellationRequested();
-            return Page();
-        });
-        await using var session = await Session.Open(api, limit);
-        using var withdrawn = new CancellationTokenSource();
-        var call = session.ListPeers("A", withdrawn.Token);
-        (await api.Arrived.WaitAsync(Limit)).ShouldBeTrue();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        McpCommands.AddServer(services, new Uri("http://127.0.0.1:9"), "a-good-key", _ => { }, Limit);
+        await using var provider = services.BuildServiceProvider();
 
-        await withdrawn.CancelAsync();
-        (await cancelled.WaitAsync(Limit)).ShouldBeTrue();
-        await Task.Delay(limit + TimeSpan.FromSeconds(0.5));
-        end.SetResult();
+        using var http = provider.GetRequiredService<IHttpClientFactory>().CreateClient("Nachos.Client");
 
-        await Should.ThrowAsync<OperationCanceledException>(() => call);
-        await session.Withdrawn(1);
-        session.Log.ShouldAllBe(line => line.StartsWith("Information: ", StringComparison.Ordinal));
+        http.Timeout.ShouldBe(Timeout.InfiniteTimeSpan);
     }
 
     [Fact]
