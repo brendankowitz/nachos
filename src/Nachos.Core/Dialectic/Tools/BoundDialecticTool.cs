@@ -226,7 +226,7 @@ public sealed class BoundDialecticTool : AIFunction
         var row = (JsonObject)first.Json.DeepClone();
         var content = first.Conclusion?.Record.Content ?? first.Message!.Content;
         row["truncated"] = true;
-        rows.Add(first, row);
+        rows.Add(first with { Conclusion = first.Conclusion is null ? null : first.Conclusion with { Shortened = true } }, row);
 
         // The longest prefix that fits, found by doubling from a character a token and then halving, so that prefixes far
         // past what could be sent are not counted. No token stands for more than a few characters of real text.

@@ -248,16 +248,25 @@ public sealed class BoundDialecticToolTests
     }
 
     [Fact]
-    public async Task AShortenedRowAlone_SetsToolResultCut()
+    public async Task AShortenedRowAlone_SetsToolResultCut_AndIsMarkedInTheEvidenceUntilReadWhole()
     {
+        var content = new string('a', 1_000);
         var tool = new StubTool(DialecticToolNames.SearchConclusions,
-            (_, _) => new ToolResult([ToolKit.Conclusion("c1", new string('a', 1_000))], []));
+            (_, _) => new ToolResult([ToolKit.Conclusion("c1", content)], []));
         var context = ToolKit.Context(budget: 400);
 
         var result = await InvokeAsync(tool, context, new CharacterCounter());
 
         ToolKit.Parse(result).ContainsKey("rows_left_out").ShouldBeFalse();
         context.Budget.ToolResultCut.ShouldBeTrue();
+        context.Evidence.Conclusions.ShouldHaveSingleItem().Shortened.ShouldBeTrue();
+        context.Evidence.ToEvidence().Conclusions.ShouldHaveSingleItem().Content.ShouldBe(content);
+
+        // The same request's evidence, on a budget with room for all of it.
+        var roomy = ToolKit.Context();
+        await InvokeAsync(tool, context with { Budget = roomy.Budget }, new CharacterCounter());
+
+        context.Evidence.Conclusions.ShouldHaveSingleItem().Shortened.ShouldBeFalse();
     }
 
     private sealed class CancellingCounter(CancellationTokenSource cancel) : ITokenCounter
