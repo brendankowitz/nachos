@@ -49,7 +49,7 @@ internal sealed class MessageTools(ToolClient client)
     [McpServerTool(Name = "message_add", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false)]
     [RestRoute("POST", Routes.Session + "/messages")]
     [IfUnanswered("message_list with reverse set to true shows the newest messages. Repeating the call stores them twice if they are there, unless this call had an idempotency_key and the next one has the same.")]
-    [Description("Adds messages to a session, in the order given: all of them or, if one is refused, none. Conclusions are drawn from them later, in the background. Repeating the call stores the messages twice, unless both calls have the same idempotency_key. The result gives the id of each message, not its text.")]
+    [Description("Adds messages to a session, in the order given: all of them or, if one is refused, none. Conclusions are drawn from them later, in the background. Repeating the call stores the messages twice, unless both calls have the same idempotency_key. The result gives the id of each message, not its text." + Listing.LargeBatch)]
     public async Task<CallToolResult> MessageAddAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The session id.")] string session_id,

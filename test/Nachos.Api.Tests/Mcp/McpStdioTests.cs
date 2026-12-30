@@ -162,6 +162,23 @@ public sealed class McpStdioTests
         server.Output.ShouldNotContain(key);
     }
 
+    // The tools say that a call of over 2 MiB can be refused. That is the limit of /mcp, which this host does not go through.
+    [Fact]
+    public async Task ABatchLargerThanTheHttpEndpointTakes_IsStored()
+    {
+        var (host, _) = await Listen();
+        using var api = host;
+        await using var server = StdioServer.Start(Url(host), AuthHost.Key("admin"));
+        await server.Initialize();
+        var text = string.Concat(Enumerable.Repeat("tea ", 6_250));
+        var messages = new JsonArray([.. Enumerable.Range(0, 100).Select(_ => new JsonObject { ["peer_id"] = "p1", ["content"] = text })]);
+
+        var result = await server.Call("message_add", new() { ["workspace_id"] = "A", ["session_id"] = "s1", ["messages"] = messages });
+
+        messages.ToJsonString().Length.ShouldBeGreaterThan(Nachos.Api.Mcp.McpGate.MaxBodyBytes);
+        result.GetProperty("structuredContent").GetProperty("messages").GetArrayLength().ShouldBe(100, result.ToString());
+    }
+
     [Fact]
     public async Task AKeyThatTheServerRefuses_IsUnauthorized()
     {

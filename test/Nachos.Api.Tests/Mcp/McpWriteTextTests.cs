@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Net;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -415,6 +417,41 @@ public sealed class McpWriteTextTests
 
     private static async Task<long> Messages(AuthHost host) =>
         (await host.Rest(AuthHost.Key("admin")).ListMessagesAsync("A", "s1", null, new())).Total;
+
+    /// <summary>The number is that of <c>/mcp</c>, which counts the whole request and refuses it before a tool runs.</summary>
+    [Theory]
+    [InlineData("message_add", "messages", "\"peer_id\":\"p1\"")]
+    [InlineData("conclusion_create", "conclusions", "\"observer_id\":\"p1\",\"observed_id\":\"p1\"")]
+    public async Task ABatch_FitsInACallOfTheSizeThatTheTextSays(string tool, string list, string members)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var bytes = Number(Text(host, tool), @"A call that is larger than (\d+) MiB in all can be refused, so split a larger batch\.") * 1024 * 1024;
+
+        (await Send(bytes)).ShouldBe((HttpStatusCode.OK, 100));
+        (await Send(bytes + 1)).ShouldBe((HttpStatusCode.RequestEntityTooLarge, 0));
+
+        // A hundred entries, all of them stored or none, in a request of exactly this size.
+        async Task<(HttpStatusCode, long)> Send(int size)
+        {
+            var before = await Stored();
+            var start = $$"""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"{{tool}}","arguments":{"workspace_id":"A",{{(tool == "message_add" ? "\"session_id\":\"s1\"," : "")}}"{{list}}":[""";
+            const string End = "]}}}";
+            var entry = Words(20_900);
+            var first = string.Concat(Enumerable.Repeat($$"""{{{members}},"content":"{{entry}}"},""", 99)) + $$"""{{{members}},"content":""" + "\"";
+            var request = start + first + Words(size - start.Length - first.Length - 2 - End.Length) + "\"}" + End;
+            using var content = new StringContent(request, Encoding.UTF8, "application/json");
+            content.Headers.ContentLength.ShouldBe(size);
+            var (status, _, _) = await host.Post(AuthHost.Key("admin"), content);
+            return (status, await Stored() - before);
+        }
+
+        static string Words(int length) => string.Concat(Enumerable.Repeat("tea ", (length / 4) + 1))[..length];
+
+        async Task<long> Stored() => tool == "message_add"
+            ? await Messages(host)
+            : (await host.Rest(AuthHost.Key("admin")).ListConclusionsAsync("A", null, new())).Total;
+    }
 
     [Fact]
     public async Task AnIdempotencyKey_NamesOneCallInTheWorkspace_ForAsLongAsTheTextSays()

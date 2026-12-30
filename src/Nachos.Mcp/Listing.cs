@@ -24,6 +24,12 @@ internal static class Listing
     public const string LongPage = " When the page is too long for one result, its last entries are left out and omitted says how many; ask with a smaller size to read them all.";
     public const string LongMatches = " When the result is too long, the weakest matches are left out first and omitted says how many.";
     // Exact for each resource, which a test compares with REST: an ignored field widens the answer, so a caller must know.
+    /// <summary>
+    /// For a tool whose arguments may be larger than <c>/mcp</c> takes in one request. Over stdio only the REST API's own, higher
+    /// limit applies.
+    /// </summary>
+    public const string LargeBatch = " A call that is larger than 2 MiB in all can be refused, so split a larger batch.";
+
     private const string Ignored = " Any other field is ignored.";
     private const string Operators = " A field takes a value or operators: ne and in (a list); contains and icontains for text; gt, gte, lt and lte for numbers and times.";
     private const string Metadata = " metadata takes an object of its keys, each with a value or operators.";
