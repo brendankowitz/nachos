@@ -26,7 +26,7 @@
 
 The same `INachosClient` surface is implemented in-process and over HTTP. Storage is either a non-durable in-memory provider or SQL Server, with the schema owned by a database project. Authentication fails closed unless you explicitly disable it for local development.
 
-A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. Workspace chat, webhooks, scopes and MCP answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
+A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. MCP clients can use the same memory through tools, at `/mcp` on the API or through `nachos mcp`. Workspace chat, webhooks and scopes answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
 
 ## ✨ What works today
 
@@ -273,6 +273,8 @@ dotnet run --project src/Nachos.Cli -- --help
 | `grants list --connection <cs> [--object-id <id>]` | Prints grants as JSON. |
 | `mcp --server <url> [--enable-deletes] [--enable-dreams]` | Runs an MCP server over standard input and output, for an MCP client to start. Takes the key from `NACHOS_API_KEY`. Logs go to standard error, at `Warning` unless `Logging__LogLevel__Default` names another level. |
 
+To connect an MCP client, through `nachos mcp` or to `/mcp` on the API, see [Connect an MCP client](https://brendankowitz.github.io/nachos/guides/mcp/).
+
 Run `--help` on any command for the full options. The API accepts a minted token when its signing ring contains the same key id and secret.
 
 ## 🏗️ Architecture
@@ -312,6 +314,7 @@ The [Architecture](https://brendankowitz.github.io/nachos/architecture/) page ha
 | [`Nachos.DataLayer.SqlServer`](src/DataLayer/Nachos.DataLayer.SqlServer) | SQL Server provider and the `SchemaDeployer`. |
 | [`Nachos.DataLayer.SqlServer.Database`](src/DataLayer/Nachos.DataLayer.SqlServer.Database) and [`.Sql2025`](src/DataLayer/Nachos.DataLayer.SqlServer.Database.Sql2025) | Database projects that own the DDL and produce the embedded dacpacs. |
 | [`Nachos.Api`](src/Nachos.Api) | ASP.NET Core minimal API for `/v3`, authentication and idempotency. |
+| [`Nachos.Mcp`](src/Nachos.Mcp) | The MCP tools, served by the API at `/mcp` and by the CLI over stdio. |
 | [`Nachos.Client`](src/Nachos.Client) | HTTP implementation of `INachosClient`. |
 | [`Nachos.Cli`](src/Nachos.Cli) | The `nachos` command line: bootstrap tooling and the stdio MCP server. |
 | [`Nachos.Worker`](src/Nachos.Worker) | Background host for the queue consumer (Deriver, summarizer, deletion jobs) and the reconciler; SQL Server only. |
@@ -333,7 +336,7 @@ A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScr
 
 ## Third-party licenses
 
-[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime and `Microsoft.SqlServer.Types`. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime, `Microsoft.SqlServer.Types` and the MCP C# SDK, with the SDK's license text, among others. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
 
 ## Roadmap
 

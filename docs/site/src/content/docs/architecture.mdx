@@ -206,6 +206,7 @@ takes an existing endpoint.
 | `Nachos.DataLayer.InMemory` | The in-memory provider, with the same lease and fencing semantics. |
 | `Nachos.Api` | HTTP hosting, authentication and authorization, idempotency and error shapes. Runs the worker loops itself with the in-memory provider. |
 | `Nachos.Worker` | The worker host for SQL Server: queue consumer, dream scheduler and reconciler. |
+| `Nachos.Mcp` | The MCP tools that the API serves at `/mcp` and the CLI over stdio. |
 | `Nachos.Client` | The .NET HTTP client. |
 | `Nachos.Cli` | The `nachos` tool: schema, keys, grants, embeddings, model downloads and the MCP server over stdio. |
 | `Nachos.AppHost`, `Nachos.ServiceDefaults` | Local orchestration with Aspire; OpenTelemetry, health checks and resilience defaults. |
@@ -220,7 +221,7 @@ takes an existing endpoint.
 | Summaries, hybrid search, session context, deletion jobs and `W/jobs` | |
 | [Dialectic chat](/nachos/concepts/dialectic-chat/), `P/chat`: reasoning levels, tools, streaming, structured output, evidence | |
 | [Dreaming](/nachos/concepts/dreaming/) (experimental): scheduler, deduction, induction, card refresh, `schedule_dream` | |
-| MCP tools (M7): the `/mcp` endpoint, and `nachos mcp` over stdio | |
+| [MCP tools](/nachos/guides/mcp/) (M7): the `/mcp` endpoint, and `nachos mcp` over stdio | |
 
 ## Design sources
 
