@@ -118,6 +118,23 @@ public sealed class ResultTextTests
         }
     }
 
+    // A list and a map lose whole entries, whose length is counted as it is written too.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Entries_AreDroppedOnlyUntilTheRestFits(bool list)
+    {
+        var text = string.Concat(Enumerable.Repeat(Emoji, 500));
+        JsonNode entries = list
+            ? new JsonArray([.. Enumerable.Range(0, 100).Select(i => new JsonObject { ["id"] = i, ["content"] = text })])
+            : new JsonObject(Enumerable.Range(0, 100).Select(i => KeyValuePair.Create($"{i}", (JsonNode?)text)));
+
+        var written = Text(ToolResult.Success(new JsonObject { ["entries"] = entries }, "entries"));
+
+        written.Length.ShouldBeInRange(ToolResult.MaxCharacters - 1_200, ToolResult.MaxCharacters);
+        JsonElement.Parse(written).GetProperty("omitted").GetProperty("entries").GetInt32().ShouldBeInRange(40, 45);
+    }
+
     [Theory]
     [InlineData(Emoji, 12_500, true)]
     [InlineData("x", 25_000, true)]
