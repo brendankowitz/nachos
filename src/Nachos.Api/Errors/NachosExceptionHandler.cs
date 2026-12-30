@@ -13,7 +13,10 @@ internal sealed partial class NachosExceptionHandler(ILogger<NachosExceptionHand
     {
         if (context.RequestAborted.IsCancellationRequested)
         {
-            return false;
+            // Nothing can be written. Handled all the same: the framework logs an unhandled exception whole, message
+            // included.
+            ServerFailure(logger, FailureTypes.Of(exception), FailureTypes.StatusOf(exception), FailureTypes.FramesOf(exception));
+            return true;
         }
         var status = exception switch
         {

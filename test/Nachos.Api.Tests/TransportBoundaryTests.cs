@@ -114,6 +114,45 @@ public sealed class TransportBoundaryTests : ApiTest
     }
 
     [Fact]
+    public async Task FailureAfterTheClientHasGone_LogsItsTypeAndNeitherItsMessageNorTheException()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<Workspace> FailOnceGone(CancellationToken ct)
+        {
+            entered.SetResult();
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw new InvalidOperationException("private failure");
+        }
+
+        var service = Substitute.For<INachosClient>();
+        service.ReturnsForAll<Task<Workspace>>(call => FailOnceGone(call.Arg<CancellationToken>()));
+        var logs = new ErrorLog();
+        using var factory = Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton(service);
+            services.AddLogging(logging => logging.AddProvider(logs));
+        }));
+        using var client = factory.CreateClient();
+        using var gone = new CancellationTokenSource();
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var send = client.PostAsync("/v3/workspaces",
+            new StringContent("""{"id":"w"}""", Encoding.UTF8, "application/json"), gone.Token);
+        await entered.Task.WaitAsync(patience.Token);
+        await gone.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => send);
+        while (logs.Messages.IsEmpty)
+        {
+            await Task.Delay(20, patience.Token);
+        }
+
+        logs.Exceptions.ShouldBeEmpty();
+        var logged = logs.Messages.ShouldHaveSingleItem();
+        logged.ShouldContain($"Failure: {typeof(InvalidOperationException).FullName}");
+        logged.ShouldNotContain("private");
+    }
+
+    [Fact]
     public async Task CapturedResponse_StoredStatusAndBytesAreWrittenWithoutReserialization()
     {
         await SeedSession();
