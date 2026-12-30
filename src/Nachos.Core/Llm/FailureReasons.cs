@@ -31,6 +31,9 @@ internal static class FailureReasons
     /// <summary>The wrong number or size of vectors.</summary>
     public const string WrongVectors = "wrong_embedding_count_or_dimensions";
 
+    /// <summary>A probe's vector with a component that is NaN or infinite.</summary>
+    public const string VectorNotFinite = "embedding_not_finite";
+
     public const string MalformedWorkItem = "malformed_work_item";
 
     /// <summary>A dream specialist's <see cref="DreamPartialReason.ToolRoundCap"/>.</summary>
@@ -42,7 +45,7 @@ internal static class FailureReasons
     private static readonly FrozenSet<string> Known = FrozenSet.Create(
         StringComparer.Ordinal,
         CutAtProfileLimit, CutAtShortSummaryLimit, CutAtLongSummaryLimit, ContentFiltered, InvalidJson, EmptySummary, WrongVectors,
-        MalformedWorkItem, ToolRoundCap, FinalAnswerIncomplete);
+        VectorNotFinite, MalformedWorkItem, ToolRoundCap, FinalAnswerIncomplete);
 
     // Not a constant: every constant of this class is a code.
     private static readonly string Key = "nachos.failure_reason";

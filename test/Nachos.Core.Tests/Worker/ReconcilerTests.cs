@@ -565,6 +565,29 @@ public sealed class ReconcilerTests
     }
 
     [Theory]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    public async Task AProbeVectorThatIsNotFinite_DoesNotShowThatTheGeneratorWorks(float component)
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings { Rejected = { "poison" }, LastComponent = { [EmbeddingRequests.ProbeText] = component } };
+        await InsertAsync(fixture.Store, "poison");
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options =>
+        {
+            options.EmbeddingMaxAttempts = 1;
+            options.FailedEmbeddingTicksBeforeError = 1;
+        });
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 2, Interval);
+
+        generator.Calls.ShouldContain(call => call.SequenceEqual(new[] { EmbeddingRequests.ProbeText }));
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Select(p => p.Content).ShouldBe(["poison"]);
+        Escalations(fixture).ShouldNotBeEmpty();
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, true)]
     public async Task RejectionsAlone_EscalateOnlyWhenTheProbeFailsToo(bool everythingRejected, bool escalates)
@@ -843,6 +866,9 @@ public sealed class ReconcilerTests
 
         public HashSet<string> Unavailable { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>The value of the last component of these texts' vectors.</summary>
+        public Dictionary<string, float> LastComponent { get; } = new(StringComparer.Ordinal);
+
         public HttpStatusCode RejectedStatus { get; init; } = HttpStatusCode.BadRequest;
 
         public volatile bool IsDown;
@@ -854,7 +880,7 @@ public sealed class ReconcilerTests
 
         public ConcurrentQueue<string[]> Calls { get; } = new();
 
-        public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
+        public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
             IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
         {
             var texts = values.ToArray();
@@ -876,12 +902,21 @@ public sealed class ReconcilerTests
 
             if (ReturnsNothing)
             {
-                return Task.FromResult(new GeneratedEmbeddings<Embedding<float>>());
+                return [];
             }
 
-            return texts.Any(Unavailable.Contains)
-                ? throw new HttpRequestException("service unavailable", null, HttpStatusCode.ServiceUnavailable)
-                : _inner.GenerateAsync(texts, options, cancellationToken);
+            if (texts.Any(Unavailable.Contains))
+            {
+                throw new HttpRequestException("service unavailable", null, HttpStatusCode.ServiceUnavailable);
+            }
+
+            var vectors = await _inner.GenerateAsync(texts, options, cancellationToken);
+            return
+            [
+                .. texts.Zip(vectors, (text, vector) => LastComponent.TryGetValue(text, out var component)
+                    ? new Embedding<float>((float[])[.. vector.Vector[..^1].Span, component])
+                    : vector),
+            ];
         }
 
         public object? GetService(Type serviceType, object? serviceKey = null) => _inner.GetService(serviceType, serviceKey);

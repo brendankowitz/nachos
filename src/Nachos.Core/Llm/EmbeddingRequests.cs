@@ -29,4 +29,25 @@ internal static class EmbeddingRequests
 
         return [.. embeddings.Select(e => e.Vector)];
     }
+
+    /// <summary>
+    /// Embeds <see cref="ProbeText"/>, and returns only if the generator works: its vector is one the store accepts, so all
+    /// its components are finite too.
+    /// </summary>
+    /// <exception cref="EmbeddingShapeException">The generator returned a vector the store does not accept.</exception>
+    public static async Task ProbeAsync(IEmbeddingGenerator<string, Embedding<float>> generator, CancellationToken ct)
+    {
+        var vectors = await GenerateAsync(generator, [ProbeText], ct).ConfigureAwait(false);
+        foreach (var component in vectors[0].Span)
+        {
+            if (!float.IsFinite(component))
+            {
+                throw FailureReasons.With(
+                    new EmbeddingShapeException(
+                        "The embedding generator returned a vector with a component that is not a finite number for a fixed " +
+                        "probe text. Check the embedding model."),
+                    FailureReasons.VectorNotFinite);
+            }
+        }
+    }
 }

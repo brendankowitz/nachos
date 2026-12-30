@@ -171,6 +171,7 @@ status, the SQL error number and the stack instead.
 | `answer_is_not_valid_json` | The deriver's answer was not the JSON it was asked for. | Point `Llm:Agents:deriver` at a profile whose model supports structured output. |
 | `summary_is_empty` | The model answered a summary request with no text. | Point `Llm:Agents:summarizer` at another profile if it repeats. |
 | `wrong_embedding_count_or_dimensions` | The embedding model returned the wrong number of vectors, or vectors that are not 1536 long. | Set `Embeddings:RequestDimensions` to 1536 if the model supports it; otherwise use a model with 1536 dimensions (`AzureOpenAI:EmbeddingDeployment`). |
+| `embedding_not_finite` | After the embedding model refused an input, it answered the short probe text with a vector that holds NaN or an infinite value. | Check the embedding deployment, and use another embedding model if it persists. |
 | `malformed_work_item` | A queued item of the deriver lacks a field, has an unreadable payload or does not belong to its unit. | No setting: the item was not written by this version of Nachos. Look at its row in `dbo.WorkItems`. |
 
 ## Redrive dead-lettered work

@@ -203,7 +203,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
     }
 
     public static TheoryData<string> OtherFailures =>
-        ["401", "403", "404", "408", "429", "500", "503", "connection", "timeout", "count", "size", "400 and 503"];
+        ["401", "403", "404", "408", "429", "500", "503", "connection", "timeout", "count", "size", "NaN", "infinity", "400 and 503"];
 
     /// <summary>Nothing is split: the failure would meet any input, or is not known to be of one.</summary>
     [Theory]
@@ -226,8 +226,14 @@ public sealed class DeriverEmbeddingTests : IDisposable
         Misbehave(failure, texts => texts is [EmbeddingRequests.ProbeText]);
         var lease = await SayAndAnswerAsync(Tea, Refused);
 
-        await Should.ThrowAsync<Exception>(() => _fixture.HandleAsync(lease));
+        var thrown = await Should.ThrowAsync<Exception>(() => _fixture.HandleAsync(lease));
 
+        FailureReasons.Of(thrown).ShouldBe(failure switch
+        {
+            "count" or "size" => FailureReasons.WrongVectors,
+            "NaN" or "infinity" => FailureReasons.VectorNotFinite,
+            _ => "none",
+        });
         _embeddings.Calls.Count.ShouldBe(2);
         await ShouldHaveStoredNothingAsync();
     }
@@ -351,7 +357,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
                 "connection" => new HttpRequestException("refused"),
                 "timeout" => new TimeoutException(),
                 "400 and 503" => new AggregateException(Http(HttpStatusCode.BadRequest), Http(HttpStatusCode.ServiceUnavailable)),
-                "count" or "size" => null,
+                "count" or "size" or "NaN" or "infinity" => null,
                 _ => Http(Enum.Parse<HttpStatusCode>(failure)),
             }
             : texts.Contains(Refused) ? Http(HttpStatusCode.BadRequest) : null;
@@ -361,6 +367,8 @@ public sealed class DeriverEmbeddingTests : IDisposable
             {
                 "count" => [.. vectors, .. vectors],
                 "size" => [.. vectors.Select(_ => new Embedding<float>(new float[3]))],
+                "NaN" => [.. vectors.Select(_ => new Embedding<float>(FlakyEmbeddingGenerator.Axis(0, tilt: float.NaN)))],
+                "infinity" => [.. vectors.Select(_ => new Embedding<float>(FlakyEmbeddingGenerator.Axis(0, tilt: float.PositiveInfinity)))],
                 _ => vectors,
             };
     }

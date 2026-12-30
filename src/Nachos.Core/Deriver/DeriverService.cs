@@ -507,7 +507,7 @@ public sealed partial class DeriverService : IWorkHandler
 
             if (!probed)
             {
-                await RequestEmbeddingsAsync(workUnitKey, [EmbeddingRequests.ProbeText], ct).ConfigureAwait(false);
+                await EmbeddingRequests.ProbeAsync(_embeddings, ct).ConfigureAwait(false);
                 probed = true;
             }
 

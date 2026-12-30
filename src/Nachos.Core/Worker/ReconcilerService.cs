@@ -386,12 +386,12 @@ public sealed partial class ReconcilerService : BackgroundService
         }
     }
 
-    /// <summary>Whether the generator embeds <see cref="EmbeddingRequests.ProbeText"/>.</summary>
+    /// <summary>Whether <see cref="EmbeddingRequests.ProbeAsync"/> finds that the generator works.</summary>
     private static async Task<bool> ProbeAsync(IEmbeddingGenerator<string, Embedding<float>> generator, CancellationToken ct)
     {
         try
         {
-            await EmbeddingRequests.GenerateAsync(generator, [EmbeddingRequests.ProbeText], ct).ConfigureAwait(false);
+            await EmbeddingRequests.ProbeAsync(generator, ct).ConfigureAwait(false);
             return true;
         }
         catch (Exception) when (!ct.IsCancellationRequested)
