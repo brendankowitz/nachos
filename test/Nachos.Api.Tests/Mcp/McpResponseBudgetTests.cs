@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Server;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
+using Nachos.Mcp;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
@@ -40,7 +41,7 @@ public sealed class McpResponseBudgetTests
         budget.Return(Total);
         budget.Held.ShouldBe(0);
         // Otherwise a response of the largest size could never be read.
-        Total.ShouldBeGreaterThanOrEqualTo(InProcessHandler.MaxResponseBytes - Free);
+        Total.ShouldBeGreaterThanOrEqualTo(ToolClient.MaxResponseBytes - Free);
     }
 
     [Fact]
@@ -202,7 +203,7 @@ public sealed class McpResponseBudgetTests
                 case "tool error": throw new Abstractions.ServiceUnavailableException("x");
                 case "exception": throw new InvalidOperationException("x");
                 case "too large":
-                    await Write(context, InProcessHandler.MaxResponseBytes);
+                    await Write(context, ToolClient.MaxResponseBytes);
                     break;
                 case "busy":
                     others = (int)(Total - budget.Held);

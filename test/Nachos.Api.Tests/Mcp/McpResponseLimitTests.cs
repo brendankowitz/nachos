@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
+using Nachos.Mcp;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
@@ -15,7 +16,7 @@ namespace Nachos.Api.Tests.Mcp;
 /// <summary>INV-5: the size limit of an inner response.</summary>
 public sealed class McpResponseLimitTests
 {
-    private const int Limit = InProcessHandler.MaxResponseBytes;
+    private const int Limit = ToolClient.MaxResponseBytes;
     private const int Chunk = 64 * 1024;
 
     public static TheoryData<string> Writers => ["Body", "Body, array", "Body, synchronous", "BodyWriter", "WriteAsync"];

@@ -1,10 +1,11 @@
-namespace Nachos.Api.Mcp;
+namespace Nachos.Mcp;
 
 /// <summary>
 /// Passes a JSON answer on without the text and data that a caller sent or stored, as it is being written: the value of each
 /// member in <see cref="LeftOut"/> becomes an empty one of its kind. What is left are ids, times and counts. Nothing is held back,
 /// so a value may have any length. It takes the answer of an API route, which is well-formed JSON; anything else comes out as
-/// ill-formed as it went in, for the reader to refuse.
+/// ill-formed as it went in, for the reader to refuse. A host reads the answers to tools that change something through it: the
+/// change is made by the time the answer is written, so that answer must not be refused for its size.
 /// </summary>
 internal sealed class AnswerOutline(Stream kept) : Stream
 {

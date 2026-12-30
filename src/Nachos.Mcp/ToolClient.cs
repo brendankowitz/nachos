@@ -11,6 +11,12 @@ namespace Nachos.Mcp;
 /// </summary>
 public sealed class ToolClient(INachosClient client)
 {
+    /// <summary>
+    /// The most bytes a host reads of one REST answer. It must hold the largest ordinary session context, about 12.6 MB; the
+    /// rest is margin.
+    /// </summary>
+    public const int MaxResponseBytes = 16 * 1024 * 1024;
+
     /// <param name="call">The request.</param>
     /// <param name="renamed">
     /// A member of the REST body whose argument here has another name, which the caller must read in an error about it.

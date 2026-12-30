@@ -1,6 +1,7 @@
 using System.Net;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Options;
+using Nachos.Mcp;
 
 namespace Nachos.Api.Mcp;
 
@@ -13,12 +14,6 @@ internal sealed class InProcessHandler(
     IOptions<KestrelServerOptions> server)
     : HttpMessageHandler
 {
-    /// <summary>
-    /// The most bytes the body of one inner response may have. It must hold the largest ordinary session context, about
-    /// 12.6 MB; the rest is margin.
-    /// </summary>
-    internal const int MaxResponseBytes = 16 * 1024 * 1024;
-
     // These requests do not pass through the server, so its limits are applied here, for the same outcome as over REST.
     private readonly KestrelServerLimits _limits = server.Value.Limits;
 
@@ -81,7 +76,7 @@ internal sealed class InProcessHandler(
             return Refused(request, HttpStatusCode.RequestHeaderFieldsTooLarge);
         }
 
-        var body = new LimitedResponseBody(MaxResponseBytes, charge, stop);
+        var body = new LimitedResponseBody(ToolClient.MaxResponseBytes, charge, stop);
         context.Response.Body = call.Changes ? new AnswerOutline(body) : body;
         try
         {
