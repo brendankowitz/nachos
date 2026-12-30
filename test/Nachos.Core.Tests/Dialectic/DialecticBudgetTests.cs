@@ -485,6 +485,40 @@ public sealed class DialecticBudgetTests
         f.Chat.Requests[^1].Messages.Count(m => m.Role == ChatRole.Tool).ShouldBe(executed);
     }
 
+    /// <summary>
+    /// The round's last check, on the whole round as it will be sent: it holds even when a result counts for more than
+    /// the running charges took for it.
+    /// </summary>
+    [Fact]
+    public async Task RoundOverItsStartingBalanceAtTheEnd_IsDropped()
+    {
+        var counter = new GrowingCounter("canary-row");
+        using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
+        var row = await f.Memory.AddAsync("likes tea");
+        var search = new StubTool(DialecticToolNames.SearchMessages,
+            (_, _) => new ToolResult([], [ToolKit.Message("m0", "canary-row")]));
+        f.Tools.Add(search);
+        f.Chat.EnqueueToolCall(DialecticToolNames.SearchMessages, Tea).EnqueueText("answer");
+
+        var answer = await f.AnswerAsync();
+
+        answer.Content.ShouldBe("answer");
+        search.Received.ShouldHaveSingleItem();
+        f.Chat.Requests[^1].Messages.ShouldNotContain(m => m.Role == ChatRole.Tool);
+        answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([row.PublicId]);
+        answer.Evidence.Messages.ShouldBeEmpty();
+        answer.Evidence.ToolCalls.ShouldHaveSingleItem();
+    }
+
+    /// <summary>Counts a text holding <paramref name="marker"/> once as its length, and as far over any budget after that.</summary>
+    private sealed class GrowingCounter(string marker) : ITokenCounter
+    {
+        private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
+
+        public int Count(string text) =>
+            !text.Contains(marker, StringComparison.Ordinal) || _seen.Add(text) ? text.Length : 1_000_000;
+    }
+
     [Fact]
     public async Task StoredCardOverTheLimits_OnlyItsLeadingEntriesAreSentOrCounted()
     {
