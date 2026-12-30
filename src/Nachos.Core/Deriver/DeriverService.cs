@@ -134,6 +134,9 @@ public sealed partial class DeriverService : IWorkHandler
     /// returned the wrong number or size of vectors.
     /// </exception>
     /// <exception cref="LeaseLostException">The lease was lost; nothing was written.</exception>
+    /// <exception cref="ConflictException">
+    /// A conclusion the batch replaces was deleted after it was read; nothing was written, and a retry derives the batch again.
+    /// </exception>
     public async Task HandleAsync(WorkLease lease, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(lease);
