@@ -76,6 +76,12 @@ public sealed partial class DeriverService : IWorkHandler
     /// <summary>Messages per visibility read: the most one <see cref="IMessageSearch.ListAsync"/> returns.</summary>
     private const int VisibilityReadSize = 100;
 
+    /// <summary>
+    /// The most facts one embedding request holds. A batch can make many model calls, and providers limit the inputs and the
+    /// tokens of a request.
+    /// </summary>
+    private const int MaxEmbeddingInputs = 64;
+
     private readonly IMemoryStore _store;
     private readonly HybridSearchService _search;
     private readonly NachosChatClients _chatClients;
@@ -207,10 +213,11 @@ public sealed partial class DeriverService : IWorkHandler
             ["target_peer"] = target,
             ["custom_instructions"] = RenderCustomInstructions(configuration),
         });
+        var costs = new TextCosts(_tokenCounter, ct);
         var facts = new List<ExtractedStatement>();
         foreach (var extraction in await PlanAsync(batch, targets, ct).ConfigureAwait(false))
         {
-            var transcript = BuildTranscript(extraction, target, MessageInstructions(batch, extraction.Targets), system);
+            var transcript = BuildTranscript(extraction, target, MessageInstructions(batch, extraction.Targets), system, costs);
             var answer = await ExtractAsync(workUnitKey, batch.WorkspaceName, system, transcript, ct).ConfigureAwait(false);
             facts.AddRange(Validate(workUnitKey, answer, extraction.Targets).Select(fact => new ExtractedStatement(
                 fact.Content,
@@ -316,18 +323,19 @@ public sealed partial class DeriverService : IWorkHandler
     /// included, even over budget, because they are the subject of the request; context stops at the first message that
     /// does not fit. The result is ordered by Seq but not necessarily contiguous.
     /// </summary>
-    private string BuildTranscript(Extraction extraction, string target, IReadOnlyList<string> instructions, string system)
+    private string BuildTranscript(
+        Extraction extraction, string target, IReadOnlyList<string> instructions, string system, TextCosts costs)
     {
         var remaining = _options.MaxInputTokens
-            - _tokenCounter.Count(system)
-            - _tokenCounter.Count(Transcript(target, instructions, []));
+            - costs.Of(system)
+            - costs.OfEnvelope(target, instructions);
         var included = extraction.Targets.Select(message => (message.Seq, Entry: Entry(message, isTarget: true))).ToList();
-        remaining -= included.Sum(e => Cost(e.Entry));
+        remaining -= included.Sum(e => costs.Of(e.Entry));
 
         foreach (var message in extraction.Context.OrderByDescending(message => message.Seq))
         {
             var entry = Entry(message, isTarget: false);
-            var cost = Cost(entry);
+            var cost = costs.Of(entry);
             if (cost > remaining)
             {
                 break;
@@ -354,8 +362,6 @@ public sealed partial class DeriverService : IWorkHandler
         entry["content"] = message.Content;
         return entry;
     }
-
-    private int Cost(JsonObject entry) => _tokenCounter.Count(entry.ToJsonString(TranscriptJson));
 
     /// <summary>
     /// The user message's JSON. Message-level instructions arrive with each message, from whoever posts it, so they travel
@@ -458,34 +464,39 @@ public sealed partial class DeriverService : IWorkHandler
 
     /// <summary>
     /// The embedding of each distinct fact content, or null for one the embedding provider refuses
-    /// (<see cref="ProviderFailure.IsInputRefusal"/>); no request when there are no facts.
+    /// (<see cref="ProviderFailure.IsInputRefusal"/>), <see cref="MaxEmbeddingInputs"/> to a request, one request after the
+    /// other; no request when there are no facts.
     /// </summary>
     /// <remarks>
-    /// When every fact is refused, a probe text is embedded first: if the provider refuses that too, or fails, the facts are
+    /// When every fact is refused, a probe text is embedded too: if the provider refuses that as well, or fails, the facts are
     /// not at fault and the attempt fails with the probe's error.
     /// </remarks>
     private async Task<IReadOnlyDictionary<string, ReadOnlyMemory<float>?>> EmbedAsync(
         string workUnitKey, List<ExtractedStatement> facts, CancellationToken ct)
     {
-        var contents = facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).ToList();
-        if (contents.Count == 0)
+        var embeddings = new Dictionary<string, ReadOnlyMemory<float>?>(StringComparer.Ordinal);
+        foreach (var contents in facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).Chunk(MaxEmbeddingInputs))
         {
-            return new Dictionary<string, ReadOnlyMemory<float>?>();
+            var vectors = await RequestEmbeddingsAsync(contents, ct).ConfigureAwait(false);
+            foreach (var (content, vector) in contents.Zip(vectors))
+            {
+                embeddings.Add(content, vector);
+            }
         }
 
-        var vectors = await EmbedRequestAsync(contents, ct).ConfigureAwait(false);
-        var refused = vectors.Count(vector => vector is null);
-        if (refused == contents.Count)
+        var refused = embeddings.Values.Count(vector => vector is null);
+        if (refused == 0)
+        {
+            return embeddings;
+        }
+
+        if (refused == embeddings.Count)
         {
             await EmbeddingRequests.GenerateAsync(_embeddings, [EmbeddingRequests.ProbeText], ct).ConfigureAwait(false);
         }
 
-        if (refused > 0)
-        {
-            LogFactsRefused(workUnitKey, refused, contents.Count);
-        }
-
-        return contents.Zip(vectors).ToDictionary(pair => pair.First, pair => pair.Second, StringComparer.Ordinal);
+        LogFactsRefused(workUnitKey, refused, embeddings.Count);
+        return embeddings;
     }
 
     /// <summary>
@@ -493,7 +504,7 @@ public sealed partial class DeriverService : IWorkHandler
     /// input can make it refuse them all. Any failure that is not a refusal propagates.
     /// </summary>
     /// <returns>The vectors in the order of <paramref name="contents"/>; null for a content refused alone.</returns>
-    private async Task<IReadOnlyList<ReadOnlyMemory<float>?>> EmbedRequestAsync(List<string> contents, CancellationToken ct)
+    private async Task<IReadOnlyList<ReadOnlyMemory<float>?>> RequestEmbeddingsAsync(string[] contents, CancellationToken ct)
     {
         try
         {
@@ -503,16 +514,16 @@ public sealed partial class DeriverService : IWorkHandler
         catch (Exception refusal) when (ProviderFailure.IsInputRefusal(refusal))
         {
             // Not logged with the exception: a provider's message can echo the input.
-            if (contents.Count == 1)
+            if (contents.Length == 1)
             {
                 return [null];
             }
         }
 
-        var alone = new List<ReadOnlyMemory<float>?>(contents.Count);
+        var alone = new List<ReadOnlyMemory<float>?>(contents.Length);
         foreach (var content in contents)
         {
-            alone.AddRange(await EmbedRequestAsync([content], ct).ConfigureAwait(false));
+            alone.AddRange(await RequestEmbeddingsAsync([content], ct).ConfigureAwait(false));
         }
 
         return alone;
@@ -574,6 +585,33 @@ public sealed partial class DeriverService : IWorkHandler
         }
 
         return provenance;
+    }
+
+    /// <summary>
+    /// The tokens of one batch's texts. Extractions repeat the system prompt and most messages and instructions, so each
+    /// distinct text is counted once however many extractions show it.
+    /// </summary>
+    private sealed class TextCosts(ITokenCounter counter, CancellationToken ct)
+    {
+        private readonly Dictionary<string, int> _counted = new(StringComparer.Ordinal);
+
+        public int Of(string text)
+        {
+            if (!_counted.TryGetValue(text, out var tokens))
+            {
+                tokens = counter.Count(text, ct);
+                _counted.Add(text, tokens);
+            }
+
+            return tokens;
+        }
+
+        public int Of(JsonObject entry) => Of(entry.ToJsonString(TranscriptJson));
+
+        /// <summary>The user message without its entries. An empty instruction stands for the list that holds the others.</summary>
+        public int OfEnvelope(string target, IReadOnlyList<string> instructions) =>
+            Of(Transcript(target, instructions.Count == 0 ? [] : [string.Empty], []))
+            + instructions.Sum(text => Of(JsonValue.Create(text).ToJsonString(TranscriptJson)));
     }
 
     /// <summary>A validated fact of one extraction, and the observers it reaches.</summary>

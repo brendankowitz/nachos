@@ -80,7 +80,7 @@ public sealed class SessionHistoryReader
             var page = await _search.ListAsync(inSession, window, PageSize, request.Policy, ct).ConfigureAwait(false);
             foreach (var message in page)
             {
-                var tokens = _tokenCounter.Count(ToolProjection.Message(message).ToJsonString(ModelText));
+                var tokens = _tokenCounter.Count(ToolProjection.Message(message).ToJsonString(ModelText), ct);
                 if (spent + tokens > _maxTokens || !budget.TryCharge(tokens))
                 {
                     return Chronological(kept);

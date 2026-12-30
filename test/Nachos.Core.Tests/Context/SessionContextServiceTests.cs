@@ -5,9 +5,13 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Core.Context;
 using Nachos.Core.Llm;
+using Nachos.Core.Memory;
 using Nachos.Core.Tests.Memory;
 using Nachos.Core.Tests.Search;
+using Nachos.Core.Tokens;
+using Nachos.Core.Validation;
 using Shouldly;
 using static Nachos.Core.Tests.Context.ContextKit;
 
@@ -178,6 +182,58 @@ public sealed class SessionContextServiceTests
         f.Service.GetSessionContextAsync(W, "S1", new SessionContextQuery(PeerTarget: "a", Scope: "s")).IsFaulted.ShouldBeTrue();
         f.Service.GetSessionContextAsync(W, "S1", null!).IsFaulted.ShouldBeTrue();
         f.Service.GetSessionSummariesAsync(W, "bad id!").IsFaulted.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task ASearchQueryGivenDirectly_EmbedsNoMoreThanTheLongestQuery()
+    {
+        var generator = new TokenLimitedEmbeddingGenerator(EmbeddingChunking.DefaultMaxTokens);
+        using var f = await new MemoryFixture().SeedAsync();
+        await f.AddAsync("likes tea");
+        var service = new SessionContextService(
+            f.Store, f.PeerContext,
+            new RepresentationBuilder(f.Store, generator,
+                new MessageChunker(EmbeddingChunking.Cl100kBase(), EmbeddingChunking.DefaultMaxTokens)),
+            new TiktokenTokenCounter());
+        var query = new RepresentationQuery(SearchQuery: "x" + new string(' ', 12_000));
+
+        await service.GetContextAsync(MemoryFixture.W, "S1",
+            new SessionContextRequest(1_000, false, new ContextRepresentation("bob", "alice", query, null)),
+            VisibilityPolicy.Unrestricted, default);
+
+        generator.Inputs.ShouldHaveSingleItem().Length.ShouldBeLessThanOrEqualTo(InputLimits.MaxQueryCharacters);
+    }
+
+    [Theory]
+    [InlineData("representation")]
+    [InlineData("context")]
+    public async Task APeersLongSearchQuery_EmbedsOnlyItsFirstChunk(string route)
+    {
+        var generator = new TokenLimitedEmbeddingGenerator(EmbeddingChunking.DefaultMaxTokens);
+        var services = new ServiceCollection();
+        services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
+        services.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
+        services.AddNachos(builder => builder.UseInMemory()
+            .UseEmbeddingGenerator(_ => generator, _ => EmbeddingChunking.Cl100kBase()));
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+        using var scope = provider.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<NachosService>();
+        await service.GetOrCreateWorkspaceAsync(W);
+        await service.GetOrCreatePeerAsync(W, "alice");
+        var query = string.Join(' ', Enumerable.Repeat("citrus", 1000)) + " lemons";
+
+        if (route == "representation")
+        {
+            await service.GetRepresentationAsync(W, "alice", new PeerRepresentationGet(SearchQuery: query));
+        }
+        else
+        {
+            await service.GetPeerContextAsync(W, "alice", new PeerContextQuery(SearchQuery: query));
+        }
+
+        var embedded = generator.Inputs.ShouldHaveSingleItem();
+        embedded.ShouldStartWith("citrus");
+        embedded.Length.ShouldBeLessThan(query.Length);
     }
 
     [Fact]
