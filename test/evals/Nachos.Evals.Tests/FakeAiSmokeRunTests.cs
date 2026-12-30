@@ -1,4 +1,5 @@
 using System.ClientModel;
+using System.ClientModel.Primitives;
 using System.Reflection;
 using System.Text.Json.Nodes;
 using Azure;
@@ -9,6 +10,7 @@ using Microsoft.Extensions.Hosting;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Llm;
 using Nachos.Hosting;
+using NSubstitute;
 using Shouldly;
 
 namespace Nachos.Evals.Tests;
@@ -279,11 +281,35 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         stderr.ShouldContain($"{precision.Failed} of {precision.Total + precision.Failed} conclusions could not be judged.");
     }
 
+    [Fact]
+    public async Task LiveRun_RefusedStructuredQuestions_AreFailedCallsAndCountAgainstTheShare()
+    {
+        // The content filter refuses every call that asks for response_format, so only the structured questions fail.
+        var (exit, output, stderr) = await LiveRunAsync("refused", _ => null, null, refuseStructured: true);
+
+        var run = await ReadResultsAsync(output);
+        var structured = EvalCorpus.LoadDirectory(CorpusTests.CorporaDirectory)
+            .SelectMany(corpus => corpus.Questions).Count(question => question.ResponseFormat is not null);
+        var failed = run.Questions.Where(question => question.Verdict == AnswerVerdict.Failed).ToList();
+        failed.Count.ShouldBe(structured);
+        failed.ShouldAllBe(question => question.Failure == "provider-error");
+        EvalFailure.TooMany(structured, run.Questions.Count).ShouldBeTrue("the refusals alone are over the share");
+        exit.ShouldBe(Program.Failed, stderr);
+    }
+
+    private static ClientResultException ContentFilterRefusal()
+    {
+        var response = Substitute.For<PipelineResponse>();
+        response.Status.Returns(400);
+        response.Content.Returns(BinaryData.FromString("""{"error":{"code":"content_filter"}}"""));
+        return new ClientResultException("the prompt was refused", response);
+    }
+
     private async Task<(int Exit, string Output, string Error)> LiveRunAsync(
-        string name, Func<string, string?> fail, Func<string>? judgeReply)
+        string name, Func<string, string?> fail, Func<string>? judgeReply, bool refuseStructured = false)
     {
         await using var fake = EvalHost.Create(new ConfigurationBuilder().Build(), $"{name}-fake", EvalHost.FakeAI);
-        var provider = new ScriptedProvider(fake.ChatClients, fail, judgeReply);
+        var provider = new ScriptedProvider(fake.ChatClients, fail, judgeReply, refuseStructured);
         Action<NachosBuilder> liveAI(LiveSettings _) => nachos => nachos.UseFakeAI().UseChatClient((_, _) => provider);
         var output = Path.Combine(_directory, name);
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -299,7 +325,8 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         return (exit, output, stderr.ToString());
     }
 
-    private sealed class ScriptedProvider(NachosChatClients fake, Func<string, string?> fail, Func<string>? judgeReply) : IChatClient
+    private sealed class ScriptedProvider(
+        NachosChatClients fake, Func<string, string?> fail, Func<string>? judgeReply, bool refuseStructured) : IChatClient
     {
         public Task<ChatResponse> GetResponseAsync(
             IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
@@ -310,6 +337,11 @@ public sealed class FakeAiSmokeRunTests : IDisposable
                 : messages.Last().Text.Contains("grade_answer", StringComparison.Ordinal) ? "judge" : "judge-conclusion");
             if (agent != LlmJudge.AgentName)
             {
+                if (refuseStructured && agent == DialecticService.AgentName && options.ResponseFormat is ChatResponseFormatJson)
+                {
+                    throw ContentFilterRefusal();
+                }
+
                 return failure is null
                     ? fake.ForAgent(agent).GetResponseAsync(messages, options, cancellationToken)
                     : throw new ClientResultException(failure);
