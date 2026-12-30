@@ -470,6 +470,10 @@ function Assert-SplitSliceGates {
     if ($fts.Count -ne 1 -or (Scalar $fts[0] 'if') -cne '${{ !cancelled() && matrix.part == ''rest'' }}') {
         throw 'Exactly one schema part must run the FTS image check.'
     }
+    # The gate counts test methods only, so nothing else notices a step that names the script and does not run it.
+    Assert-KeySet $fts[0] @('name', 'if', 'run') 'FTS image check step'
+    $ftsRun = ". ./eng/ci/Enter-CiEnvironment.ps1`nbash eng/ci/test-fts-image.sh`nif (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }"
+    if ((BlockText $fts[0] 'run') -cne $ftsRun) { throw 'The FTS image check step must run the check and keep its exit code.' }
 }
 $total = 0
 $mutants = 0
@@ -730,6 +734,13 @@ foreach ($workflowFile in $workflowFiles) {
             Where-Object { (HasKey $_ 'run') -and (Scalar $_ 'run').Contains('test-fts-image.sh') })[0]
         $mutations = @(@{ Name = 'FTS check in no part'; Target = $ftsStep; Apply = $setKey; Key = 'if'
                 Value = (New-Scalar '${{ !cancelled() && matrix.part == ''none'' }}'); Expect = 'Exactly one schema part must run the FTS image check' })
+        foreach ($run in @(
+            @{ Name = 'FTS check only named'; Script = "Write-Host 'test-fts-image.sh'" },
+            @{ Name = 'FTS check exit code dropped'; Script = ". ./eng/ci/Enter-CiEnvironment.ps1`nbash eng/ci/test-fts-image.sh`nexit 0" }
+        )) {
+            $mutations += @{ Name = $run.Name; Target = $ftsStep; Apply = $setKey; Key = 'run'
+                Value = (New-Scalar $run.Script); Expect = 'must run the check and keep its exit code' }
+        }
         foreach ($gate in 'sql-integration', 'schema') {
             $job = Child $jobs $gate
             $mutations += @{ Name = "$gate skipped after a failed part"; Target = $job; Apply = $setKey; Key = 'if'
