@@ -38,14 +38,7 @@ internal sealed class SessionTools(ToolClient client)
             ["summary"] = JsonSerializer.SerializeToNode(context.Summary),
             ["peer_representation"] = context.PeerRepresentation,
             ["peer_card"] = JsonSerializer.SerializeToNode(context.PeerCard),
-            ["messages"] = new JsonArray([.. context.Messages.Select(message => new JsonObject
-            {
-                ["id"] = message.Id,
-                ["peer_id"] = message.PeerId,
-                ["created_at"] = message.CreatedAt,
-                ["token_count"] = message.TokenCount,
-                ["content"] = message.Content,
-            })]),
+            ["messages"] = new JsonArray([.. context.Messages.Select(Listing.Message)]),
             // Oldest first, and the newest matter most for going on with the session.
         }, new("messages", KeepsEnd: true), "peer_representation", "summary", "peer_card");
     }
