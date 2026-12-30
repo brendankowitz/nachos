@@ -618,10 +618,14 @@ public sealed partial class DeriverService : IWorkHandler
 
         public int Of(JsonObject entry) => Of(entry.ToJsonString(TranscriptJson));
 
-        /// <summary>The user message without its entries. An empty instruction stands for the list that holds the others.</summary>
+        /// <summary>
+        /// The user message without its entries. An empty instruction stands for the list that holds the others, and each
+        /// comma between two instructions counts as one token.
+        /// </summary>
         public int OfEnvelope(string target, IReadOnlyList<string> instructions) =>
             Of(Transcript(target, instructions.Count == 0 ? [] : [string.Empty], []))
-            + instructions.Sum(text => Of(JsonValue.Create(text).ToJsonString(TranscriptJson)));
+            + instructions.Sum(text => Of(JsonValue.Create(text).ToJsonString(TranscriptJson)))
+            + Math.Max(0, instructions.Count - 1);
     }
 
     /// <summary>A validated fact of one extraction, and the observers it reaches.</summary>
