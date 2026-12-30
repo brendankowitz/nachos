@@ -149,7 +149,7 @@ internal sealed class SessionTools(ToolClient client)
     [RestRoute("DELETE", Routes.Session)]
     [OffByDefault(ToolSwitch.Deletes)]
     [IfUnanswered("session_list shows the session as not active once its deletion is accepted, and no longer when it is finished. Repeating the call changes nothing more.")]
-    [Description("Deletes a session for good, with its messages, its summaries, the conclusions that belong to it and every conclusion that was reasoned only from those. The result says that the deletion was accepted; it finishes later, in the background. From then on nothing can be written to the session, and until it is finished session_list still shows it, as not active. Unless dreams are turned off in the workspace, a model then updates the peer cards concerned, in the background, which costs tokens.")]
+    [Description("Deletes a session for good, with its messages, its summaries, the conclusions that belong to it and every conclusion that was reasoned only from those. The result says that the deletion was accepted; it finishes later, in the background. From then on nothing can be written to the session, and until it is finished session_list still shows it, as not active. A model may then update the peer cards concerned, which costs tokens.")]
     public async Task<CallToolResult> SessionDeleteAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The session id.")] string session_id,

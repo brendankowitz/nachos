@@ -7,8 +7,8 @@ namespace Nachos.Mcp;
 public sealed class NachosMcpOptions
 {
     /// <summary>
-    /// Offers session_delete and conclusion_delete, which remove stored data for good. A deletion queues a dream that updates
-    /// the peer cards concerned, and so a model run, also when <see cref="EnableDreams"/> is false.
+    /// Offers session_delete and conclusion_delete, which remove stored data for good. A deletion queues an update of
+    /// the peer cards concerned, which can run a model, also when <see cref="EnableDreams"/> is false.
     /// </summary>
     public bool EnableDeletes { get; set; }
 

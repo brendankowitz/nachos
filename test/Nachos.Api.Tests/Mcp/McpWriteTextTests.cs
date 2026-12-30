@@ -203,8 +203,6 @@ public sealed class McpWriteTextTests
         return host;
     }
 
-    private const string Refresh = "Unless dreams are turned off in the workspace, a model then updates the peer cards concerned, in the background, which costs tokens.";
-
     [Fact]
     public async Task DeletingAConclusion_DeletesWhatWasReasonedOnlyFromIt_AndQueuesACardRefresh()
     {
@@ -229,7 +227,8 @@ public sealed class McpWriteTextTests
         (await CardRefreshes(host, clock)).ShouldBeEmpty();
 
         var text = Text(host, "conclusion_delete");
-        text.ShouldContain("with it every conclusion that was reasoned only from it. " + Refresh);
+        text.ShouldContain("with it every conclusion that was reasoned only from it. "
+            + "A model may then update the peer cards concerned, in the background, which costs tokens.");
         text.ShouldContain("A conclusion that does not exist is no error: the result is the same.");
         Advice(host, "conclusion_delete").ShouldContain("conclusion_get finds no conclusion that is deleted.");
     }
@@ -267,7 +266,8 @@ public sealed class McpWriteTextTests
         var text = Text(host, "session_delete");
         text.ShouldContain("with its messages, its summaries, the conclusions that belong to it and every conclusion that was reasoned only from those.");
         text.ShouldContain("The result says that the deletion was accepted; it finishes later, in the background.");
-        text.ShouldContain("From then on nothing can be written to the session, and until it is finished session_list still shows it, as not active. " + Refresh);
+        text.ShouldContain("From then on nothing can be written to the session, and until it is finished session_list still shows it, as not active. "
+            + "A model may then update the peer cards concerned, which costs tokens.");
         Advice(host, "session_delete").ShouldContain("session_list shows the session as not active once its deletion is accepted, and no longer when it is finished.");
 
         async Task<bool?> Listed() => (await Ok(host, "session_list", """{"workspace_id":"A"}""")).GetProperty("sessions").EnumerateArray()
