@@ -1,4 +1,3 @@
-using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
@@ -28,7 +27,7 @@ internal static class ToolResult
     private const string Depth = "depth";
 
     // The result is JSON for a model, never markup, so text outside ASCII is not worth escaping (it would cost six times its length).
-    private static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    private static readonly JsonSerializerOptions Json = new() { Encoder = ResultEncoder.Instance };
 
     /// <summary>A member that may be shortened. A list loses its last entries, or its first when it keeps its end.</summary>
     internal readonly record struct Part(string Name, bool KeepsEnd = false)

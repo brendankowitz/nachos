@@ -31,7 +31,7 @@ internal sealed class MessageTools(ToolClient client)
 
     [McpServerTool(Name = "message_get", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("GET", Routes.Session + "/messages/{message_id}")]
-    [Description("Reads one message of a session with its full text and its metadata.")]
+    [Description("Reads one message of a session with its text and its metadata. A very long text can be shortened; cut then names content.")]
     public async Task<CallToolResult> MessageGetAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The session id.")] string session_id,
