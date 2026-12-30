@@ -42,6 +42,8 @@ public sealed class McpLongResultTests
         new("message_get", "content", texts => Task.FromResult(Message(string.Concat(texts)))),
         new("message_get", "metadata", texts => Task.FromResult(Message("short",
             new(texts.Select((text, i) => KeyValuePair.Create($"key{i}", (JsonNode?)text))))), Dropped: true),
+        new("message_add", "messages", texts => Task.FromResult<IReadOnlyList<Message>>([.. texts.Select(text => Message("short") with { PeerId = text })]), Dropped: true),
+        new("conclusion_create", "conclusions", texts => Task.FromResult<IReadOnlyList<Conclusion>>([.. texts.Select(text => Conclusion("short") with { Id = text })]), Dropped: true),
         new("conclusion_list", "conclusions", texts => Page(texts, text => Conclusion(text))),
         new("conclusion_query", "conclusions", texts => Task.FromResult<IReadOnlyList<Conclusion>>([.. texts.Select(text => Conclusion(text))])),
         new("conclusion_get", "content", texts => Task.FromResult(Conclusion(string.Concat(texts)))),
@@ -215,8 +217,9 @@ public sealed class McpLongResultTests
     public void EveryTool_HasALongCase()
     {
         using var host = McpHost.Create();
-        // An overview is a few numbers; ToolResultTests has the long parts of a session's context.
-        Cases.Select(entry => entry.Tool).Distinct().Concat(["workspace_inspect", "session_get_context"])
+        // An overview is a few numbers; ToolResultTests has the long parts of a session's context. The others give ids, at most a time.
+        Cases.Select(entry => entry.Tool).Distinct().Concat(["workspace_inspect", "session_get_context",
+                "peer_create", "peer_set_card", "session_create", "session_add_peers", "session_remove_peers"])
             .ShouldBe(host.Tools().Select(tool => tool.ProtocolTool.Name), ignoreOrder: true);
     }
 }

@@ -170,7 +170,7 @@ public sealed partial class McpMatrixTests
     public void EveryOptionalArgument_HasACase()
     {
         using var host = McpHost.Create();
-        OptionalArguments.Select(entry => $"{entry.Tool} {entry.Argument}").ShouldBe(host.Tools().SelectMany(tool =>
+        OptionalArguments.Select(entry => $"{entry.Tool} {entry.Argument}").Concat(OptionalWrites.Select(entry => $"{entry.With.Tool} {entry.Argument}")).ShouldBe(host.Tools().SelectMany(tool =>
         {
             var schema = tool.ProtocolTool.InputSchema;
             var required = schema.GetProperty("required").EnumerateArray().Select(name => name.GetString()).ToHashSet();

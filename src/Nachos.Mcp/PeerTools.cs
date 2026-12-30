@@ -159,4 +159,42 @@ internal sealed class PeerTools(ToolClient client)
         var found = await client.CallAsync(c => c.SearchPeerAsync(workspace_id, peer_id, options, cancellationToken)).ConfigureAwait(false);
         return Listing.Entries(new() { ["workspace_id"] = workspace_id, ["peer_id"] = peer_id }, "messages", found, Listing.MessageOfAnySession);
     }
+
+    [McpServerTool(Name = "peer_create", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("POST", Routes.Workspace + "/peers")]
+    [Description("Makes sure that a peer (a person or an agent) exists, and returns it. A peer that exists already is returned unchanged, whatever metadata you give; created_at shows when it was created.")]
+    public async Task<CallToolResult> PeerCreateAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The peer id: 1 to 512 letters, digits, underscores or hyphens.")] string peer_id,
+        [Description("An object to store with a new peer.")] JsonObject? metadata = null,
+        CancellationToken cancellationToken = default)
+    {
+        var peer = await client.CallAsync(c => c.GetOrCreatePeerAsync(workspace_id, peer_id, metadata, ct: cancellationToken),
+            renamed: ("id", "peer_id")).ConfigureAwait(false);
+        return ToolResult.Success(new JsonObject
+        {
+            ["workspace_id"] = workspace_id,
+            ["peer_id"] = peer.Id,
+            ["created_at"] = peer.CreatedAt,
+        });
+    }
+
+    [McpServerTool(Name = "peer_set_card", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
+    [RestRoute("PUT", Routes.Peer + "/card")]
+    [Description("Replaces a whole peer card, the short list of lasting facts a peer holds about itself or, with target, about another peer. Entries you leave out are gone, so read the card with peer_get_card first. A later dream may rewrite the card.")]
+    public async Task<CallToolResult> PeerSetCardAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The peer who holds the facts.")] string peer_id,
+        [Description("All entries of the new card, one short fact each. An empty list empties the card.")] string[] peer_card,
+        [Description("The peer the facts are about; peer_id itself when omitted.")] string? target = null,
+        CancellationToken cancellationToken = default)
+    {
+        await client.CallAsync(c => c.SetPeerCardAsync(workspace_id, peer_id, peer_card, target, cancellationToken)).ConfigureAwait(false);
+        return ToolResult.Success(new JsonObject
+        {
+            ["workspace_id"] = workspace_id,
+            ["peer_id"] = peer_id,
+            ["target"] = target ?? peer_id,
+        });
+    }
 }

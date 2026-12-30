@@ -5,8 +5,8 @@ namespace Nachos.Api.Tests.Mcp;
 
 public sealed partial class McpMatrixTests
 {
-    /// <summary>One request over REST; {m1}, {m2}, {c1} and {c2} in it stand for the seeded ids.</summary>
-    private sealed record Rest(string Method, string Path, string? Body = null);
+    /// <summary>One request over REST; {m1}, {m2}, {c1} and {c2} in it stand for the seeded ids; Key is an idempotency key.</summary>
+    private sealed record Rest(string Method, string Path, string? Body = null, string? Key = null);
 
     /// <param name="Tool">The tool.</param>
     /// <param name="Allowed">The credentials the call succeeds for, so that REST and the tool cannot be wrong together.</param>
@@ -62,6 +62,14 @@ public sealed partial class McpMatrixTests
             Pick(rest[0], [.. ConclusionFields, "source_ids"])),
         ["workspace_search"] = (rest, args) => Join(Pick(args, "workspace_id"),
             new() { ["messages"] = Each(rest[0], [.. MessageFields, "session_id"]) }),
+        ["peer_create"] = (rest, args) => Join(Pick(args, "workspace_id", "peer_id"), Pick(rest[0], "created_at")),
+        ["peer_set_card"] = (rest, args) => Join(Pick(args, "workspace_id", "peer_id"), Target(args)),
+        ["session_create"] = (rest, args) => Join(Pick(args, "workspace_id", "session_id"), Pick(rest[0], "is_active", "created_at")),
+        ["session_add_peers"] = (rest, args) => Pick(args, "workspace_id", "session_id"),
+        ["session_remove_peers"] = (rest, args) => Pick(args, "workspace_id", "session_id"),
+        ["message_add"] = (rest, args) => Join(Pick(args, "workspace_id", "session_id"),
+            new() { ["messages"] = Each(rest[0], "id", "peer_id", "created_at", "token_count") }),
+        ["conclusion_create"] = (rest, args) => Join(Pick(args, "workspace_id"), new() { ["conclusions"] = Each(rest[0], "id", "created_at") }),
     };
 
     private static readonly Call[] Calls =

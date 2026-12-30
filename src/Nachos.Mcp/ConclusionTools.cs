@@ -4,7 +4,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
-using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 
 namespace Nachos.Mcp;
@@ -42,19 +41,9 @@ internal sealed class ConclusionTools(ToolClient client)
         CancellationToken cancellationToken = default)
     {
         var request = new ConclusionQuery(query, Listing.AtMost(Listing.MaxSize, limit, "limit"), Filters: filters);
-        try
-        {
-            var found = await client.CallAsync(c => c.QueryConclusionsAsync(workspace_id, request, cancellationToken)).ConfigureAwait(false);
-            return Listing.Entries(new() { ["workspace_id"] = workspace_id }, "conclusions", found, Listing.Conclusion);
-        }
-        catch (RequestValidationException error)
-        {
-            throw new RequestValidationException([.. error.Errors.Select(NamedAsHere)], error);
-        }
-
-        // REST calls the limit top_k, a name the caller of this tool has never seen.
-        static ValidationError NamedAsHere(ValidationError error) =>
-            error.Loc is ["body", "top_k"] ? error with { Loc = ["body", "limit"] } : error;
+        var found = await client.CallAsync(c => c.QueryConclusionsAsync(workspace_id, request, cancellationToken), renamed: ("top_k", "limit"))
+            .ConfigureAwait(false);
+        return Listing.Entries(new() { ["workspace_id"] = workspace_id }, "conclusions", found, Listing.Conclusion);
     }
 
     [McpServerTool(Name = "conclusion_get", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
@@ -72,5 +61,23 @@ internal sealed class ConclusionTools(ToolClient client)
         data["source_ids"] = JsonSerializer.SerializeToNode(conclusion.SourceIds);
         data["source_message_ids"] = JsonSerializer.SerializeToNode(conclusion.SourceMessageIds);
         return ToolResult.Success(data, "source_message_ids", "source_ids", "content");
+    }
+
+    [McpServerTool(Name = "conclusion_create", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false)]
+    [RestRoute("POST", Routes.Workspace + "/conclusions")]
+    [Description("Stores conclusions that you state yourself, instead of having them drawn from messages: all of them or, if one is refused, none. The peers and sessions they name must exist. Repeating the call stores them again. The result gives the ids in the order of your list, not the text.")]
+    public async Task<CallToolResult> ConclusionCreateAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The conclusions, 1 to 100.")] ConclusionInput[] conclusions,
+        CancellationToken cancellationToken = default)
+    {
+        ConclusionCreate[] batch = [.. ToolInputs.Entries(conclusions, "conclusions")
+            .Select(conclusion => new ConclusionCreate(conclusion.Content, conclusion.ObserverId, conclusion.ObservedId, conclusion.SessionId))];
+        var stored = await client.CallAsync(c => c.CreateConclusionsAsync(workspace_id, batch, cancellationToken)).ConfigureAwait(false);
+        return Listing.Entries(new() { ["workspace_id"] = workspace_id }, "conclusions", stored, conclusion => new()
+        {
+            ["id"] = conclusion.Id,
+            ["created_at"] = conclusion.CreatedAt,
+        });
     }
 }

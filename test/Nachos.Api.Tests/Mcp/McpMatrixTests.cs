@@ -62,7 +62,7 @@ public sealed partial class McpMatrixTests
         var offered = (await mcp.ListToolsAsync()).Select(tool => tool.Name).ToHashSet();
         // Exactly the tools that work for some ids. What is offered looks at no grant, so a key of another workspace sees the same.
         var kind = identity == "other" ? "workspace" : identity;
-        offered.ShouldBe(Calls.Where(call => call.Allowed.Contains(kind)).Select(call => call.Tool).Distinct(), ignoreOrder: true);
+        offered.ShouldBe(Calls.Concat(Writes).Where(call => call.Allowed.Contains(kind)).Select(call => call.Tool).Distinct(), ignoreOrder: true);
         foreach (var call in Calls)
         {
             var arguments = JsonNode.Parse(seeded.Fill(call.Arguments))!.AsObject();
@@ -115,12 +115,12 @@ public sealed partial class McpMatrixTests
         using var host = McpHost.Create();
         string[] tools = [.. host.Tools().Select(tool => tool.ProtocolTool.Name)];
         Counterparts.Keys.ShouldBe(tools, ignoreOrder: true);
-        Calls.Select(call => call.Tool).Distinct().ShouldBe(tools, ignoreOrder: true);
+        Calls.Concat(Writes).Select(call => call.Tool).Distinct().ShouldBe(tools, ignoreOrder: true);
         foreach (var tool in host.Tools())
         {
             // The requests of the calls are those of the routes the tool declares, one of each.
             var routes = tool.Metadata.OfType<RestRouteAttribute>().ToArray();
-            foreach (var call in Calls.Where(call => call.Tool == tool.ProtocolTool.Name))
+            foreach (var call in Calls.Concat(Writes).Where(call => call.Tool == tool.ProtocolTool.Name))
             {
                 call.Requests.Length.ShouldBe(routes.Length, call.Arguments);
                 foreach (var (request, route) in call.Requests.Zip(routes))
@@ -156,13 +156,16 @@ public sealed partial class McpMatrixTests
 
     private static Task<(HttpStatusCode, JsonElement)> Get(AuthHost host, string? token, string path) => Send(host, token, "GET", path, null);
 
-    private static async Task<(HttpStatusCode, JsonElement)> Send(AuthHost host, string? token, string method, string path, string? body)
+    private static async Task<(HttpStatusCode, JsonElement)> Send(
+        AuthHost host, string? token, string method, string path, string? body, string? key = null)
     {
         using var request = new HttpRequestMessage(new(method), path);
         if (body is not null) request.Content = new StringContent(body, Encoding.UTF8, "application/json");
         if (token is not null) request.Headers.Authorization = new("Bearer", token);
+        if (key is not null) request.Headers.Add("Idempotency-Key", key);
         using var response = await host.Http.SendAsync(request);
-        return (response.StatusCode, JsonElement.Parse(await response.Content.ReadAsStringAsync()));
+        var text = await response.Content.ReadAsStringAsync();
+        return (response.StatusCode, text.Length > 0 ? JsonElement.Parse(text) : default);
     }
 
     /// <summary>The handler itself, also for what no tool does: a body, a write, and authorization that reads the body.</summary>
@@ -254,7 +257,7 @@ public sealed partial class McpMatrixTests
     [Fact]
     public async Task ParallelLists_EachGetTheirOwnTools()
     {
-        string[] Works(string identity) => [.. Calls.Where(call => call.Allowed.Contains(identity)).Select(call => call.Tool).Distinct()];
+        string[] Works(string identity) => [.. Calls.Concat(Writes).Where(call => call.Allowed.Contains(identity)).Select(call => call.Tool).Distinct()];
         (string Identity, string[] Tools)[] callers = [("admin", Works("admin")), ("peer", Works("peer")), ("session", Works("session")),
             ("other", Works("workspace")), ("nonmember", Works("nonmember"))];
         callers.Select(caller => caller.Tools.Length).Distinct().Count().ShouldBe(3);
@@ -321,10 +324,22 @@ public sealed partial class McpMatrixTests
     }
 
     // The POST routes that only read.
-    private static readonly string[] Reads = ["list", "search", "query", "representation", "chat", "sessions"];
+    private static readonly string[] Reads = ["list", "search", "query", "representation", "chat", "peers/{peer_id}/sessions"];
+
+    /// <summary>For the tools that change something: whether they can remove or replace what is stored, and whether a repeated call changes nothing more.</summary>
+    private static readonly Dictionary<string, (bool Destructive, bool Idempotent)> Changing = new()
+    {
+        ["peer_create"] = (false, true),
+        ["peer_set_card"] = (true, true),
+        ["session_create"] = (false, true),
+        ["session_add_peers"] = (false, true),
+        ["session_remove_peers"] = (true, true),
+        ["message_add"] = (false, false),
+        ["conclusion_create"] = (false, false),
+    };
 
     [Fact]
-    public void EveryTool_DeclaresAMappedRoute_AndIsAReadOnlyTool()
+    public void EveryTool_DeclaresAMappedRoute_AndSaysWhetherItChangesAnything()
     {
         using var host = McpHost.Create();
         _ = host.Http;
@@ -335,16 +350,21 @@ public sealed partial class McpMatrixTests
         foreach (var tool in tools)
         {
             var name = tool.ProtocolTool.Name;
+            var changes = Changing.TryGetValue(name, out var change);
             foreach (var route in tool.Metadata.OfType<RestRouteAttribute>())
             {
                 routes.ShouldContain(route.Method + " " + route.Template);
-                (route.Method == "GET" || route.Method == "POST" && Reads.Contains(route.Template.Split('/')[^1])).ShouldBeTrue(name);
+                (route.Method == "GET" || route.Method == "POST" && Reads.Any(read => route.Template.EndsWith("/" + read, StringComparison.Ordinal)))
+                    .ShouldBe(!changes, name);
             }
 
             var hints = tool.ProtocolTool.Annotations.ShouldNotBeNull();
             // Each run of the model may answer differently.
-            (hints.ReadOnlyHint, hints.DestructiveHint, hints.IdempotentHint, hints.OpenWorldHint).ShouldBe((true, false, name != "peer_chat", false), name);
+            (hints.ReadOnlyHint, hints.DestructiveHint, hints.IdempotentHint, hints.OpenWorldHint).ShouldBe(
+                changes ? (false, change.Destructive, change.Idempotent, false) : (true, false, name != "peer_chat", false), name);
         }
+
+        Changing.Keys.ShouldBeSubsetOf(tools.Select(tool => tool.ProtocolTool.Name));
 
         var tokens = tools.Single(tool => tool.ProtocolTool.Name == "session_get_context").ProtocolTool.InputSchema
             .GetProperty("properties").GetProperty("tokens");

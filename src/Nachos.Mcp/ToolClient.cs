@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
 
 namespace Nachos.Mcp;
 
@@ -10,7 +11,11 @@ namespace Nachos.Mcp;
 /// </summary>
 public sealed class ToolClient(INachosClient client)
 {
-    internal async Task<T> CallAsync<T>(Func<INachosClient, Task<T>> call)
+    /// <param name="call">The request.</param>
+    /// <param name="renamed">
+    /// A member of the REST body whose argument here has another name, which the caller must read in an error about it.
+    /// </param>
+    internal async Task<T> CallAsync<T>(Func<INachosClient, Task<T>> call, (string Member, string Argument)? renamed = null)
     {
         try
         {
@@ -21,5 +26,11 @@ public sealed class ToolClient(INachosClient client)
             // An unreadable response is an internal failure; a JsonException outside this call means unreadable arguments.
             throw new InvalidOperationException("The Nachos response could not be read.", error);
         }
+        catch (RequestValidationException error) when (renamed is var (member, argument) && error.Errors.Any(e => At(e, member)))
+        {
+            throw new RequestValidationException([.. error.Errors.Select(e => At(e, member) ? e with { Loc = ["body", argument] } : e)], error);
+        }
+
+        static bool At(ValidationError error, string member) => error.Loc is ["body", string name] && name == member;
     }
 }

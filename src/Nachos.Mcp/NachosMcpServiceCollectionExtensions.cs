@@ -54,7 +54,25 @@ public static class NachosMcpServiceCollectionExtensions
         // Set here and not through the SDK's schema options, which would also close the objects inside an argument.
         var schema = JsonObject.Create(tool.ProtocolTool.InputSchema)!;
         schema["additionalProperties"] = false;
+        foreach (var entry in schema["properties"]!.AsObject().Select(argument => argument.Value!["items"]).OfType<JsonObject>())
+        {
+            // The SDK lets the entries of an optional list be null, and what they require too. No tool accepts that.
+            NotNull(entry);
+            foreach (var name in entry["required"]?.AsArray() ?? [])
+            {
+                NotNull(entry["properties"]![name!.GetValue<string>()]!);
+            }
+        }
+
         tool.ProtocolTool.InputSchema = JsonSerializer.SerializeToElement(schema);
         return tool;
+
+        static void NotNull(JsonNode part)
+        {
+            if (part["type"] is JsonArray types)
+            {
+                part["type"] = types.Select(type => type!.GetValue<string>()).Single(type => type != "null");
+            }
+        }
     }
 }

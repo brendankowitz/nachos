@@ -158,6 +158,11 @@ internal static class McpHost
                 "message_id" => seeded.Message1,
                 "conclusion_id" => seeded.Conclusion1,
                 "query" => "tea",
+                "peer_card" => new JsonArray("likes tea"),
+                "peer_ids" => new JsonArray("p1"),
+                "peers" => new JsonArray(new JsonObject { ["peer_id"] = "p1" }),
+                "messages" => new JsonArray(new JsonObject { ["peer_id"] = "p1", ["content"] = "hello again" }),
+                "conclusions" => new JsonArray(new JsonObject { ["content"] = "p1 likes cake", ["observer_id"] = "p1", ["observed_id"] = "p1" }),
                 _ => throw new InvalidOperationException($"{tool.ProtocolTool.Name}.{name}: add a value here."),
             }))));
     }

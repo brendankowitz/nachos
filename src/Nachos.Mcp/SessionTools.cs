@@ -92,4 +92,54 @@ internal sealed class SessionTools(ToolClient client)
             .ConfigureAwait(false);
         return Listing.Entries(new() { ["workspace_id"] = workspace_id, ["session_id"] = session_id }, "messages", found, Listing.Message);
     }
+
+    [McpServerTool(Name = "session_create", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("POST", Routes.Workspace + "/sessions")]
+    [Description("Makes sure that a session exists, and returns it. A session that exists already is returned unchanged, whatever metadata you give; created_at shows when it was created. The peers you give become its members in both cases, as with session_add_peers.")]
+    public async Task<CallToolResult> SessionCreateAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The session id: 1 to 512 letters, digits, underscores or hyphens.")] string session_id,
+        [Description("The peers that take part.")] SessionPeerInput[]? peers = null,
+        [Description("An object to store with a new session.")] JsonObject? metadata = null,
+        CancellationToken cancellationToken = default)
+    {
+        var members = peers is null ? null : SessionPeerInput.Map(peers);
+        var session = await client.CallAsync(c =>
+            c.GetOrCreateSessionAsync(workspace_id, session_id, metadata, peers: members, ct: cancellationToken), renamed: ("id", "session_id"))
+            .ConfigureAwait(false);
+        return ToolResult.Success(new JsonObject
+        {
+            ["workspace_id"] = workspace_id,
+            ["session_id"] = session.Id,
+            ["is_active"] = session.IsActive,
+            ["created_at"] = session.CreatedAt,
+        });
+    }
+
+    [McpServerTool(Name = "session_add_peers", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("POST", Routes.Session + "/peers")]
+    [Description("Adds peers to a session. For a peer that is a member already, the observe settings you give replace the ones it has in this session, and a setting you leave out goes back to its default.")]
+    public async Task<CallToolResult> SessionAddPeersAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The session id.")] string session_id,
+        [Description("The peers to add.")] SessionPeerInput[] peers,
+        CancellationToken cancellationToken = default)
+    {
+        var members = SessionPeerInput.Map(peers);
+        await client.CallAsync(c => c.AddSessionPeersAsync(workspace_id, session_id, members, cancellationToken)).ConfigureAwait(false);
+        return ToolResult.Success(new JsonObject { ["workspace_id"] = workspace_id, ["session_id"] = session_id });
+    }
+
+    [McpServerTool(Name = "session_remove_peers", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
+    [RestRoute("DELETE", Routes.Session + "/peers")]
+    [Description("Ends the membership of peers in a session. A peer's past stays: its messages, what was concluded from them, and its view of the messages sent while it was a member. A peer that is not a member is ignored.")]
+    public async Task<CallToolResult> SessionRemovePeersAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The session id.")] string session_id,
+        [Description("The ids of the peers to remove.")] string[] peer_ids,
+        CancellationToken cancellationToken = default)
+    {
+        await client.CallAsync(c => c.RemoveSessionPeersAsync(workspace_id, session_id, peer_ids, cancellationToken)).ConfigureAwait(false);
+        return ToolResult.Success(new JsonObject { ["workspace_id"] = workspace_id, ["session_id"] = session_id });
+    }
 }
