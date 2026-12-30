@@ -1124,6 +1124,8 @@ The MCP server uses `ModelContextProtocol.AspNetCore`, hosted in `Nachos.Api` at
 
 Until M7, the upstream TS MCP server is run against Nachos as a conformance client.
 
+Δ (M7) **Not built yet:** the tools for workspace chat, session clone and scopes. Their REST routes still answer `501`.
+
 Δ (M7) **The stdio host calls Nachos over HTTP.** `nachos mcp --server <url>` runs on the user's machine and reaches Nachos only through `NachosHttpClient`, with the caller's own key from `NACHOS_API_KEY`. The first design ran it in-process against `INachosClient`, on the data layer. That is dropped for two reasons: a developer's machine must hold no database access, and the REST API must authorize every call. As built:
 
 - **Same tools.** Both hosts register the tools with `AddNachosMcp`, so names, texts, limits and error codes are the same. `--enable-deletes` and `--enable-dreams` stand for `Nachos:Mcp:EnableDeletes` and `EnableDreams`, and are off by default. One difference: `/mcp` lists only the tools that the caller's key type could be allowed, while the stdio host does not read the key and lists them all; the API answers a call that the key does not allow, and the tool result is `unauthorized`.
