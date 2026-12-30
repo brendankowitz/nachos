@@ -18,12 +18,21 @@ internal static class Listing
     public const string LimitText = "The most entries to return.";
     public const string LongPage = " When the page is too long for one result, its last entries are left out and omitted says how many; ask with a smaller size to read them all.";
     public const string LongMatches = " When the result is too long, the weakest matches are left out first and omitted says how many.";
-    // An ignored field widens the answer, so a caller must know.
-    public const string FilterRules = " Any other field is ignored. A field takes a value, or operators: ne and in for all, contains and icontains for text, gt, gte, lt and lte for numbers and times. AND, OR and NOT take lists of filters.";
-    public const string PeerFilters = "A filter object. Fields: id, created_at, metadata." + FilterRules + " Example: {\"metadata\": {\"team\": \"support\"}}.";
-    public const string SessionFilters = "A filter object. Fields: id, peer_id (an active member), is_active, created_at, metadata." + FilterRules + " Example: {\"peer_id\": \"alice\", \"is_active\": true}.";
-    public const string MessageFilters = "A filter object. Fields: id, peer_id, session_id, content, token_count, created_at, metadata." + FilterRules + " Example: {\"peer_id\": \"alice\", \"created_at\": {\"gte\": \"2026-01-01\"}}.";
-    public const string ConclusionFilters = "A filter object. Fields: id, observer_id, observed_id, session_id, level, times_derived, created_at." + FilterRules + " Example: {\"observer_id\": \"alice\", \"level\": {\"in\": [\"explicit\", \"deductive\"]}}.";
+    // Exact for each resource, which a test compares with REST: an ignored field widens the answer, so a caller must know.
+    private const string Ignored = " Any other field is ignored.";
+    private const string Operators = " A field takes a value or operators: ne and in (a list); contains and icontains for text; gt, gte, lt and lte for numbers and times.";
+    private const string Metadata = " metadata takes an object of its keys, each with a value or operators.";
+    private const string Lists = " AND, OR and NOT take lists of filters.";
+    private const string RefusedSources = "source_ids and source_message_ids are refused.";
+    private const string Level = " level takes a level name (explicit, deductive, inductive, contradiction), ne or in.";
+
+    public const string PeerFilters = "A filter object. Fields: id (or peer_id), created_at, metadata." + Ignored + Operators + Metadata + Lists + " Example: {\"metadata\": {\"team\": \"support\"}}.";
+    public const string SessionFilters = "A filter object. Fields: id (or session_id), peer_id (an active member), is_active, created_at, metadata." + Ignored + Operators + " is_active takes true, false or ne." + Metadata + Lists + " Example: {\"peer_id\": \"alice\", \"is_active\": true}.";
+    public const string MessageFilters = "A filter object. Fields: id, peer_id, session_id, content, token_count, created_at, metadata." + Ignored + Operators + Metadata + Lists + " Example: {\"peer_id\": \"alice\", \"created_at\": {\"gte\": \"2026-01-01\"}}.";
+    public const string ConclusionFilters = "A filter object. Fields: id, observer_id, observed_id, session_id, level, times_derived, created_at. " + RefusedSources + Ignored + Operators + Level + Lists + " Example: {\"observer_id\": \"alice\", \"level\": {\"in\": [\"explicit\", \"deductive\"]}}.";
+
+    /// <summary>For a representation, whose observer and observed peer are arguments of the tool.</summary>
+    public const string RepresentationFilters = "A filter object. Fields: id, session_id, level, times_derived, created_at. The peers are set by peer_id and target, so do not filter on observer_id or observed_id. " + RefusedSources + Ignored + Operators + Level + Lists + " Example: {\"level\": {\"in\": [\"explicit\", \"deductive\"]}}.";
 
     public static PageRequest Page(int page, int size, bool reverse = false) => new(page, AtMost(MaxSize, size, "size"), reverse);
 

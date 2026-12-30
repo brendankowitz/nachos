@@ -2,10 +2,12 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Server;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Filtering;
 using Nachos.Api.Tests.Auth;
 using Nachos.Core.Memory;
 using Nachos.Testing;
@@ -101,6 +103,90 @@ public sealed class McpReadToolTests
         }
 
         logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
+    }
+
+    private static ResourceKind FilterKind(string tool) => tool switch
+    {
+        "peer_list" => ResourceKind.Peer,
+        "session_list" => ResourceKind.Session,
+        "workspace_search" or "peer_search" or "session_search" or "message_list" => ResourceKind.Message,
+        "conclusion_list" or "conclusion_query" or "peer_get_representation" => ResourceKind.Conclusion,
+        _ => throw new InvalidOperationException($"{tool}: say what its filters select."),
+    };
+
+    /// <summary>The operators the text allows for a type of field; is_active, level and metadata have a sentence of their own.</summary>
+    private static string[] Operators(FieldType type) => type switch
+    {
+        FieldType.Text => ["ne", "in", "contains", "icontains"],
+        FieldType.Number or FieldType.Timestamp => ["ne", "in", "gt", "gte", "lt", "lte"],
+        FieldType.Boolean => ["ne"],
+        FieldType.Level => ["ne", "in"],
+        _ => [],
+    };
+
+    private static JsonNode Value(FieldType type) => type switch
+    {
+        FieldType.Number => 1,
+        FieldType.Timestamp => "2026-01-01",
+        FieldType.Boolean => true,
+        FieldType.Level => "explicit",
+        _ => "x",
+    };
+
+    [Fact]
+    public async Task TheFilterTexts_AreTrue_ForEachResource()
+    {
+        using var host = McpHost.Create();
+        var seeded = await host.SeedAll();
+        foreach (var tool in With(host, "filters"))
+        {
+            var name = tool.ProtocolTool.Name;
+            var kind = FilterKind(name);
+            var text = Argument(tool, "filters").GetProperty("description").GetString()!;
+            var fields = ResourceFields.For(kind);
+            var named = Regex.Match(text, @"Fields: (.*?)\.").Groups[1].Value.Replace(" (an active member)", "", StringComparison.Ordinal)
+                .Replace("(or ", ", ", StringComparison.Ordinal).Replace(")", "", StringComparison.Ordinal)
+                .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList();
+            if (name == "peer_get_representation")
+            {
+                text.ShouldContain("do not filter on observer_id or observed_id");
+                named.AddRange(["observer_id", "observed_id"]);
+            }
+
+            named.ShouldBe(fields.Keys, ignoreOrder: true, name);
+            text.ShouldContain("Any other field is ignored.");
+            foreach (var refused in ResourceFields.UnsupportedFor(kind))
+            {
+                text.ShouldContain(refused);
+                (await Filtered(refused, "x")).ShouldBeFalse($"{name} {refused}");
+            }
+
+            text.Contains(" are refused", StringComparison.Ordinal).ShouldBe(ResourceFields.UnsupportedFor(kind).Count > 0);
+            text.Contains("is_active takes true, false or ne.", StringComparison.Ordinal).ShouldBe(fields.ContainsKey("is_active"));
+            text.Contains("metadata takes an object of its keys", StringComparison.Ordinal).ShouldBe(fields.ContainsKey("metadata"));
+            text.Contains("level takes a level name (explicit, deductive, inductive, contradiction), ne or in.", StringComparison.Ordinal)
+                .ShouldBe(fields.ContainsKey("level"));
+            (await Filtered("no_such_field", "x")).ShouldBeTrue(name);
+            foreach (var (field, definition) in fields)
+            {
+                var value = definition.Type == FieldType.Metadata ? new JsonObject { ["key"] = "x" } : Value(definition.Type);
+                (await Filtered(field, value)).ShouldBeTrue($"{name} {field}");
+                foreach (var op in new[] { "ne", "in", "contains", "icontains", "gt", "gte", "lt", "lte" })
+                {
+                    // On metadata as a whole one operator works, which the text need not mention.
+                    if (definition.Type == FieldType.Metadata && op == "contains") continue;
+                    JsonNode operand = op == "in" ? new JsonArray(Value(definition.Type)) : Value(definition.Type);
+                    (await Filtered(field, new JsonObject { [op] = operand })).ShouldBe(Operators(definition.Type).Contains(op), $"{name} {field} {op}");
+                }
+            }
+
+            async Task<bool> Filtered(string field, JsonNode value)
+            {
+                var arguments = McpHost.Required(tool, seeded);
+                arguments["filters"] = new JsonObject { [field] = value.DeepClone() };
+                return Code(await Call(host, name, arguments)) == "ok";
+            }
+        }
     }
 
     [Fact]

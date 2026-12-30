@@ -110,7 +110,7 @@ internal sealed class PeerTools(ToolClient client)
         [Description("Use only what was stated in this session.")] string? session_id = null,
         [Description(SearchText)] string? search_query = null,
         [Description(MaxConclusionsText), Range(1, 100)] int? max_conclusions = null,
-        [Description(Listing.ConclusionFilters)] JsonObject? filters = null,
+        [Description(Listing.RepresentationFilters)] JsonObject? filters = null,
         CancellationToken cancellationToken = default)
     {
         var request = new PeerRepresentationGet(session_id, target, search_query, MaxConclusions: max_conclusions, Filters: filters);
