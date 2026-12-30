@@ -267,6 +267,36 @@ public sealed class DreamAgentLoopTests
     }
 
     [Fact]
+    public async Task AReadAndADeleteInOneReplyDoNotCountAsRead()
+    {
+        // The model writes both calls before it has seen either result.
+        using var kit = new DreamLoopKit();
+        using var f = await new MemoryFixture(kit.Counter).SeedAsync();
+        var old = await f.AddAsync("alice likes tea");
+        var newer = await f.AddAsync("alice likes coffee now");
+        var staged = new DreamStagedChanges();
+        var budget = new InputBudget(100_000);
+        List<AIFunction> tools =
+        [
+            .. DreamToolKit.Toolset(f).For(DreamAgentLoop.DeductionAgent, kit.Context, budget, []),
+            new DeleteConclusionsTool(f.Conclusions, kit.Context, staged, maxDeletions: 25),
+        ];
+        var deletion = DreamArgs.Deletions(DreamArgs.Deletion(old.PublicId, newer.PublicId));
+        kit.Chat.EnqueueToolCalls(
+                (DreamToolNames.GetRecentConclusions, new JsonObject()),
+                (DreamToolNames.DeleteConclusions, deletion))
+            .EnqueueToolCall(DreamToolNames.DeleteConclusions, (JsonObject)deletion.DeepClone())
+            .EnqueueText("done");
+
+        await kit.RunAsync(tools: tools, budget: budget);
+
+        ResultsSent(kit.Chat.Requests[1]).Last().ShouldBeOfType<string>().ShouldContain("has not been read");
+        // Once the read has been sent to the model, the same deletion is staged.
+        ResultsSent(kit.Chat.Requests[2]).ShouldHaveSingleItem().ShouldBeOfType<string>().ShouldNotContain("error");
+        staged.TombstonedConclusionIds.ShouldBe([old.PublicId]);
+    }
+
+    [Fact]
     public async Task ChargesInputBudget()
     {
         using var kit = new DreamLoopKit();
