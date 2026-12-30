@@ -138,6 +138,9 @@ internal static class McpCommands
                 handler.UseProxy = !address.IsLoopback;
                 // A slow answer is waited for, a server that cannot be reached is not.
                 handler.ConnectTimeout = ConnectTimeout;
+                // Each request has a connection of its own. One that is kept can die unnoticed, as when the machine sleeps, and the
+                // next request on it would wait for its whole limit.
+                handler.PooledConnectionIdleTimeout = TimeSpan.Zero;
             })
             .AddHttpMessageHandler(provider => new BoundedAnswerHandler(provider.GetRequiredService<IOptions<McpServerOptions>>()));
         services.AddScoped(provider => new ToolClient(provider.GetRequiredService<NachosHttpClient>()));

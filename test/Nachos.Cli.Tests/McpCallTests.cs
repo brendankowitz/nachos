@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
@@ -153,6 +154,39 @@ public sealed class McpCallTests
 
         attempts.ShouldBe(3);
         answer.GetRawText().ShouldBe("""{"code":"unavailable","detail":"The answer did not come in time. Try again later."}""");
+    }
+
+    // As after the machine has slept: nothing tells that the other end is gone.
+    [Fact]
+    public async Task AConnectionThatDiedSilentlyAfterACall_IsNotUsedForTheNext()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var stop = new CancellationTokenSource();
+        var open = new ConcurrentQueue<TcpClient>();
+        var serving = Task.Run(async () =>
+        {
+            while (true)
+            {
+                var connection = await listener.AcceptTcpClientAsync(stop.Token);
+                open.Enqueue(connection);
+                await connection.GetStream().ReadAtLeastAsync(new byte[4096], 1, cancellationToken: stop.Token);
+                // One answer, and then silence with the connection open.
+                await connection.GetStream().WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {NoPeers.Length}\r\n\r\n{NoPeers}"), stop.Token);
+            }
+        });
+        await using (var session = await Session.Open($"http://{listener.LocalEndpoint}", _ => { }, TimeSpan.FromSeconds(5)))
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var answer = await session.ListPeers("A");
+                answer.TryGetProperty("total", out _).ShouldBeTrue(answer.ToString());
+            }
+        }
+
+        await stop.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => serving);
+        foreach (var connection in open) connection.Dispose();
     }
 
     // The fifth call waits as long as a call may take before it has its place.
