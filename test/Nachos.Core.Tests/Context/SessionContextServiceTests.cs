@@ -5,9 +5,13 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Core.Context;
 using Nachos.Core.Llm;
+using Nachos.Core.Memory;
 using Nachos.Core.Tests.Memory;
 using Nachos.Core.Tests.Search;
+using Nachos.Core.Tokens;
+using Nachos.Core.Validation;
 using Shouldly;
 using static Nachos.Core.Tests.Context.ContextKit;
 
@@ -178,6 +182,24 @@ public sealed class SessionContextServiceTests
         f.Service.GetSessionContextAsync(W, "S1", new SessionContextQuery(PeerTarget: "a", Scope: "s")).IsFaulted.ShouldBeTrue();
         f.Service.GetSessionContextAsync(W, "S1", null!).IsFaulted.ShouldBeTrue();
         f.Service.GetSessionSummariesAsync(W, "bad id!").IsFaulted.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task ASearchQueryGivenDirectly_EmbedsNoMoreThanTheLongestQuery()
+    {
+        var generator = new TokenLimitedEmbeddingGenerator(EmbeddingChunking.DefaultMaxTokens);
+        using var f = await new MemoryFixture().SeedAsync();
+        await f.AddAsync("likes tea");
+        var service = new SessionContextService(
+            f.Store, f.PeerContext, new RepresentationBuilder(f.Store, generator), new TiktokenTokenCounter(),
+            chunker: new MessageChunker(EmbeddingChunking.Cl100kBase(), EmbeddingChunking.DefaultMaxTokens));
+        var query = new RepresentationQuery(SearchQuery: "x" + new string(' ', 12_000));
+
+        await service.GetContextAsync(MemoryFixture.W, "S1",
+            new SessionContextRequest(1_000, false, new ContextRepresentation("bob", "alice", query, null)),
+            VisibilityPolicy.Unrestricted, default);
+
+        generator.Inputs.ShouldHaveSingleItem().Length.ShouldBeLessThanOrEqualTo(InputLimits.MaxQueryCharacters);
     }
 
     [Fact]

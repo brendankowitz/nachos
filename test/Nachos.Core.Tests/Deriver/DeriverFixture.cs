@@ -34,7 +34,8 @@ internal sealed class DeriverFixture : IDisposable
     public DeriverFixture(
         Action<NachosBuilder>? configureAi = null,
         Action<NachosOptions>? configureOptions = null,
-        Func<IMemoryStore, IMemoryStore>? decorateStore = null)
+        Func<IMemoryStore, IMemoryStore>? decorateStore = null,
+        Nachos.Core.Tokens.ITokenCounter? counter = null)
     {
         Store = new InMemoryMemoryStore(Clock);
         var services = new ServiceCollection();
@@ -43,6 +44,11 @@ internal sealed class DeriverFixture : IDisposable
         services.AddSingleton<IConfiguration>(new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { ["Llm:Profiles:default:Model"] = "scripted" })
             .Build());
+        if (counter is not null)
+        {
+            services.AddSingleton(counter);
+        }
+
         services.AddNachos(builder =>
         {
             builder.UseInMemory();

@@ -13,6 +13,30 @@ public sealed class O200kWorkTests
     private static readonly O200kTokenizer Tokenizer = CreateTokenizer();
 
     [Fact]
+    public void ACancellationAtTheLastCheck_IsObserved()
+    {
+        // A text this short is checked before its first piece and after its last one.
+        using var cancel = new CancellationTokenSource();
+        var checks = 0;
+        var work = new TokenizerWork(cancel.Token)
+        {
+            Checkpoint = () =>
+            {
+                if (++checks == 2)
+                {
+                    cancel.Cancel();
+                }
+            },
+        };
+
+        Should.Throw<OperationCanceledException>(() => Tokenizer.Encode("hello there", ids: null, work));
+    }
+
+    [Fact]
+    public void LettersEndAtTheLastLowerCaseOrOtherLetter_WhenNoneFollowsTheCapitals() =>
+        PreTokenizer.NextEnd("\u4e2dAB"u8, 0, new TokenizerWork()).ShouldBe(3);
+
+    [Fact]
     public void TokenIds_MatchTheReferenceTokenizer()
     {
         var different = O200kReferenceTests.Cases().Where(item => !Encode(item.Text).SequenceEqual(item.Ids)).ToList();

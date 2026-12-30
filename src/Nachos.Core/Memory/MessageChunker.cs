@@ -1,5 +1,6 @@
 using Microsoft.ML.Tokenizers;
 using Nachos.Core.Llm;
+using Nachos.Core.Validation;
 
 namespace Nachos.Core.Memory;
 
@@ -59,20 +60,35 @@ public sealed class MessageChunker
     }
 
     /// <summary>
-    /// The first chunk of <paramref name="content"/>, or null when it is blank, reading only as far into it as that chunk
-    /// needs. A query is embedded as its first chunk alone, so the rest of a long one is never tokenized.
+    /// A first chunk of <paramref name="content"/>, or null when it is blank, reading only as far into it as that chunk
+    /// needs and never past <see cref="InputLimits.MaxQueryCharacters"/> characters. A query is embedded as this alone, so
+    /// the rest of a long one is never tokenized.
     /// </summary>
-    public string? FirstChunk(string content) => FirstChunk(content, out _);
+    /// <remarks>
+    /// It is usually the first of <see cref="Chunk(string)"/>. It need not be: a normalizing (BERT) tokenizer can cut a
+    /// prefix differently from the whole text, and content past the cap is not read. An embedding query needs no exact
+    /// boundary.
+    /// </remarks>
+    public string? FirstChunk(string content, CancellationToken cancellationToken = default) =>
+        FirstChunk(content, out _, cancellationToken);
 
-    internal string? FirstChunk(string content, out int charactersRead)
+    internal string? FirstChunk(string content, out int charactersRead, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(content);
-        // A chunk the token limit cut would be cut the same way with more text after it; until then, take twice as much.
-        for (var length = (int)Math.Min(content.Length, _chunkTokens * 8L); ; length = (int)Math.Min(content.Length, length * 2L))
+        if (content.Length > InputLimits.MaxQueryCharacters)
         {
+            // So that leading white space alone does not read as blank.
+            content = content.TrimStart();
+        }
+
+        var most = Math.Min(content.Length, InputLimits.MaxQueryCharacters);
+        // A chunk the token limit cut is taken; until then, take twice as much.
+        for (var length = (int)Math.Min(most, _chunkTokens * 8L); ; length = (int)Math.Min(most, length * 2L))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             charactersRead = length < content.Length && char.IsHighSurrogate(content[length - 1]) ? length - 1 : length;
             var chunks = Chunk(content[..charactersRead], firstOnly: true, out var cut);
-            if (cut || length == content.Length)
+            if (cut || length == most)
             {
                 return chunks.Count == 0 ? null : chunks[0];
             }

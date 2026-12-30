@@ -3,6 +3,7 @@ using Microsoft.ML.Tokenizers;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
 using Nachos.Core.Tokens;
+using Nachos.Core.Validation;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Memory;
@@ -47,6 +48,56 @@ public sealed class MessageChunkerTests
         first.ShouldBe(chunker.Chunk(content)[0]);
         charactersRead.ShouldBeLessThanOrEqualTo(atMost);
     }
+
+    [Theory]
+    [InlineData("", "-")]
+    [InlineData("", "=")]
+    [InlineData("", "*")]
+    [InlineData("", "_")]
+    [InlineData("", "#")]
+    [InlineData("", ".")]
+    [InlineData("", "/")]
+    [InlineData("x", " ")]
+    public void FirstChunk_NeverReadsPastTheLongestQuery(string head, string unit)
+    {
+        var content = head + string.Concat(Enumerable.Repeat(unit, 200_000));
+
+        var first = new MessageChunker(Chunking, 512).FirstChunk(content, out var charactersRead);
+
+        // Each pass doubles up to this, so all passes together read under twice as much.
+        charactersRead.ShouldBeLessThanOrEqualTo(InputLimits.MaxQueryCharacters);
+        content.ShouldStartWith(first.ShouldNotBeNull());
+    }
+
+    [Fact]
+    public void FirstChunk_PastTheCap_SkipsLeadingWhiteSpace_AndKeepsCharactersWhole()
+    {
+        var chunker = new MessageChunker(Chunking, 50);
+        chunker.FirstChunk(new string(' ', 20_000) + "late").ShouldBe("late");
+
+        var emoji = "a" + string.Concat(Enumerable.Repeat("\U0001F600", 1_000));
+        chunker.FirstChunk(emoji, out var charactersRead);
+
+        // The first window of 400 characters would end inside a pair.
+        charactersRead.ShouldBe(399);
+    }
+
+    [Fact]
+    public void FirstChunk_WithANormalizingTokenizer_StopsOnceTheTokenLimitCutsIt()
+    {
+        var chunker = new MessageChunker(new EmbeddingChunking(LocalTokenizer(), 256), 50);
+        var content = "Start Here. " + string.Concat(Enumerable.Repeat("Word ", 1_500));
+
+        var first = chunker.FirstChunk(content, out var charactersRead);
+
+        first.ShouldBe(chunker.Chunk(content)[0]);
+        charactersRead.ShouldBeLessThanOrEqualTo(800);
+    }
+
+    [Fact]
+    public void FirstChunk_OfACancelledCall_ReadsNothing() =>
+        Should.Throw<OperationCanceledException>(() =>
+            new MessageChunker(Chunking, 50).FirstChunk("hello", new CancellationToken(canceled: true)));
 
     [Fact]
     public void FirstChunk_OfShortOrBlankContent()

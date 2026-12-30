@@ -70,7 +70,7 @@ public sealed partial class SessionContextService(
             : null;
         var messages = await ReserveMessagesAsync(
             workspaceName, sessionName, summary?.CoversThroughSeq ?? 0, policy, budget, ct).ConfigureAwait(false);
-        return Enforce(new AssembledContext(messages, summary, representation, card), request.Tokens);
+        return Enforce(new AssembledContext(messages, summary, representation, card), request.Tokens, ct);
     }
 
     /// <summary>The session's current summaries, short before long; empty when the policy hides the session.</summary>
@@ -94,7 +94,7 @@ public sealed partial class SessionContextService(
             card = leading.Count == 0 ? null : leading;
         }
 
-        var cardTokens = card?.Sum(tokenCounter.Count) ?? 0;
+        var cardTokens = card?.Sum(entry => tokenCounter.Count(entry, ct)) ?? 0;
         if (cardTokens > budget.PeerShare)
         {
             card = null;
@@ -120,7 +120,7 @@ public sealed partial class SessionContextService(
             return ("", 0);
         }
 
-        var query = peers.Query with { SearchQuery = EmbeddableText(peers.Query.SearchQuery) };
+        var query = peers.Query with { SearchQuery = EmbeddableText(peers.Query.SearchQuery, ct) };
         var ranked = await representations.RankAsync(workspaceName, peers.ObserverName, peers.ObservedName, policy, query, ct)
             .ConfigureAwait(false);
         var whole = Render(ranked.Count);
@@ -151,7 +151,7 @@ public sealed partial class SessionContextService(
         (string Text, int Tokens) Render(int count)
         {
             var text = ranked.Format(count);
-            return (text, tokenCounter.Count(text));
+            return (text, tokenCounter.Count(text, ct));
         }
     }
 
@@ -159,8 +159,8 @@ public sealed partial class SessionContextService(
     /// The search query as it is embedded: only its first chunk when the embedding model's chunker is registered, because
     /// the model rejects a longer input as a client error, which no retry can fix.
     /// </summary>
-    private string? EmbeddableText(string? searchQuery) =>
-        searchQuery is null ? null : chunker?.FirstChunk(searchQuery) ?? searchQuery;
+    private string? EmbeddableText(string? searchQuery, CancellationToken ct) =>
+        searchQuery is null ? null : chunker?.FirstChunk(searchQuery, ct) ?? searchQuery;
 
     private async Task<SummaryRecord?> ReserveSummaryAsync(
         string workspaceName, string sessionName, VisibilityPolicy policy, ContextBudget budget, CancellationToken ct)
@@ -175,7 +175,7 @@ public sealed partial class SessionContextService(
         foreach (var kind in PreferredSummaries)
         {
             var summary = summaries.FirstOrDefault(s => s.Kind == kind);
-            var tokens = summary is null ? 0 : tokenCounter.Count(summary.Content);
+            var tokens = summary is null ? 0 : tokenCounter.Count(summary.Content, ct);
             if (summary is not null && tokens <= share)
             {
                 Reserve(budget, tokens);
@@ -228,7 +228,7 @@ public sealed partial class SessionContextService(
         {
             foreach (var message in newestFirst)
             {
-                if (message.Seq <= coveredThroughSeq || !budget.TryReserve(tokenCounter.Count(message.Content)))
+                if (message.Seq <= coveredThroughSeq || !budget.TryReserve(tokenCounter.Count(message.Content, ct)))
                 {
                     return false;
                 }
@@ -240,16 +240,16 @@ public sealed partial class SessionContextService(
         }
     }
 
-    private AssembledContext Enforce(AssembledContext context, int tokens)
+    private AssembledContext Enforce(AssembledContext context, int tokens, CancellationToken ct)
     {
-        var total = context.ContentTokens(tokenCounter);
+        var total = context.ContentTokens(tokenCounter, ct);
         if (total <= tokens)
         {
             return context;
         }
 
         LogOverBudget(_logger, total, tokens);
-        var messageTokens = context.Messages.Select(m => tokenCounter.Count(m.Content)).ToArray();
+        var messageTokens = context.Messages.Select(m => tokenCounter.Count(m.Content, ct)).ToArray();
         var dropped = 0;
         for (; dropped < messageTokens.Length && total > tokens; dropped++)
         {
@@ -262,12 +262,12 @@ public sealed partial class SessionContextService(
             context = context with { Summary = null };
         }
 
-        if (context.ContentTokens(tokenCounter) > tokens)
+        if (context.ContentTokens(tokenCounter, ct) > tokens)
         {
             context = context with { PeerCard = null };
         }
 
-        return context.ContentTokens(tokenCounter) > tokens ? context with { Representation = "" } : context;
+        return context.ContentTokens(tokenCounter, ct) > tokens ? context with { Representation = "" } : context;
     }
 
     private static void Reserve(ContextBudget budget, int tokens)

@@ -19,6 +19,12 @@ public sealed class TiktokenTokenCounter : ITokenCounter
         return Tokenizer.CountTokens(text);
     }
 
+    public int Count(string text, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return Tokenizer.CountTokens(text, cancellationToken);
+    }
+
     private static O200kTokenizer CreateTokenizer()
     {
         using var resource = Assembly.Load("Microsoft.ML.Tokenizers.Data.O200kBase")

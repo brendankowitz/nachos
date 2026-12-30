@@ -4,13 +4,17 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
+using Nachos.Core.Configuration;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
+using Nachos.Core.Search;
 using Nachos.Core.Tests.Deriver;
 using Nachos.Core.Tests.Memory;
+using Nachos.Core.Validation;
 using Nachos.DataLayer.InMemory;
 using Shouldly;
 
@@ -187,6 +191,20 @@ public sealed class HybridSearchTests
 
         found.Select(m => m.Content).ShouldBe(["I like lemons"]);
         generator.Inputs.ShouldContain(input => input.StartsWith("citrus", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ASearchCalledDirectly_EmbedsNoMoreThanTheLongestQuery()
+    {
+        var generator = new TokenLimitedEmbeddingGenerator(EmbeddingChunking.DefaultMaxTokens);
+        var chunker = new MessageChunker(EmbeddingChunking.Cl100kBase(), EmbeddingChunking.DefaultMaxTokens);
+        using var f = await new MemoryFixture().SeedAsync();
+        var service = new HybridSearchService(f.Store, Options.Create(new NachosOptions()), generator, chunker);
+
+        await service.SearchAsync(new MessageSearchRequest(W, new MessageSearchScope.Workspace(), null), "x" + new string(' ', 12_000), 10,
+            VisibilityPolicy.Unrestricted, default);
+
+        generator.Inputs.ShouldHaveSingleItem().Length.ShouldBeLessThanOrEqualTo(InputLimits.MaxQueryCharacters);
     }
 
     [Fact]
