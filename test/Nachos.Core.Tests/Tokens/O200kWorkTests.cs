@@ -32,6 +32,20 @@ public sealed class O200kWorkTests
         different.ShouldBeEmpty();
     }
 
+    // Some boundaries leave the ids unchanged with this vocabulary, so the vectors cannot see them: U+017F (long s)
+    // folds to s in a contraction, which the pattern takes together with the word before it.
+    [Theory]
+    [InlineData("a'sb", "a's")]
+    [InlineData("a'\u017fb", "a'\u017f")]
+    [InlineData("a'LLb", "a'LL")]
+    [InlineData("a'xb", "a")]
+    public void APiece_TakesItsContraction(string text, string first)
+    {
+        var end = PreTokenizer.NextEnd(Encoding.UTF8.GetBytes(text), 0, new TokenizerWork());
+
+        end.ShouldBe(Encoding.UTF8.GetByteCount(first));
+    }
+
     // Runs that make one long piece, or that a splitter could rescan over and over.
     [Theory]
     [InlineData("\u4e2d")]

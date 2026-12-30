@@ -39,6 +39,11 @@ POOLS = [
 
 def cases():
     rng = random.Random(20261230)
+    # Each contraction, in each case, with a word before it and after it; U+017F (long s) folds to s.
+    for suffix in ["s", "t", "re", "ve", "m", "ll", "d", "\u017f", "x", "r", "l", "v"]:
+        for spelled in sorted({suffix, suffix.upper(), suffix.capitalize()}):
+            for text in (f"a'{spelled}", f"IT'{spelled}b", f" x'{spelled} y", f"\u4e2d'{spelled}"):
+                yield text
     for _ in range(3000):
         chosen = rng.sample(POOLS, rng.randint(1, 5))
         yield "".join(rng.choice(rng.choice(chosen)) * (rng.randint(2, 12) if rng.random() < 0.08 else 1)
