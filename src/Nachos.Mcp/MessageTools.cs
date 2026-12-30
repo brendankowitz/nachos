@@ -53,7 +53,7 @@ internal sealed class MessageTools(ToolClient client)
     public async Task<CallToolResult> MessageAddAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The session id.")] string session_id,
-        [Description("The messages, 1 to 100.")] MessageInput[] messages,
+        [Description("The messages."), Length(1, 100)] MessageInput[] messages,
         [Description("A text of your choice, 1 to 255 ASCII characters, that names this call and no other in the workspace. Within 24 hours, the same call with the same key stores nothing more and gives the same result; another call with that key is refused.")] string? idempotency_key = null,
         CancellationToken cancellationToken = default)
     {

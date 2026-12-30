@@ -69,7 +69,7 @@ internal sealed class ConclusionTools(ToolClient client)
     [Description("Stores conclusions that you state yourself, instead of having them drawn from messages: all of them or, if one is refused, none. The peers and sessions they name must exist. Repeating the call stores them again. The result gives the ids in the order of your list, not the text.")]
     public async Task<CallToolResult> ConclusionCreateAsync(
         [Description("The workspace id.")] string workspace_id,
-        [Description("The conclusions, 1 to 100.")] ConclusionInput[] conclusions,
+        [Description("The conclusions."), Length(1, 100)] ConclusionInput[] conclusions,
         CancellationToken cancellationToken = default)
     {
         ConclusionCreate[] batch = [.. ToolInputs.Entries(conclusions, "conclusions")

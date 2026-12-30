@@ -138,57 +138,6 @@ public sealed class McpWriteToolTests
             });
         }
     }
-
-    // The descriptions name REST's own limits, and a batch of the largest size gives an id for each entry, in order.
-    [Fact]
-    public async Task ABatch_HoldsAsMuchAsTheDescriptionsSay()
-    {
-        using var host = McpHost.Create();
-        await host.SeedAll();
-        var admin = host.Rest(AuthHost.Key("admin"));
-
-        var added = await Call(host, "message_add", Messages(100, 10));
-        Code(added).ShouldBe("ok");
-        var messages = added.GetProperty("structuredContent").GetProperty("messages").EnumerateArray().ToArray();
-        messages.Length.ShouldBe(100);
-        for (var i = 0; i < 100; i += 33)
-        {
-            (await admin.GetMessageAsync("A", "s1", messages[i].GetProperty("id").GetString()!)).Content.ShouldStartWith($"{i} ");
-        }
-
-        Code(await Call(host, "message_add", Messages(101, 10))).ShouldStartWith("invalid: body.messages: ");
-        Code(await Call(host, "message_add", Messages(1, 25_000))).ShouldBe("ok");
-        Code(await Call(host, "message_add", Messages(1, 25_001))).ShouldStartWith("invalid: ");
-        (await admin.ListMessagesAsync("A", "s1", null, new())).Total.ShouldBe(102);
-
-        var stated = await Call(host, "conclusion_create", Conclusions(100, 10));
-        Code(stated).ShouldBe("ok");
-        var conclusions = stated.GetProperty("structuredContent").GetProperty("conclusions").EnumerateArray().ToArray();
-        conclusions.Length.ShouldBe(100);
-        for (var i = 0; i < 100; i += 33)
-        {
-            (await admin.GetConclusionAsync("A", conclusions[i].GetProperty("id").GetString()!)).Content.ShouldStartWith($"{i} ");
-        }
-
-        Code(await Call(host, "conclusion_create", Conclusions(101, 10))).ShouldStartWith("invalid: body.conclusions: ");
-        Code(await Call(host, "conclusion_create", Conclusions(1, 65_535))).ShouldBe("ok");
-        Code(await Call(host, "conclusion_create", Conclusions(1, 65_536))).ShouldStartWith("invalid: ");
-        (await admin.ListConclusionsAsync("A", null, new())).Total.ShouldBe(105);
-
-        static string Text(int i, int length) => $"{i} ".PadRight(length, 'x');
-        static JsonObject Messages(int count, int length) => new()
-        {
-            ["workspace_id"] = "A", ["session_id"] = "s1",
-            ["messages"] = new JsonArray([.. Enumerable.Range(0, count).Select(i => new JsonObject { ["peer_id"] = "p1", ["content"] = Text(i, length) })]),
-        };
-        static JsonObject Conclusions(int count, int length) => new()
-        {
-            ["workspace_id"] = "A",
-            ["conclusions"] = new JsonArray([.. Enumerable.Range(0, count).Select(i =>
-                new JsonObject { ["observer_id"] = "p1", ["observed_id"] = "p1", ["content"] = Text(i, length) })]),
-        };
-    }
-
     [Theory]
     [InlineData("peer_create", "A peer that exists already is returned unchanged")]
     [InlineData("peer_set_card", "Entries you leave out are gone")]

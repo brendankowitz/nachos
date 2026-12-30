@@ -443,4 +443,61 @@ public sealed class McpWriteTextTests
             .ShouldBe(time is null ? now : DateTimeOffset.Parse(time, CultureInfo.InvariantCulture));
         Text(host, "message_add", "messages.created_at").ShouldEndWith("; now when omitted. A time without an offset is read in the server's time zone.");
     }
+
+    /// <summary>What the texts say of a batch is what REST accepts, and its result gives an id for each entry, in order.</summary>
+    [Theory]
+    [InlineData("message_add", "messages", """{"workspace_id":"A","session_id":"s1"}""", """{"peer_id":"p1"}""")]
+    [InlineData("conclusion_create", "conclusions", """{"workspace_id":"A"}""", """{"observer_id":"p1","observed_id":"p1"}""")]
+    public async Task ABatch_HoldsWhatItsSchemaSays_AndIsStoredWholeInOrder(string tool, string list, string arguments, string entry)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var schema = Schema(host, tool, list);
+        var (least, most) = (schema.GetProperty("minItems").GetInt32(), schema.GetProperty("maxItems").GetInt32());
+        var longest = Number(Text(host, tool, list + ".content"), @"([\d,]+) characters\.");
+        var stored = await Stored();
+
+        var ids = (await Ok(host, tool, Batch(most, 10))).GetProperty(list).EnumerateArray().Select(item => item.GetProperty("id").GetString()!).ToArray();
+
+        ids.Length.ShouldBe(most);
+        for (var i = 0; i < most; i += 33) (await Content(ids[i])).ShouldStartWith($"{i} ");
+        await Ok(host, tool, Batch(least, longest));
+        (await Stored()).ShouldBe(stored + most + least);
+
+        await Refused(Batch(most + 1, 10));
+        await Refused(Batch(least - 1, 10));
+        await Refused(Batch(1, longest + 1));
+        // One bad entry after a good one: none is stored.
+        await Refused(Batch(2, 10, longest + 1));
+        (await Stored()).ShouldBe(stored + most + least);
+        Text(host, tool).ShouldContain(": all of them or, if one is refused, none.");
+        Text(host, tool).ShouldMatch(tool == "message_add" ? "^Adds messages to a session, in the order given:" : "ids in the order of your list");
+
+        async Task Refused(string batch)
+        {
+            var error = (await Call(host, tool, batch)).GetProperty("structuredContent");
+            // REST's own words, not a second set of rules.
+            error.GetProperty("code").GetString().ShouldBe("invalid");
+            error.GetProperty("detail").GetString()!.ShouldStartWith("body." + list);
+        }
+
+        string Batch(int count, int length, int? last = null)
+        {
+            var batch = JsonNode.Parse(arguments)!.AsObject();
+            batch[list] = new JsonArray([.. Enumerable.Range(0, count).Select(i =>
+            {
+                var item = JsonNode.Parse(entry)!.AsObject();
+                item["content"] = $"{i} ".PadRight(i == count - 1 && last is { } other ? other : length, 'x');
+                return item;
+            })]);
+            return batch.ToJsonString();
+        }
+
+        async Task<long> Stored() => tool == "message_add" ? await Messages(host)
+            : (await host.Rest(AuthHost.Key("admin")).ListConclusionsAsync("A", null, new())).Total;
+
+        async Task<string> Content(string id) => tool == "message_add"
+            ? (await host.Rest(AuthHost.Key("admin")).GetMessageAsync("A", "s1", id)).Content
+            : (await host.Rest(AuthHost.Key("admin")).GetConclusionAsync("A", id)).Content;
+    }
 }
