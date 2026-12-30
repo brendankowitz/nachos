@@ -9,8 +9,10 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Configuration;
@@ -299,6 +301,9 @@ public sealed class ChatEndpointTests : ChatApiTest
                 "canary", null, failure == "refused" ? HttpStatusCode.BadRequest : null));
         }
 
+        var logs = new CapturedLogs();
+        Services = services => services.AddSingleton<ILoggerProvider>(logs);
+
         await SeedPeers();
         await Conclude("Alice likes tea");
         using var request = new HttpRequestMessage(HttpMethod.Post, Chat)
@@ -317,6 +322,29 @@ public sealed class ChatEndpointTests : ChatApiTest
         {
             JsonNode.Parse(text)!["detail"]!.GetValue<string>().ShouldBe("The model returned no usable answer.");
         }
+
+        // A permanent failure is an unexpected one, logged whole by the general handler.
+        if (status is 502 or 503)
+        {
+            logs.Text.ShouldNotContain("canary");
+            logs.Text.ShouldContain($"Failure: Nachos.Abstractions.{(status == 502 ? "ModelAnswerException" : "ServiceUnavailableException")}");
+        }
+    }
+
+    [Fact]
+    public async Task AnUnusableAnswersCauseIsLoggedByTypeAndStatusOnly()
+    {
+        var logs = new CapturedLogs();
+        Services = services => services.AddSingleton<ILoggerProvider>(logs);
+        Model = new ScriptedChatClient().EnqueueFailure(new ModelAnswerException(
+            "no answer", new HttpRequestException("canary", null, HttpStatusCode.OK)));
+        await SeedPeers();
+
+        var response = await ChatRaw("""{"query":"q"}""");
+
+        response.Status.ShouldBe(HttpStatusCode.BadGateway);
+        logs.Text.ShouldNotContain("canary");
+        logs.Text.ShouldContain("Nachos.Abstractions.ModelAnswerException <- System.Net.Http.HttpRequestException; provider status: 200.");
     }
 
     [Fact]
@@ -325,12 +353,39 @@ public sealed class ChatEndpointTests : ChatApiTest
         Factory.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>()
             .Select(service => service.GetType().Name).ShouldContain("DialecticProfileCheck");
 
+    /// <summary>Every log entry of the host as text, with any exception passed along.</summary>
+    private sealed class CapturedLogs : ILoggerProvider, ILogger
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _entries = new();
+
+        public string Text => string.Join('\n', _entries);
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            _entries.Enqueue($"{formatter(state, exception)} {exception}");
+
+        public void Dispose()
+        {
+        }
+    }
+
     [Theory]
     [InlineData("unreachable")]
     [InlineData("filtered")]
     public async Task ModelFailureAfterTheFirstFrame_AbortsWithoutATerminalFrame(string failure)
     {
-        Services = services => UseChatClient(services, new FailsMidStream(failure));
+        var logs = new CapturedLogs();
+        Services = services =>
+        {
+            UseChatClient(services, new FailsMidStream(failure));
+            services.AddSingleton<ILoggerProvider>(logs);
+        };
         await SeedPeers();
         await Conclude("Alice likes tea");
         using var request = new HttpRequestMessage(HttpMethod.Post, Chat)
@@ -348,6 +403,10 @@ public sealed class ChatEndpointTests : ChatApiTest
         var text = Encoding.UTF8.GetString(read.ToArray());
         text.ShouldNotContain("\"done\":true");
         text.ShouldNotContain("canary");
+        // The server logs the failure as it aborts, which the client can see first.
+        SpinWait.SpinUntil(() => logs.Text.Contains("A chat stream failed", StringComparison.Ordinal), TimeSpan.FromSeconds(10))
+            .ShouldBeTrue("the failure was not logged");
+        logs.Text.ShouldNotContain("canary");
     }
 
     /// <summary>Streams one piece of an answer, then fails: the connection drops, or the provider filters the rest.</summary>
