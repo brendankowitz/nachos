@@ -67,6 +67,23 @@ public interface IScopeStore
     Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> ListScopeNamesAsync(
         string workspaceName, IReadOnlyCollection<string> sessionNames, CancellationToken ct);
 
+    /// <summary>
+    /// One step of the backfill <paramref name="lease"/> holds, in one transaction: copies up to
+    /// <paramref name="batchSize"/> of the live explicit conclusions that observed peers hold about themselves from the
+    /// session into the scope's collections, once each. It waits while a message sent before the session joined is still
+    /// to be derived, and does nothing for a membership that has ended or been replaced by a later one.
+    /// </summary>
+    /// <exception cref="LeaseLostException">The lease is no longer held; nothing was written.</exception>
+    Task<ScopeStep> BackfillAsync(WorkLease lease, int batchSize, CancellationToken ct);
+
+    /// <summary>
+    /// One step of the removal <paramref name="lease"/> holds, in one transaction: tombstones up to
+    /// <paramref name="batchSize"/> of the scope's conclusions from the session, and every conclusion of the scope derived
+    /// from one of them, and queues the card refreshes. It does nothing for a session that has joined again.
+    /// </summary>
+    /// <exception cref="LeaseLostException">The lease is no longer held; nothing was written.</exception>
+    Task<ScopeStep> PurgeRemovedAsync(WorkLease lease, int batchSize, CancellationToken ct);
+
     /// <summary>The backfill of each current member, without sessions being deleted, by session name, ordinally.</summary>
     /// <exception cref="NotFoundException">The scope does not exist.</exception>
     Task<IReadOnlyList<ScopeBackfillStatus>> ListBackfillsAsync(string workspaceName, string name, CancellationToken ct);

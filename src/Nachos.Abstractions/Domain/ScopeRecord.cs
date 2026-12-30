@@ -35,6 +35,19 @@ public enum ScopeBackfillState
     Failed = 2,
 }
 
+/// <summary>What one step of a scope's backfill or removal left to do.</summary>
+public enum ScopeStep
+{
+    /// <summary>A batch was written and more may follow; the lease is still held.</summary>
+    More,
+
+    /// <summary>Nothing was written: the work waits for derivations queued before the session joined. The lease is still held.</summary>
+    Waiting,
+
+    /// <summary>The work is finished, or no longer applies, and the lease's items are completed.</summary>
+    Done,
+}
+
 /// <summary>The backfill of one current member of a scope.</summary>
 public sealed record ScopeBackfillStatus(
     string SessionName, ScopeBackfillState State, DateTimeOffset UpdatedAt, int DocsCopied);

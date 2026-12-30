@@ -23,6 +23,19 @@ internal sealed class ScopeEntry(string name, JsonObject metadata, DateTimeOffse
 
     public Dictionary<string, ScopeMembership> Members { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Records that no removal is outstanding, once no ended membership is still to be purged and no member is being
+    /// deleted. The caller holds the workspace gate.
+    /// </summary>
+    public void Settle(WorkspaceEntry workspace)
+    {
+        if (!Members.Any(member => (member.Value.RemovedAt is not null && member.Value.Backfill != ScopeBackfillState.Completed)
+            || workspace.Sessions.GetValueOrDefault(member.Key) is { IsDeleting: true }))
+        {
+            PurgedRevision = RemovalRevision;
+        }
+    }
+
     /// <summary>Whether the session is a current member.</summary>
     public bool Holds(string sessionName) => Members.TryGetValue(sessionName, out var member) && member.RemovedAt is null;
 }

@@ -750,7 +750,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         ];
     }
 
-    private static async Task<long> EnsureCollectionAsync(
+    internal static async Task<long> EnsureCollectionAsync(
         NachosDbContext db, long workspaceId, long observer, long observed, DateTimeOffset now, CancellationToken ct)
     {
         if (await FindCollectionIdAsync(db, workspaceId, observer, observed, ct) is { } existing)
@@ -923,7 +923,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     }
 
     /// <summary>Adds explicit inserts to <c>NewExplicitCount</c> and sets <c>LastActivityAt</c>, one collection at a time in <c>Id</c> order.</summary>
-    private static async Task UpdateCountersAsync(NachosDbContext db, SortedDictionary<long, int> counters, DateTimeOffset now, CancellationToken ct)
+    internal static async Task UpdateCountersAsync(NachosDbContext db, SortedDictionary<long, int> counters, DateTimeOffset now, CancellationToken ct)
     {
         foreach (var (collectionId, explicitInserts) in counters)
         {

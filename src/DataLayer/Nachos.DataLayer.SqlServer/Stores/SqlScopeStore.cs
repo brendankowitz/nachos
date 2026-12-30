@@ -19,7 +19,7 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// row, its membership rows, then inserts its work items. Names are compared with <c>DATALENGTH</c> as well, since
 /// <c>=</c> ignores trailing spaces.
 /// </remarks>
-internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
+internal sealed partial class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
 {
     // A session being deleted is no longer a member to any reader, whatever its membership row still says.
     private const string Current =
@@ -217,13 +217,23 @@ internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
         var scope = await FindAsync(db, workspaceId, name, ct) ?? throw NotFound(workspaceName, name);
         var rows = await db.Database
             .SqlQueryRaw<BackfillRow>(
-                "SELECT s.Name AS SessionName, m.BackfillState AS State, m.BackfillUpdatedAt AS UpdatedAt, m.DocsCopied FROM dbo.ScopeSessions AS m JOIN dbo.Sessions AS s ON s.Id = m.SessionId WHERE m.ScopeId = @scope AND m.RemovedAt IS NULL AND s.LifecycleState <> 2",
+                "SELECT s.Name AS SessionName, m.BackfillState AS State, m.BackfillUpdatedAt AS UpdatedAt, m.DocsCopied, m.Generation FROM dbo.ScopeSessions AS m JOIN dbo.Sessions AS s ON s.Id = m.SessionId WHERE m.ScopeId = @scope AND m.RemovedAt IS NULL AND s.LifecycleState <> 2",
                 SqlParameters.Long("@scope", scope.Id))
             .ToListAsync(ct);
+        var failed = rows.Any(row => row.State == (byte)ScopeBackfillState.Pending)
+            ? await DeadLetteredBackfillsAsync(db, workspaceId, ct)
+            : [];
         return
         [
             .. rows.OrderBy(row => row.SessionName, StringComparer.Ordinal)
-                .Select(row => new ScopeBackfillStatus(row.SessionName, (ScopeBackfillState)row.State, row.UpdatedAt, row.DocsCopied)),
+                .Select(row => new ScopeBackfillStatus(
+                    row.SessionName,
+                    failed.Contains((WorkUnitKeys.ScopeBackfill(workspaceName, name, row.SessionName), row.Generation))
+                        && row.State == (byte)ScopeBackfillState.Pending
+                            ? ScopeBackfillState.Failed
+                            : (ScopeBackfillState)row.State,
+                    row.UpdatedAt,
+                    row.DocsCopied)),
         ];
     }
 
@@ -336,7 +346,7 @@ internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
     private static async Task<int?> LeaveAsync(NachosDbContext db, Membership membership, CancellationToken ct) =>
         (await db.Database
             .SqlQueryRaw<int>(
-                "UPDATE dbo.ScopeSessions SET RemovedAt = @now OUTPUT inserted.Generation AS [Value] WHERE ScopeId = @scope AND SessionId = @session AND RemovedAt IS NULL",
+                "UPDATE dbo.ScopeSessions SET RemovedAt = @now, BackfillState = 0, BackfillUpdatedAt = @now OUTPUT inserted.Generation AS [Value] WHERE ScopeId = @scope AND SessionId = @session AND RemovedAt IS NULL",
                 membership.Parameters())
             .ToListAsync(ct))
         .Cast<int?>()
@@ -390,5 +400,7 @@ internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
         public DateTimeOffset UpdatedAt { get; set; }
 
         public int DocsCopied { get; set; }
+
+        public int Generation { get; set; }
     }
 }

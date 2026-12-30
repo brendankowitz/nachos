@@ -9,7 +9,7 @@ using Nachos.DataLayer.InMemory.Storage;
 
 namespace Nachos.DataLayer.InMemory.Stores;
 
-internal sealed class InMemoryScopeStore(InMemoryState state) : IScopeStore
+internal sealed partial class InMemoryScopeStore(InMemoryState state) : IScopeStore
 {
     public Task<(ScopeRecord Scope, bool Created)> GetOrCreateAsync(
         string workspaceName, string name, JsonObject? metadata, CancellationToken ct) =>
@@ -192,7 +192,13 @@ internal sealed class InMemoryScopeStore(InMemoryState state) : IScopeStore
                         .. Current(workspace, Require(workspace, name))
                             .OrderBy(member => member.Session.Record.Name, StringComparer.Ordinal)
                             .Select(member => new ScopeBackfillStatus(
-                                member.Session.Record.Name, member.Membership.Backfill, member.Membership.BackfillUpdatedAt, member.Membership.DocsCopied)),
+                                member.Session.Record.Name,
+                                member.Membership.Backfill == ScopeBackfillState.Pending
+                                    && IsDeadLettered(workspaceName, name, member.Session.Record.Name, member.Membership.Generation)
+                                        ? ScopeBackfillState.Failed
+                                        : member.Membership.Backfill,
+                                member.Membership.BackfillUpdatedAt,
+                                member.Membership.DocsCopied)),
                     ];
                 }
             },
@@ -251,7 +257,7 @@ internal sealed class InMemoryScopeStore(InMemoryState state) : IScopeStore
 
                         var generation = removes ? existing!.Generation : (existing?.Generation ?? 0) + 1;
                         scope.Members[sessionName] = removes
-                            ? existing! with { RemovedAt = now }
+                            ? existing! with { RemovedAt = now, Backfill = ScopeBackfillState.Pending, BackfillUpdatedAt = now }
                             : new ScopeMembership(generation, session.LastSeq + 1, now, null, ScopeBackfillState.Pending, 0, 0, now);
                         changed = true;
                         Enqueue(workspaceName, name, sessionName, generation, removes, now);

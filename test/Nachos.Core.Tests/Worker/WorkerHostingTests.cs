@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using Nachos.Core.Deletion;
 using Nachos.Core.Deriver;
 using Nachos.Core.Dreaming;
+using Nachos.Core.Scopes;
 using Nachos.Core.Summarizer;
 using Nachos.Core.Worker;
 using Shouldly;
@@ -38,7 +39,9 @@ public sealed class WorkerHostingTests
         handlers.OfType<SummarizerService>().ShouldHaveSingleItem();
         handlers.OfType<DeletionService>().ShouldHaveSingleItem();
         handlers.OfType<DreamHandler>().ShouldHaveSingleItem();
-        handlers.Count.ShouldBe(4);
+        handlers.OfType<ScopeBackfillHandler>().ShouldHaveSingleItem();
+        handlers.OfType<ScopeRemovalHandler>().ShouldHaveSingleItem();
+        handlers.Count.ShouldBe(6);
         provider.GetRequiredService<IOptions<WorkerOptions>>().Value.MaxConcurrency.ShouldBe(7);
         provider.GetRequiredService<IOptions<ReconcilerOptions>>().Value.TombstoneRetention.ShouldBe(TimeSpan.FromHours(1));
     }

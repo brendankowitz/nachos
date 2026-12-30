@@ -520,7 +520,7 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
     }
 
     /// <summary>A public id unused in the workspace, so the insert cannot fail on a (astronomically unlikely) collision.</summary>
-    private static string NewPublicId(WorkspaceEntry workspace)
+    internal static string NewPublicId(WorkspaceEntry workspace)
     {
         string id;
         do
