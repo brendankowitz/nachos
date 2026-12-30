@@ -162,6 +162,34 @@ public abstract class ScopeStoreContractTests : M3ContractTestBase
         (await QueuedAsync(store, WorkTaskType.ScopeBackfill)).Select(item => item.Generation).ShouldBe([1, 2], ignoreOrder: true);
     }
 
+    /// <summary>
+    /// A worker claims only the task types it has handlers for. One without a scope handler, this build's or an earlier
+    /// one, never leases a scope item, so it cannot spend its attempts or dead-letter it.
+    /// </summary>
+    [Fact]
+    public async Task AWorkerWithoutAScopeHandler_LeavesScopeItemsPending()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+        var everyOtherType = Enum.GetValues<WorkTaskType>()
+            .Except([WorkTaskType.ScopeBackfill, WorkTaskType.ScopeRemoval])
+            .ToDictionary(type => type, _ => WorkBatchPolicy.Immediate);
+
+        clock.Advance(TimeSpan.FromDays(30));
+        (await store.WorkQueue.TryAcquireAsync("worker-1", everyOtherType, Lease, Ct)).ShouldBeNull();
+        (await store.WorkQueue.GetBacklogAsync(everyOtherType, Ct)).EligibleUnits.ShouldBe(0);
+
+        var status = await store.WorkQueue.GetStatusAsync(workspace, null, null, null, Ct);
+        status.Totals.ShouldBe(new QueueCounts(Pending: 2, InProgress: 0, Completed: 0, DeadLettered: 0));
+        foreach (var type in (WorkTaskType[])[WorkTaskType.ScopeBackfill, WorkTaskType.ScopeRemoval])
+        {
+            (await AcquireAsync(store, type)).ShouldNotBeNull().Items.ShouldHaveSingleItem().Attempts.ShouldBe(1);
+        }
+    }
+
     [Fact]
     public async Task DeletingASession_EndsItsMembershipAtOnce_AndItsPurgeRemovesIt()
     {
