@@ -47,7 +47,7 @@ only when an item is classified or reported. They are never stored.
 ## Consequences
 
 A new outcome or reason needs no schema change, but it needs a text in `DreamOutcomes` and a row in the
-[outcome table](../site/src/content/docs/concepts/dreaming.mdx#outcomes) of the dreaming page. A query for failed work must look
+[outcome table](../site/src/content/docs/concepts/dreaming.mdx) of the dreaming page. A query for failed work must look
 at the status, because a filter on `Error` also finds dreams that ended as intended. The jobs route lists deletion jobs only, so
 clients do not see these texts. Operators see the outcome in telemetry.
 
