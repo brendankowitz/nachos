@@ -34,6 +34,8 @@ $rest = Get-CiTestSelection Sql rest 'Nachos.DataLayer.SqlServer.Tests'
 Assert-That ((Get-CiTestFilter $rest) -ceq 'FullyQualifiedName!~.SchemaDeployerTests.&FullyQualifiedName!~Schema&FullyQualifiedName!~FullText') 'The rest filter changed.'
 $listed = @('N.ATests.One', 'N.ATests.Rows(value: 1)', 'N.ATests.Rows(value: 2)', 'N.SchemaTests.Other')
 Assert-That ((Assert-CiPartRan $rest $listed @('N.ATests.One', 'N.ATests.Rows(value: ".")') 'ok') -eq 2) 'A complete part was not accepted.'
+$argument = @('N.ATests.Script(sql: "MERGE [SchemaVersion]")')
+Assert-That ((Assert-CiPartRan $rest $argument $argument 'argument') -eq 1) 'A pattern inside a theory argument changed the selection.'
 Assert-Fails { Assert-CiPartRan $rest $listed @('N.ATests.One') 'short' } 'A test that did not run was accepted.'
 Assert-Fails { Assert-CiPartRan $rest $listed @('N.ATests.One', 'N.ATests.Rows', 'N.SchemaTests.Other') 'wide' } 'A filter that ran another part''s test was accepted.'
 Assert-Fails { Assert-CiPartRan $rest @('N.SchemaTests.Other') @() 'empty' } 'A part with no tests was accepted.'

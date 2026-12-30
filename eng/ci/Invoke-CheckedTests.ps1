@@ -118,7 +118,7 @@ if ($Part) {
     foreach ($project in $sliceProjects) {
         $base = if ($CiTestSlices[$Slice].Base.ContainsKey($project)) { @($CiTestSlices[$Slice].Base[$project]) } else { @() }
         $selection = @{ Base = $base; Match = @(); Not = @() }
-        $listed += (Get-CiTestMethods @(Get-ListedTests $project | Where-Object { Test-CiTestSelection $selection $_ })).Count
+        $listed += (Get-CiSelectedTestMethods $selection (Get-ListedTests $project)).Count
     }
     Write-Host "Part $Part of $Slice ran $ran of $listed listed test methods."
     if ($OutputFile) { Add-Content -LiteralPath $OutputFile -Value "listed=$listed", "ran_$Part=$ran" }

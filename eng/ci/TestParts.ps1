@@ -64,7 +64,15 @@ function Test-CiTestSelection {
     return -not ($Selection.Not | Where-Object { & $contains $_ })
 }
 
-# Theory rows are counted as one method: discovery does not list the rows of data it cannot serialize.
+# The selected methods of some display names. The selection applies to the method name, as vstest's filter does: a theory's
+# arguments are part of its display name and may contain a pattern. Theory rows are counted as one method: discovery does not list the rows of data it cannot serialize.
+function Get-CiSelectedTestMethods {
+    param([hashtable] $Selection, [string[]] $DisplayNames)
+    $all = Get-CiTestMethods $DisplayNames
+    $selected = Get-CiTestMethods @($all | Where-Object { Test-CiTestSelection $Selection $_ })
+    return ,$selected
+}
+
 function Get-CiTestMethods {
     param([string[]] $DisplayNames)
     $methods = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
@@ -74,7 +82,7 @@ function Get-CiTestMethods {
 
 function Assert-CiPartRan {
     param([hashtable] $Selection, [string[]] $Listed, [string[]] $Ran, [string] $Context)
-    $expected = Get-CiTestMethods @($Listed | Where-Object { Test-CiTestSelection $Selection $_ })
+    $expected = Get-CiSelectedTestMethods $Selection $Listed
     $actual = Get-CiTestMethods $Ran
     if ($expected.Count -eq 0) { throw "$Context selects no listed test." }
     $missing = @($expected | Where-Object { -not $actual.Contains($_) })
