@@ -90,9 +90,10 @@ The numbered arrows follow these steps:
    long) is stored without a vector, for every observer, and costs the other facts of the batch
    nothing. Lists and representations without a `search_query` include it, but semantic reads do
    not, and only the same text is recognised as a duplicate of it. The reconciler tries to embed it
-   a few more times (`Reconciler:EmbeddingMaxAttempts`) and then leaves it as it is. If the model
-   fails in any other way, or refuses every fact and a short test text as well, nothing is stored
-   and the batch is tried again.
+   a few more times (`Reconciler:EmbeddingMaxAttempts`) and then leaves it as it is. To find
+   the refused facts, the worker first checks that the model still embeds a short test text, then
+   halves the refused request until each of them stands alone. If the model refuses the test text
+   too, or fails in any other way, nothing is stored and the batch is tried again.
 6. **Commit (11).** One transaction checks the fencing token, checks that the workspace and session
    are not being deleted, completes the work items, and writes the new conclusions, corroborations
    and replacements. A crash leaves either all of it or none of it, and a worker that lost its

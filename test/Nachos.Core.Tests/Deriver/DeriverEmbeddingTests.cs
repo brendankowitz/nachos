@@ -46,7 +46,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
 
         await _fixture.HandleAsync(lease);
 
-        _embeddings.Calls.ShouldBe([[Tea, Refused, Paris], [Tea], [Refused], [Paris]]);
+        _embeddings.Calls.ShouldBe([[Tea, Refused, Paris], [EmbeddingRequests.ProbeText], [Tea], [Refused, Paris], [Refused], [Paris]]);
         foreach (var observer in Observers)
         {
             (await _fixture.ConclusionsAsync(observer)).Select(c => c.Content).ShouldBe([Tea, Refused, Paris], ignoreOrder: true, observer);
@@ -88,42 +88,83 @@ public sealed class DeriverEmbeddingTests : IDisposable
 
         await _fixture.HandleAsync(await SayAndAnswerAsync(Refused));
 
-        // One fact is not sent a second time alone.
+        // One fact cannot be split, so it is not sent again, but the probe must show that the fact is at fault.
         _embeddings.Calls.ShouldBe([[Refused], [EmbeddingRequests.ProbeText]]);
         (await PendingAsync()).ShouldBe([Refused, Refused]);
     }
 
-    /// <summary>70 facts go out as 64 and 6; the refused one is in the first or the second request.</summary>
+    /// <summary>
+    /// 64 facts in one request. Each refused request of more than one fact adds two, its halves, to the refused request and the
+    /// probe: 1 + 1 + 2 x (such requests). One refused fact makes six (64, 32, 16, 8, 4, 2), so 14; all refused make all 63.
+    /// </summary>
     [Theory]
-    [InlineData(5, 64)]
-    [InlineData(66, 6)]
-    public async Task OnlyTheRefusedRequest_IsSentAgainOneByOne(int refused, int resent)
+    [InlineData(new[] { 0 }, 14)]
+    [InlineData(new[] { 37 }, 14)]
+    [InlineData(new[] { 63 }, 14)]
+    [InlineData(new[] { 10, 11 }, 14)]
+    [InlineData(new[] { 0, 21, 42, 63 }, 40)]
+    public async Task ARefusedRequest_IsHalvedUntilTheRefusedFactsStandAlone(int[] refused, int requests)
     {
-        string[] facts = [.. Enumerable.Range(0, 70).Select(i => i == refused ? Refused : $"Alice owns book {i}.")];
-        _embeddings.Fail = texts => texts.Contains(Refused) ? Http(HttpStatusCode.BadRequest) : null;
+        var facts = Books(64);
+        var bad = refused.Select(i => facts[i]).ToHashSet();
+        _embeddings.Fail = texts => texts.Any(bad.Contains) ? Http(HttpStatusCode.BadRequest) : null;
 
         await _fixture.HandleAsync(await SayAndAnswerAsync(facts));
 
-        _embeddings.Calls.Where(texts => texts.Length > 1).Select(texts => texts.Length).ShouldBe([64, 6]);
-        _embeddings.Calls.Where(texts => texts.Length == 1).SelectMany(texts => texts)
-            .ShouldBe(refused < 64 ? facts[..64] : facts[64..]);
-        _embeddings.Calls.Count.ShouldBe(2 + resent);
-        (await PendingAsync()).ShouldBe([Refused, Refused]);
-        (await SearchableAsync("bob")).ShouldBe(facts.Where(fact => fact != Refused), ignoreOrder: true);
+        _embeddings.Calls.Count.ShouldBe(requests);
+        _embeddings.Calls[1].ShouldBe([EmbeddingRequests.ProbeText]);
+        (await PendingAsync()).Order().ShouldBe(bad.Concat(bad).Order());
+        using var generator = new DeterministicEmbeddingGenerator();
+        foreach (var fact in facts)
+        {
+            // Every fact has the vector of its own text, whichever request embedded it.
+            var own = await _fixture.Store.Conclusions.QueryAsync(
+                WorkspaceId, await generator.GenerateVectorAsync(fact), 10, 0.0001, null, Ct);
+            own.Select(match => (match.Conclusion.ObserverName, match.Conclusion.Content))
+                .ShouldBe(bad.Contains(fact) ? [] : Observers.Select(observer => (observer, fact)), ignoreOrder: true);
+        }
     }
 
-    /// <summary>The second request shows that the model works, so no probe is sent for the first, whose facts are all refused.</summary>
     [Fact]
-    public async Task ARequestOfOnlyRefusedFacts_NeedsNoProbe_WhenAnotherRequestIsEmbedded()
+    public async Task ARequestOfOnlyRefusedFacts_CostsAtMostTwoRequestsAFact()
     {
-        string[] facts = [.. Enumerable.Range(0, 65).Select(i => $"Alice owns book {i}.")];
-        _embeddings.Fail = texts => texts is [var only] && only == facts[64] ? null : Http(HttpStatusCode.BadRequest);
+        _embeddings.Fail = texts => texts is [EmbeddingRequests.ProbeText] ? null : Http(HttpStatusCode.BadRequest);
+
+        await _fixture.HandleAsync(await SayAndAnswerAsync(Books(64)));
+
+        _embeddings.Calls.Count.ShouldBe(128);
+        (await PendingAsync()).Count.ShouldBe(2 * 64);
+    }
+
+    /// <summary>70 facts go out as 64 and 6. The other request is sent once and keeps its vectors.</summary>
+    [Theory]
+    [InlineData(5, 2 + 1 + 12)]
+    [InlineData(66, 2 + 1 + 6)]
+    public async Task OnlyTheRefusedRequest_IsSplit(int refused, int requests)
+    {
+        var facts = Books(70);
+        _embeddings.Fail = texts => texts.Contains(facts[refused]) ? Http(HttpStatusCode.BadRequest) : null;
 
         await _fixture.HandleAsync(await SayAndAnswerAsync(facts));
 
-        _embeddings.Calls.Count.ShouldBe(1 + 64 + 1);
-        (await SearchableAsync("bob")).ShouldBe([facts[64]]);
-        (await PendingAsync()).Count.ShouldBe(2 * 64);
+        _embeddings.Calls.Count.ShouldBe(requests);
+        _embeddings.Calls.Count(texts => texts.SequenceEqual(refused < 64 ? facts[64..] : facts[..64])).ShouldBe(1);
+        (await PendingAsync()).ShouldBe([facts[refused], facts[refused]]);
+        (await SearchableAsync("bob")).ShouldBe(facts.Where(fact => fact != facts[refused]), ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task RefusedFactsInTwoRequestsOfABatch_SendTheProbeOnce()
+    {
+        var facts = Books(70);
+        string[] bad = [facts[5], facts[66]];
+        _embeddings.Fail = texts => texts.Any(bad.Contains) ? Http(HttpStatusCode.BadRequest) : null;
+
+        await _fixture.HandleAsync(await SayAndAnswerAsync(facts));
+
+        _embeddings.Calls.Count(texts => texts is [EmbeddingRequests.ProbeText]).ShouldBe(1);
+        _embeddings.Calls.Count.ShouldBe(2 + 1 + 12 + 6);
+        (await PendingAsync()).Order().ShouldBe(bad.Concat(bad).Order());
     }
 
     /// <summary>A model that refuses everything has a configuration problem, or fails; the facts are not at fault.</summary>
@@ -137,6 +178,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
 
         var failure = await Should.ThrowAsync<HttpRequestException>(() => _fixture.HandleAsync(lease));
 
+        _embeddings.Calls.ShouldBe([[Tea, Paris], [EmbeddingRequests.ProbeText]], "nothing is split");
         ProviderFailure.IsTransient(failure, Ct).ShouldBe(transient);
         await ShouldHaveStoredNothingAsync();
     }
@@ -144,7 +186,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
     public static TheoryData<string> OtherFailures =>
         ["401", "403", "404", "408", "429", "500", "503", "connection", "timeout", "count", "size"];
 
-    /// <summary>Nothing is retried one by one: the failure would meet any input, or is not known to be of one.</summary>
+    /// <summary>Nothing is split: the failure would meet any input, or is not known to be of one.</summary>
     [Theory]
     [MemberData(nameof(OtherFailures))]
     public async Task AnyOtherFailure_FailsTheAttempt_AndStoresNothing(string failure)
@@ -158,6 +200,41 @@ public sealed class DeriverEmbeddingTests : IDisposable
         await ShouldHaveStoredNothingAsync();
     }
 
+    [Theory]
+    [MemberData(nameof(OtherFailures))]
+    public async Task AnyOtherFailureOfTheProbe_FailsTheAttempt_BeforeAnythingIsSplit(string failure)
+    {
+        Misbehave(failure, texts => texts is [EmbeddingRequests.ProbeText]);
+        var lease = await SayAndAnswerAsync(Tea, Refused);
+
+        await Should.ThrowAsync<Exception>(() => _fixture.HandleAsync(lease));
+
+        _embeddings.Calls.Count.ShouldBe(2);
+        await ShouldHaveStoredNothingAsync();
+    }
+
+    [Fact]
+    public async Task ACancelledSplit_StoresNothing()
+    {
+        using var stopping = new CancellationTokenSource();
+        _embeddings.Fail = texts =>
+        {
+            if (texts is [Refused])
+            {
+                stopping.Cancel();
+                return new OperationCanceledException(stopping.Token);
+            }
+
+            return texts.Contains(Refused) ? Http(HttpStatusCode.BadRequest) : null;
+        };
+        var lease = await SayAndAnswerAsync(Tea, Refused, Paris);
+
+        await Should.ThrowAsync<OperationCanceledException>(() => _fixture.HandleAsync(lease, stopping.Token));
+
+        _embeddings.Calls[^1].ShouldBe([Refused]);
+        await ShouldHaveStoredNothingAsync();
+    }
+
     /// <summary>The same failures after a refusal, once one fact is embedded and another refused.</summary>
     [Theory]
     [MemberData(nameof(OtherFailures))]
@@ -168,7 +245,8 @@ public sealed class DeriverEmbeddingTests : IDisposable
 
         await Should.ThrowAsync<Exception>(() => _fixture.HandleAsync(lease));
 
-        _embeddings.Calls.Count.ShouldBe(4);
+        _embeddings.Calls[^1].ShouldBe([Paris]);
+        _embeddings.Calls.Count.ShouldBe(6);
         await ShouldHaveStoredNothingAsync();
     }
 
@@ -266,6 +344,8 @@ public sealed class DeriverEmbeddingTests : IDisposable
                 _ => vectors,
             };
     }
+
+    private static string[] Books(int count) => [.. Enumerable.Range(0, count).Select(i => $"Alice owns book {i}.")];
 
     private static HttpRequestException Http(HttpStatusCode status) => new("the provider's text", null, status);
 

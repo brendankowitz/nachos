@@ -7,8 +7,8 @@ namespace Nachos.Core.Llm;
 internal static class EmbeddingRequests
 {
     /// <summary>
-    /// Embedded when every input was refused (<see cref="ProviderFailure.IsInputRefusal"/>), to tell bad inputs from a
-    /// generator that refuses all.
+    /// Embedded after inputs were refused (<see cref="ProviderFailure.IsInputRefusal"/>), to tell bad inputs from a generator
+    /// that refuses all.
     /// </summary>
     public const string ProbeText = "embedding health check";
 

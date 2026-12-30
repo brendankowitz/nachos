@@ -468,66 +468,60 @@ public sealed partial class DeriverService : IWorkHandler
     /// other; no request when there are no facts.
     /// </summary>
     /// <remarks>
-    /// When every fact is refused, a probe text is embedded too: if the provider refuses that as well, or fails, the facts are
-    /// not at fault and the attempt fails with the probe's error.
+    /// One input can make the provider refuse a whole request, so a refused request is halved until each refused fact stands
+    /// alone: about 2 log2(n) more requests for one refused fact among n, and never more than 2n - 2. The first refusal sends
+    /// a probe text before anything is split. If the provider refuses that too, or fails, the facts are not at fault and the
+    /// attempt fails with the probe's error. Any failure that is not a refusal propagates.
     /// </remarks>
     private async Task<IReadOnlyDictionary<string, ReadOnlyMemory<float>?>> EmbedAsync(
         string workUnitKey, List<ExtractedStatement> facts, CancellationToken ct)
     {
         var embeddings = new Dictionary<string, ReadOnlyMemory<float>?>(StringComparer.Ordinal);
-        foreach (var contents in facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).Chunk(MaxEmbeddingInputs))
+        var requests = new Queue<string[]>(
+            facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).Chunk(MaxEmbeddingInputs));
+        var refused = 0;
+        var probed = false;
+        while (requests.TryDequeue(out var contents))
         {
-            var vectors = await EmbedOrSplitAsync(workUnitKey, contents, ct).ConfigureAwait(false);
-            foreach (var (content, vector) in contents.Zip(vectors))
+            try
             {
-                embeddings.Add(content, vector);
+                var vectors = await RequestEmbeddingsAsync(workUnitKey, contents, ct).ConfigureAwait(false);
+                foreach (var (content, vector) in contents.Zip(vectors))
+                {
+                    embeddings.Add(content, vector);
+                }
+
+                continue;
             }
-        }
+            catch (Exception refusal) when (ProviderFailure.IsInputRefusal(refusal))
+            {
+                // Handled below, and not logged with the exception: a provider's message can echo the input.
+            }
 
-        var refused = embeddings.Values.Count(vector => vector is null);
-        if (refused == 0)
-        {
-            return embeddings;
-        }
+            if (!probed)
+            {
+                await RequestEmbeddingsAsync(workUnitKey, [EmbeddingRequests.ProbeText], ct).ConfigureAwait(false);
+                probed = true;
+            }
 
-        if (refused == embeddings.Count)
-        {
-            await RequestEmbeddingsAsync(workUnitKey, [EmbeddingRequests.ProbeText], ct).ConfigureAwait(false);
-        }
-
-        LogFactsRefused(workUnitKey, refused, embeddings.Count);
-        return embeddings;
-    }
-
-    /// <summary>
-    /// Embeds <paramref name="contents"/> in one request, or one by one when the provider refuses that request, because one
-    /// input can make it refuse them all. Any failure that is not a refusal propagates.
-    /// </summary>
-    /// <returns>The vectors in the order of <paramref name="contents"/>; null for a content refused alone.</returns>
-    private async Task<IReadOnlyList<ReadOnlyMemory<float>?>> EmbedOrSplitAsync(
-        string workUnitKey, string[] contents, CancellationToken ct)
-    {
-        try
-        {
-            var vectors = await RequestEmbeddingsAsync(workUnitKey, contents, ct).ConfigureAwait(false);
-            return [.. vectors.Select(vector => (ReadOnlyMemory<float>?)vector)];
-        }
-        catch (Exception refusal) when (ProviderFailure.IsInputRefusal(refusal))
-        {
-            // Not logged with the exception: a provider's message can echo the input.
             if (contents.Length == 1)
             {
-                return [null];
+                embeddings.Add(contents[0], null);
+                refused++;
+                continue;
             }
+
+            var half = contents.Length / 2;
+            requests.Enqueue(contents[..half]);
+            requests.Enqueue(contents[half..]);
         }
 
-        var alone = new List<ReadOnlyMemory<float>?>(contents.Length);
-        foreach (var content in contents)
+        if (refused > 0)
         {
-            alone.AddRange(await EmbedOrSplitAsync(workUnitKey, [content], ct).ConfigureAwait(false));
+            LogFactsRefused(workUnitKey, refused, embeddings.Count);
         }
 
-        return alone;
+        return embeddings;
     }
 
     /// <summary>One embedding request: the vector of each of <paramref name="contents"/>, in their order.</summary>
