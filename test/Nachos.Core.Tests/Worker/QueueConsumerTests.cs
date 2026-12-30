@@ -420,6 +420,22 @@ public sealed class QueueConsumerTests
         fixture.Store.Failures.ShouldBeEmpty();
     }
 
+    /// <summary>Unlike the closed gate, a missing generator names no time to retry after: waiting does not configure one.</summary>
+    [Fact]
+    public async Task AQueryWithoutAnEmbeddingGenerator_DeadLettersAfterMaxAttempts()
+    {
+        await using var fixture = new WorkerFixture(configureNachos: options => options.Deriver.MaxAttempts = 2);
+        await fixture.SeedAsync();
+        await fixture.SayAsync("I live in Paris.");
+        fixture.Handler!.Behavior = (_, ct) => QueryEmbedding.EmbedAsync(generator: null, "Paris", ct);
+
+        await fixture.StartConsumerAsync();
+        await Pump.UntilAsync(fixture.Clock, async () => (await fixture.QueueAsync()).DeadLettered == 1, TimeSpan.FromSeconds(5));
+
+        fixture.Handler.Calls.Select(c => c.Lease.Items.Single().Attempts).ShouldBe([1, 2]);
+        fixture.Store.Releases.ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task TransientStoreFailures_ReleaseWithoutUsingAnAttempt()
     {
