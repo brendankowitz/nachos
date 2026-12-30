@@ -51,8 +51,10 @@ that setting and does not contact Key Vault.
 ## Scope boundaries
 
 Peer-scoped keys may read messages only in sessions where the peer is an active
-member. The SDK's high-level `peer()`/`session()` handles perform get-or-create
-writes first, so they cannot be treated as read-only scoped handles.
+member. There they read the whole session, including what was sent before the peer
+joined; see [Session context](/nachos/concepts/session-context/). The SDK's
+high-level `peer()`/`session()` handles perform get-or-create writes first, so
+they cannot be treated as read-only scoped handles.
 See the [SDK guide](/nachos/guides/honcho-sdks/).
 
 A session-scoped key can update its session, including the session's

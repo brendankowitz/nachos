@@ -436,7 +436,7 @@ Key defaults (parity values):
 - HS256 JWT. Claims: `t` (timestamp), `exp?`, `ad?` (admin), `w?`, `p?`, `s?`. Signing secret is stored in Key Vault and read through managed identity. Key rotation is supported through a `kid` header (additive) and a list of active secrets.
 - `POST /v3/keys` (admin only) mints scoped keys, following Honcho's public Create Key docs. At least one of `workspace_id`/`peer_id`/`session_id` is required (an absent scope never mints admin), and a peer or session scope requires `workspace_id`. Each violation returns 422. When signing keys aren't configured, it returns 422 and never invents a secret. `nachos keys create` does the same offline, and also bootstraps the first admin key (`--admin`).
 - **Narrowest-scope rule:** a key with `w` + `p` is peer-scoped. It never gains workspace-wide access because `w` matches.
-- **Member-read:** a peer-scoped key may *read* specific session routes when its peer is an active member. The allowlist is an explicit route list, enforced by a test that fails when a mutating route is added to it. Sub-resource reads (for example `peers/{peer_id}/config`) also require `p == peer_id`.
+- **Member-read:** a peer-scoped key may *read* specific session routes when its peer is an active member. The allowlist is an explicit route list, enforced by a test that fails when a mutating route is added to it. Sub-resource reads (for example `peers/{peer_id}/config`) also require `p == peer_id`. Δ (Nachos's own rule) A peer that joins a session, by being added or by sending a message, gives its key the whole session, messages and summaries from before it joined or while it was away included, and the session routes are closed to the key when the peer leaves; to keep earlier messages from a new participant, start a new session.
 
 **Scheme `Entra`** (Δ):
 
@@ -695,7 +695,7 @@ Multi-row locks are always taken in `Id` order. Integration tests (§17, item 2)
 
 ### 11.2 Deriver (explicit-fact extraction)
 
-**Input:** a batch of messages from one session for one observed sender, plus a little preceding context. Each message is speaker-tagged and timestamped. Resolved custom instructions are included.
+**Input:** a batch of messages from one session for one observed sender, plus a little surrounding context, limited to what the observers it is extracted for could read (see Δ below). Each message is speaker-tagged and timestamped. Resolved custom instructions are included.
 
 **Behavioral requirements for the (clean-room) prompt:**
 
@@ -709,7 +709,7 @@ Multi-row locks are always taken in `Id` order. Integration tests (§17, item 2)
 
 **Persistence:**
 
-1. Embed the facts.
+1. Embed the distinct facts, at most 64 to a request. If a request fails, nothing is stored and the batch is retried.
 2. For each observer collection, run exact then semantic dedup (≤ 0.05). On a duplicate, either record a corroboration (`ConclusionCorroborations`, with the source batch key) or replace the existing fact when the new one is richer.
 3. Insert the remaining facts with provenance.
 4. Update the dream-scheduler counters.
@@ -720,6 +720,7 @@ Multi-row locks are always taken in `Id` order. Integration tests (§17, item 2)
 - **Q8:** the Deriver writes **no peer cards** in M2, even when `peer_card.create` is true; cards are set with `PUT P/card` until dreams maintain them (M5). Δ (M5, D8) A `card_refresh` dream now maintains the card (§11.10); the deriver still writes none. Δ (M5-14, parent D-43) For dreams, `peer_card.create` is now read: the dream handler resolves the **workspace** value over the deployment default (unset means `true`), and when it is `false` no dream writes the card (§11.10). `PUT P/card`, `peer_card.use` and the session-level value are unchanged by this, and dreams do not read them.
 - Corroboration is not a `ConclusionCorroborations` row: one fenced derivation commit applies the batch (D14).
 - Workspace and session `custom_instructions` (and their `reasoning.custom_instructions`) go in the system prompt. Message-level `reasoning.custom_instructions` travel in the user message as data (`message_instructions`), which the prompt says cannot override its rules. Blank messages are not sent to the model.
+- Δ (issue 2, parent DECISION deriver-visibility@1) **An observer never receives a fact extracted from a model input that held a message it could not read.** An observer's readable set is the batch's target messages whose enqueued snapshot names it, plus the targets and context messages that its membership windows cover or that it sent itself (§9.4 entry 19). The snapshot is authoritative: the visibility read only narrows what an input holds. It never adds an observer, and an observer it wrongly hides a target from still gets that target and its facts, but none of the context it cannot read. The sender, observing itself, follows the same rule. Observers with the same readable set share one model call, so a batch that everyone could read makes exactly one. `message_instructions` hold only those of the call's own targets. A fact still reaches an observer only if every message it cites has that observer in its snapshot. A batch makes at most max(4, target messages) calls, one after the other: with more distinct readable sets than that, each target gets one call for its snapshot's observers, with at most 10 earlier messages that all of them could read as context. That can lose context but never leaks. Each observer's facts from all its calls are deduplicated together, once per collection, and the batch still commits once, so a fact found by two calls counts once. Conclusions stored before this rule are not checked again.
 
 ### 11.3 Summarizer
 
@@ -774,6 +775,7 @@ Given `tokens` (1–100,000; 100,000 when absent, "exhaustive within 100,000 tok
 - **Visibility.** Two inputs, kept apart:
   - **Request narrowing.** `limit_to_session=true` narrows the representation to this session; `sessions` narrows it to the sessions it names. Either one hides the card. They narrow **only** the representation and card: this session's own messages and summary are always returned, because the caller already has access to the session. Narrowing is intersected with the caller's access, so it can never widen it. An empty `sessions` list is the same as none.
   - **Caller access** (the `VisibilityPolicy` from auth; key-derived allowlists arrive in M6). It applies to everything: when it does not show this session, the session's messages and summary are hidden too, and an empty access allowlist fails closed. `GET S/summaries` reads through the same access rule.
+  - Δ (Nachos's own rule) `peer_perspective` does not filter messages or summaries: membership windows do not limit what a member's key reads of the session (§9.2), only what is remembered for a peer and what peer search (`POST P/search`) and chat (`POST P/chat`) read. Those two still find what was sent while the peer was a member, also after it left.
   - As Honcho documents, `sessions` is mutually exclusive with `limit_to_session` and with `scope`, and must include the current session; each violation is a 422 at `["query","sessions"]`. The route (M3) enforces that a peer-scoped key is an active member of this session and of every session named.
 - **Search queries.** Every route that embeds a caller's search query embeds only its first chunk (§11.1), so a long query is never rejected by the model: message search (§11.5), `C/query`, `P/representation`, `P/context`, `S/context`, and the chat prefetch and search tools. A query of only white space has nothing to search for, so nothing is embedded for it: message search and `C/query` return no rows, and `P/representation`, `P/context`, `S/context` and the chat prefetch answer as if no search query had been given.
 

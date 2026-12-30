@@ -1,4 +1,6 @@
 using System.Text.Json.Nodes;
+using Nachos.Core.Dialectic;
+using Nachos.Core.Tests.Dreaming;
 using Nachos.Abstractions.Domain;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Tests.Dialectic;
@@ -110,6 +112,30 @@ public sealed class CountCancellationTests
         counter.Expect(cancel.Token);
 
         await f.AnswerAsync(DialecticFixture.Ask(sessionId: session), cancel.Token);
+
+        counter.ShouldHaveCountedUnderTheTokenOnly();
+    }
+
+    /// <summary>A round with a call that runs and, its result having been cut, one that does not.</summary>
+    [Fact]
+    public async Task DreamLoop_CountsUnderTheCallersToken()
+    {
+        var counter = new TokenRecordingCounter();
+        using var kit = new DreamLoopKit { LoopCounter = counter };
+        var budget = new InputBudget(100_000);
+        var cutting = new TestFunction(DreamLoopKit.Echo, _ =>
+        {
+            budget.ToolResultCut = true;
+            return "cut";
+        });
+        kit.Chat.EnqueueToolCalls(
+                (DreamLoopKit.Echo, new JsonObject { ["query"] = "a" }),
+                (DreamLoopKit.Echo, new JsonObject { ["query"] = "b" }))
+            .EnqueueText("done");
+        using var cancel = new CancellationTokenSource();
+        counter.Expect(cancel.Token);
+
+        await kit.RunAsync(tools: [cutting], budget: budget, ct: cancel.Token);
 
         counter.ShouldHaveCountedUnderTheTokenOnly();
     }
