@@ -131,7 +131,8 @@ public sealed class DependencyRuleTests
         references.Where(n => IsAny(n, "Nachos.Cli", "Nachos.Worker", "Nachos.AppHost")).ShouldBeEmpty();
     }
 
-    // "nachos mcp" serves the tools through the HTTP client; no host's code may take a shorter way.
+    // "nachos mcp" serves the tools through the HTTP client, without a host's code. The project does reference the data layer, for
+    // its schema and grant commands; that "nachos mcp" loads no SQL client is tested on the running process.
     [Fact]
     public void Cli_ReachesTheApi_OnlyThroughTheClient()
     {
