@@ -4,10 +4,11 @@ using Nachos.Abstractions.Domain;
 namespace Nachos.Abstractions.Stores;
 
 /// <summary>
-/// The fenced work queue. See <see cref="IMemoryStore"/> for the rules shared by all stores. There is no standalone
-/// enqueue: every producer enqueues in the transaction of the write that makes the work due,
-/// <see cref="IMessageStore.AppendAsync(string, string, MessageAppend, CancellationToken)"/> and the
-/// <see cref="IDeletionStore"/> acceptances.
+/// The fenced work queue. See <see cref="IMemoryStore"/> for the rules shared by all stores. This interface
+/// has no enqueue. Each producer enqueues in the transaction of the write that makes the work due:
+/// <see cref="IMessageStore.AppendAsync(string, string, MessageAppend, CancellationToken)"/>, the
+/// <see cref="IDeletionStore"/> acceptances, and the deletions and dream commits that queue a card refresh.
+/// <see cref="IDreamStore.ScheduleAsync"/> enqueues a dream by itself.
 /// </summary>
 /// <remarks>
 /// <para>
