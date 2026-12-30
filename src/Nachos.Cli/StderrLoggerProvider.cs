@@ -1,7 +1,6 @@
 using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
-using Microsoft.Win32.SafeHandles;
 
 namespace Nachos.Cli;
 
@@ -26,19 +25,11 @@ internal sealed class StderrLoggerProvider : ILoggerProvider, IAsyncDisposable
 
     /// <summary>
     /// The writer to give this class for <paramref name="error"/>, the process's error stream. On Unix the console's streams
-    /// share a lock, so a write to an error pipe that nobody reads would hold up standard output too; a pipe therefore gets a
-    /// stream of its own. A file never holds a write up, and keeps the console's stream, which always writes at its end.
+    /// share a lock, so a write to an error pipe that nobody reads would hold up standard output too; the log therefore has a
+    /// stream of its own.
     /// </summary>
-    internal static TextWriter Independent(TextWriter error)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return error;
-        }
-
-        var stream = new FileStream(new SafeFileHandle(2, ownsHandle: false), FileAccess.Write, bufferSize: 0);
-        return stream.CanSeek ? error : new StreamWriter(stream) { AutoFlush = true };
-    }
+    internal static TextWriter Independent(TextWriter error, int descriptor = 2) =>
+        OperatingSystem.IsWindows() ? error : new StreamWriter(new DescriptorStream(descriptor)) { AutoFlush = true };
 
     public ILogger CreateLogger(string categoryName) => new Logger(categoryName, this);
 
@@ -76,6 +67,25 @@ internal sealed class StderrLoggerProvider : ILoggerProvider, IAsyncDisposable
         {
             // The reader has closed the stream, so there is no one to tell anything.
         }
+    }
+
+    /// <summary>
+    /// Writes to a descriptor where its last writer stopped, so a file that others write too is added to. The one that started
+    /// this process may have set a pipe not to block; a <see cref="FileStream"/> would fail there as soon as the pipe is full.
+    /// </summary>
+    private sealed class DescriptorStream(int descriptor) : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Write(ReadOnlySpan<byte> buffer) => Libc.WriteAll(descriptor, buffer);
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     private sealed class Logger(string category, StderrLoggerProvider provider) : ILogger
