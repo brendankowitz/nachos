@@ -117,8 +117,9 @@ tokens a call may write, and which model it runs on.
 
 The rounds are the defaults; change them under `Nachos:Dialectic:Levels`. The levels are not ordered
 by round count. Choose the model with each level's `Profile` (a key of `Llm:Profiles`); a level
-without one uses the profile of the `dialectic` agent, else the default profile. A profile that is
-not configured fails the first request that uses it, not startup.
+without one uses the profile of the `dialectic` agent, else the default profile. A level's profile,
+or an `Llm:Agents` entry for the dialectic, deriver or summarizer, that is not configured stops
+startup.
 
 ## What a chat can read
 
@@ -227,6 +228,26 @@ against the subset below. If nothing is read, `content` is still `null`.
   not, because the fault is the caller's schema or the model's output, not the server.
 - A structured answer is buffered, validated, and then sent as a single delta when streaming.
 
+## How the model's reply ends
+
+Nachos reads the provider's finish reason on every answering call.
+
+- A reply the provider filtered (`content_filter`), or one with empty or blank text
+  however it ended, is a model failure: `502` with a fixed detail, or, once a stream has
+  sent its first frame, a connection closed without the terminal frame. Nachos does not
+  retry it.
+- A text answer cut at the output limit (`length`) is returned as far as it got, with
+  `200`. Nachos logs a warning without the content and records the outcome `truncated`
+  in its metrics and span.
+- A structured answer cut at the output limit is a model failure, never an invalid
+  document.
+- A reply with no finish reason is accepted.
+
+A **prompt** the provider's content filter blocks never gets a reply: the provider answers
+HTTP 400 with the error code `content_filter`
+([Azure OpenAI errors](https://learn.microsoft.com/azure/foundry/openai/how-to/troubleshoot-errors)).
+Nachos answers `422` with a fixed detail, none of the provider's text, and logs a warning.
+
 ## Evidence
 
 With `"include_evidence": true` the response is
@@ -250,12 +271,20 @@ policy hid.
 | `401` | The key is not allowed to chat as this peer or to read these sessions. Under a peer key, this includes a named session that does not exist. |
 | `404` | The workspace does not exist or, under a workspace or admin key, `session_id` names a missing session. |
 | `413` | The HTTP request body exceeds 2 MiB. |
-| `422` | The body is invalid, a field is unsupported, the schema is rejected, the fixed input cannot fit the budget, or a structured answer is invalid and the retry fails validation or cannot fit. |
-| `500` | An unexpected failure (including an unexpected tool exception other than a transient embedding failure), or stored custom instructions over their limit. |
-| `503` | The service is running without a chat model, or an embedding call failed transiently. Only the transient embedding failure sends `Retry-After: 30`. |
+| `422` | The body is invalid, a field is unsupported, the schema is rejected, the fixed input cannot fit the budget, or a structured answer is invalid and the retry fails validation or cannot fit. Also a prompt the provider's content filter refused. |
+| `500` | An unexpected failure (including a permanent error from the model provider, or an unexpected tool exception), or stored custom instructions over their limit. |
+| `502` | The model replied without a usable answer: filtered, blank, or a structured answer cut at the output limit. |
+| `503` | The service is running without a chat model, or the chat model or an embedding call failed transiently (throttled, unavailable, unreachable or timed out). The transient failures send `Retry-After: 30`. |
+
+These statuses apply until a stream sends its first frame. After it, every failure closes
+the connection without the terminal `done` frame, so a failed stream never ends like a
+complete one; the Nachos client throws `IOException`.
 
 The Nachos client **never retries** a chat and never sends an `Idempotency-Key`: a chat runs a
-model, so a replay costs money and may answer differently.
+model, so a replay costs money and may answer differently. Other clients may: the pinned
+Honcho Python and TypeScript SDKs (2.5.1) send a non-streaming chat that fails with `500`,
+`502` or `503` up to **three times** in total, and a streaming chat once. Budget for up to
+three model runs for one such call.
 
 ## Configuration
 

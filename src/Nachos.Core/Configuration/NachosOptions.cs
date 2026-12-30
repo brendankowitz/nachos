@@ -136,6 +136,11 @@ public sealed class NachosOptions
             errors.Add("Dialectic.MaxInputTokens must be between 10,000 and 1,000,000.");
         }
 
+        if (Dialectic.MaxToolCallsPerRound is < 1 or > 128)
+        {
+            errors.Add("Dialectic.MaxToolCallsPerRound must be between 1 and 128.");
+        }
+
         if (Dialectic.Levels is null)
         {
             errors.Add("Dialectic and Dialectic.Levels are required.");

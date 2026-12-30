@@ -57,6 +57,10 @@ internal sealed class WorkQueueState
     /// so its holder's next check fails. A unit with only closed items there is left alone: a worker in flight on a unit
     /// always holds an open item of it.
     /// </summary>
+    /// <remarks>
+    /// Fencing and removal are one step under <see cref="Gate"/>, which leasing also takes, so no unit can be leased between
+    /// them and keep an unfenced lease on items that are gone.
+    /// </remarks>
     public void CancelOtherWork(Func<QueuedItem, bool> inTarget, string ownWorkUnitKey, string supersededReason, DateTimeOffset now)
     {
         var others = _items

@@ -58,7 +58,7 @@ try {
     Check 'SDK disabled-auth fallback fails' { Assert-CiSdkResult ($sdkOutput + "`nauth: disabled") } $true
     Check 'SDK xfail success fails' { Assert-CiSdkResult ($sdkOutput.Replace('13 passed', '12 passed, 1 xfailed')) } $true
     Check 'SDK count mismatch fails' { Assert-CiSdkResult ($sdkOutput.Replace('pass 12', 'pass 11')) } $true
-    Check 'a disappeared Python scenario fails' { Assert-CiSdkResult ($sdkOutput.Replace('13 passed', '12 passed')) } $true
+    Check 'a Python total below its minimum fails' { Assert-CiSdkResult ($sdkOutput.Replace('13 passed', '12 passed')) } $true
     $callTuples = @(@('python', 'chat'), @('python', 'chat_stream'), @('typescript', 'chat'), @('typescript', 'chat_evidence'))
     $expectedPath = Join-Path $directory 'expected.json'
     $exceptionsPath = Join-Path $directory 'exceptions.json'
@@ -69,19 +69,31 @@ try {
             "{`"record`":`"SDK-CALL`",`"sdk`":`"$($t[0])`",`"call`":`"$($t[1])`",`"status`":`"passed`",`"sdk_result`":`"ok`",`"raw_result`":null}"
         }
         $lines += '{"record":"SCOPED-DENIAL","sdk":"python","status":"passed"}', '{"record":"SCOPED-DENIAL","sdk":"typescript","status":"passed"}'
+        $lines += '{"record":"SMOKE","sdk":"python","scenario":"test_one"}', '{"record":"SMOKE","sdk":"typescript","scenario":"one"}'
         $lines
     }
     function Assert-Calls([string[]] $Lines, $Exceptions = @()) {
         Set-Content -LiteralPath $callsPath -Value $Lines
         Write-Json $exceptionsPath $Exceptions
-        Assert-CiSdkCallRecord -Path $callsPath -Expected $expectedPath -Exceptions $exceptionsPath
+        Assert-CiSdkCallRecord -Path $callsPath -Expected $expectedPath -Exceptions $exceptionsPath -Scenarios $scenariosPath
     }
+    $scenariosPath = Join-Path $directory 'scenarios.json'
+    Write-Json $scenariosPath @(@{ sdk = 'python'; scenario = 'test_one' }, @{ sdk = 'typescript'; scenario = 'one' })
     Write-Json $expectedPath @($callTuples | ForEach-Object { @{ sdk = $_[0]; call = $_[1] } })
     $valid = @(New-CallLines)
     $excepted = '{"record":"SDK-CALL","sdk":"python","call":"chat","status":"excepted","sdk_result":"boom","raw_result":"passed"}'
     $exceptionFor = { param($s, $c) @{ sdk = $s; call = $c; owner = 'o'; reason = 'r'; date = '2026-01-01' } }
     Check 'a complete valid SDK call record file passes' { Assert-Calls $valid }
-    Check 'a stale-exception record passes' { Assert-Calls (@($valid[0].Replace('"passed"', '"passed (stale exception)"')) + $valid[1..5]) }
+    Check 'a stale-exception record passes' { Assert-Calls (@($valid[0].Replace('"passed"', '"passed (stale exception)"')) + $valid[1..($valid.Count - 1)]) }
+    CheckFails 'a removed Python smoke scenario fails by name' 'Missing SMOKE record: python/test_one\.' {
+        Assert-Calls @($valid | Where-Object { $_ -notmatch '"SMOKE","sdk":"python"' })
+    }
+    CheckFails 'a removed TypeScript smoke scenario fails by name' 'Missing SMOKE record: typescript/one\.' {
+        Assert-Calls @($valid | Where-Object { $_ -notmatch '"SMOKE","sdk":"typescript"' })
+    }
+    CheckFails 'a smoke scenario the manifest does not list fails' 'unexpected scenario: python/test_two\.' {
+        Assert-Calls ($valid + '{"record":"SMOKE","sdk":"python","scenario":"test_two"}')
+    }
     CheckFails 'an empty SDK call record file fails' 'Missing SDK-CALL record' { Assert-Calls @() }
     CheckFails 'a missing expected SDK call record fails' 'Missing SDK-CALL record: python/chat\.' { Assert-Calls ($valid | Select-Object -Skip 1) }
     CheckFails 'a duplicate SDK call record fails' 'Duplicate SDK-CALL record: python/chat' { Assert-Calls ($valid + $valid[0]) }
@@ -89,20 +101,20 @@ try {
         Assert-Calls ($valid + $valid[0].Replace('"chat"', '"chat_other"'))
     }
     Check 'an excepted record with a listed tuple and passing raw result passes' {
-        Assert-Calls (@($excepted) + $valid[1..5]) @(& $exceptionFor 'python' 'chat')
+        Assert-Calls (@($excepted) + $valid[1..($valid.Count - 1)]) @(& $exceptionFor 'python' 'chat')
     }
     CheckFails 'an excepted record without a passing raw result fails' 'no passing raw-HTTP' {
-        Assert-Calls (@($excepted.Replace('"raw_result":"passed"', '"raw_result":"HTTP 500"')) + $valid[1..5]) @(& $exceptionFor 'python' 'chat')
+        Assert-Calls (@($excepted.Replace('"raw_result":"passed"', '"raw_result":"HTTP 500"')) + $valid[1..($valid.Count - 1)]) @(& $exceptionFor 'python' 'chat')
     }
     CheckFails 'an excepted record with null raw result fails' 'no passing raw-HTTP' {
-        Assert-Calls (@($excepted.Replace('"raw_result":"passed"', '"raw_result":null')) + $valid[1..5]) @(& $exceptionFor 'python' 'chat')
+        Assert-Calls (@($excepted.Replace('"raw_result":"passed"', '"raw_result":null')) + $valid[1..($valid.Count - 1)]) @(& $exceptionFor 'python' 'chat')
     }
-    CheckFails 'an excepted record with no exceptions listed fails' 'not listed in the exceptions file' { Assert-Calls (@($excepted) + $valid[1..5]) }
+    CheckFails 'an excepted record with no exceptions listed fails' 'not listed in the exceptions file' { Assert-Calls (@($excepted) + $valid[1..($valid.Count - 1)]) }
     CheckFails 'an exception listed only for the other SDK fails' 'not listed in the exceptions file' {
-        Assert-Calls (@($excepted) + $valid[1..5]) @(& $exceptionFor 'typescript' 'chat')
+        Assert-Calls (@($excepted) + $valid[1..($valid.Count - 1)]) @(& $exceptionFor 'typescript' 'chat')
     }
     CheckFails 'an exception listed only for another call fails' 'not listed in the exceptions file' {
-        Assert-Calls (@($excepted) + $valid[1..5]) @(& $exceptionFor 'python' 'chat_stream')
+        Assert-Calls (@($excepted) + $valid[1..($valid.Count - 1)]) @(& $exceptionFor 'python' 'chat_stream')
     }
     CheckFails 'a missing scoped-denial record fails' 'Missing SCOPED-DENIAL record: typescript' { Assert-Calls ($valid | Select-Object -First 5) }
     CheckFails 'a duplicate scoped-denial record fails' 'Duplicate SCOPED-DENIAL' { Assert-Calls ($valid + $valid[5]) }
@@ -113,28 +125,28 @@ try {
         Set-Content -LiteralPath $callsPath -Value $Lines
         Set-Content -LiteralPath $expectedPath -Value $ExpectedText
         Set-Content -LiteralPath $exceptionsPath -Value $ExceptionsText
-        try { Assert-CiSdkCallRecord -Path $callsPath -Expected $expectedPath -Exceptions $exceptionsPath }
+        try { Assert-CiSdkCallRecord -Path $callsPath -Expected $expectedPath -Exceptions $exceptionsPath -Scenarios $scenariosPath }
         finally { Write-Json $expectedPath @($callTuples | ForEach-Object { @{ sdk = $_[0]; call = $_[1] } }) }
     }
     $expectedText = ConvertTo-Json -InputObject @($callTuples | ForEach-Object { @{ sdk = $_[0]; call = $_[1] } }) -Compress
     $exceptionText = '{"sdk":"python","call":"chat","owner":"o","reason":"r","date":"2026-01-01"}'
     Check 'raw manifests with an empty exceptions array pass' { Assert-CallsRaw $valid $expectedText '[]' }
-    CheckFails 'a case-aliased record kind fails' 'Unknown SDK record kind' { Assert-Calls (@($valid[0].Replace('SDK-CALL', 'sdk-call')) + $valid[1..5]) }
-    CheckFails 'a case-aliased sdk fails' 'unexpected call: Python/chat' { Assert-Calls (@($valid[0].Replace('"python"', '"Python"')) + $valid[1..5]) }
-    CheckFails 'a case-aliased call fails' 'unexpected call: python/Chat' { Assert-Calls (@($valid[0].Replace('"chat"', '"Chat"')) + $valid[1..5]) }
-    CheckFails 'a case-aliased status fails' "has status 'Passed'" { Assert-Calls (@($valid[0].Replace('"passed"', '"Passed"')) + $valid[1..5]) }
-    CheckFails 'a case-aliased property name fails' "has no 'status'" { Assert-Calls (@($valid[0].Replace('"status"', '"Status"')) + $valid[1..5]) }
-    CheckFails 'an array-valued status fails' "'status' is not a string" { Assert-Calls (@($valid[0].Replace('"status":"passed"', '"status":["passed"]')) + $valid[1..5]) }
-    CheckFails 'an array-valued sdk fails' "'sdk' is not a string" { Assert-Calls (@($valid[0].Replace('"sdk":"python"', '"sdk":["python"]')) + $valid[1..5]) }
-    CheckFails 'a numeric call fails' "'call' is not a string" { Assert-Calls (@($valid[0].Replace('"call":"chat"', '"call":1')) + $valid[1..5]) }
+    CheckFails 'a case-aliased record kind fails' 'Unknown SDK record kind' { Assert-Calls (@($valid[0].Replace('SDK-CALL', 'sdk-call')) + $valid[1..($valid.Count - 1)]) }
+    CheckFails 'a case-aliased sdk fails' 'unexpected call: Python/chat' { Assert-Calls (@($valid[0].Replace('"python"', '"Python"')) + $valid[1..($valid.Count - 1)]) }
+    CheckFails 'a case-aliased call fails' 'unexpected call: python/Chat' { Assert-Calls (@($valid[0].Replace('"chat"', '"Chat"')) + $valid[1..($valid.Count - 1)]) }
+    CheckFails 'a case-aliased status fails' "has status 'Passed'" { Assert-Calls (@($valid[0].Replace('"passed"', '"Passed"')) + $valid[1..($valid.Count - 1)]) }
+    CheckFails 'a case-aliased property name fails' "has no 'status'" { Assert-Calls (@($valid[0].Replace('"status"', '"Status"')) + $valid[1..($valid.Count - 1)]) }
+    CheckFails 'an array-valued status fails' "'status' is not a string" { Assert-Calls (@($valid[0].Replace('"status":"passed"', '"status":["passed"]')) + $valid[1..($valid.Count - 1)]) }
+    CheckFails 'an array-valued sdk fails' "'sdk' is not a string" { Assert-Calls (@($valid[0].Replace('"sdk":"python"', '"sdk":["python"]')) + $valid[1..($valid.Count - 1)]) }
+    CheckFails 'a numeric call fails' "'call' is not a string" { Assert-Calls (@($valid[0].Replace('"call":"chat"', '"call":1')) + $valid[1..($valid.Count - 1)]) }
     CheckFails 'an array-valued raw_result on an excepted record fails' "'raw_result' is not a string" {
-        Assert-Calls (@($excepted.Replace('"raw_result":"passed"', '"raw_result":["passed"]')) + $valid[1..5]) @(& $exceptionFor 'python' 'chat')
+        Assert-Calls (@($excepted.Replace('"raw_result":"passed"', '"raw_result":["passed"]')) + $valid[1..($valid.Count - 1)]) @(& $exceptionFor 'python' 'chat')
     }
     CheckFails 'a case-aliased raw_result on an excepted record fails' 'no passing raw-HTTP' {
-        Assert-Calls (@($excepted.Replace('"raw_result":"passed"', '"raw_result":"Passed"')) + $valid[1..5]) @(& $exceptionFor 'python' 'chat')
+        Assert-Calls (@($excepted.Replace('"raw_result":"passed"', '"raw_result":"Passed"')) + $valid[1..($valid.Count - 1)]) @(& $exceptionFor 'python' 'chat')
     }
     CheckFails 'a record with a repeated property name fails' "repeats property 'status'" {
-        Assert-Calls (@($valid[0].Replace('"status":"passed"', '"status":"failed","status":"passed"')) + $valid[1..5])
+        Assert-Calls (@($valid[0].Replace('"status":"passed"', '"status":"failed","status":"passed"')) + $valid[1..($valid.Count - 1)])
     }
     CheckFails 'a scoped-denial with an array-valued status fails' "'status' is not a string" {
         Assert-Calls (@($valid[0..3]) + '{"record":"SCOPED-DENIAL","sdk":"python","status":["passed"]}' + $valid[5])
@@ -142,11 +154,11 @@ try {
     CheckFails 'a scoped-denial with a case-aliased sdk fails' 'unknown SDK: Python' {
         Assert-Calls (@($valid[0..3]) + '{"record":"SCOPED-DENIAL","sdk":"Python","status":"passed"}' + $valid[5])
     }
-    CheckFails 'a blank line between records fails' 'blank line' { Assert-Calls (@($valid[0], '') + $valid[1..5]) }
+    CheckFails 'a blank line between records fails' 'blank line' { Assert-Calls (@($valid[0], '') + $valid[1..($valid.Count - 1)]) }
     CheckFails 'a whitespace-only line fails' 'blank line' { Assert-Calls ($valid + '   ') }
     CheckFails 'a trailing blank line fails' 'blank line' { Assert-Calls ($valid + '') }
     CheckFails 'a non-object line fails' 'is not a JSON object' { Assert-Calls ($valid + '[1]') }
-    CheckFails 'a record line with trailing text fails' 'not valid JSON' { Assert-Calls (@($valid[0] + ' x') + $valid[1..5]) }
+    CheckFails 'a record line with trailing text fails' 'not valid JSON' { Assert-Calls (@($valid[0] + ' x') + $valid[1..($valid.Count - 1)]) }
     CheckFails 'an object expected manifest fails' 'expected-calls file is not a JSON array' { Assert-CallsRaw $valid '{"sdk":"python","call":"chat"}' '[]' }
     CheckFails 'a scalar expected manifest fails' 'expected-calls file is not a JSON array' { Assert-CallsRaw $valid '"chat"' '[]' }
     CheckFails 'an empty expected manifest fails' 'expected-calls file is empty' { Assert-CallsRaw $valid '[]' '[]' }
@@ -180,7 +192,7 @@ try {
         Assert-CallsRaw $valid $expectedText ('[' + $exceptionText.Replace('2026-01-01', 'soon') + ']')
     }
     CheckFails 'a case-aliased exceptions tuple cannot except a call' "unknown call 'Chat'" {
-        Assert-CallsRaw (@($excepted) + $valid[1..5]) $expectedText ('[' + $exceptionText.Replace('"chat"', '"Chat"') + ']')
+        Assert-CallsRaw (@($excepted) + $valid[1..($valid.Count - 1)]) $expectedText ('[' + $exceptionText.Replace('"chat"', '"Chat"') + ']')
     }
     # Invoke-SdkSmoke.ps1 cannot run here (bash, SDK installs, a live host), so its wiring is pinned on the parsed script
     # (comments ignored): it must still hand the suites NACHOS_SDK_RESULTS and gate on Assert-CiSdkCallRecord over it.

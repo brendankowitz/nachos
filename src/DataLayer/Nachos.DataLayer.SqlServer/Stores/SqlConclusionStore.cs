@@ -300,7 +300,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         var found = targets.Where(t => t.Replacement is not null).Select(t => t.Replacement!.ConclusionId).ToHashSet(StringComparer.Ordinal);
         RequireReplaced([.. replacements.Select(r => r.ConclusionId).Where(id => !found.Contains(id))]);
 
-        await SqlWorkQueue.CompleteItemsAsync(db, lease, now, error: null, ct);
+        await SqlWorkQueue.CompleteResultItemsAsync(db, lease, now, ct);
 
         var resolved = await ResolveReferencesAsync(db, workspaceId, changes.WorkspaceName, inserts, now, ct);
         var counters = new SortedDictionary<long, int>();

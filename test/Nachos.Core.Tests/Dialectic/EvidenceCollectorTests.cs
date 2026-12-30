@@ -21,7 +21,7 @@ public sealed class EvidenceCollectorTests
     [Fact]
     public async Task RecordsOnlyReturnedRows()
     {
-        // Each row alone fits MaxResultTokens; two do not, so the second and everything after it are cut.
+        // Each large row alone fits MaxResultTokens; two do not, so the second is left out and the small one after it is not.
         var big = ContextKit.Words(BoundDialecticTool.MaxResultTokens * 2 / 3);
         var tool = new StubTool(DialecticToolNames.SearchConclusions, (_, _) => new ToolResult(
             [ToolKit.Conclusion("c1", big), ToolKit.Conclusion("c2", big)], [ToolKit.Message("m1")]));
@@ -33,9 +33,9 @@ public sealed class EvidenceCollectorTests
         context.Evidence.CommitRound();
 
         ToolKit.Ids(result, "conclusions").ShouldBe(["c1"]);
-        ToolKit.Ids(result, "messages").ShouldBeEmpty();
+        ToolKit.Ids(result, "messages").ShouldBe(["m1"]);
         ConclusionIds(context.Evidence).ShouldBe(["c1"]);
-        MessageIds(context.Evidence).ShouldBeEmpty();
+        MessageIds(context.Evidence).ShouldBe(["m1"]);
         CallNames(context.Evidence).ShouldBe([DialecticToolNames.SearchConclusions]);
         context.Budget.ToolResultCut.ShouldBeFalse("MaxResultTokens, not the input budget, stopped the rows");
     }

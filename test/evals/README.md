@@ -91,6 +91,14 @@ service (the worker or the reconciler) whose work faults, or is cancelled other 
 poll or when the services stop, and reported by name once every service has stopped; no results are written. Then it asks every
 question at every level through `NachosService.ChatAsync` with `include_evidence: true`.
 
+Once the memory is built, a model call that fails does not end the run. The answer gets the verdict `failed` with a
+`failure` category (`provider-unavailable`, `provider-error`, `authentication`, `unusable-answer` or
+`unreadable-judge-reply`), never the provider's text. A conclusion the judge cannot be asked about is counted in
+`conclusion_precision.failed`. Failed ones are left out of accuracy and precision, not counted as wrong. The run exits
+`1` only when more than 10% of the answers, or of the conclusion judgments, failed, because the figures left no longer
+measure the run; the results are written either way. After each answer the run rewrites `<run-id>.partial.json`, so a
+run that stops early keeps what it paid for; a finished run removes it.
+
 ### Offline dream comparison
 
 An offline run compares every question that carries `offline.dream` (`DreamComparison.RunAsync`), apart from ordinary scoring:
@@ -126,6 +134,18 @@ Azure OpenAI, and the run uses exactly those values.
 no `Model` of its own is given the chat deployment, but a profile configured with one (`Llm:Profiles:<name>:Model`, from the
 run's environment) keeps it, and the agents routed to that profile call that deployment instead. The results record the
 guarded deployments in `model_deployments`, and what actually answered in `usage[].model`.
+
+**A live run is public.** This repository is public, so
+[any signed-in GitHub user can download](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+the `evals-live-results` artifact, and can read the run's logs. The results hold the answers, the token counts and the
+deployment and model names. The logs show the endpoint, the deployment names and the Azure client, tenant and subscription
+IDs, because the workflow reads them as variables, which
+[GitHub renders unmasked](https://docs.github.com/en/actions/concepts/workflows-and-actions/variables); a failed run can
+also print a provider's error message. GitHub
+[redacts secrets from workflow logs](https://docs.github.com/en/actions/concepts/security/secrets), without guaranteeing
+it, and that does nothing for the files in an artifact. The reviewed workflow reads no secrets, so keeping a value out of
+the logs takes storing it as a secret and changing the workflow and its reviewed profile to read it. Use names you are
+content to publish.
 
 The owner runs it by dispatching `.github/workflows/evals-live.yml` from `main` (inputs `corpora`, default `all`, and `levels`,
 default `low`). Its single job runs in the `azure-live` GitHub environment.

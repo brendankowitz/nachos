@@ -39,6 +39,7 @@ jobs:
         run: |
           . ./eng/ci/Enter-CiEnvironment.ps1
           ./eng/ci/Test-CiSummary.ps1
+          ./eng/ci/Test-CiTestParts.ps1
       - name: Release solution build (warnings are errors)
         run: |
           . ./eng/ci/Enter-CiEnvironment.ps1
@@ -78,10 +79,21 @@ jobs:
           . ./eng/ci/Enter-CiEnvironment.ps1 -OfflineInfra
           ./eng/ci/Invoke-CheckedTests.ps1 -Slice Infra
 
-  sql-integration:
-    name: Complete SQL, CLI, and AppHost suites (Docker)
+  sql-parts:
+    name: SQL suites part ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # eng/ci/TestParts.ps1 defines the parts; the final job fails if one is missing here.
+        part: [deployer, schema, rest, tools]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      listed: ${{ steps.tests.outputs.listed }}
+      ran_deployer: ${{ steps.tests.outputs.ran_deployer }}
+      ran_schema: ${{ steps.tests.outputs.ran_schema }}
+      ran_rest: ${{ steps.tests.outputs.ran_rest }}
+      ran_tools: ${{ steps.tests.outputs.ran_tools }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,15 +117,41 @@ jobs:
           # cache, so that build is not a hit; this step still surfaces a broken recipe here, with the build's own output.
           docker build --tag nachos-test-mssql-fts:local eng/docker/mssql-fts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Run all three mixed projects without filters
+      - name: Run this part of the three mixed projects
+        id: tests
         run: |
+          $outputs = $env:GITHUB_OUTPUT
           . ./eng/ci/Enter-CiEnvironment.ps1
-          ./eng/ci/Invoke-CheckedTests.ps1 -Slice Sql
+          ./eng/ci/Invoke-CheckedTests.ps1 -Slice Sql -Part '${{ matrix.part }}' -OutputFile $outputs
 
-  schema:
-    name: Both dacpacs, real schema reports, and FTS image
+  sql-integration:
+    name: Complete SQL, CLI, and AppHost suites (Docker)
+    needs: sql-parts
+    # Runs even when a part failed or was cancelled: a skipped job would pass a required check.
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every listed test ran exactly once
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: ./eng/ci/Assert-CiTestParts.ps1 -Slice Sql
+
+  schema-parts:
+    name: Schema reports part ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [deployer, rest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      listed: ${{ steps.tests.outputs.listed }}
+      ran_deployer: ${{ steps.tests.outputs.ran_deployer }}
+      ran_rest: ${{ steps.tests.outputs.ran_rest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,15 +172,33 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: DacFx deployment/report and CLI report-only integration
+        id: tests
         run: |
+          $outputs = $env:GITHUB_OUTPUT
           . ./eng/ci/Enter-CiEnvironment.ps1
-          ./eng/ci/Invoke-CheckedTests.ps1 -Slice Schema
+          ./eng/ci/Invoke-CheckedTests.ps1 -Slice Schema -Part '${{ matrix.part }}' -OutputFile $outputs
       - name: Build the existing FTS image and query the running engine
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'rest' }}
         run: |
           . ./eng/ci/Enter-CiEnvironment.ps1
           bash eng/ci/test-fts-image.sh
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  schema:
+    name: Both dacpacs, real schema reports, and FTS image
+    needs: schema-parts
+    # Runs even when a part failed or was cancelled: a skipped job would pass a required check.
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every listed test ran exactly once
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: ./eng/ci/Assert-CiTestParts.ps1 -Slice Schema
 
   infra:
     name: Offline infrastructure build, lint, and complete Linux tests

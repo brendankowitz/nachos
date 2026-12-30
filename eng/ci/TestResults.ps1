@@ -88,12 +88,13 @@ function Read-CiSdkManifest {
         foreach ($name in $Required) { $values[$name] = Get-CiJsonString $fields $name "$What entry" }
         if ($fields.Count -ne $Required.Count) { throw "$What entry has properties other than $($Required -join ', ')." }
         if ($sdks -cnotcontains $values['sdk']) { throw "$What names an unknown sdk '$($values['sdk'])'." }
-        if ($calls -cnotcontains $values['call']) { throw "$What names an unknown call '$($values['call'])'." }
+        $named = if ($values.ContainsKey('scenario')) { 'scenario' } else { 'call' }
+        if ($named -ceq 'call' -and $calls -cnotcontains $values['call']) { throw "$What names an unknown call '$($values['call'])'." }
         foreach ($name in $Required) {
             if ([string]::IsNullOrWhiteSpace($values[$name])) { throw "$What entry has an empty '$name'." }
         }
         if ($values.ContainsKey('date') -and $values['date'] -cnotmatch '^\d{4}-\d{2}-\d{2}$') { throw "$What entry has a malformed date." }
-        $key = "$($values['sdk'])/$($values['call'])"
+        $key = "$($values['sdk'])/$($values[$named])"
         if ($tuples.ContainsKey($key)) { throw "$What repeats the tuple $key." }
         $tuples[$key] = $values
     }
@@ -105,8 +106,11 @@ function Assert-CiSdkCallRecord {
     param(
         [Parameter(Mandatory)] [string] $Path,
         [Parameter(Mandatory)] [string] $Expected,
-        [Parameter(Mandatory)] [string] $Exceptions
+        [Parameter(Mandatory)] [string] $Exceptions,
+        [Parameter(Mandatory)] [string] $Scenarios
     )
+    $expectedScenarios = Read-CiSdkManifest $Scenarios 'The expected-scenarios file' @('sdk', 'scenario')
+    $scenarioRecords = [hashtable]::new([StringComparer]::Ordinal)
     $expectedKeys = Read-CiSdkManifest $Expected 'The expected-calls file' @('sdk', 'call')
     $listed = Read-CiSdkManifest $Exceptions 'The exceptions file' @('sdk', 'call', 'owner', 'reason', 'date') -AllowEmpty
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'SDK call records file is missing.' }
@@ -138,6 +142,12 @@ function Assert-CiSdkCallRecord {
             if ($status -cne 'passed') { throw "SCOPED-DENIAL for $sdk did not pass: $status." }
             $denials[$sdk] = $true
         }
+        elseif ($kind -ceq 'SMOKE') {
+            $key = "$(Get-CiJsonString $fields 'sdk' 'A SMOKE record')/$(Get-CiJsonString $fields 'scenario' 'A SMOKE record')"
+            if (-not $expectedScenarios.ContainsKey($key)) { throw "SMOKE record names an unexpected scenario: $key." }
+            if ($scenarioRecords.ContainsKey($key)) { throw "Duplicate SMOKE record: $key." }
+            $scenarioRecords[$key] = $true
+        }
         else { throw "Unknown SDK record kind '$kind'." }
     }
     foreach ($key in $expectedKeys.Keys) {
@@ -151,7 +161,10 @@ function Assert-CiSdkCallRecord {
     foreach ($sdk in 'python', 'typescript') {
         if (-not $denials.ContainsKey($sdk)) { throw "Missing SCOPED-DENIAL record: $sdk." }
     }
-    Write-Host "SDK call records: $($calls.Count) calls, $($denials.Count) scoped denials."
+    foreach ($key in $expectedScenarios.Keys) {
+        if (-not $scenarioRecords.ContainsKey($key)) { throw "Missing SMOKE record: $key." }
+    }
+    Write-Host "SDK call records: $($calls.Count) calls, $($denials.Count) scoped denials, $($scenarioRecords.Count) smoke scenarios."
 }
 
 function Assert-CiSdkResult {
@@ -159,8 +172,8 @@ function Assert-CiSdkResult {
     $python = [regex]::Matches($Output, '(?m)^=+\s+(\d+) passed(?:, [^\r\n]*warnings?)? in [^\r\n]+=+\s*$')
     $typescript = [regex]::Matches($Output, '(?m)^.* tests (\d+)\r?$')
     $passed = [regex]::Matches($Output, '(?m)^.* pass (\d+)\r?$')
-    # These aggregate minima also count the harness-level tests (no host), so they do not prove any chat call or the
-    # scoped-key case ran; Assert-CiSdkCallRecord gates those by named SDK-CALL and SCOPED-DENIAL records.
+    # These aggregate minima also count the harness-level tests (no host), so they prove no scenario, chat call or
+    # scoped-key case ran; Assert-CiSdkCallRecord gates those by named SMOKE, SDK-CALL and SCOPED-DENIAL records.
     if ($python.Count -ne 1 -or [int] $python[0].Groups[1].Value -lt 13 -or
         $typescript.Count -ne 1 -or [int] $typescript[0].Groups[1].Value -lt 12 -or
         $passed.Count -ne 1 -or $passed[0].Groups[1].Value -ne $typescript[0].Groups[1].Value) {

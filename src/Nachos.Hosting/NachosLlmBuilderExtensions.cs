@@ -69,7 +69,7 @@ public static class NachosLlmBuilderExtensions
                 pipeline.ConfigureOptions(options => options.Dimensions ??= requestDimensions);
             }
 
-            return pipeline.UseOpenTelemetry(sourceName: NachosChatClients.TelemetrySourceName).Build(provider);
+            return pipeline.UseTracing().Build(provider);
         }));
         builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<Microsoft.Extensions.Hosting.IHostedService, EmbeddingSpaceCheck>());
         return builder;

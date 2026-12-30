@@ -63,10 +63,10 @@ public sealed class FullTextIndexMaintenanceTests(SqlServerFixture fixture)
         var maintenance = database.CreateFullTextIndexMaintenance(state, TimeProvider.System);
         state.IsReady.ShouldBeFalse();
 
-        // The check that creates the index finds its first population running.
+        // The check that creates the index. Its first population may still be running or, on a fast machine, be done, so
+        // readiness is not asserted here; "not ready while populating" is covered by the catalog-property cases below.
         await maintenance.CheckAsync(Ct);
         (await ScalarAsync<int>(database, "SELECT COUNT(*) FROM sys.fulltext_indexes WHERE object_id = OBJECT_ID(N'dbo.Messages')")).ShouldBe(1);
-        state.IsReady.ShouldBeFalse();
 
         await WaitUntilReadyAsync(maintenance, state);
 

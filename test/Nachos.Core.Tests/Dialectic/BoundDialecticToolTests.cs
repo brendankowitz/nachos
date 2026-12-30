@@ -6,6 +6,7 @@ using Nachos.Abstractions;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Tests.Context;
+using Nachos.Core.Tokens;
 using Shouldly;
 
 namespace Nachos.Core.Tests.Dialectic;
@@ -66,7 +67,8 @@ public sealed class BoundDialecticToolTests
         var tool = new StubTool(DialecticToolNames.SearchConclusions, (_, _) => new ToolResult(
             [ToolKit.Conclusion("c1", words), ToolKit.Conclusion("c2", words), ToolKit.Conclusion("c3", words)],
             [ToolKit.Message("m1")]));
-        // Two rows fit what remains of the request's budget, which is far below MaxResultTokens; three do not.
+        // Two large rows fit what remains of the request's budget, which is far below MaxResultTokens; three do not, and
+        // the small row after them still does.
         var context = ToolKit.Context(budget: 250);
         var bound = new BoundDialecticTool(tool, context, Counter);
 
@@ -75,11 +77,109 @@ public sealed class BoundDialecticToolTests
         context.Evidence.CommitRound();
 
         ToolKit.Ids(result, "conclusions").ShouldBe(["c1", "c2"]);
-        ToolKit.Ids(result, "messages").ShouldBeEmpty();
+        ToolKit.Ids(result, "messages").ShouldBe(["m1"]);
         context.Budget.Remaining.ShouldBe(250 - Charged(result));
         context.Budget.ToolResultCut.ShouldBeTrue();
         context.Evidence.ToEvidence().Conclusions.Select(c => c.Id).ShouldBe(["c1", "c2"]);
-        context.Evidence.ToEvidence().Messages.ShouldBeEmpty();
+        context.Evidence.ToEvidence().Messages.Select(m => m.Id).ShouldBe(["m1"]);
+    }
+
+    [Fact]
+    public async Task ARowTooLongForTheResult_IsSkipped_NotTheRowsAfterIt()
+    {
+        var tool = new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult(
+            [], [ToolKit.Message("long", ContextKit.Words(BoundDialecticTool.MaxResultTokens + 1)), ToolKit.Message("m2")]));
+        var context = ToolKit.Context();
+
+        var result = await InvokeAsync(tool, context, Counter);
+
+        ToolKit.Ids(result, "messages").ShouldBe(["m2"]);
+        ToolKit.Parse(result)["rows_left_out"]!.GetValue<int>().ShouldBe(1);
+        context.Evidence.ToEvidence().Messages.Select(m => m.Id).ShouldBe(["m2"]);
+        context.Budget.Remaining.ShouldBe(1_000_000 - Charged(result));
+    }
+
+    [Fact]
+    public async Task WhenNoRowFitsWhole_TheFirstIsSentShortened_AndMarked()
+    {
+        var content = ContextKit.Words(BoundDialecticTool.MaxResultTokens * 2);
+        var tool = new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult(
+            [], [ToolKit.Message("first", content), ToolKit.Message("second", content)]));
+        var context = ToolKit.Context();
+
+        var result = await InvokeAsync(tool, context, Counter);
+
+        ToolKit.Ids(result, "messages").ShouldBe(["first"]);
+        var row = ToolKit.Parse(result)["messages"]![0]!;
+        row["truncated"]!.GetValue<bool>().ShouldBeTrue();
+        var sent = row["content"]!.GetValue<string>();
+        content.ShouldStartWith(sent);
+        Counter.Count(sent).ShouldBeGreaterThan(BoundDialecticTool.MaxResultTokens - 100, "as much of it as fits is sent");
+        Charged(result).ShouldBeLessThanOrEqualTo(BoundDialecticTool.MaxResultTokens);
+        ToolKit.Parse(result)["rows_left_out"]!.GetValue<int>().ShouldBe(1);
+        context.Evidence.ToEvidence().Messages.Select(m => m.Id).ShouldBe(["first"]);
+    }
+
+    [Fact]
+    public async Task AShortenedRow_NeverEndsInHalfACharacter()
+    {
+        var content = string.Concat(Enumerable.Repeat("\U0001F600", 400));
+        var tool = new StubTool(DialecticToolNames.SearchConclusions,
+            (_, _) => new ToolResult([ToolKit.Conclusion("c1", content)], []));
+
+        for (var budget = 300; budget < 304; budget++)
+        {
+            var result = await InvokeAsync(tool, ToolKit.Context(budget: budget), new CharacterCounter());
+
+            var sent = ToolKit.Parse(result)["conclusions"]![0]!["content"]!.GetValue<string>();
+            sent.Length.ShouldBeGreaterThan(0);
+            (sent.Length % 2).ShouldBe(0, "a surrogate pair is kept whole or left out");
+        }
+    }
+
+    [Fact]
+    public async Task ABudgetCutToNoRow_SaysHowManyWereLeftOut()
+    {
+        var tool = new StubTool(DialecticToolNames.SearchConclusions,
+            (_, _) => new ToolResult([ToolKit.Conclusion("c1"), ToolKit.Conclusion("c2")], []));
+        var context = ToolKit.Context(budget: 80);
+
+        var result = await InvokeAsync(tool, context, new CharacterCounter());
+
+        result.ShouldBe("""{"conclusions":[],"messages":[],"rows_left_out":2}""");
+        context.Budget.ToolResultCut.ShouldBeTrue();
+        context.Budget.Remaining.ShouldBe(80 - ((string)result!).Length);
+        context.Evidence.ToEvidence().Conclusions.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void TheReservationForACall_CoversTheNoteThatEveryRowWasLeftOut()
+    {
+        // A counter for which the note costs more than the refusal does, as a tokenizer may.
+        var counter = new BracketCounter();
+
+        var reserved = counter.Count(BoundDialecticTool.LongestResultWithoutRows(counter));
+
+        reserved.ShouldBeGreaterThanOrEqualTo(counter.Count("""{"conclusions":[],"messages":[],"rows_left_out":999}"""));
+        reserved.ShouldBeGreaterThanOrEqualTo(counter.Count(BoundDialecticTool.NotRunResult));
+    }
+
+    private sealed class BracketCounter : ITokenCounter
+    {
+        public int Count(string text) => text.Length + 100 * text.Count(c => c == '[');
+    }
+
+    private static async Task<object?> InvokeAsync(IDialecticTool tool, DialecticToolContext context, ITokenCounter counter)
+    {
+        context.Evidence.BeginRound();
+        var result = await new BoundDialecticTool(tool, context, counter).InvokeAsync(new AIFunctionArguments());
+        context.Evidence.CommitRound();
+        return result;
+    }
+
+    private sealed class CharacterCounter : ITokenCounter
+    {
+        public int Count(string text) => text.Length;
     }
 
     [Fact]

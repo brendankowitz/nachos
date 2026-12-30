@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import pytest
 from honcho import Honcho
+from sdk_exceptions import write_record
 
 # honcho-ai 2.5.1 sends an empty body for a list call when `filters` is None or empty; Honcho and Nachos both accept it
 # (see test_list_without_filters). The other list calls pass this filter, which matches every row, so they exercise an
@@ -34,6 +35,16 @@ class Nachos:
             api_key=self.admin_key if api_key is None else api_key,
             **options,
         )
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    # One named record per smoke scenario that passed, so the CI gate requires each by name, not by a count that the
+    # harness's own tests also feed.
+    report = yield
+    if report.when == "call" and report.passed and item.path.name == "test_smoke.py":
+        write_record({"record": "SMOKE", "sdk": "python", "scenario": item.name})
+    return report
 
 
 def pytest_configure(config):
