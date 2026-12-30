@@ -259,6 +259,53 @@ public abstract class ScopeStoreContractTests : M3ContractTestBase
         (await QueuedAsync(store, WorkTaskType.ScopeBackfill)).Select(item => item.Generation).ShouldBe([1, 2], ignoreOrder: true);
     }
 
+    [Fact]
+    public async Task AJoin_RecordsTheSessionsNextSeq_AndEachChangeCounts()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var other = await AddSessionAsync(store, workspace);
+        await store.Messages.AppendAsync(workspace, session, [Msg("alice", "one"), Msg("alice", "two")], null, null, Ct);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session, other], Ct);
+        (await ReadMembershipAsync(store, workspace, "team", session)).ShouldBe((3L, 1L, 0L));
+        (await ReadMembershipAsync(store, workspace, "team", other)).ShouldBe((1L, 1L, 0L));
+
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        (await ReadMembershipAsync(store, workspace, "team", session)).ShouldBe((3L, 1L, 0L));
+
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+        (await ReadMembershipAsync(store, workspace, "team", session)).ShouldBe((3L, 2L, 1L));
+
+        await store.Messages.AppendAsync(workspace, session, [Msg("alice", "three")], null, null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        (await ReadMembershipAsync(store, workspace, "team", session)).ShouldBe((4L, 3L, 1L));
+    }
+
+    [Fact]
+    public async Task AScopeWorkItem_BelongsToItsSession()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+
+        foreach (var type in (WorkTaskType[])[WorkTaskType.ScopeBackfill, WorkTaskType.ScopeRemoval])
+        {
+            (await AcquireAsync(store, type)).ShouldNotBeNull().Items.ShouldHaveSingleItem().SessionName.ShouldBe(session);
+        }
+    }
+
+    /// <summary>
+    /// The membership's join <c>Seq</c>, and the scope's counts of membership changes and of removals: what no read of the
+    /// store returns yet.
+    /// </summary>
+    protected abstract Task<(long JoinSeq, long Revision, long RemovalRevision)> ReadMembershipAsync(
+        IMemoryStore store, string workspace, string scope, string session);
+
     /// <summary>
     /// A worker claims only the task types it has handlers for. One without a scope handler, this build's or an earlier
     /// one, never leases a scope item, so it cannot spend its attempts or dead-letter it.

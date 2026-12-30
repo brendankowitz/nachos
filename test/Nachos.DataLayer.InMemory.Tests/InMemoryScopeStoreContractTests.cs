@@ -1,4 +1,6 @@
+using System.Runtime.CompilerServices;
 using Nachos.Abstractions.Stores;
+using Nachos.DataLayer.InMemory.Storage;
 using Nachos.Testing;
 
 namespace Nachos.DataLayer.InMemory.Tests;
@@ -8,4 +10,14 @@ namespace Nachos.DataLayer.InMemory.Tests;
 public sealed class InMemoryScopeStoreContractTests : ScopeStoreContractTests
 {
     protected override IMemoryStore CreateStore(TimeProvider clock) => new InMemoryMemoryStore(clock);
+
+    protected override Task<(long JoinSeq, long Revision, long RemovalRevision)> ReadMembershipAsync(
+        IMemoryStore store, string workspace, string scope, string session)
+    {
+        var entry = State((InMemoryMemoryStore)store).RequireWorkspace(workspace).Scopes[scope];
+        return Task.FromResult((entry.Members[session].JoinSeq, entry.Revision, entry.RemovalRevision));
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_state")]
+    private static extern ref InMemoryState State(InMemoryMemoryStore store);
 }
