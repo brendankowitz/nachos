@@ -304,7 +304,13 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             {
                 var replaces = request.Type == DreamType.CardRefresh && DreamPayload.CoversDeletion(item.Payload);
                 workspace.PeerCards[(observer, observed)] =
-                    new PeerCardRecord(workspace.Name, observer, observed, entries, now, PeerCardAuthor.Dream)
+                    new PeerCardRecord(
+                        workspace.Name,
+                        observer,
+                        observed,
+                        entries,
+                        PeerCardRecord.NextUpdatedAt(now, current?.UpdatedAt),
+                        PeerCardAuthor.Dream)
                     {
                         EntrySources = CardProvenance.Merge(
                             current?.Entries ?? [],
@@ -396,7 +402,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         workspace.PeerCards[pair] = card with
         {
             Entries = kept,
-            UpdatedAt = now,
+            UpdatedAt = PeerCardRecord.NextUpdatedAt(now, card.UpdatedAt),
             UpdatedBy = PeerCardAuthor.Dream,
             EntrySources = CardProvenance.Retain(card.Entries, card.EntrySources, kept),
         };

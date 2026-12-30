@@ -806,7 +806,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             SqlParameters.Long("@observed", observed),
             SqlParameters.LongText("@entries", JsonSerializer.Serialize(entries)),
             SqlPeerCardStore.SourcesParameter(await sourcesOf(current)),
-            SqlParameters.Time("@now", now),
+            SqlParameters.Time("@now", PeerCardRecord.NextUpdatedAt(now, current?.UpdatedAt)),
             SqlParameters.Byte("@by", (byte)PeerCardAuthor.Dream),
         ];
         if (current is not null)
