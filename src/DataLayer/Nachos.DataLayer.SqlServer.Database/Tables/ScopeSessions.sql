@@ -20,6 +20,11 @@ CREATE TABLE [dbo].[ScopeSessions]
 );
 GO
 
+-- A scope's current members, by how long each has been one.
+CREATE NONCLUSTERED INDEX [IX_ScopeSessions_Scope_AddedAt]
+    ON [dbo].[ScopeSessions] ([ScopeId], [RemovedAt], [AddedAt], [SessionId]);
+GO
+
 -- A session's scopes, and its purge.
 CREATE NONCLUSTERED INDEX [IX_ScopeSessions_Workspace_Session]
     ON [dbo].[ScopeSessions] ([WorkspaceId], [SessionId])

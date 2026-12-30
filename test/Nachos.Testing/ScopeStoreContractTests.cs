@@ -151,6 +151,29 @@ public abstract class ScopeStoreContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task MembersThatJoinedTogether_KeepOneOrderAcrossPages()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, first) = await NewSessionAsync(store);
+        var second = await AddSessionAsync(store, workspace);
+        var third = await AddSessionAsync(store, workspace);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [third, first, second], Ct);
+
+        foreach (var reverse in new[] { false, true })
+        {
+            var listed = new List<string>();
+            for (var page = 1; page <= 3; page++)
+            {
+                var one = await store.Scopes.ListSessionsAsync(workspace, "team", new PageRequest(page, 1, reverse), Ct);
+                listed.Add(one.Items.ShouldHaveSingleItem().Name);
+            }
+
+            listed.ShouldBe(reverse ? [third, second, first] : [first, second, third]);
+        }
+    }
+
+    [Fact]
     public async Task Add_WithAnUnknownSession_ChangesNothing()
     {
         var (store, _) = await NewStoreAsync();
