@@ -160,33 +160,108 @@ public sealed class McpCallTests
     [Fact]
     public async Task AConnectionThatDiedSilentlyAfterACall_IsNotUsedForTheNext()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        using var stop = new CancellationTokenSource();
-        var open = new ConcurrentQueue<TcpClient>();
-        var serving = Task.Run(async () =>
+        // Every connection stays silent after its first answer.
+        await using var server = new OneAnswerServer("200 OK", NoPeers);
+        await using var session = await Session.Open(server.Url, _ => { }, TimeSpan.FromSeconds(5));
+
+        for (var i = 0; i < 2; i++)
+        {
+            var answer = await session.ListPeers("A");
+            answer.TryGetProperty("total", out _).ShouldBeTrue(answer.ToString());
+        }
+    }
+
+    // A connection that is neither used again nor closed would keep one of the process's open files.
+    [Theory]
+    [InlineData("200 OK", NoPeers)]
+    [InlineData("404 Not Found", "")]
+    public async Task TheConnectionOfACall_IsClosedAfterItsAnswer(string status, string body)
+    {
+        await using var server = new OneAnswerServer(status, body);
+        await using var session = await Session.Open(server.Url, _ => { }, Limit);
+
+        for (var i = 0; i < 20; i++)
+        {
+            await session.ListPeers("A");
+            (await server.ClosedByClient.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeTrue($"connection {i}");
+        }
+
+        server.Connections.ShouldBe(20);
+    }
+
+    [Fact]
+    public async Task AConnectionThatIsReadyOnlyAfterItsCallWasCancelled_IsClosedToo()
+    {
+        await using var server = new OneAnswerServer("200 OK", NoPeers);
+        using var connecting = new SemaphoreSlim(0);
+        using var ready = new SemaphoreSlim(0);
+        await using var session = await Session.Open(server.Url, http => http.UseSocketsHttpHandler((handler, _) =>
+            handler.ConnectCallback = async (context, ct) =>
+            {
+                connecting.Release();
+                await ready.WaitAsync(ct);
+                var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, context.DnsEndPoint.Port, ct);
+                return client.GetStream();
+            }), Limit);
+        using var withdrawn = new CancellationTokenSource();
+        var call = session.ListPeers("A", withdrawn.Token);
+        (await connecting.WaitAsync(Limit)).ShouldBeTrue();
+        await withdrawn.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => call);
+        ready.Release(2);
+        (await server.Accepted.WaitAsync(Limit)).ShouldBeTrue();
+
+        await session.ListPeers("A");
+
+        // At the latest when the pool is tidied, which it is every 15 seconds.
+        for (var i = 0; i < server.Connections; i++) (await server.ClosedByClient.WaitAsync(Limit)).ShouldBeTrue($"connection {i}");
+    }
+
+    /// <summary>Answers the first request on each connection, then waits, with the connection open, until the client closes it.</summary>
+    private sealed class OneAnswerServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stop = new();
+        private readonly ConcurrentQueue<Task> _open = new();
+        private readonly Task _accepting;
+
+        internal OneAnswerServer(string status, string body)
+        {
+            _listener.Start();
+            _accepting = AcceptAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\n\r\n{body}"));
+        }
+
+        internal string Url => $"http://{_listener.LocalEndpoint}";
+        internal int Connections => _open.Count;
+        internal SemaphoreSlim Accepted { get; } = new(0);
+        internal SemaphoreSlim ClosedByClient { get; } = new(0);
+
+        private async Task AcceptAsync(byte[] answer)
         {
             while (true)
             {
-                var connection = await listener.AcceptTcpClientAsync(stop.Token);
-                open.Enqueue(connection);
-                await connection.GetStream().ReadAtLeastAsync(new byte[4096], 1, cancellationToken: stop.Token);
-                // One answer, and then silence with the connection open.
-                await connection.GetStream().WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {NoPeers.Length}\r\n\r\n{NoPeers}"), stop.Token);
-            }
-        });
-        await using (var session = await Session.Open($"http://{listener.LocalEndpoint}", _ => { }, TimeSpan.FromSeconds(5)))
-        {
-            for (var i = 0; i < 2; i++)
-            {
-                var answer = await session.ListPeers("A");
-                answer.TryGetProperty("total", out _).ShouldBeTrue(answer.ToString());
+                _open.Enqueue(ServeAsync(await _listener.AcceptTcpClientAsync(_stop.Token), answer));
+                Accepted.Release();
             }
         }
 
-        await stop.CancelAsync();
-        await Should.ThrowAsync<OperationCanceledException>(() => serving);
-        foreach (var connection in open) connection.Dispose();
+        private async Task ServeAsync(TcpClient connection, byte[] answer)
+        {
+            using var _ = connection;
+            var (stream, buffer) = (connection.GetStream(), new byte[4096]);
+            if (await stream.ReadAsync(buffer, _stop.Token) > 0) await stream.WriteAsync(answer, _stop.Token);
+            while (await stream.ReadAsync(buffer, _stop.Token) > 0) { }
+            ClosedByClient.Release();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stop.CancelAsync();
+            await Task.WhenAll([_accepting, .. _open]).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            _listener.Dispose();
+            _stop.Dispose();
+        }
     }
 
     // The fifth call waits as long as a call may take before it has its place.

@@ -138,9 +138,12 @@ internal static class McpCommands
                 handler.UseProxy = !address.IsLoopback;
                 // A slow answer is waited for, a server that cannot be reached is not.
                 handler.ConnectTimeout = ConnectTimeout;
-                // Each request has a connection of its own. One that is kept can die unnoticed, as when the machine sleeps, and the
-                // next request on it would wait for its whole limit.
-                handler.PooledConnectionIdleTimeout = TimeSpan.Zero;
+                // Each request has a connection of its own, which is closed after the answer. One that is kept can die unnoticed, as
+                // when the machine sleeps, and the next request on it would wait for its whole limit.
+                handler.PooledConnectionLifetime = TimeSpan.Zero;
+                // Far more than the calls need. Without any limit .NET would keep no pool here, and so never close a connection
+                // that is ready only after its call was cancelled.
+                handler.MaxConnectionsPerServer = 100;
             })
             .AddHttpMessageHandler(provider => new BoundedAnswerHandler(provider.GetRequiredService<IOptions<McpServerOptions>>()));
         services.AddScoped(provider => new ToolClient(provider.GetRequiredService<NachosHttpClient>()));
