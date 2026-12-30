@@ -33,6 +33,9 @@ A worker can also stop for a while, lose its lease, and then try to write. Its o
 - In SQL Server, lock order is lease rows, then the workspace row, then session rows, then child rows. `SqlWorkQueue` and
   `WriteAdmission` document it. The claim is the exception: it locks a work item before the lease row, but it never waits for a
   lease row that another transaction holds.
+- A dream commit takes more locks in a fixed order: after the workspace and session rows, the pair's support lock, for a card
+  refresh the work unit's application lock, the work item, the collection, the conclusions, and then the card. `SqlDreamStore`
+  documents it.
 - The in-memory queue follows the same contract. It is a lock-guarded table, not a `Channel`: consumers poll the same
   interface, so a channel would add nothing.
 

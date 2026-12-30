@@ -32,11 +32,14 @@ The spec does not record a separate reason for rejecting EF Core migrations.
 - Full-text DDL stays out of the dacpac. A dacpac with `CREATE FULLTEXT INDEX` does not deploy to a server without Full-Text
   Search. `FullTextIndexMaintenance` creates that index at runtime instead. `M3SchemaNoFtsTests` deploys the dacpac to a
   server without Full-Text Search.
+- A deployment leaves an index that the schema does not define in place (`DropIndexesNotInSource` is off in `SchemaDeployer`).
+  Otherwise it would drop the full-text index.
 
 ## Consequences
 
 A change that is not auto-safe needs an operator to review it and run `nachos schema upgrade --approve-reviewed`. Prefer
-additive changes. After a column change, update the EF Core mapping by hand; nothing generates one from the other.
+additive changes. After a column change, update the EF Core mapping by hand; nothing generates one from the other. An
+upgrade that must remove an old index needs an explicit script.
 
 ## Sources
 

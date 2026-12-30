@@ -32,12 +32,15 @@ dreams stage changes and have a hard round cap, and they do not stream.
 - Model input is charged to the request's or run's `InputBudget` before it is sent.
 - After the first successful call, a request stays on the provider that answered (`FallbackPin`). `FallbackChatClientTests`
   covers this.
+- One model reply runs at most the configured number of tool calls (`Dialectic:MaxToolCallsPerRound`,
+  `Dream:MaxToolCallsPerRound`). A call over the limit, or after a result was cut because the budget ran out, gets a fixed error
+  and does not run. No call of a reply that the provider's content filter stopped runs.
 - A tool's argument error goes back to the model. Any other tool exception leaves the loop.
 - In a dream, transient provider failures leave the loop unchanged, so the queue can release the work without charging an attempt.
 - Tools stay plain `AIFunction`s, which keeps a later move to an agent framework possible.
 
-`DialecticToolLoopTests` covers tool errors and exceptions in chat. `DreamAgentLoopTests` covers the round cap, the budget and
-transient failures in dreams. No test forbids the framework packages directly.
+`DialecticToolLoopTests` covers tool errors, exceptions and the call limit in chat. `DreamAgentLoopTests` covers the round cap, the
+call limit, the budget and transient failures in dreams. No test forbids the framework packages directly.
 
 ## Consequences
 
