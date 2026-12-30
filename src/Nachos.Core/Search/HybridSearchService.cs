@@ -46,9 +46,10 @@ public sealed class HybridSearchService(
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        if (string.IsNullOrWhiteSpace(query))
+        var terms = LexicalQuery.Terms(query);
+        if (string.IsNullOrWhiteSpace(query) || (terms.Count == 0 && embeddings is null))
         {
-            // No rows, but a workspace that does not exist is still said to be missing, as with any other query.
+            // Nothing to retrieve by: no rows, but a workspace that does not exist is still said to be missing.
             _ = await store.Workspaces.GetAsync(request.WorkspaceName, ct).ConfigureAwait(false)
                 ?? throw new NotFoundException($"Workspace '{request.WorkspaceName}' not found.");
             return [];
@@ -57,7 +58,6 @@ public sealed class HybridSearchService(
         var visible = request with { Filter = policy.RestrictMessages(request.Filter) };
         var take = CandidatesPerResult * limit;
         var vectorCap = request.Scope is MessageSearchScope.Workspace ? options.Value.Search.MaxVectorCandidates : null;
-        var terms = LexicalQuery.Terms(query);
         var vector = VectorAsync();
         var lexical = terms.Count == 0
             ? Task.FromResult<IReadOnlyList<MessageHit>>([])
