@@ -187,7 +187,7 @@ internal sealed class PeerTools(ToolClient client)
     public async Task<CallToolResult> PeerSetCardAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The peer who holds the facts.")] string peer_id,
-        [Description("All entries of the new card, one short fact each. An empty list empties the card.")] string[] peer_card,
+        [Description("All entries of the new card, one short fact each: at most 2,000 characters in an entry and 40,000 in all. An empty list empties the card."), MaxLength(100)] string[] peer_card,
         [Description("The peer the facts are about; peer_id itself when omitted.")] string? target = null,
         CancellationToken cancellationToken = default)
     {

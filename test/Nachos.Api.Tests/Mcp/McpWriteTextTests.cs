@@ -14,6 +14,7 @@ using Nachos.Api.Tests.Auth;
 using Nachos.Core.Deletion;
 using Nachos.Core.Dreaming;
 using Nachos.Core.Memory;
+using Nachos.Core.Validation;
 using Nachos.Mcp;
 using Shouldly;
 
@@ -633,6 +634,48 @@ public sealed class McpWriteTextTests
         Text(host, "peer_set_card", "peer_card").ShouldEndWith("An empty list empties the card.");
 
         async Task<string> Card() => (await Ok(host, "peer_get_card", """{"workspace_id":"A","peer_id":"p1"}""")).GetProperty("peer_card").GetRawText();
+    }
+
+    [Fact]
+    public async Task ACard_HoldsWhatItsSchemaAndTextSay()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var text = Text(host, "peer_set_card", "peer_card");
+        var most = Schema(host, "peer_set_card", "peer_card").GetProperty("maxItems").GetInt32();
+        var longest = Number(text, @"([\d,]+) characters in an entry");
+        var all = Number(text, @"([\d,]+) in all\.");
+        (most, longest, all).ShouldBe((InputLimits.MaxPeerCardEntries, InputLimits.MaxPeerCardEntryCharacters, InputLimits.MaxPeerCardCharacters));
+
+        // Characters, not UTF-16 code units: each of these has two.
+        foreach (var unit in new[] { "x", "\U0001F600" })
+        {
+            string Entry(int length) => string.Concat(Enumerable.Repeat(unit, length));
+            string[] full = [.. Enumerable.Repeat(Entry(all / most), most)], longs = [.. Enumerable.Repeat(Entry(longest), all / longest)];
+            await Stored(full);
+            await Stored(longs);
+
+            await Refused([.. Enumerable.Repeat(unit, most + 1)], "body.peer_card: ");
+            await Refused(["short", Entry(longest + 1)], "body.peer_card.1: ");
+            await Refused([.. longs, unit], "body.peer_card: ");
+            (await host.Rest(AuthHost.Key("admin")).GetPeerCardAsync("A", "p1")).PeerCard.ShouldBe(longs);
+        }
+
+        async Task Stored(string[] card)
+        {
+            await Ok(host, "peer_set_card", Arguments(card));
+            (await host.Rest(AuthHost.Key("admin")).GetPeerCardAsync("A", "p1")).PeerCard.ShouldBe(card);
+        }
+
+        async Task Refused(string[] card, string where)
+        {
+            var error = (await Call(host, "peer_set_card", Arguments(card))).GetProperty("structuredContent");
+            error.GetProperty("code").GetString().ShouldBe("invalid");
+            error.GetProperty("detail").GetString()!.ShouldStartWith(where);
+        }
+
+        static string Arguments(string[] card) =>
+            new JsonObject { ["workspace_id"] = "A", ["peer_id"] = "p1", ["peer_card"] = JsonSerializer.SerializeToNode(card) }.ToJsonString();
     }
 
     /// <summary>The tools of the model that dreams, called as it would call them.</summary>
