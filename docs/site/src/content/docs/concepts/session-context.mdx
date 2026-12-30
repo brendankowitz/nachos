@@ -9,6 +9,17 @@ sidebar:
 conversation: the newest messages, a summary of what came before them and, when asked, what is
 known about a peer. Its one hard rule: **the context never exceeds its token budget.**
 
+:::caution[Joining a session opens all of it]
+Adding a peer to a session gives that peer's key the whole session, including the messages and
+summaries from before it joined. The access ends when the peer leaves. To keep earlier messages
+from a new participant, start a new session.
+
+`peer_perspective` does not filter messages or summaries. [Membership
+windows](/nachos/concepts/observation-model/#membership-windows) limit what is remembered for a
+peer and what its own [search](/nachos/concepts/search/) and
+[chat](/nachos/concepts/dialectic-chat/) read. This is a Nachos rule.
+:::
+
 ## Summaries
 
 The worker (or, with the in-memory provider, the API process) keeps two rolling summaries per
