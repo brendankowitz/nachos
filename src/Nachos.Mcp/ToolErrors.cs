@@ -70,6 +70,9 @@ internal static partial class ToolErrors
         HttpRequestException { InnerException: TimeoutException } or OperationCanceledException { InnerException: TimeoutException }
             or HttpRequestException { StatusCode: HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout } =>
             Unanswered("unavailable", "The answer did not come in time.", "Try again later.", advice),
+        // Ids and search_query are the arguments that go in the URL.
+        HttpRequestException { StatusCode: HttpStatusCode.RequestUriTooLong } => ToolResult.Error("invalid",
+            "The arguments are too long together. Shorten search_query, or the ids if the tool has no search_query."),
         // With another HttpRequestError the reason of the refusal was lost, and the message is the client's own.
         HttpRequestException { StatusCode: >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError, HttpRequestError: HttpRequestError.Unknown } =>
             ToolResult.Error("invalid", error.Message),

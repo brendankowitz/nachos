@@ -87,7 +87,12 @@ public sealed class McpKestrelTests
 
             rest.ShouldBeOneOf(null, HttpStatusCode.RequestUriTooLong);
             (tool.IsError == true).ShouldBe(rest is not null, $"{length}: {tool.StructuredContent}");
-            if (rest is not null) tool.StructuredContent!.Value.GetProperty("code").GetString().ShouldBe("invalid");
+            if (rest is not null)
+            {
+                tool.StructuredContent!.Value.GetRawText().ShouldBe(
+                    """{"code":"invalid","detail":"The arguments are too long together. Shorten search_query, or the ids if the tool has no search_query."}""");
+            }
+
             outcomes.Add(rest is null);
         }
 
