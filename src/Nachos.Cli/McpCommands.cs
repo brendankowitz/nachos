@@ -34,6 +34,9 @@ internal static class McpCommands
     /// </summary>
     private static readonly TimeSpan CallTimeout = TimeSpan.FromMinutes(10);
 
+    /// <summary>For making a connection, which each attempt does again.</summary>
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(30);
+
     /// <summary>
     /// How long the calls that run when the input closes have to end: an answer that is being written gets out whole, and a
     /// request that Nachos is working on can finish there. An answer that is ready only after the input has closed is not sent.
@@ -129,8 +132,13 @@ internal static class McpCommands
         var places = new SemaphoreSlim(MaxCalls);
         services.AddNachosClient(options => (options.BaseAddress, options.ApiKey, options.AttemptTimeout) = (address, key, callTimeout))
             .ConfigureHttpClient(http => http.Timeout = callTimeout)
-            // A proxy that the environment names is for other machines.
-            .UseSocketsHttpHandler((handler, _) => handler.UseProxy = !address.IsLoopback)
+            .UseSocketsHttpHandler((handler, _) =>
+            {
+                // A proxy that the environment names is for other machines.
+                handler.UseProxy = !address.IsLoopback;
+                // A slow answer is waited for, a server that cannot be reached is not.
+                handler.ConnectTimeout = ConnectTimeout;
+            })
             .AddHttpMessageHandler(provider => new BoundedAnswerHandler(provider.GetRequiredService<IOptions<McpServerOptions>>()));
         services.AddScoped(provider => new ToolClient(provider.GetRequiredService<NachosHttpClient>()));
         return services.AddNachosMcp(switches).WithRequestFilters(filters => filters.AddCallToolFilter(next => async (request, cancellationToken) =>

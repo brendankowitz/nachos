@@ -41,7 +41,7 @@ public sealed class McpCallTests
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
             base.CreateTimer(callback, state, Fast(dueTime), Fast(period));
 
-        private static TimeSpan Fast(TimeSpan time) => time == Timeout.InfiniteTimeSpan ? time : time / 100;
+        internal static TimeSpan Fast(TimeSpan time) => time == Timeout.InfiniteTimeSpan ? time : time / 100;
     }
 
     /// <summary>Can be read while the server writes it.</summary>
@@ -65,16 +65,19 @@ public sealed class McpCallTests
             Log.Count(line => line == Entry).ShouldBe(calls, log.ToString());
         }
 
-        internal static async Task<Session> Open(Api api, TimeSpan callTimeout, TimeProvider? clock = null)
+        internal static Task<Session> Open(Api api, TimeSpan callTimeout, TimeProvider? clock = null) =>
+            Open("http://127.0.0.1:9", http => http.ConfigurePrimaryHttpMessageHandler(() => api), callTimeout, clock);
+
+        internal static async Task<Session> Open(string url, Action<IHttpClientBuilder> configure, TimeSpan callTimeout, TimeProvider? clock = null)
         {
             var log = new LogText();
             Pipe toServer = new(), toClient = new();
             var services = new ServiceCollection();
             services.AddLogging(logging => logging.AddProvider(new StderrLoggerProvider(log)));
             services.AddSingleton(clock ?? TimeProvider.System);
-            McpCommands.AddServer(services, new Uri("http://127.0.0.1:9"), "a-good-key", _ => { }, callTimeout)
+            McpCommands.AddServer(services, new Uri(url), "a-good-key", _ => { }, callTimeout)
                 .WithStreamServerTransport(toServer.Reader.AsStream(), toClient.Writer.AsStream());
-            services.AddHttpClient("Nachos.Client").ConfigurePrimaryHttpMessageHandler(() => api);
+            configure(services.AddHttpClient("Nachos.Client"));
             var provider = services.BuildServiceProvider();
             var stop = new CancellationTokenSource();
             var serving = provider.GetRequiredService<McpServer>().RunAsync(stop.Token);
@@ -128,6 +131,28 @@ public sealed class McpCallTests
         (await session.ListPeers("A")).GetProperty("total").GetInt32().ShouldBe(0);
 
         api.Requests.Count.ShouldBe(2);
+    }
+
+    // The limit for a connection is a hundredth of the real one here, 0.3 seconds, and that of the call 20.
+    [Fact]
+    public async Task AServerThatTakesNoConnection_IsGivenUpLongBeforeTheLimitOfTheCall()
+    {
+        var attempts = 0;
+        await using var session = await Session.Open("http://127.0.0.1:9", http => http.UseSocketsHttpHandler((handler, _) =>
+        {
+            handler.ConnectTimeout = FastClock.Fast(handler.ConnectTimeout);
+            handler.ConnectCallback = async (_, ct) =>
+            {
+                Interlocked.Increment(ref attempts);
+                await Task.Delay(Timeout.Infinite, ct);
+                return Stream.Null;
+            };
+        }), TimeSpan.FromSeconds(20));
+
+        var answer = await session.ListPeers("A");
+
+        attempts.ShouldBe(3);
+        answer.GetRawText().ShouldBe("""{"code":"unavailable","detail":"The answer did not come in time. Try again later."}""");
     }
 
     // The fifth call waits as long as a call may take before it has its place.
