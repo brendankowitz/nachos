@@ -17,7 +17,7 @@ public sealed class ResultTextTests
     private static readonly JsonSerializerOptions Relaxed = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private static readonly string[] Pieces =
     [
-        Emoji, "\U00010000", "\U0010FFFF", "\ud83d", "\ude00", "a", "\u00e9", "\u4e2d", "\"", "\\", "\n", "\0", "\u001f", "\u007f", "\u2028", "\ufffd", "<", "\\ud83d\\ude00",
+        Emoji, "\U00010000", "\U0010FFFF", "\ud83d", "\ude00", "a", "\u00e9", "\u4e2d", "\"", "\\", "\n", "\0", "\u001f", "\u007f", "\u2028", "\ufffd", "<", "\\ud83d\\ude00", "\\uD83D", "\\uDE00", "\\\\uD83D\\uDE00", "\\u",
     ];
 
     private static string Text(CallToolResult result) => result.Content.ShouldHaveSingleItem().ShouldBeOfType<TextContentBlock>().Text;
@@ -54,8 +54,23 @@ public sealed class ResultTextTests
     [InlineData("HIGH", """\uFFFD""")]
     [InlineData("LOW" + Emoji + "HIGH", """\uFFFD""" + Emoji + """\uFFFD""")]
     [InlineData("\"\\\n\0\u001f" + Emoji, """\"\\\n\u0000\u001F""" + Emoji)]
+    [InlineData("""\uD83D\uDE00""", """\\uD83D\\uDE00""")]
+    [InlineData("""\\uD83D""" + Emoji + """\uDE00""", """\\\\uD83D""" + Emoji + """\\uDE00""")]
+    [InlineData("""\uD83DLOW\""" + Emoji, """\\uD83D\uFFFD\\""" + Emoji)]
     public void OnlyWhatMustBeEscaped_IsEscaped(string text, string written) =>
         Text(ToolResult.Success(new JsonObject { ["text"] = Halves(text) })).ShouldBe($$"""{"text":"{{written}}"}""");
+
+    // Whatever stands around it, only a pair of two whole escapes is a character.
+    [Theory]
+    [InlineData("""\uD83D\uDE00""", Emoji)]
+    [InlineData("""\ud83d\ude00""", Emoji)]
+    [InlineData("""\\\uD83D\uDE00""", """\\""" + Emoji)]
+    [InlineData("""\\uD83D\uDE00""", """\\uD83D\uDE00""")]
+    [InlineData("""\uD83D\\uDE00""", """\uD83D\\uDE00""")]
+    [InlineData("""\uDE00\uD83D""", """\uDE00\uD83D""")]
+    [InlineData("""\uD83D\uD83D\uDE00\uDE00""", """\uD83D""" + Emoji + """\uDE00""")]
+    [InlineData("""\uD83D\n\uDE00\u0041""", """\uD83D\n\uDE00\u0041""")]
+    public void OnlyAnEscapedPair_BecomesACharacter(string json, string written) => ToolResult.WholePairs(json).ShouldBe(written);
 
     /// <summary>Puts half a pair where the text names one: an attribute is stored as UTF-8, which cannot hold it.</summary>
     private static string Halves(string text) =>

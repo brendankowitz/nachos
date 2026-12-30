@@ -1,5 +1,8 @@
+using System.Globalization;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using ModelContextProtocol.Protocol;
 
 namespace Nachos.Mcp;
@@ -9,7 +12,7 @@ namespace Nachos.Mcp;
 /// had to be shortened says so in <c>truncated</c>, names each shortened part and the reason in <c>cut</c>, and gives in
 /// <c>omitted</c> how many entries each list or map lost.
 /// </summary>
-internal static class ToolResult
+internal static partial class ToolResult
 {
     /// <summary>The most characters of JSON one result holds.</summary>
     internal const int MaxCharacters = 60_000;
@@ -27,7 +30,7 @@ internal static class ToolResult
     private const string Depth = "depth";
 
     // The result is JSON for a model, never markup, so text outside ASCII is not worth escaping (it would cost six times its length).
-    private static readonly JsonSerializerOptions Json = new() { Encoder = ResultEncoder.Instance };
+    private static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     /// <summary>A member that may be shortened. A list loses its last entries, or its first when it keeps its end.</summary>
     internal readonly record struct Part(string Name, bool KeepsEnd = false)
@@ -59,7 +62,7 @@ internal static class ToolResult
             }
         }
 
-        var text = data.ToJsonString(Json);
+        var text = Write(data);
         if (cut.Count > 0 || text.Length > MaxCharacters)
         {
             data["truncated"] = true;
@@ -85,7 +88,7 @@ internal static class ToolResult
 
             Report("cut", cut);
             Report("omitted", omitted);
-            text = data.ToJsonString(Json);
+            text = Write(data);
         }
 
         return new CallToolResult
@@ -185,7 +188,13 @@ internal static class ToolResult
         // A rune at a time, so a surrogate pair is kept or dropped whole.
         foreach (var rune in text.EnumerateRunes())
         {
-            Json.Encoder!.Encode(text.AsSpan(kept, rune.Utf16SequenceLength), encoded, out _, out var written);
+            // As Write has it: a whole pair is written as it is.
+            var written = rune.Utf16SequenceLength;
+            if (rune.IsBmp)
+            {
+                Json.Encoder!.Encode(text.AsSpan(kept, 1), encoded, out _, out written);
+            }
+
             if (written > room)
             {
                 break;
@@ -198,5 +207,22 @@ internal static class ToolResult
         return text[..kept];
     }
 
-    private static int Length(JsonNode? node) => node?.ToJsonString(Json).Length ?? "null".Length;
+    private static int Length(JsonNode? node) => node is null ? "null".Length : Write(node).Length;
+
+    /// <summary>The JSON of a result, on whose length every limit here is counted.</summary>
+    private static string Write(JsonNode node) => WholePairs(node.ToJsonString(Json));
+
+    /// <summary>
+    /// Writes each escaped surrogate pair as the character it is. The framework escapes every character outside the BMP, such
+    /// as an emoji, which makes it six times as long, and JSON does not need that.
+    /// </summary>
+    internal static string WholePairs(string json) => Escape().Replace(json, escape => escape.Groups["high"] is { Success: true } high
+        ? new string([Half(high), Half(escape.Groups["low"])])
+        : escape.Value);
+
+    private static char Half(Group digits) => (char)ushort.Parse(digits.ValueSpan, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+
+    // Any other escape is matched too, so that the second backslash of an escaped one is not taken for the start of the next.
+    [GeneratedRegex(@"\\(u(?<high>D[89AB][0-9A-F]{2})\\u(?<low>D[C-F][0-9A-F]{2})|.)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex Escape();
 }
