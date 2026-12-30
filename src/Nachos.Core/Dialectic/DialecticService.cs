@@ -233,10 +233,6 @@ public sealed partial class DialecticService
             }
 
             Complete(chat, request.Level, reason, sent ? null : "");
-            if (held.Length > 0)
-            {
-                yield return Delta(held.ToString());
-            }
         }
 
         yield return Terminal(gathered.Evidence);
