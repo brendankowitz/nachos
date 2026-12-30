@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.AI;
 
 namespace Nachos.Core.Llm;
@@ -13,14 +14,66 @@ internal sealed class AgentTagChatClient(IChatClient inner, string? profileName 
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
         Tag(options);
-        return base.GetResponseAsync(messages, options, cancellationToken);
+        return HideAsync(() => base.GetResponseAsync(messages, options, cancellationToken));
     }
 
     public override IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
         Tag(options);
-        return base.GetStreamingResponseAsync(messages, options, cancellationToken);
+        return HideAsync(() => base.GetStreamingResponseAsync(messages, options, cancellationToken), cancellationToken);
+    }
+
+    private static async Task<ChatResponse> HideAsync(Func<Task<ChatResponse>> call)
+    {
+        try
+        {
+            return await call().ConfigureAwait(false);
+        }
+        catch (Exception error) when (HiddenModelError.Hides(error))
+        {
+            throw Hidden(error);
+        }
+    }
+
+    private static async IAsyncEnumerable<ChatResponseUpdate> HideAsync(
+        Func<IAsyncEnumerable<ChatResponseUpdate>> call, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        IAsyncEnumerator<ChatResponseUpdate> updates;
+        try
+        {
+            updates = call().GetAsyncEnumerator(cancellationToken);
+        }
+        catch (Exception error) when (HiddenModelError.Hides(error))
+        {
+            throw Hidden(error);
+        }
+
+        await using (updates.ConfigureAwait(false))
+        {
+            while (true)
+            {
+                try
+                {
+                    if (!await updates.MoveNextAsync().ConfigureAwait(false))
+                    {
+                        yield break;
+                    }
+                }
+                catch (Exception error) when (HiddenModelError.Hides(error))
+                {
+                    throw Hidden(error);
+                }
+
+                yield return updates.Current;
+            }
+        }
+    }
+
+    private static HiddenModelError Hidden(Exception error)
+    {
+        AgentCallTags.ChatActivity()?.SetTag(HiddenModelError.TypeTag, error.GetType().FullName);
+        return new HiddenModelError(error);
     }
 
     private void Tag(ChatOptions? options)

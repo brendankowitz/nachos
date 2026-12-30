@@ -151,7 +151,15 @@ public sealed class NachosChatClients : IDisposable
             IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
             using var invocation = AgentCallTags.BeginInvocation(_source);
-            return await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HiddenModelError hidden)
+            {
+                hidden.Rethrow();
+                throw;
+            }
         }
 
         public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
@@ -165,9 +173,17 @@ public sealed class NachosChatClients : IDisposable
             while (true)
             {
                 bool hasNext;
-                using (invocation.Enter())
+                try
                 {
-                    hasNext = await updates.MoveNextAsync().ConfigureAwait(false);
+                    using (invocation.Enter())
+                    {
+                        hasNext = await updates.MoveNextAsync().ConfigureAwait(false);
+                    }
+                }
+                catch (HiddenModelError hidden)
+                {
+                    hidden.Rethrow();
+                    throw;
                 }
 
                 if (!hasNext)

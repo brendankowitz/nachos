@@ -1,0 +1,55 @@
+using System.Diagnostics;
+using Microsoft.Extensions.AI;
+using Nachos.Core.Llm;
+using Shouldly;
+
+namespace Nachos.Core.Tests.Llm;
+
+public sealed class EmbeddingTelemetryTests
+{
+    [Fact]
+    public async Task AProviderFailure_ReachesTheCallerAsItWas_AndItsMessageNoSpan()
+    {
+        var spans = new List<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == NachosChatClients.TelemetrySourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                lock (spans)
+                {
+                    spans.Add(activity);
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var parent = new Activity("test-request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var failure = new HttpRequestException("canary-provider-exception");
+        using var generator = new EmbeddingGeneratorBuilder<string, Embedding<float>>(new Failing(failure)).UseTracing().Build();
+
+        var error = await Should.ThrowAsync<HttpRequestException>(() => generator.GenerateAsync(["text"]));
+
+        error.ShouldBeSameAs(failure);
+        lock (spans)
+        {
+            var span = spans.Where(s => s.TraceId == parent.TraceId).ShouldHaveSingleItem();
+            span.StatusDescription.ShouldNotBeNull().ShouldNotContain("canary");
+            span.TagObjects.ShouldAllBe(tag => !$"{tag.Value}".Contains("canary", StringComparison.Ordinal));
+            span.GetTagItem("nachos.llm.error_type").ShouldBe(typeof(HttpRequestException).FullName);
+        }
+    }
+
+    private sealed class Failing(Exception failure) : IEmbeddingGenerator<string, Embedding<float>>
+    {
+        public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
+            IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default) =>
+            Task.FromException<GeneratedEmbeddings<Embedding<float>>>(failure);
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+}
