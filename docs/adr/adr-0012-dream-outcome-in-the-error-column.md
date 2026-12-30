@@ -6,7 +6,7 @@ Accepted. Date: 2026-12-17 (the M5 plan's date). Extracted from the M5 plan and 
 
 ## Context
 
-A dream can end in more ways than other background work: it can succeed in part, be cancelled before any model call, or find
+A dream can end in more ways than other background work: it can succeed in part, be cancelled because a condition for it no longer holds, or find
 that its workspace or session is being deleted. The first design made "partially succeeded" a status of the work item. A new
 value of `WorkItems.Status` still looks like the obvious place for these outcomes.
 
@@ -37,7 +37,7 @@ only when an item is classified or reported. They are never stored.
   item.
 - A dream that succeeds writes `NULL`, so the text of an earlier failed attempt does not stay.
   `DreamStoreContractTests.SuccessfulCompletionClearsPriorError` covers this on both providers.
-- Text that is not one of the fixed texts means `Unknown`, not success. `DreamOutcomesTests.UnrecognizedSucceededTextIsUnknown`
+- Text that has none of these forms means `Unknown`, not success. `DreamOutcomesTests.UnrecognizedSucceededTextIsUnknown`
   covers this.
 - The worker does not read the row back to report an outcome. The store returns the outcome with the commit that ended the
   dream. `DreamHandlerTests.OutcomeComesFromTheTerminalCommitResult` covers this.
