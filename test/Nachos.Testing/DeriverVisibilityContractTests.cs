@@ -113,6 +113,97 @@ public abstract class DeriverVisibilityContractTests : M3ContractTestBase
         }
     }
 
+    /// <summary>
+    /// Six views of three targets, so there is one call per target. Every fact holds the whole transcript it came from, which
+    /// is checked against who was a member when; o0 leaves before the last target.
+    /// </summary>
+    [Fact]
+    public async Task MoreViewsThanTheBound_ServeEachObserverEachOfItsTargetsOnce_FromWhatItCouldRead()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var members = new HashSet<string> { "alice", "bob" };
+        var seenBy = new Dictionary<string, string[]>();
+        async Task JoinsAsync(string peer)
+        {
+            await JoinAsync(store, workspace, session, peer);
+            members.Add(peer);
+        }
+
+        async Task SaysAsync(string peer, string content)
+        {
+            await SayAsync(store, workspace, session, peer, content);
+            seenBy[content] = [.. members];
+        }
+
+        await JoinAsync(store, workspace, session, "alice", "bob");
+        await SaysAsync("bob", "line0");
+        await JoinsAsync("o0");
+        await SaysAsync("bob", "line1");
+        await JoinsAsync("o1");
+        await SaysAsync("bob", "line2");
+        await SaysAsync("alice", "target0");
+        await JoinsAsync("o2");
+        await SaysAsync("bob", "line3");
+        await JoinsAsync("o3");
+        await SaysAsync("bob", "line4");
+        await SaysAsync("alice", "target1");
+        await JoinsAsync("o4");
+        await store.Sessions.RemovePeersAsync(workspace, session, ["o0"], Ct);
+        members.Remove("o0");
+        await SaysAsync("bob", "line5");
+        await SaysAsync("alice", "target2");
+
+        var chat = await DeriveAsync(store, clock, transcript =>
+            [.. transcript.TargetIds.Select(id => new ExtractedFact($"{transcript.ContentOf(id)} {string.Join(' ', transcript.Contents)}", [id]))]);
+
+        chat.Transcripts.Select(t => t.Contents).ShouldBe([["line2", "target0"], ["line4", "target1"], ["line5", "target2"]]);
+        chat.Transcripts.ShouldAllBe(t => t.TargetIds.Count == 1);
+        foreach (var observer in new[] { "alice", "bob", "o0", "o1", "o2", "o3", "o4" })
+        {
+            var facts = (await FactsAsync(store, workspace, observer)).Select(fact => fact.Split(' ')).ToList();
+            facts.Select(fact => fact[0]).ShouldBe(
+                seenBy.Keys.Where(content => content.StartsWith("target", StringComparison.Ordinal) && seenBy[content].Contains(observer)),
+                ignoreOrder: true,
+                observer);
+            facts.SelectMany(fact => fact).ShouldAllBe(content => seenBy[content].Contains(observer), observer);
+        }
+    }
+
+    /// <summary>
+    /// The store returns at most 100 messages per read. Carol joins and dave is away only after the first hundred, so a
+    /// read that stopped there would hide the detail from bob and the welcome from carol.
+    /// </summary>
+    [Fact]
+    public async Task MembershipChangesAfterTheFirstHundredMessages_AreRead()
+    {
+        const int Early = 105;
+        const string Welcome = "Welcome, Carol.";
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await JoinAsync(store, workspace, session, "alice", "bob", "dave");
+        foreach (var batch in Enumerable.Range(0, Early).Chunk(100))
+        {
+            await store.Messages.AppendAsync(
+                workspace, session, [.. batch.Select(i => Msg("alice", $"early {i}"))], null, [.. batch.Select(_ => DeriveIntent.Derive)], Ct);
+        }
+
+        await store.Sessions.RemovePeersAsync(workspace, session, ["dave"], Ct);
+        await SayAsync(store, workspace, session, "bob", Detail);
+        await JoinAsync(store, workspace, session, "carol", "dave");
+        await SayAsync(store, workspace, session, "bob", Welcome);
+        await SayAsync(store, workspace, session, "alice", Assent);
+
+        var chat = await DeriveAsync(store, clock);
+
+        (await FactsAsync(store, workspace, "bob")).ShouldBe([DetailFact, PlainFact], ignoreOrder: true);
+        (await FactsAsync(store, workspace, "carol")).ShouldBe([PlainFact]);
+        (await FactsAsync(store, workspace, "dave")).ShouldBe([PlainFact]);
+        var early = Enumerable.Range(0, Early).Select(i => $"early {i}").ToList();
+        chat.Transcripts.Select(t => t.Contents).ShouldBe(
+            [[.. early, Detail, Welcome, Assent], [Welcome, Assent], [.. early, Welcome, Assent]]);
+    }
+
     private static Task JoinAsync(IMemoryStore store, string workspace, string session, params string[] peers) =>
         store.Sessions.AddPeersAsync(
             workspace, session, peers.ToDictionary(peer => peer, peer => new SessionPeerConfig(ObserveOthers: peer != "alice")), Ct);
@@ -126,16 +217,22 @@ public abstract class DeriverVisibilityContractTests : M3ContractTestBase
     /// Derives the one waiting unit with a model that states <see cref="PlainFact"/>, and <see cref="DetailFact"/> only when
     /// its transcript holds <see cref="Detail"/>.
     /// </summary>
-    private static async Task<TranscriptChatClient> DeriveAsync(IMemoryStore store, TimeProvider clock)
-    {
-        using var chat = new TranscriptChatClient(transcript =>
+    private static Task<TranscriptChatClient> DeriveAsync(IMemoryStore store, TimeProvider clock) =>
+        DeriveAsync(store, clock, transcript =>
         [
             new ExtractedFact(PlainFact, [transcript.TargetIds[^1]]),
             .. transcript.Holds(Detail) ? [new ExtractedFact(DetailFact, [transcript.TargetIds[^1]])] : Array.Empty<ExtractedFact>(),
         ]);
+
+    /// <summary>Derives all waiting messages of the one waiting unit in one batch, with a model that gives <paramref name="answer"/>.</summary>
+    private static async Task<TranscriptChatClient> DeriveAsync(
+        IMemoryStore store, TimeProvider clock, Func<DeriverTranscript, IReadOnlyList<ExtractedFact>> answer)
+    {
+        using var chat = new TranscriptChatClient(answer);
         await using var provider = BuildServices(store, clock, chat);
         await using var scope = provider.CreateAsyncScope();
-        var lease = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        var policies = new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Representation] = new(0, TimeSpan.Zero, 100_000) };
+        var lease = (await store.WorkQueue.TryAcquireAsync("worker-1", policies, Lease, Ct)).ShouldNotBeNull();
         await scope.ServiceProvider.GetServices<IWorkHandler>()
             .Single(handler => handler.TaskType == WorkTaskType.Representation)
             .HandleAsync(lease, Ct);
@@ -205,6 +302,9 @@ public sealed record DeriverTranscript(
     public IReadOnlyList<string> Contents => [.. Messages.Select(message => message.Content)];
 
     public IReadOnlyList<string> TargetIds => [.. Messages.Select(message => message.Id).OfType<string>()];
+
+    /// <summary>The content of the target <paramref name="id"/>.</summary>
+    public string ContentOf(string id) => Messages.Single(message => message.Id == id).Content;
 
     public bool Holds(string content) => Messages.Any(message => message.Content == content);
 
