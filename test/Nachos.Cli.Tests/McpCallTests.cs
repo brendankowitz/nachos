@@ -4,6 +4,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -43,14 +44,33 @@ public sealed class McpCallTests
         private static TimeSpan Fast(TimeSpan time) => time == Timeout.InfiniteTimeSpan ? time : time / 100;
     }
 
-    /// <summary>The server and a client that is connected to it.</summary>
-    private sealed class Session(ServiceProvider provider, Task serving, CancellationTokenSource stop, McpClient client) : IAsyncDisposable
+    /// <summary>Can be read while the server writes it.</summary>
+    private sealed class LogText : StringWriter
     {
+        public override void WriteLine(string? value) { lock (this) base.WriteLine(value); }
+        public override string ToString() { lock (this) return base.ToString(); }
+    }
+
+    /// <summary>The server and a client that is connected to it.</summary>
+    private sealed class Session(ServiceProvider provider, Task serving, CancellationTokenSource stop, McpClient client, LogText log) : IAsyncDisposable
+    {
+        /// <summary>The lines of the log so far.</summary>
+        internal string[] Log => log.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        /// <summary>Waits until the server has ended so many calls because they were cancelled.</summary>
+        internal async Task Withdrawn(int calls)
+        {
+            const string Entry = "Information: ModelContextProtocol.Server.McpServer: {EndpointName} method '{Method}' request handler failed in {ElapsedMilliseconds}ms. System.OperationCanceledException";
+            for (var i = 0; i < 100 && Log.Count(line => line == Entry) < calls; i++) await Task.Delay(100);
+            Log.Count(line => line == Entry).ShouldBe(calls, log.ToString());
+        }
+
         internal static async Task<Session> Open(Api api, TimeSpan callTimeout, TimeProvider? clock = null)
         {
+            var log = new LogText();
             Pipe toServer = new(), toClient = new();
             var services = new ServiceCollection();
-            services.AddLogging();
+            services.AddLogging(logging => logging.AddProvider(new StderrLoggerProvider(log)));
             services.AddSingleton(clock ?? TimeProvider.System);
             McpCommands.AddServer(services, new Uri("http://127.0.0.1:9"), "a-good-key", _ => { }, callTimeout)
                 .WithStreamServerTransport(toServer.Reader.AsStream(), toClient.Writer.AsStream());
@@ -59,7 +79,7 @@ public sealed class McpCallTests
             var stop = new CancellationTokenSource();
             var serving = provider.GetRequiredService<McpServer>().RunAsync(stop.Token);
             var client = await McpClient.CreateAsync(new StreamClientTransport(toServer.Writer.AsStream(), toClient.Reader.AsStream())).WaitAsync(Limit);
-            return new(provider, serving, stop, client);
+            return new(provider, serving, stop, client, log);
         }
 
         internal async Task<JsonElement> ListPeers(string workspace, CancellationToken ct = default)
@@ -133,5 +153,56 @@ public sealed class McpCallTests
 
         var answer = await waiting;
         answer.TryGetProperty("total", out _).ShouldBeTrue(answer.ToString());
+    }
+
+    [Fact]
+    public async Task ACallThatIsCancelledWhileItWaitsForAPlace_IsNeverSent()
+    {
+        var release = new TaskCompletionSource();
+        using var api = new Api(async (_, ct) =>
+        {
+            await release.Task.WaitAsync(ct);
+            return Page();
+        });
+        await using var session = await Session.Open(api, Limit);
+        var running = Enumerable.Range(0, 4).Select(_ => session.ListPeers("running")).ToArray();
+        for (var i = 0; i < running.Length; i++) (await api.Arrived.WaitAsync(Limit)).ShouldBeTrue();
+        using var withdrawn = new CancellationTokenSource();
+        var waiting = session.ListPeers("withdrawn", withdrawn.Token);
+        var next = session.ListPeers("next");
+
+        await withdrawn.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => waiting);
+        // It does not wait for a place to learn that.
+        await session.Withdrawn(1);
+        release.SetResult();
+        await Task.WhenAll([.. running, next]);
+
+        api.Requests.Count(path => path.Contains("running", StringComparison.Ordinal)).ShouldBe(4);
+        api.Requests.Last().ShouldContain("next");
+        api.Requests.Count.ShouldBe(5);
+    }
+
+    // To withdraw a call is no fault: a user reading the log has nothing to look into.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACallThatTheClientCancels_LeavesNoWarning(bool waits)
+    {
+        using var api = new Api(async (_, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return Page();
+        });
+        await using var session = await Session.Open(api, Limit);
+        using var withdrawn = new CancellationTokenSource();
+        var calls = Enumerable.Range(0, waits ? 5 : 1).Select(_ => session.ListPeers("A", withdrawn.Token)).ToArray();
+        for (var i = 0; i < Math.Min(calls.Length, 4); i++) (await api.Arrived.WaitAsync(Limit)).ShouldBeTrue();
+
+        await withdrawn.CancelAsync();
+        foreach (var call in calls) await Should.ThrowAsync<OperationCanceledException>(() => call);
+        await session.Withdrawn(calls.Length);
+
+        session.Log.ShouldAllBe(line => line.StartsWith("Information: ", StringComparison.Ordinal));
     }
 }

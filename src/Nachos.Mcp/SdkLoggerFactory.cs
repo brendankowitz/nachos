@@ -64,8 +64,8 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            // Such as an unknown tool or method, which the caller has already been told about.
-            if (IsCallersMistake(exception) && logLevel > LogLevel.Information)
+            // Such as an unknown tool or method, which the caller has already been told about, or a call that was withdrawn.
+            if ((IsCallersMistake(exception) || exception is OperationCanceledException) && logLevel > LogLevel.Information)
             {
                 logLevel = LogLevel.Information;
             }
@@ -93,9 +93,9 @@ internal sealed class SdkLoggerFactory(ILoggerFactory inner) : ILoggerFactory
             for (; exception is not null; exception = exception.InnerException)
             {
                 text += " " + exception.GetType().FullName;
-                if (IsCallersMistake(exception) || exception is JsonException)
+                if (IsCallersMistake(exception) || exception is JsonException or OperationCanceledException)
                 {
-                    // A request that could not be read or served: where it was found out does not matter.
+                    // A request that could not be read or served, or was withdrawn: where it was found out does not matter.
                     break;
                 }
 
