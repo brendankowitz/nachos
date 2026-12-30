@@ -193,7 +193,7 @@ completes and reports which one. When both fail, the queue retries the dream.
 - **Enforced by**
   - `src/Nachos.Core/Dreaming/OmniDream.cs`: `RunAsync`
 - **Proved by**
-  - `test/Nachos.Core.Tests/Dreaming/OmniHandlerTests.cs`: `OneSpecialistFailingIsPartiallySucceeded`, `BothSpecialistsFailingFailsTheItem`, `RetryAfterLeaseLossSkipsCommittedDeduction`, `TransientFailureInInductionDoesNotRerunDeduction`
+  - `test/Nachos.Core.Tests/Dreaming/OmniHandlerTests.cs`: `OneSpecialistFailingIsPartiallySucceeded`, `BothSpecialistsFailingFailsTheItem`, `RetryAfterLeaseLossSkipsCommittedDeduction`, `TransientFailureInInductionDoesNotRerunDeduction`, `FinalAnswerIncompleteRecordsThePhaseFailure`
 - **Providers:** In-memory.
 
 ## Deletion
