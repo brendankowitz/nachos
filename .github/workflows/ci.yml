@@ -135,7 +135,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Every listed test ran exactly once
+      - name: Every listed test method ran exactly once
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: ./eng/ci/Assert-CiTestParts.ps1 -Slice Sql
@@ -195,7 +195,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Every listed test ran exactly once
+      - name: Every listed test method ran exactly once
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: ./eng/ci/Assert-CiTestParts.ps1 -Slice Schema
