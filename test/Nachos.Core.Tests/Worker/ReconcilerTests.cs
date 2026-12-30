@@ -179,6 +179,26 @@ public sealed class ReconcilerTests
         await Pump.UntilAsync(fixture.Clock, async () => (await fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Count == 0, Interval);
     }
 
+    /// <summary>The refused items fill the first batch, so the good one is only reached by reading past them in the same tick.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge)]
+    [InlineData(HttpStatusCode.UnprocessableEntity)]
+    public async Task AFullBatchOfRejectedItems_IsReadPastInTheSameTick(HttpStatusCode status)
+    {
+        await using var fixture = new WorkerFixture(handlerType: null);
+        await fixture.SeedAsync();
+        var generator = new SelectiveEmbeddings { Rejected = { "poison 0", "poison 1" }, RejectedStatus = status };
+        await InsertAsync(fixture.Store, "poison 0", "poison 1");
+        fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        await InsertAsync(fixture.Store, "alice likes tea");
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator, options => options.EmbeddingBatchSize = 2);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, Interval);
+
+        (await fixture.Store.Embeddings.ListPendingAsync(10, Ct)).Select(p => p.Content).ShouldBe(["poison 0", "poison 1"], ignoreOrder: true);
+    }
+
     [Fact]
     public async Task EveryInputRejected_MarksNothingFailed()
     {
