@@ -162,10 +162,10 @@ status, the SQL error number and the stack instead.
 
 | Reason | Cause | What to change |
 | --- | --- | --- |
-| `cut_at_profile_max_output_tokens` | The deriver's answer was cut at the output limit. | Raise `Llm:Profiles:{name}:MaxOutputTokens` of the profile that `Llm:Agents:deriver` names (`default` when unset). When the profile sets no limit, the model's own applies: use a model with a higher one. |
+| `cut_at_profile_max_output_tokens` | The deriver's answer was cut at the output limit. | Raise `Llm:Profiles:{name}:MaxOutputTokens` of the profile that `Llm:Agents:deriver` names (`default` when unset), or of the fallback profile that answered. When the profile sets no limit, the model's own applies: use a model with a higher one. |
 | `cut_at_summary_max_tokens_short` | A short summary was cut at the output limit. | Raise `Nachos:Summary:MaxTokensShort`. |
 | `cut_at_summary_max_tokens_long` | A long summary was cut at the output limit. | Raise `Nachos:Summary:MaxTokensLong`. |
-| `final_answer_incomplete` | A dream specialist's answer was cut at the output limit, or the provider's content filter stopped it. | Raise `Llm:Profiles:{name}:MaxOutputTokens` of the profile that `Llm:Agents:dream-deduction`, `dream-induction` or `dream-card-refresh` names. If that does not help, see `stopped_by_content_filter`. |
+| `final_answer_incomplete` | A dream specialist's answer was cut at the output limit, or the provider's content filter stopped it. | Raise `Llm:Profiles:{name}:MaxOutputTokens` of the profile that `Llm:Agents:dream-deduction`, `dream-induction` or `dream-card-refresh` names, or of the fallback profile that answered. If that does not help, see `stopped_by_content_filter`. |
 | `ToolRoundCap` | A dream specialist still called tools after its last round. | Raise `Dream:MaxToolRounds`. |
 | `stopped_by_content_filter` | The provider's content filter stopped the deriver's or the summarizer's answer. | No Nachos setting: adjust the content filter of the model deployment, or point `Llm:Agents:deriver` or `Llm:Agents:summarizer` at another profile. |
 | `answer_is_not_valid_json` | The deriver's answer was not the JSON it was asked for. | Point `Llm:Agents:deriver` at a profile whose model supports structured output. |
