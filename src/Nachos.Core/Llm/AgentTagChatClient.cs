@@ -72,13 +72,13 @@ internal sealed class AgentTagChatClient(IChatClient inner, string? profileName 
 
     private static HiddenModelError Hidden(Exception error)
     {
-        AgentCallTags.ChatActivity()?.SetTag(HiddenModelError.TypeTag, error.GetType().FullName);
+        AgentCallTags.InvocationSpan()?.SetTag(HiddenModelError.TypeTag, error.GetType().FullName);
         return new HiddenModelError(error);
     }
 
     private void Tag(ChatOptions? options)
     {
-        var activity = AgentCallTags.ChatActivity();
+        var activity = AgentCallTags.InvocationSpan();
         if (activity is null)
         {
             return;

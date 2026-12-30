@@ -138,7 +138,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
     private void Answered(int link, FallbackPin? pin)
     {
         pin?.Set(link);
-        AgentCallTags.ChatActivity()?.SetTag(AgentCallTags.ProfileTag, _profileNames[link]);
+        AgentCallTags.InvocationSpan()?.SetTag(AgentCallTags.ProfileTag, _profileNames[link]);
     }
 
     private void ReportFallback(int failedAttempt, Exception exception)
@@ -147,7 +147,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
         var to = _profileNames[failedAttempt + 1];
         var status = ProviderFailure.StatusOf(exception);
         LogFallback(_logger, exception, from, exception.GetType().Name, status, to);
-        AgentCallTags.ChatActivity()?.AddEvent(new ActivityEvent("nachos.llm.fallback", tags: new ActivityTagsCollection
+        AgentCallTags.InvocationSpan()?.AddEvent(new ActivityEvent("nachos.llm.fallback", tags: new ActivityTagsCollection
         {
             ["nachos.llm.from_profile"] = from,
             ["nachos.llm.to_profile"] = to,

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Microsoft.Extensions.AI;
 using Nachos.Core.Llm;
@@ -39,6 +40,31 @@ public sealed class EmbeddingTelemetryTests
             span.TagObjects.ShouldAllBe(tag => !$"{tag.Value}".Contains("canary", StringComparison.Ordinal));
             span.GetTagItem("nachos.llm.error_type").ShouldBe(typeof(HttpRequestException).FullName);
         }
+    }
+
+    [Fact]
+    public async Task AFailureWithItsSpanSampledOut_TagsNoEnclosingSpan()
+    {
+        using var listener = Listen(_ => { }, ActivitySamplingResult.None);
+        using var parent = new Activity("test-request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var generator = new EmbeddingGeneratorBuilder<string, Embedding<float>>(new Failing(new HttpRequestException("down")))
+            .UseTracing().Build();
+
+        await Should.ThrowAsync<HttpRequestException>(() => generator.GenerateAsync(["text"]));
+
+        parent.GetTagItem("nachos.llm.error_type").ShouldBeNull();
+    }
+
+    private static ActivityListener Listen(Action<Activity> stopped, ActivitySamplingResult sample)
+    {
+        var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == NachosChatClients.TelemetrySourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => sample,
+            ActivityStopped = stopped,
+        };
+        ActivitySource.AddActivityListener(listener);
+        return listener;
     }
 
     private sealed class Failing(Exception failure) : IEmbeddingGenerator<string, Embedding<float>>

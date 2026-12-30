@@ -25,7 +25,7 @@ internal static class EmbeddingTelemetry
             }
             catch (Exception error) when (HiddenModelError.Hides(error))
             {
-                Activity.Current?.SetTag(HiddenModelError.TypeTag, error.GetType().FullName);
+                AgentCallTags.InvocationSpan()?.SetTag(HiddenModelError.TypeTag, error.GetType().FullName);
                 throw new HiddenModelError(error);
             }
         }
@@ -34,9 +34,13 @@ internal static class EmbeddingTelemetry
     private sealed class Restoring(IEmbeddingGenerator<string, Embedding<float>> inner)
         : DelegatingEmbeddingGenerator<string, Embedding<float>>(inner)
     {
+        private readonly ActivitySource? _source = inner.GetService<ActivitySource>();
+
         public override async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
             IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
         {
+            // As the chat pipeline does: only the span this call's telemetry starts is tagged, never an enclosing one.
+            using var invocation = AgentCallTags.BeginInvocation(_source);
             try
             {
                 return await base.GenerateAsync(values, options, cancellationToken).ConfigureAwait(false);

@@ -488,13 +488,13 @@ public sealed class TelemetryTests
             {
                 using (sources[1].StartActivity(ProbeName).ShouldNotBeNull())
                 {
-                    AgentCallTags.ChatActivity().ShouldBeNull();
+                    AgentCallTags.InvocationSpan().ShouldBeNull();
                 }
 
                 Activity.Current = outerSpan.ShouldNotBeNull();
                 using (sources[0].StartActivity(ProbeName).ShouldNotBeNull())
                 {
-                    AgentCallTags.ChatActivity().ShouldBeNull();
+                    AgentCallTags.InvocationSpan().ShouldBeNull();
                 }
             }
             finally
