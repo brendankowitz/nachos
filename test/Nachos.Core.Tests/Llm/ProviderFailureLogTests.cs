@@ -11,8 +11,10 @@ using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Deriver;
+using Nachos.Core.Dreaming;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
+using Nachos.Core.Tests.Dreaming;
 using Nachos.Core.Tests.Worker;
 using Nachos.Core.Worker;
 using Nachos.Hosting;
@@ -128,6 +130,32 @@ public sealed class ProviderFailureLogTests : IDisposable
         entry.HasException.ShouldBeFalse();
     }
 
+    /// <summary>The specialist's failure is thrown by the model client here, so its text and data are what a provider wrote.</summary>
+    [Theory]
+    [InlineData(null, Marker, "none")]
+    [InlineData(DreamPartialReason.ToolRoundCap, Marker, nameof(DreamPartialReason.ToolRoundCap))]
+    [InlineData(null, $"{DreamSpecialistException.FinalAnswerIncomplete}: {Marker}", DreamSpecialistException.FinalAnswerIncomplete)]
+    public async Task TheOmniDream_NamesTheTypeAndReasonOfAFailedSpecialist(DreamPartialReason? reason, string message, string named)
+    {
+        await using var host = new DreamHost(services: Capture);
+        await host.SeedAsync();
+        await host.DeriveAsync("alice drinks tea");
+        await host.ScheduleAsync(DreamHost.Omni());
+        host.Model.BeforeCall = call => call == 1
+            ? throw new DreamSpecialistException(message, reason) { Data = { ["body"] = Marker } }
+            : Task.CompletedTask;
+        host.Chat.EnqueueText("no pattern yet");
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        _logs.Entries.ShouldAllBe(entry => !entry.Text.Contains(Marker));
+        var entry = _logs.Entries.Single(entry => entry.Category == typeof(OmniDream).FullName && entry.Text.Contains("its phase commits nothing"));
+        entry.HasException.ShouldBeFalse();
+        entry.Text.ShouldContain($"Reason: {named}.");
+        entry.Text.ShouldContain($"Failure: {typeof(DreamSpecialistException).FullName}; provider status: none");
+        entry.Text.ShouldContain($"at {typeof(OmniDream).FullName}.{nameof(OmniDream.RunAsync)}");
+    }
+
     [Fact]
     public async Task AnUnansweredStartupProbe_IsLoggedByItsTypeAndStatus()
     {
@@ -187,10 +215,12 @@ public sealed class ProviderFailureLogTests : IDisposable
             configureWorker: options => options.TransientFailuresBeforeError = 2);
 
     /// <summary>Real loggers for every category, the libraries' included.</summary>
-    private void Capture(NachosBuilder builder)
+    private void Capture(NachosBuilder builder) => Capture(builder.Services);
+
+    private void Capture(IServiceCollection services)
     {
-        builder.Services.AddLogging(logging => logging.SetMinimumLevel(LogLevel.Trace).AddProvider(_logs));
-        builder.Services.Replace(ServiceDescriptor.Singleton(typeof(ILogger<>), typeof(Logger<>)));
+        services.AddLogging(logging => logging.SetMinimumLevel(LogLevel.Trace).AddProvider(_logs));
+        services.Replace(ServiceDescriptor.Singleton(typeof(ILogger<>), typeof(Logger<>)));
     }
 
     private static EmbeddingSpaceCheck SpaceCheck(WorkerFixture fixture) =>
