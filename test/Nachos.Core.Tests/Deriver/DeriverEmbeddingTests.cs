@@ -203,7 +203,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
     }
 
     public static TheoryData<string> OtherFailures =>
-        ["401", "403", "404", "408", "429", "500", "503", "connection", "timeout", "count", "size"];
+        ["401", "403", "404", "408", "429", "500", "503", "connection", "timeout", "count", "size", "400 and 503"];
 
     /// <summary>Nothing is split: the failure would meet any input, or is not known to be of one.</summary>
     [Theory]
@@ -350,6 +350,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
             {
                 "connection" => new HttpRequestException("refused"),
                 "timeout" => new TimeoutException(),
+                "400 and 503" => new AggregateException(Http(HttpStatusCode.BadRequest), Http(HttpStatusCode.ServiceUnavailable)),
                 "count" or "size" => null,
                 _ => Http(Enum.Parse<HttpStatusCode>(failure)),
             }

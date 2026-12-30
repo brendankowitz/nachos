@@ -84,6 +84,31 @@ public sealed class ProviderFailureTests
                 new HttpRequestException("invalid_client", null, HttpStatusCode.BadRequest)),
             false
         },
+        { "timeout around 400", new TimeoutException("slow", Http(400)), false },
+        { "timeout around 413", new TimeoutException("slow", new ClientResultException(StatusResponse(413))), false },
+        { "timeout around 422", new TimeoutException("slow", Http(422)), false },
+        { "cancelled task around 400", new TaskCanceledException("slow", Http(400)), false },
+        { "cancelled operation around 400", new OperationCanceledException("stopped", Http(400)), false },
+        { "connection error around 400", new HttpRequestException("refused", Http(400)), false },
+        { "wrapped timeout around 400", new InvalidOperationException("wrapper", new TimeoutException("slow", Http(400))), false },
+        { "400 around a timeout", new HttpRequestException("bad", new TimeoutException(), HttpStatusCode.BadRequest), true },
+        { "client result without a status around 400", new ClientResultException("no response", null, Http(400)), true },
+        { "aggregate of 400", new AggregateException(Http(400)), true },
+        { "aggregate of 400, 413 and 422", new AggregateException(Http(400), Http(413), Http(422)), true },
+        { "aggregate of 400 and 401", new AggregateException(Http(400), Http(401)), false },
+        { "aggregate of 400 and 503", new AggregateException(Http(400), Http(503)), false },
+        { "aggregate of 503 and 400", new AggregateException(Http(503), Http(400)), false },
+        { "aggregate of 400 and a timeout", new AggregateException(Http(400), new TimeoutException()), false },
+        { "aggregate of 400 and an unrelated error", new AggregateException(Http(400), new InvalidOperationException("bad answer")), false },
+        {
+            "aggregate of 400 and a token request refused with 400",
+            new AggregateException(Http(400), Azure("Azure.Identity.AuthenticationFailedException, Azure.Identity", Http(400))),
+            false
+        },
+        { "empty aggregate", new AggregateException(), false },
+        { "wrapped aggregate of 400 and 503", new InvalidOperationException("wrapper", new AggregateException(Http(400), Http(503))), false },
+        { "wrapped aggregate of 400 and 422", new InvalidOperationException("wrapper", new AggregateException(Http(400), Http(422))), true },
+        { "nested aggregate of 400 and 503", new AggregateException(Http(400), new AggregateException(Http(400), Http(503))), false },
     };
 
     [Theory]
@@ -92,6 +117,8 @@ public sealed class ProviderFailureTests
     {
         ProviderFailure.IsInputRefusal(exception).ShouldBe(refusal, name);
     }
+
+    private static HttpRequestException Http(int status) => new("the provider's text", null, (HttpStatusCode)status);
 
     /// <summary>By name: Azure.Core and Azure.Identity both define these types, so a compile-time reference is ambiguous.</summary>
     private static Exception Azure(string typeName, Exception? inner = null) =>
