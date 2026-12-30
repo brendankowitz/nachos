@@ -25,17 +25,26 @@ public sealed class McpRegistrationTests
             .ShouldBe([nameof(Marked.Open), nameof(Marked.Inner), nameof(Marked.Nested.Fixed), "Hidden"], ignoreOrder: true);
 
     [Fact]
-    public void ToolsTheHostConfiguredBefore_Stay()
+    public void ToolsTheHostConfiguredBefore_AreInACollectionOfItsOwnForEachServer()
     {
+        McpServerPrimitiveCollection<McpServerTool> configured = [McpServerTool.Create(() => "x", new() { Name = "of_the_host" })];
         var services = new ServiceCollection().AddLogging();
-        services.Configure<McpServerOptions>(options => options.ToolCollection = [McpServerTool.Create(() => "x", new() { Name = "of_the_host" })]);
+        services.Configure<McpServerOptions>(options => options.ToolCollection = configured);
         services.AddNachosMcp();
         using var provider = services.BuildServiceProvider();
+        var servers = provider.GetRequiredService<IOptionsFactory<McpServerOptions>>();
 
-        var names = provider.GetRequiredService<IOptions<McpServerOptions>>().Value.ToolCollection!.Select(tool => tool.ProtocolTool.Name).ToArray();
+        var first = servers.Create("").ToolCollection!;
+        var second = servers.Create("").ToolCollection!;
 
-        names.ShouldContain("of_the_host");
-        names.ShouldContain("message_add");
+        Names(first).ShouldContain("of_the_host");
+        Names(first).ShouldContain("message_add");
+        Names(second).ShouldBe(Names(first), ignoreOrder: true);
+        first.Clear();
+        Names(second).ShouldContain("message_add");
+        Names(configured).ShouldBe(["of_the_host"]);
+
+        static string[] Names(IEnumerable<McpServerTool> tools) => [.. tools.Select(tool => tool.ProtocolTool.Name)];
     }
 
     private sealed class Marked

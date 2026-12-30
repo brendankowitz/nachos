@@ -34,11 +34,11 @@ public static class NachosMcpServiceCollectionExtensions
         }
 
         McpServerTool[] tools = [.. ToolMethods(typeof(AssemblyMarker).Assembly).Select(CreateTool)];
-        // A tool that is off is in no list of the server's, so the SDK answers for it as for any name it does not know. What
-        // the host put there before stays. Otherwise the collection is a new one each time, because a host may take tools out of it.
+        // A tool that is off is in no list of the server's, so the SDK answers for it as for any name it does not know. The
+        // collection is a new one each time, with what the host put there before, because a host may take tools out of the one it gets.
         services.AddOptions<McpServerOptions>().Configure<IOptions<NachosMcpOptions>>((server, options) =>
         {
-            server.ToolCollection ??= [];
+            server.ToolCollection = [.. server.ToolCollection ?? []];
             foreach (var tool in tools)
             {
                 if (tool.Metadata.OfType<OffByDefaultAttribute>().All(off => options.Value.Offers(off.Needed)))
