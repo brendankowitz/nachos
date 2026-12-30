@@ -7,15 +7,15 @@ namespace Nachos.Mcp;
 
 /// <summary>
 /// Turns a tool's JSON into a result, as structured content and as the same JSON in text for clients without it. A result that
-/// had to be shortened says so in <c>truncated</c>, and names each part that lost something: <c>cut</c> has the parts whose
-/// text ends early, <c>omitted</c> the number of entries dropped from a list or map. A part can be in both.
+/// had to be shortened says so in <c>truncated</c>, names each shortened part and the reason in <c>cut</c>, and gives in
+/// <c>omitted</c> how many entries each list or map lost.
 /// </summary>
 internal static class ToolResult
 {
     /// <summary>The most characters of JSON one result holds.</summary>
     internal const int MaxCharacters = 60_000;
 
-    /// <summary>What a part in <c>cut</c> lost: characters at its end.</summary>
+    /// <summary>The reason in <c>cut</c> for a part shortened to keep to <see cref="MaxCharacters"/>.</summary>
     private const string Characters = "chars";
 
     // The result is JSON for a model, never markup, so text outside ASCII is not worth escaping (it would cost six times its length).
@@ -52,15 +52,10 @@ internal static class ToolResult
                     continue;
                 }
 
-                var (dropped, textCut) = Trim(data, name, excess);
-                if (dropped > 0)
+                cut[name] = Characters;
+                if (Trim(data, name, excess) is > 0 and var dropped)
                 {
                     omitted[name] = dropped;
-                }
-
-                if (textCut)
-                {
-                    cut[name] = Characters;
                 }
             }
 
@@ -90,8 +85,8 @@ internal static class ToolResult
     }
 
     /// <summary>Shortens one member by at least <paramref name="excess"/> characters of JSON, or as far as it goes.</summary>
-    /// <returns>How many entries were dropped, and whether text was cut, in the member or in what is left of it.</returns>
-    private static (int Dropped, bool TextCut) Trim(JsonObject owner, string name, int excess)
+    /// <returns>How many entries were dropped from the member.</returns>
+    private static int Trim(JsonObject owner, string name, int excess)
     {
         var dropped = 0;
         switch (owner[name])
@@ -107,21 +102,23 @@ internal static class ToolResult
                     dropped++;
                 }
 
-                if (excess <= 0 || list.Count == 0)
+                if (excess > 0 && list.Count == 1)
                 {
-                    return (dropped, false);
+                    if (list[0] is JsonObject entry)
+                    {
+                        Trim(entry, "content", excess);
+                    }
+                    else
+                    {
+                        list[0] = Cut(list[0]!, excess);
+                    }
                 }
 
-                if (list[0] is JsonObject entry)
-                {
-                    return (dropped, Trim(entry, "content", excess).TextCut);
-                }
-
-                list[0] = Cut(list[0]!, excess);
-                return (dropped, true);
+                break;
             // By our own member name: the keys of the other objects are session ids, and those can be anything.
             case JsonObject summary when name == "summary":
-                return Trim(summary, "content", excess);
+                Trim(summary, "content", excess);
+                break;
             case JsonObject map:
                 while (excess > 0 && map.Count > 0)
                 {
@@ -131,13 +128,13 @@ internal static class ToolResult
                     dropped++;
                 }
 
-                return (dropped, false);
+                break;
             case JsonValue text:
                 owner[name] = Cut(text, excess);
-                return (0, true);
-            default:
-                return (0, false);
+                break;
         }
+
+        return dropped;
     }
 
     /// <summary>The longest start of <paramref name="value"/> that is at least <paramref name="excess"/> characters shorter as JSON.</summary>

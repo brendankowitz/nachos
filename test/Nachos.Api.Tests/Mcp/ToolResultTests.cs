@@ -20,7 +20,8 @@ public sealed class ToolResultTests
         var json = JsonElement.Parse(text);
         JsonElement.DeepEquals(json, result.StructuredContent!.Value).ShouldBeTrue();
         // The three members come together: a result is complete, or it says what is missing.
-        var parts = Names(json, "cut").Concat(Names(json, "omitted")).ToArray();
+        var parts = Names(json, "cut").ToArray();
+        Names(json, "omitted").ShouldBeSubsetOf(parts);
         json.TryGetProperty("truncated", out var truncated).ShouldBe(parts.Length > 0);
         if (parts.Length > 0) truncated.ValueKind.ShouldBe(JsonValueKind.True);
         foreach (var part in parts) json.TryGetProperty(part, out _).ShouldBeTrue(part);
@@ -86,7 +87,7 @@ public sealed class ToolResultTests
 
         var ids = json.GetProperty("messages").EnumerateArray().Select(m => m.GetProperty("id").GetString()).ToArray();
         ids.Length.ShouldBeInRange(50, 60);
-        Lost(json).ShouldBe($"messages:{100 - ids.Length}");
+        Lost(json).ShouldBe($"messages:{100 - ids.Length} messages:chars");
         ids.ShouldBe(Enumerable.Range(100 - ids.Length, ids.Length).Select(i => $"m{i}"));
         json.GetProperty("peer_representation").GetString().ShouldBe("kept");
     }
@@ -117,7 +118,7 @@ public sealed class ToolResultTests
         json.GetProperty("total").GetInt32().ShouldBe(1);
         var kept = json.GetProperty("sessions").EnumerateObject().Count();
         kept.ShouldBeInRange(500, 1_999);
-        Lost(json).ShouldBe($"sessions:{2_000 - kept}");
+        Lost(json).ShouldBe($"sessions:{2_000 - kept} sessions:chars");
     }
 
     // Around the limit, where the members that report the loss could themselves pass it.
@@ -188,7 +189,7 @@ public sealed class ToolResultTests
         json.GetProperty("messages").GetArrayLength().ShouldBeInRange(15, 25);
         json.GetProperty("messages").EnumerateArray().Last().GetProperty("id").GetString().ShouldBe("m99");
         json.GetProperty("peer_representation").GetString()!.Length.ShouldBeGreaterThan(20_000);
-        Lost(json).ShouldBe($"messages:{100 - json.GetProperty("messages").GetArrayLength()} peer_representation:chars");
+        Lost(json).ShouldBe($"messages:{100 - json.GetProperty("messages").GetArrayLength()} messages:chars peer_representation:chars");
     }
 
     [Fact]
@@ -210,7 +211,7 @@ public sealed class ToolResultTests
         var kept = json.GetProperty("sessions").EnumerateObject().Count();
         kept.ShouldBeInRange(100, 399);
         var all = (await admin.GetQueueStatusAsync("A")).Sessions!.Count;
-        Lost(json).ShouldBe($"sessions:{all - kept}");
+        Lost(json).ShouldBe($"sessions:{all - kept} sessions:chars");
         json.GetProperty("total_work_units").GetInt64().ShouldBeGreaterThanOrEqualTo(400);
     }
 
@@ -224,7 +225,7 @@ public sealed class ToolResultTests
         var json = await Capped(host, "peer", "peer_get_card", new() { ["workspace_id"] = "A", ["peer_id"] = "p1" });
 
         json.GetProperty("peer_card").GetArrayLength().ShouldBeInRange(50, 99);
-        Lost(json).ShouldBe($"peer_card:{100 - json.GetProperty("peer_card").GetArrayLength()}");
+        Lost(json).ShouldBe($"peer_card:{100 - json.GetProperty("peer_card").GetArrayLength()} peer_card:chars");
         json.GetProperty("peer_card")[0].GetString()!.ShouldStartWith("0 ");
     }
 
@@ -248,7 +249,7 @@ public sealed class ToolResultTests
         var json = await Capped(host, "workspace", "session_get_context", new() { ["workspace_id"] = "A", ["session_id"] = "s1" });
 
         var kept = json.GetProperty(part);
-        Lost(json).ShouldBe(kept.ValueKind == JsonValueKind.Array ? $"{part}:{entries.Length - kept.GetArrayLength()}" : $"{part}:chars");
+        Lost(json).ShouldBe(kept.ValueKind == JsonValueKind.Array ? $"{part}:{entries.Length - kept.GetArrayLength()} {part}:chars" : $"{part}:chars");
         switch (part)
         {
             case "summary":
