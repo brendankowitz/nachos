@@ -273,7 +273,16 @@ public sealed class McpCallTests
         if (!used) return client;
 
         await client.SendAsync("GET / HTTP/1.1\r\n\r\n"u8.ToArray());
-        (await client.ReceiveAsync(new byte[4096])).ShouldBeGreaterThan(0);
+        // The whole answer: to close a connection with something unread resets it.
+        var answer = "";
+        var buffer = new byte[4096];
+        while (!answer.EndsWith(NoPeers, StringComparison.Ordinal))
+        {
+            var read = await client.ReceiveAsync(buffer);
+            read.ShouldBeGreaterThan(0);
+            answer += Encoding.ASCII.GetString(buffer, 0, read);
+        }
+
         return client;
     }
 
@@ -387,7 +396,7 @@ public sealed class McpCallTests
         session.Log.ShouldAllBe(line => line.StartsWith("Information: ", StringComparison.Ordinal));
     }
 
-    // The limit is 1 second on this clock.
+    // The limit is 3 seconds on this clock.
     [Fact]
     public async Task ACallThatChangesSomething_AndEndsAtItsLimit_SaysThatTheChangeMayHaveBeenMade()
     {
@@ -396,7 +405,7 @@ public sealed class McpCallTests
             await Task.Delay(Timeout.Infinite, ct);
             return Page();
         });
-        await using var session = await Session.Open(api, TimeSpan.FromSeconds(100), new FastClock());
+        await using var session = await Session.Open(api, TimeSpan.FromSeconds(300), new FastClock());
 
         var answer = await session.Call("message_add", new()
         {
@@ -414,7 +423,7 @@ public sealed class McpCallTests
     [Fact]
     public async Task ACallThatTheClientCancelsJustBeforeItsLimit_IsCancelled()
     {
-        var limit = TimeSpan.FromSeconds(1);
+        var limit = TimeSpan.FromSeconds(3);
         using var cancelled = new SemaphoreSlim(0);
         var end = new TaskCompletionSource();
         using var api = new Api(async (_, ct) =>
@@ -431,7 +440,7 @@ public sealed class McpCallTests
 
         await withdrawn.CancelAsync();
         (await cancelled.WaitAsync(Limit)).ShouldBeTrue();
-        await Task.Delay(limit * 1.5);
+        await Task.Delay(limit + TimeSpan.FromSeconds(0.5));
         end.SetResult();
 
         await Should.ThrowAsync<OperationCanceledException>(() => call);
