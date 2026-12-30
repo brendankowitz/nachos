@@ -4,6 +4,8 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Server;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Work;
@@ -59,8 +61,10 @@ public sealed class McpWriteTextTests
     private static Task<WorkLease?> Next(AuthHost host, WorkTaskType type) => host.Store.WorkQueue.TryAcquireAsync("test",
         new Dictionary<WorkTaskType, WorkBatchPolicy> { [type] = WorkBatchPolicy.Immediate }, TimeSpan.FromMinutes(5), default);
 
-    private static async Task<int> Pending(AuthHost host) =>
-        (await Ok(host, "workspace_queue_status", """{"workspace_id":"A"}""")).GetProperty("pending_work_units").GetInt32();
+    private static Task<int> Pending(AuthHost host) => Units(host, "pending");
+
+    private static async Task<int> Units(AuthHost host, string state) =>
+        (await Ok(host, "workspace_queue_status", """{"workspace_id":"A"}""")).GetProperty(state + "_work_units").GetInt32();
 
     [Theory]
     [InlineData("s1", "s1", "s1")]
@@ -126,16 +130,21 @@ public sealed class McpWriteTextTests
         const string Request = """{"workspace_id":"A","dream_type":"omni","observer":"p1"}""";
         using var host = McpHost.Create();
         await host.SeedAll();
+        var (pending, inProgress) = (await Pending(host), await Units(host, "in_progress"));
         await Ok(host, "workspace_schedule_dream", Request);
+        (await Pending(host)).ShouldBe(pending + 1);
         var running = (await Next(host, WorkTaskType.Dream)).ShouldNotBeNull();
         (await host.Store.Dreams.BeginAsync(running, new DreamGateThresholds(2, TimeSpan.FromHours(1), TimeSpan.FromHours(8)), default)).Ended.ShouldBeNull();
-        var before = await Pending(host);
+        (await Units(host, "in_progress")).ShouldBe(inProgress + 1);
 
         await Ok(host, "workspace_schedule_dream", """{"workspace_id":"A","dream_type":"omni","observer":"p1","session_id":"s1"}""");
 
-        (await Pending(host)).ShouldBe(before);
+        (await Pending(host)).ShouldBe(pending);
         await host.Store.Dreams.CancelAsync(running, DreamCancelReason.Disabled, default);
         (await Next(host, WorkTaskType.Dream)).ShouldBeNull();
+        (await Units(host, "in_progress")).ShouldBe(inProgress);
+        Advice(host, "workspace_schedule_dream").ShouldBe("workspace_queue_status counts a dream as pending or in progress until it has run. "
+            + "Repeating the call queues nothing more until then, and another dream after that.");
         Text(host, "workspace_schedule_dream").ShouldContain("A request made while such a dream runs queues nothing.");
 
         await Ok(host, "workspace_schedule_dream", Request);
@@ -219,6 +228,7 @@ public sealed class McpWriteTextTests
         var text = Text(host, "conclusion_delete");
         text.ShouldContain("with it every conclusion that was reasoned only from it. " + Refresh);
         text.ShouldContain("A conclusion that does not exist is no error: the result is the same.");
+        Advice(host, "conclusion_delete").ShouldContain("conclusion_get finds no conclusion that is deleted.");
     }
 
     [Fact]
@@ -499,5 +509,118 @@ public sealed class McpWriteTextTests
         async Task<string> Content(string id) => tool == "message_add"
             ? (await host.Rest(AuthHost.Key("admin")).GetMessageAsync("A", "s1", id)).Content
             : (await host.Rest(AuthHost.Key("admin")).GetConclusionAsync("A", id)).Content;
+    }
+
+    /// <summary>A text that sends a caller to a tool that is hidden from it is of no use.</summary>
+    [Theory]
+    [InlineData("admin")]
+    [InlineData("workspace")]
+    [InlineData("other")]
+    [InlineData("peer")]
+    [InlineData("nonmember")]
+    [InlineData("session")]
+    [InlineData("wrong-session")]
+    [InlineData("scoped-admin")]
+    public async Task ToolsNamedInATextOfAToolThatChangesSomething_AreOfferedToAllItIsOfferedTo(string identity)
+    {
+        using var host = McpHost.Create();
+        await using var mcp = await host.Connect(AuthHost.Key(identity));
+        var offered = (await mcp.ListToolsAsync()).Select(tool => tool.Name).ToHashSet();
+        foreach (var tool in host.Tools().Where(tool => tool.ProtocolTool.Annotations!.ReadOnlyHint == false && offered.Contains(tool.ProtocolTool.Name)))
+        {
+            var name = tool.ProtocolTool.Name;
+            var checks = Named(Advice(host, name));
+            checks.ShouldContain(other => other.ProtocolTool.Annotations!.ReadOnlyHint == true, name);
+            foreach (var other in checks.Concat(Named(tool.ProtocolTool.Description!)))
+            {
+                offered.ShouldContain(other.ProtocolTool.Name, $"{name} names it to {identity}");
+            }
+        }
+
+        McpServerTool[] Named(string text) => [.. host.Tools().Where(tool => Regex.IsMatch(text, $@"\b{tool.ProtocolTool.Name}\b"))];
+    }
+
+    // The advice says how to see whether a call whose answer was lost was made.
+    [Theory]
+    [InlineData("message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"made"}]}""",
+        "messages", "message_list", """{"workspace_id":"A","session_id":"s1"}""")]
+    [InlineData("conclusion_create", """{"workspace_id":"A","conclusions":[{"observer_id":"p1","observed_id":"p1","content":"made"}]}""",
+        "conclusions", "conclusion_list", """{"workspace_id":"A"}""")]
+    public async Task WhatWasStored_IsFoundAsTheAdviceSays_AndStoredAgainByARepeatedCall(string tool, string call, string list, string reader, string arguments)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        await Ok(host, tool, call);
+
+        (await First(reverse: true)).ShouldBe("made");
+        (await First(reverse: false)).ShouldNotBe("made");
+        Advice(host, tool).ShouldStartWith($"{reader} with reverse set to true shows the newest {list}. Repeating the call stores them twice if they are there");
+
+        await Ok(host, tool, call);
+        (await Listed(reverse: true)).Count(content => content == "made").ShouldBe(2);
+        Text(host, tool).ShouldContain(tool == "message_add" ? "Repeating the call stores the messages twice" : "Repeating the call stores them again.");
+
+        async Task<string?> First(bool reverse) => (await Listed(reverse))[0];
+        async Task<string?[]> Listed(bool reverse)
+        {
+            var query = JsonNode.Parse(arguments)!.AsObject();
+            query["reverse"] = reverse;
+            return [.. (await Ok(host, reader, query.ToJsonString())).GetProperty(list).EnumerateArray().Select(item => item.GetProperty("content").GetString())];
+        }
+    }
+
+    [Fact]
+    public async Task PeersAndSessions_AreCreatedOnlyWhereATextSaysSo()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        foreach (var conclusion in new[] { """{"observer_id":"none","observed_id":"p1","content":"x"}""", """{"observer_id":"p1","observed_id":"none","content":"x"}""",
+            """{"observer_id":"p1","observed_id":"p1","session_id":"none","content":"x"}""" })
+        {
+            (await Call(host, "conclusion_create", $$"""{"workspace_id":"A","conclusions":[{{conclusion}}]}"""))
+                .GetProperty("structuredContent").GetProperty("code").GetString().ShouldBe("not_found");
+        }
+
+        Text(host, "conclusion_create").ShouldContain("The peers and sessions they name must exist.");
+
+        await Ok(host, "message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"by_message","content":"x"}]}""");
+        await Ok(host, "session_add_peers", """{"workspace_id":"A","session_id":"s1","peers":[{"peer_id":"by_membership"}]}""");
+
+        var members = await Members(host);
+        members.ShouldContain("by_message");
+        members.ShouldContain("by_membership");
+        Text(host, "message_add", "messages.peer_id").ShouldEndWith("A peer that does not exist is created, and it becomes a member of the session.");
+        Text(host, "session_add_peers", "peers.peer_id").ShouldEndWith("A peer that does not exist is created.");
+    }
+
+    [Fact]
+    public async Task APeerThatExists_IsReturnedUnchanged()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var before = await Peers();
+
+        await Ok(host, "peer_create", """{"workspace_id":"A","peer_id":"p1","metadata":{"replaced":true}}""");
+
+        (await Peers()).ShouldBe(before);
+        Text(host, "peer_create").ShouldContain("A peer that exists already is returned unchanged");
+
+        async Task<string> Peers() => (await Ok(host, "peer_list", """{"workspace_id":"A"}""")).GetRawText();
+    }
+
+    [Fact]
+    public async Task ANewCard_HasOnlyTheEntriesGiven()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        (await Card()).ShouldBe("""["likes tea"]""");
+
+        await Ok(host, "peer_set_card", """{"workspace_id":"A","peer_id":"p1","peer_card":["works at night"]}""");
+
+        (await Card()).ShouldBe("""["works at night"]""");
+        Text(host, "peer_set_card").ShouldContain("Entries you leave out are gone");
+        Advice(host, "peer_set_card").ShouldStartWith("peer_get_card shows the card as it is.");
+
+        async Task<string> Card() => (await Ok(host, "peer_get_card", """{"workspace_id":"A","peer_id":"p1"}""")).GetProperty("peer_card").GetRawText();
     }
 }

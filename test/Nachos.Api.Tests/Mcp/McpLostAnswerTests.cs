@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -9,6 +10,7 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
 using Nachos.Core.Llm;
+using Nachos.Mcp;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
@@ -166,10 +168,20 @@ public sealed class McpLostAnswerTests
             detail.ShouldNotContain("will fail again", Case.Sensitive, name);
             detail.ShouldContain(tool.ProtocolTool.Annotations.IdempotentHint == true ? "changes nothing more"
                 : name == "workspace_schedule_dream" ? "queues nothing more until then, and another dream after that" : "twice", Case.Insensitive, name);
-            // The tool it names to check with is one there is.
-            var others = host.Tools().Where(other => other.ProtocolTool.Annotations!.ReadOnlyHint == true).Select(other => other.ProtocolTool.Name);
-            others.ShouldContain(other => detail.Contains(other, StringComparison.Ordinal), name);
+            detail.ShouldContain(tool.Metadata.OfType<IfUnansweredAttribute>().Single().Advice, Case.Sensitive, name);
         }
+    }
+
+    [Fact]
+    public async Task TheInstructions_NameTheCodesThatLeaveTheOutcomeOpen()
+    {
+        using var host = McpHost.Create();
+        await using var mcp = await host.Connect(AuthHost.Key("admin"));
+
+        var codes = Regex.Match(mcp.ServerInstructions!, "When a tool that changes something fails with ([a-z_, ]+), the change may have been made; the detail says how to find out\\.");
+
+        codes.Groups[1].Value.Split([", ", " or "], StringSplitOptions.None)
+            .ShouldBe(Failures.Select(failure => (string)failure[1]).Distinct(), ignoreOrder: true);
     }
 
     [Fact]

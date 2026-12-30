@@ -138,14 +138,4 @@ public sealed class McpWriteToolTests
             });
         }
     }
-    [Theory]
-    [InlineData("peer_create", "A peer that exists already is returned unchanged")]
-    [InlineData("peer_set_card", "Entries you leave out are gone")]
-    [InlineData("message_add", "Repeating the call stores the messages twice, unless both calls have the same idempotency_key")]
-    [InlineData("conclusion_create", "Repeating the call stores them again")]
-    public void TheDescriptions_SayWhatACallDoes(string tool, string text)
-    {
-        using var host = McpHost.Create();
-        host.Tools().Single(registered => registered.ProtocolTool.Name == tool).ProtocolTool.Description.ShouldNotBeNull().ShouldContain(text);
-    }
 }
