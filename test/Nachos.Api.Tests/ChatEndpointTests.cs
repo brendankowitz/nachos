@@ -176,6 +176,40 @@ public sealed class ChatEndpointTests : ChatApiTest
         detail.GetProperty("msg").GetString().ShouldBe("Duplicate property name.");
     }
 
+    // An unknown member may be a restriction that would not be applied, so it is refused, not ignored.
+    [Theory]
+    [InlineData("""{"query":"q","sessionId":"s1"}""", "sessionId")]
+    [InlineData("""{"query":"q","Session_Id":"s1"}""", "Session_Id")]
+    [InlineData("""{"query":"q","sesion_id":"s1"}""", "sesion_id")]
+    [InlineData("""{"query":"q","session_id":"s1","only":true}""", "only")]
+    [InlineData("""{"query":"q","stream":true,"filter":{}}""", "filter")]
+    [InlineData("""{"query":"q","extra":null}""", "extra")]
+    public async Task Validation422_UnknownRootMember(string body, string member)
+    {
+        await SeedPeers();
+
+        var error = await Post(Chat, body, 422);
+
+        Location(error, "body", member);
+        var detail = error.GetProperty("detail")[0];
+        detail.GetProperty("type").GetString().ShouldBe("extra_forbidden");
+        detail.GetProperty("msg").GetString().ShouldBe("Unknown member.");
+    }
+
+    [Theory]
+    [InlineData("a", 100, 64)]
+    // A cut that would split a surrogate pair keeps neither half.
+    [InlineData("\ud83d\ude00", 40, 63)]
+    public async Task Validation422_UnknownRootMember_NameIsCut(string unit, int count, int length)
+    {
+        await SeedPeers();
+        var name = (length == 63 ? "a" : "") + string.Concat(Enumerable.Repeat(unit, count));
+
+        var error = await Post(Chat, $$"""{"query":"q","{{name}}":1}""", 422);
+
+        error.GetProperty("detail")[0].GetProperty("loc")[1].GetString()!.Length.ShouldBe(length);
+    }
+
     [Fact]
     public async Task Validation422_QueryOverTenThousandCharacters()
     {
