@@ -261,53 +261,55 @@ internal sealed partial class InMemoryScopeStore(InMemoryState state) : IScopeSt
                     }
 
                     var now = state.Clock.GetUtcNow();
-                    var changed = false;
-                    foreach (var session in sessions)
+                    // Once around the whole batch: no queue reader sees part of one change.
+                    lock (state.Queue.Gate)
                     {
-                        var sessionName = session.Record.Name;
-                        var existing = scope.Members.GetValueOrDefault(sessionName);
-                        var member = existing is { RemovedAt: null };
-                        if (member != removes)
+                        var changed = false;
+                        foreach (var session in sessions)
                         {
-                            continue;
+                            var sessionName = session.Record.Name;
+                            var existing = scope.Members.GetValueOrDefault(sessionName);
+                            var member = existing is { RemovedAt: null };
+                            if (member != removes)
+                            {
+                                continue;
+                            }
+
+                            var generation = removes ? existing!.Generation : (existing?.Generation ?? 0) + 1;
+                            scope.Members[sessionName] = removes
+                                ? existing! with { RemovedAt = now, Backfill = ScopeBackfillState.Pending, BackfillUpdatedAt = now }
+                                : new ScopeMembership(generation, session.LastSeq + 1, now, null, ScopeBackfillState.Pending, 0, 0, now);
+                            changed = true;
+                            Enqueue(workspaceName, name, sessionName, generation, removes, now);
                         }
 
-                        var generation = removes ? existing!.Generation : (existing?.Generation ?? 0) + 1;
-                        scope.Members[sessionName] = removes
-                            ? existing! with { RemovedAt = now, Backfill = ScopeBackfillState.Pending, BackfillUpdatedAt = now }
-                            : new ScopeMembership(generation, session.LastSeq + 1, now, null, ScopeBackfillState.Pending, 0, 0, now);
-                        changed = true;
-                        Enqueue(workspaceName, name, sessionName, generation, removes, now);
-                    }
-
-                    if (changed)
-                    {
-                        scope.Revision++;
-                        scope.RemovalRevision += removes ? 1 : 0;
+                        if (changed)
+                        {
+                            scope.Revision++;
+                            scope.RemovalRevision += removes ? 1 : 0;
+                        }
                     }
                 }
             },
             ct);
 
+    // The caller holds the queue gate.
     private void Enqueue(
         string workspaceName, string scopeName, string sessionName, int generation, bool removes, DateTimeOffset now)
     {
-        lock (state.Queue.Gate)
-        {
-            state.Queue.Enqueue(id => new QueuedItem(
-                id,
-                workspaceName,
-                removes ? WorkTaskType.ScopeRemoval : WorkTaskType.ScopeBackfill,
-                removes
-                    ? WorkUnitKeys.ScopeRemoval(workspaceName, scopeName, sessionName)
-                    : WorkUnitKeys.ScopeBackfill(workspaceName, scopeName, sessionName),
-                ScopePayload.Create(scopeName, sessionName, generation),
-                0,
-                sessionName,
-                messageId: null,
-                senderName: null,
-                observers: [],
-                now));
-        }
+        state.Queue.Enqueue(id => new QueuedItem(
+            id,
+            workspaceName,
+            removes ? WorkTaskType.ScopeRemoval : WorkTaskType.ScopeBackfill,
+            removes
+                ? WorkUnitKeys.ScopeRemoval(workspaceName, scopeName, sessionName)
+                : WorkUnitKeys.ScopeBackfill(workspaceName, scopeName, sessionName),
+            ScopePayload.Create(scopeName, sessionName, generation),
+            0,
+            sessionName,
+            messageId: null,
+            senderName: null,
+            observers: [],
+            now));
     }
 }
