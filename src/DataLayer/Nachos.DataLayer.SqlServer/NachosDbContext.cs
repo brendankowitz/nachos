@@ -21,6 +21,8 @@ internal sealed class NachosDbContext(DbContextOptions<NachosDbContext> options)
 
     public DbSet<SessionPeerEntity> SessionPeers => Set<SessionPeerEntity>();
 
+    public DbSet<ScopeSessionEntity> ScopeSessions => Set<ScopeSessionEntity>();
+
     public DbSet<MessageEntity> Messages => Set<MessageEntity>();
 
     public DbSet<IdempotencyRecordEntity> IdempotencyRecords => Set<IdempotencyRecordEntity>();
@@ -58,6 +60,12 @@ internal sealed class NachosDbContext(DbContextOptions<NachosDbContext> options)
             member.ToTable("SessionPeers", "dbo");
             member.HasKey(m => new { m.WorkspaceId, m.SessionId, m.PeerId });
             Json(member.Property(m => m.Configuration));
+        });
+
+        modelBuilder.Entity<ScopeSessionEntity>(member =>
+        {
+            member.ToTable("ScopeSessions", "dbo");
+            member.HasKey(m => new { m.ScopeId, m.SessionId });
         });
 
         modelBuilder.Entity<MessageEntity>(message =>

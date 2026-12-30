@@ -106,9 +106,9 @@ internal sealed class InMemoryScopeStore(InMemoryState state) : IScopeStore
                 lock (workspace.Gate)
                 {
                     var rows = Current(workspace, Require(workspace, name))
-                        .Select(member => member.Session)
-                        .OrderBy(session => session.Record.CreatedAt)
-                        .ThenBy(session => session.Order);
+                        .OrderBy(member => member.Membership.AddedAt)
+                        .ThenBy(member => member.Session.Order)
+                        .Select(member => member.Session);
                     return Paging.ToPage(rows, page, session => JsonCopy.Out(session.Record));
                 }
             },

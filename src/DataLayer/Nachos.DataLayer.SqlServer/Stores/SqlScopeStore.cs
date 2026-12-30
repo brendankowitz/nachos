@@ -7,6 +7,7 @@ using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Filtering;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
+using Nachos.DataLayer.SqlServer.Entities;
 using Nachos.DataLayer.SqlServer.Filtering;
 using Nachos.DataLayer.SqlServer.Storage;
 
@@ -139,13 +140,19 @@ internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
         await using var db = await runtime.OpenAsync(ct);
         var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
         var scope = await FindAsync(db, workspaceId, name, ct) ?? throw NotFound(workspaceName, name);
-        var rows = db.Sessions
-            .FromSqlRaw(
-                "SELECT * FROM dbo.Sessions AS s WHERE s.LifecycleState <> 2 AND EXISTS (SELECT 1 FROM dbo.ScopeSessions AS m WHERE m.ScopeId = @scope AND m.SessionId = s.Id AND m.RemovedAt IS NULL)",
-                SqlParameters.Long("@scope", scope.Id))
-            .AsNoTracking();
+        var rows =
+            from member in db.ScopeSessions
+            join session in db.Sessions on member.SessionId equals session.Id
+            where member.ScopeId == scope.Id && member.RemovedAt == null && session.LifecycleState != (byte)LifecycleState.Deleting
+            select new Member { Session = session, AddedAt = member.AddedAt };
         return await Paging.ToFilteredPageAsync(
-            rows, page, SqlSessionStore.InCreationOrder, session => session.ToRecord(workspaceName), ct);
+            rows.AsNoTracking(),
+            page,
+            (members, reverse) => reverse
+                ? members.OrderByDescending(m => m.AddedAt).ThenByDescending(m => m.Session.Id)
+                : members.OrderBy(m => m.AddedAt).ThenBy(m => m.Session.Id),
+            member => member.Session.ToRecord(workspaceName),
+            ct);
     }
 
     public async Task<IReadOnlyList<ScopeBackfillStatus>> ListBackfillsAsync(
@@ -292,6 +299,13 @@ internal sealed class SqlScopeStore(SqlStoreRuntime runtime) : IScopeStore
 
         public ScopeRecord ToRecord(string workspaceName) =>
             new(workspaceName, Name, SqlJson.FromStorage(Metadata), CreatedAt, SessionCount);
+    }
+
+    private sealed class Member
+    {
+        public SessionEntity Session { get; set; } = null!;
+
+        public DateTimeOffset AddedAt { get; set; }
     }
 
     private sealed class BackfillRow

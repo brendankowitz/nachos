@@ -45,7 +45,10 @@ public interface IScopeStore
     Task RemoveSessionsAsync(
         string workspaceName, string name, IReadOnlyCollection<string> sessionNames, CancellationToken ct);
 
-    /// <summary>The current member sessions in their creation order, without sessions being deleted.</summary>
+    /// <summary>
+    /// The current member sessions, without sessions being deleted: the longest-standing member first, by when it last
+    /// joined, or the newest first when reversed.
+    /// </summary>
     /// <exception cref="NotFoundException">The scope does not exist.</exception>
     Task<Page<SessionRecord>> ListSessionsAsync(
         string workspaceName, string name, PageRequest page, CancellationToken ct);

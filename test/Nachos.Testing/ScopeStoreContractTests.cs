@@ -127,6 +127,30 @@ public abstract class ScopeStoreContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task Members_AreListedByHowLongTheyHaveBeenOne()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, older) = await NewSessionAsync(store);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var newer = await AddSessionAsync(store, workspace);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [newer], Ct);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await store.Scopes.AddSessionsAsync(workspace, "team", [older], Ct);
+
+        (await MembersAsync(store, workspace)).ShouldBe([newer, older]);
+        var reversed = await store.Scopes.ListSessionsAsync(workspace, "team", new PageRequest(Reverse: true), Ct);
+        reversed.Items.Select(session => session.Name).ShouldBe([older, newer]);
+
+        // A session that joins again is the newest member.
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [newer], Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [newer], Ct);
+
+        (await MembersAsync(store, workspace)).ShouldBe([older, newer]);
+    }
+
+    [Fact]
     public async Task Add_WithAnUnknownSession_ChangesNothing()
     {
         var (store, _) = await NewStoreAsync();
