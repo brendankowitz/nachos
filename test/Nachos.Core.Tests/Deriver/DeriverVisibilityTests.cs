@@ -278,7 +278,15 @@ public sealed class DeriverVisibilityTests
         using var fixture = new DeriverFixture(chat: model, counter: counter);
         await fixture.SeedAsync();
         await JoinOneByOneAsync(fixture, joiners);
-        await fixture.SayAsync("bob", "shared line");
+        // Sent at the same time, so the two entries differ only in case.
+        var sentAt = fixture.Clock.GetUtcNow();
+        await fixture.Store.Messages.AppendAsync(
+            WorkspaceId,
+            SessionId,
+            [new NewMessage("bob", "shared line", 5, null, sentAt), new NewMessage("bob", "SHARED LINE", 5, null, sentAt)],
+            null,
+            [DeriveIntent.Skip, DeriveIntent.Skip],
+            Ct);
         for (var i = 0; i < 3; i++)
         {
             await fixture.SayAsync("alice", $"target {i}", new DeriveIntent(true, null, $"instruction {i}"));
@@ -293,6 +301,7 @@ public sealed class DeriverVisibilityTests
         model.Transcripts.ShouldAllBe(t => t.Contents.Contains("shared line"));
         counter.Counted.ShouldBeUnique();
         CountsOf("shared line").ShouldBe(1);
+        CountsOf("SHARED LINE").ShouldBe(1, "a text that differs only in case has its own count");
         CountsOf("target 0").ShouldBe(countsPerTarget);
         CountsOf("instruction 0").ShouldBe(1);
 
