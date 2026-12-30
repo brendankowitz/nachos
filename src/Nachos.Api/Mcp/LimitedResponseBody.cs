@@ -4,8 +4,8 @@ namespace Nachos.Api.Mcp;
 
 /// <summary>
 /// Holds one inner response up to a size and within what the <see cref="ResponseBudget"/> has left. The write that would pass
-/// either stores nothing, cancels the inner request and fails as that cancellation, which the pipeline ends quietly: no error body, no error entry. The response's PipeWriter and text
-/// helpers write here too, when they flush.
+/// either stores nothing, cancels the inner request and fails as that cancellation, which the pipeline ends quietly: no error
+/// body, no error entry. The response's PipeWriter and text helpers write here too, when they flush.
 /// </summary>
 internal sealed class LimitedResponseBody(int limit, ResponseCharge charge, CancellationTokenSource request) : MemoryStream
 {
