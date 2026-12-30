@@ -329,6 +329,60 @@ public sealed class DialecticServiceTests
         await Should.ThrowAsync<ModelAnswerException>(() => AnswerByAsync(f, "early"));
     }
 
+    /// <summary>Text the provider sends with the filtered finish reason, or after it, is not part of an answer.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("stop")]
+    public async Task TextWithOrAfterAFilteredReason_IsNeverStreamed(string? last)
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        f.Models["filtered"] = new UpdatesClient(
+        [
+            new(ChatRole.Assistant, "clean "),
+            new(ChatRole.Assistant, "canary-with") { FinishReason = ChatFinishReason.ContentFilter },
+            new(ChatRole.Assistant, "canary-after") { FinishReason = last is null ? null : new ChatFinishReason(last) },
+        ]);
+        f.Llm.Profiles["default"].Model = "filtered";
+        var (request, format) = DialecticFixture.Read(DialecticFixture.Ask(level: "minimal"));
+        var streamed = new List<string?>();
+
+        await Should.ThrowAsync<ModelAnswerException>(async () =>
+        {
+            await foreach (var frame in f.CreateService().StreamAsync(request, format, default))
+            {
+                streamed.Add(frame.Delta?.Content);
+            }
+        });
+
+        streamed.ShouldBe(["clean "]);
+    }
+
+    private sealed class UpdatesClient(ChatResponseUpdate[] updates) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
+                [new FunctionCallContent("call-1", DialecticToolNames.SearchMessages)])));
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            foreach (var update in updates)
+            {
+                yield return update;
+            }
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+
     public static TheoryData<string, string> TransientModelFailures()
     {
         var data = new TheoryData<string, string>();

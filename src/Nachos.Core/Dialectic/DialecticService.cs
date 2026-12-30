@@ -215,7 +215,8 @@ public sealed partial class DialecticService
             await foreach (var update in synthesis.Pipeline.GetStreamingResponseAsync(synthesis.Input, synthesis.Options, ct)
                                .ConfigureAwait(false))
             {
-                reason = update.FinishReason ?? reason;
+                // A filtered reply stays filtered, whatever reason a later update gives.
+                reason = reason == ChatFinishReason.ContentFilter ? reason : update.FinishReason ?? reason;
                 if (update.Text is not { Length: > 0 } text || reason == ChatFinishReason.ContentFilter)
                 {
                     continue;

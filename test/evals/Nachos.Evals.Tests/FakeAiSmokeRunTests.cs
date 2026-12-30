@@ -262,6 +262,20 @@ public sealed class FakeAiSmokeRunTests : IDisposable
     /// is correct. <paramref name="fail"/> may name a message for the agent's call to fail with; for the judge,
     /// <paramref name="judgeReply"/> then replaces the reply instead of throwing.
     /// </summary>
+    [Fact]
+    public async Task LiveRun_TooManyConclusionsNotJudged_ExitsFailedThoughEveryAnswerWas()
+    {
+        var (exit, output, stderr) = await LiveRunAsync(
+            "conclusions", agent => agent == "judge-conclusion" ? "the provider failed this call" : null, null);
+
+        exit.ShouldBe(Program.Failed, stderr);
+        var run = await ReadResultsAsync(output);
+        run.Questions.ShouldNotContain(question => question.Verdict == AnswerVerdict.Failed);
+        var precision = run.Metrics.ConclusionPrecision.ShouldNotBeNull();
+        precision.Failed.ShouldBeGreaterThan(0);
+        stderr.ShouldContain($"{precision.Failed} of {precision.Total + precision.Failed} conclusions could not be judged.");
+    }
+
     private async Task<(int Exit, string Output, string Error)> LiveRunAsync(
         string name, Func<string, string?> fail, Func<string>? judgeReply)
     {
@@ -288,7 +302,9 @@ public sealed class FakeAiSmokeRunTests : IDisposable
             IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
             var agent = (string)options!.AdditionalProperties![AgentCallTags.AgentTag]!;
-            var failure = fail(agent == LlmJudge.AgentName ? "judge" : agent);
+            // The judge grades answers ("judge") and checks conclusions ("judge-conclusion"); a test may fail either.
+            var failure = fail(agent != LlmJudge.AgentName ? agent
+                : messages.Last().Text.Contains("grade_answer", StringComparison.Ordinal) ? "judge" : "judge-conclusion");
             if (agent != LlmJudge.AgentName)
             {
                 return failure is null
