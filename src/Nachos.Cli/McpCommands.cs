@@ -29,8 +29,8 @@ internal static class McpCommands
     private const int MaxCalls = 4;
 
     /// <summary>
-    /// Bounds a call as a whole, retries included. Long, because a chat runs a model and has no other limit; the client can
-    /// cancel a call sooner.
+    /// Bounds a call as a whole, and each of its attempts: a slow request is waited for, not made again. Long, because a chat runs
+    /// a model; the client can cancel a call sooner.
     /// </summary>
     private static readonly TimeSpan CallTimeout = TimeSpan.FromMinutes(10);
 
@@ -83,29 +83,10 @@ internal static class McpCommands
         }
 
         var key = Environment.GetEnvironmentVariable(KeyVariable) is { Length: > 0 } value ? value : null;
-        using var calls = new SemaphoreSlim(MaxCalls);
         await using var logs = new StderrLoggerProvider(StderrLoggerProvider.Independent(error));
         var services = new ServiceCollection();
         services.AddLogging(logging => logging.SetMinimumLevel(level).AddProvider(logs));
-        services.AddNachosMcp(switches).WithStdioServerTransport()
-            .WithRequestFilters(filters => filters.AddCallToolFilter(next => async (request, cancellationToken) =>
-            {
-                await calls.WaitAsync(cancellationToken);
-                try
-                {
-                    return await next(request, cancellationToken);
-                }
-                finally
-                {
-                    calls.Release();
-                }
-            }));
-        services.AddNachosClient(options => (options.BaseAddress, options.ApiKey) = (address, key))
-            .ConfigureHttpClient(http => http.Timeout = CallTimeout)
-            // A proxy that the environment names is for other machines.
-            .UseSocketsHttpHandler((handler, _) => handler.UseProxy = !address.IsLoopback)
-            .AddHttpMessageHandler(provider => new BoundedAnswerHandler(provider.GetRequiredService<IOptions<McpServerOptions>>()));
-        services.AddScoped(provider => new ToolClient(provider.GetRequiredService<NachosHttpClient>()));
+        AddServer(services, address, key, switches, CallTimeout).WithStdioServerTransport();
         // Disposed by ServeAsync, which does not wait for it without limit.
         var provider = services.BuildServiceProvider();
         try
@@ -132,6 +113,35 @@ internal static class McpCommands
         // Standard output is the protocol's, and the transport opens it by itself: whatever else is written there goes to stderr.
         Console.SetOut(error);
         return await ServeAsync(provider, logs, ct);
+    }
+
+    /// <summary>The server but for its transport.</summary>
+    /// <param name="services">Holds the logging already.</param>
+    /// <param name="address">The Nachos server.</param>
+    /// <param name="key">The key that every request carries, or null for none.</param>
+    /// <param name="switches">Turns on the tools that are off by default.</param>
+    /// <param name="callTimeout">What bounds a call from the moment it has its place among those that run.</param>
+    internal static IMcpServerBuilder AddServer(IServiceCollection services, Uri address, string? key, Action<NachosMcpOptions> switches, TimeSpan callTimeout)
+    {
+        var places = new SemaphoreSlim(MaxCalls);
+        services.AddNachosClient(options => (options.BaseAddress, options.ApiKey, options.AttemptTimeout) = (address, key, callTimeout))
+            .ConfigureHttpClient(http => http.Timeout = callTimeout)
+            // A proxy that the environment names is for other machines.
+            .UseSocketsHttpHandler((handler, _) => handler.UseProxy = !address.IsLoopback)
+            .AddHttpMessageHandler(provider => new BoundedAnswerHandler(provider.GetRequiredService<IOptions<McpServerOptions>>()));
+        services.AddScoped(provider => new ToolClient(provider.GetRequiredService<NachosHttpClient>()));
+        return services.AddNachosMcp(switches).WithRequestFilters(filters => filters.AddCallToolFilter(next => async (request, cancellationToken) =>
+        {
+            await places.WaitAsync(cancellationToken);
+            try
+            {
+                return await next(request, cancellationToken);
+            }
+            finally
+            {
+                places.Release();
+            }
+        }));
     }
 
     /// <summary>
