@@ -1,6 +1,10 @@
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 
 namespace Nachos.Mcp;
 
@@ -30,7 +34,19 @@ public static class NachosMcpServiceCollectionExtensions
                 };
                 options.ServerInstructions = Instructions;
             })
-            .WithTools<NachosTools>()
-            .WithRequestFilters(filters => filters.AddCallToolFilter(ToolErrors.Filter));
+            .WithTools(typeof(NachosTools).GetMethods()
+                .Where(method => method.IsDefined(typeof(McpServerToolAttribute), inherit: false)).Select(CreateTool))
+            // The first filter is the outermost, so the result of the second one's refusal comes from the first.
+            .WithRequestFilters(filters => filters.AddCallToolFilter(ToolErrors.Filter).AddCallToolFilter(ToolArguments.Filter));
+    }
+
+    private static McpServerTool CreateTool(MethodInfo method)
+    {
+        var tool = McpServerTool.Create(method, request => new NachosTools(request.Services!.GetRequiredService<ToolClient>()));
+        // Set here and not through the SDK's schema options, which would also close the objects inside an argument.
+        var schema = JsonObject.Create(tool.ProtocolTool.InputSchema)!;
+        schema["additionalProperties"] = false;
+        tool.ProtocolTool.InputSchema = JsonSerializer.SerializeToElement(schema);
+        return tool;
     }
 }

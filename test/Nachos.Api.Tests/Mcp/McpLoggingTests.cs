@@ -34,6 +34,11 @@ public sealed class McpLoggingTests
             @params = new { requestId = Marker + "\nforged", reason = Marker + new string('x', 100_000) },
         },
         ["wrong parameters"] = Rpc("tools/call", new Dictionary<string, object> { [Marker + "\nforged"] = Marker, ["name"] = 5 }),
+        ["unknown argument"] = Rpc("tools/call", new
+        {
+            name = "session_get_context",
+            arguments = new Dictionary<string, object> { ["workspace_id"] = "A", ["session_id"] = "s1", [Marker + "\nforged"] = Marker },
+        }),
         ["refused request"] = Rpc("initialize", new Dictionary<string, object> { [Marker + "\nforged"] = Marker, ["protocolVersion"] = new[] { Marker } }),
         ["memory text"] = Rpc("tools/call", new { name = "session_get_context", arguments = new { workspace_id = "A", session_id = "s1" } }),
     };
