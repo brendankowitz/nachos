@@ -8,19 +8,27 @@ embeds message chunks for search, and runs deletion jobs. With SQL Server it is
 not run it: the API runs the same loops itself. Read [Memory formation](/nachos/concepts/memory-formation/)
 first for what the loops do.
 
+The worker does not answer chat. [Dialectic chat](/nachos/concepts/dialectic-chat/) runs
+synchronously on the API host, so the API needs a chat model (or the fake AI) as well.
+With SQL Server, give the API the same Azure OpenAI settings as the worker (see below).
+
 ## Prerequisites
 
-- **A database with the M3 schema.** The worker never deploys the schema. The schema
-  version number stays `1` before the first release, so a database created by an earlier
-  build reads as current but lacks the newer tables. Recreate a pre-release database, or
-  review and apply the change once:
+- **A database with the M4 schema.** The worker never deploys the schema. For an existing
+  SQL database, drain and stop **every** pre-M4 API and worker revision. Mixed-version
+  operation is unsafe: older revisions do not honor the new membership windows.
+  With the M4 CLI, run `nachos schema report`, review the report, then run
+  `nachos schema upgrade`. Start the M4 API and worker only after the upgrade succeeds:
 
   ```powershell
   dotnet run --project src\Nachos.Cli -- schema report --connection "<connection string>"
-  dotnet run --project src\Nachos.Cli -- schema upgrade --connection "<connection string>" --approve-reviewed
+  dotnet run --project src\Nachos.Cli -- schema upgrade --connection "<connection string>"
   ```
 
-  Read [Schema upgrades](/nachos/guides/schema-upgrades/) before touching real data.
+  The membership-window change alone is auto-safe. If the report also contains older
+  changes that aren't auto-safe, follow the reviewed path in
+  [Schema upgrades](/nachos/guides/schema-upgrades/). The schema version stays `1`
+  before the first release, so a version stamp alone does not establish M4 readiness.
 - The same connection string the API uses: `Nachos:SqlServer:ConnectionString`, or
   Aspire's `ConnectionStrings:nachos`. The canonical key wins.
 
@@ -51,7 +59,7 @@ worker with the same values:
 
 The API needs them too: it embeds the text of `conclusions/query` and of
 API-created conclusions with the same model the worker uses, or the vectors would not be
-comparable. Authentication uses `DefaultAzureCredential`: managed identity in Azure, your
+comparable, and it is the host that runs dialectic chat, so it calls the chat deployment as well. Authentication uses `DefaultAzureCredential`: managed identity in Azure, your
 `az login` locally. Grant that identity the **Cognitive Services OpenAI User** role on the
 account. To run the AppHost against Azure OpenAI, set `AzureOpenAI:Endpoint` (and the
 deployments) in the AppHost's user secrets or environment; it then passes them to both hosts

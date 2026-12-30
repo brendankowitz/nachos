@@ -2,7 +2,9 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions;
 using Nachos.Core.Llm;
@@ -35,7 +37,8 @@ internal sealed class RoundTripHarness : IDisposable
     private readonly ServiceProvider _inProcessServices;
     private readonly IServiceScope _inProcessScope;
 
-    public RoundTripHarness(Action<NachosClientOptions>? configureClient = null, Action<IWebHostBuilder>? configureServer = null)
+    public RoundTripHarness(
+        Action<NachosClientOptions>? configureClient = null, Action<IWebHostBuilder>? configureServer = null, bool inProcessFakeAI = false)
     {
         _factory = new NachosApiFactory();
         _server = _factory.WithWebHostBuilder(builder =>
@@ -64,7 +67,23 @@ internal sealed class RoundTripHarness : IDisposable
         inProcess.AddSingleton<TimeProvider>(new FakeTimeProvider(Start));
         inProcess.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(new DeterministicEmbeddingGenerator());
         inProcess.AddLogging();
-        inProcess.AddNachos(nachos => nachos.UseInMemory());
+        inProcess.AddNachos(nachos =>
+        {
+            nachos.UseInMemory();
+            if (inProcessFakeAI)
+            {
+                // The server's default (UseConfiguredAI with nothing configured) is the fake AI, so chat compares. Its
+                // options bind from configuration, which this bare container otherwise lacks.
+                inProcess.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
+                nachos.UseFakeAI();
+            }
+        });
+        if (inProcessFakeAI)
+        {
+            // UseFakeAI gates its embedding generator on a startup check that only a host runs; this container runs no
+            // hosted services, so keep the same deterministic generator ungated.
+            inProcess.Replace(ServiceDescriptor.Singleton<IEmbeddingGenerator<string, Embedding<float>>>(new DeterministicEmbeddingGenerator()));
+        }
         _inProcessServices = inProcess.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         _inProcessScope = _inProcessServices.CreateScope();
         InProcess = _inProcessScope.ServiceProvider.GetRequiredService<INachosClient>();

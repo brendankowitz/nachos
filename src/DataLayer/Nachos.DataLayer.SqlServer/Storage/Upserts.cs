@@ -9,12 +9,18 @@ namespace Nachos.DataLayer.SqlServer.Storage;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Lock order.</b> Every transaction that writes memberships first takes the workspace row's shared lock and then the
-/// session row (an update lock via <see cref="WriteAdmission.LockSessionAsync"/>, or the exclusive lock of the append's
-/// <c>Seq</c> allocation), the deletion write barrier of <see cref="WriteAdmission"/>; then the idempotency
-/// key range (appends only), then peers in ordinal name order, then memberships. Membership writers are therefore
-/// serialized per session, which rules out lock cycles between them (row scans in id order against appends in name
-/// order would otherwise deadlock), and makes the read-then-insert of a membership race-free.
+/// <b>Lock order.</b> Every transaction that writes memberships takes, in this order: the workspace row's shared lock;
+/// the session row, an update lock via <see cref="WriteAdmission.LockSessionAsync"/> or the exclusive lock of the
+/// append's <c>Seq</c> allocation (the deletion write barrier of <see cref="WriteAdmission"/>); the idempotency key
+/// range (appends only); the fence (<see cref="MembershipWindows.FenceAsync"/>: only when it actually fences an unfenced
+/// session does its <c>UPDATE dbo.Sessions</c> turn the session's update lock exclusive, after which it writes the
+/// session's roster and windows); then, peer by peer in ordinal name
+/// order, the peer and its membership with its windows (stale discard, roster row, open; <see cref="MembershipWindows"/>);
+/// then the closes of a removal or replacement (<see cref="MembershipWindows.CloseAsync"/>), which come before the
+/// <c>LeftAt</c> stamp, since a close tells active members from stale windows by <c>LeftAt</c>. Membership writers are
+/// therefore serialized per session, which rules
+/// out lock cycles between them (row scans in id order against appends in name order would otherwise deadlock), and
+/// makes the read-then-insert of a membership race-free.
 /// </para>
 /// <para>
 /// <b>Get-or-create</b> reads first (the common case is "exists"); on a miss it inserts, and a unique violation
@@ -64,8 +70,10 @@ internal static class Upserts
 
     /// <summary>
     /// Makes each peer an active member with its config, creating missing peers. An active member keeps its
-    /// <c>JoinedAt</c>; anyone else (new or former member) joins now, reusing a former member's row. The caller holds
-    /// the session lock.
+    /// <c>JoinedAt</c> and open window; anyone else (new or former member) joins now, reusing a former member's row, and
+    /// gets a window from the session's next <c>Seq</c>, a former member's stale window discarded first
+    /// (<see cref="MembershipWindows.DiscardStaleAsync"/>). The caller holds the session lock and has fenced the session
+    /// (<see cref="MembershipWindows.FenceAsync"/>).
     /// </summary>
     public static async Task ActivateMembersAsync(
         NachosDbContext db,
@@ -77,6 +85,8 @@ internal static class Upserts
         foreach (var (name, config) in peers.OrderBy(peer => peer.Key, StringComparer.Ordinal))
         {
             var peer = await EnsurePeerAsync(db, session.WorkspaceId, name, "{}", "{}", isInternal: false, now, ct);
+            await MembershipWindows.DiscardStaleAsync(db, session, peer.Id, ct);
+            // JoinedAt/LeftAt: the compatibility projection, written as earlier builds wrote it (spec entry 18).
             await db.Database.ExecuteSqlRawAsync(
                 """
                 UPDATE dbo.SessionPeers
@@ -96,6 +106,7 @@ internal static class Upserts
                     SqlParameters.Time("@now", now),
                 ],
                 ct);
+            await MembershipWindows.OpenAsync(db, session, peer.Id, fromSeq: null, ct);
         }
     }
 }

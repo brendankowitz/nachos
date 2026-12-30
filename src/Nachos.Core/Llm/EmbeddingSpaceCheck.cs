@@ -57,7 +57,9 @@ public sealed partial class EmbeddingSpaceCheck(
         {
             gate.Close();
             LogStoreUnavailable(logger, unavailable);
-            _recheck = Task.Run(() => RecheckAsync(configured, _stopping.Token), CancellationToken.None);
+            // The token is read here, not in the queued delegate: Dispose may have disposed the source by the time it runs.
+            var stopping = _stopping.Token;
+            _recheck = Task.Run(() => RecheckAsync(configured, stopping), CancellationToken.None);
             return;
         }
 
@@ -69,13 +71,23 @@ public sealed partial class EmbeddingSpaceCheck(
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        // A host may dispose its services before stopping them (WebApplicationFactory does); the recheck is cancelled by then.
+        // A host may dispose its services before or while stopping them (WebApplicationFactory does). The check below only
+        // skips the common case; Dispose can still win the race after it, so the cancel tolerates a disposed source too:
+        // Dispose cancels the recheck before it disposes the source.
         if (Volatile.Read(ref _disposed))
         {
             return;
         }
 
-        await _stopping.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            await _stopping.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
         await _recheck.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 

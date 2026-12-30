@@ -59,8 +59,9 @@ public sealed partial class InMemoryMemoryStore
         {
             var session = workspace.RequireSession(sessionName);
             workspace.RequirePeer(peerName);
-            var now = _state.Clock.GetUtcNow();
-            session.Members.Add(peerName, new Membership(new SessionPeerConfig(), now, active ? null : now));
+            session.Members.Add(
+                peerName,
+                active ? Membership.From(new SessionPeerConfig(), session.LastSeq + 1) : Membership.Former(new SessionPeerConfig()));
         }
     }
 

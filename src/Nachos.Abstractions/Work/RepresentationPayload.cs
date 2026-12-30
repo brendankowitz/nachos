@@ -7,7 +7,7 @@ namespace Nachos.Abstractions.Work;
 /// <summary>
 /// The payload of a <see cref="WorkTaskType.Representation"/> item:
 /// <c>{"observers":[...], "reasoning_enabled"?: bool, "custom_instructions"?: string}</c>. The observers are those
-/// resolved by <see cref="Observation.ObserverRule"/> when the message was appended, and the optional fields are the
+/// resolved by <see cref="Observation.ObserverRule"/> at the message's <c>Seq</c> when it was appended, and the optional fields are the
 /// message's own reasoning settings (see <see cref="DeriveIntent"/>). The snapshot is authoritative.
 /// </summary>
 public static class RepresentationPayload

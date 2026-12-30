@@ -36,6 +36,14 @@ See the <a href={`${import.meta.env.BASE_URL.replace(/\/$/, '')}/reference/rest-
 and [configuration defaults](/nachos/reference/options/). These references are
 generated before every supported site build; producer failure blocks the build.
 
+## Chat request members
+
+`POST .../chat` answers `422` to a body member it does not define, naming the
+member. An unknown member may be a restriction Nachos would not apply: a misspelt
+`session_id`, ignored, would answer from everything the caller may read. Members
+inside `response_format` and `filters` have their own rules. The pinned Honcho
+Python and TypeScript SDKs (2.5.1) send only defined members.
+
 ## Size limits
 
 Text that is tokenized or searched is bounded before any of it is read. Longer

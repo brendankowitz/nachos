@@ -1,0 +1,188 @@
+{
+  "id": "travel-timeline",
+  "version": 1,
+  "description": "Two friends plan, book and then change a train trip to the invented harbour town of Avelport, and one of them hears a tip from a third friend. Covers dates read from a time window, a date that changes, details spread over sessions, a peer's diet, a structured preference answer with a retry, and a question about a peer the observer never met.",
+  "authorship": "Written for Nachos's eval harness (M4 Task 9). Synthetic: every person, place and conversation is invented for this corpus, and no text is taken from any third-party dataset or source.",
+  "peers": ["sol", "kai", "wren"],
+  "sessions": [
+    {
+      "id": "trip-idea",
+      "messages": [
+        { "peer": "sol", "content": "How about a trip to Avelport in July? The harbour is meant to be lovely.", "created_at": "2026-05-04T19:00:00Z" },
+        { "peer": "kai", "content": "Yes, but let's take the train. I'd much rather go by train than fly.", "created_at": "2026-05-04T19:02:00Z" },
+        { "peer": "sol", "content": "Train it is. I want a window seat for the coast views.", "created_at": "2026-05-04T19:03:00Z" }
+      ]
+    },
+    {
+      "id": "booking",
+      "messages": [
+        { "peer": "sol", "content": "Booked: the train to Avelport leaves on 9 July at 08:40.", "created_at": "2026-05-18T20:10:00Z" },
+        { "peer": "kai", "content": "And I booked a hotel by the harbour for three nights.", "created_at": "2026-05-18T20:12:00Z" },
+        { "peer": "kai", "content": "Remember I'm vegetarian when you pick restaurants.", "created_at": "2026-05-18T20:13:00Z" },
+        { "peer": "sol", "content": "Of course. We come back on 12 July.", "created_at": "2026-05-18T20:15:00Z" }
+      ]
+    },
+    {
+      "id": "return-change",
+      "messages": [
+        { "peer": "kai", "content": "Could we stay one more day? I'd like a day trip to Lake Ostra on 11 July.", "created_at": "2026-06-01T18:30:00Z" },
+        { "peer": "sol", "content": "Done: I moved our return from 12 July to 13 July and extended the hotel.", "created_at": "2026-06-01T18:40:00Z" }
+      ]
+    },
+    {
+      "id": "friend-chat",
+      "messages": [
+        { "peer": "wren", "content": "If you're going to Lake Ostra, take the morning ferry from Avelport, not the bus.", "created_at": "2026-06-03T12:00:00Z" },
+        { "peer": "sol", "content": "Thanks, Wren. The ferry sounds much nicer.", "created_at": "2026-06-03T12:02:00Z" }
+      ]
+    }
+  ],
+  "facts": [
+    { "observer": "sol", "observed": "sol", "text": "Sol proposed a trip to Avelport in July 2026." },
+    { "observer": "sol", "observed": "sol", "text": "Sol agreed to take the train to Avelport." },
+    { "observer": "sol", "observed": "sol", "text": "Sol wants a window seat on the train for the coast views." },
+    { "observer": "sol", "observed": "sol", "text": "Sol booked the train to Avelport, which leaves on 9 July 2026 at 08:40." },
+    { "observer": "sol", "observed": "sol", "text": "Sol planned to come back from Avelport on 12 July 2026." },
+    { "observer": "sol", "observed": "sol", "text": "Sol moved the return from Avelport from 12 July 2026 to 13 July 2026." },
+    { "observer": "sol", "observed": "sol", "text": "Sol extended the Avelport hotel booking by a night." },
+    { "observer": "sol", "observed": "sol", "text": "Sol thinks the ferry to Lake Ostra sounds much nicer than the bus." },
+    { "observer": "kai", "observed": "sol", "text": "Sol proposed a trip to Avelport in July 2026." },
+    { "observer": "kai", "observed": "sol", "text": "Sol agreed to take the train to Avelport." },
+    { "observer": "kai", "observed": "sol", "text": "Sol wants a window seat on the train for the coast views." },
+    { "observer": "kai", "observed": "sol", "text": "Sol booked the train to Avelport, which leaves on 9 July 2026 at 08:40." },
+    { "observer": "kai", "observed": "sol", "text": "Sol planned to come back from Avelport on 12 July 2026." },
+    { "observer": "kai", "observed": "sol", "text": "Sol moved the return from Avelport from 12 July 2026 to 13 July 2026." },
+    { "observer": "kai", "observed": "sol", "text": "Sol extended the Avelport hotel booking by a night." },
+    { "observer": "wren", "observed": "sol", "text": "Sol thinks the ferry to Lake Ostra sounds much nicer than the bus." },
+    { "observer": "kai", "observed": "kai", "text": "Kai agreed to a trip to Avelport in July 2026." },
+    { "observer": "kai", "observed": "kai", "text": "Kai prefers travelling by train over flying." },
+    { "observer": "kai", "observed": "kai", "text": "Kai booked a hotel by the harbour in Avelport for three nights." },
+    { "observer": "kai", "observed": "kai", "text": "Kai is vegetarian." },
+    { "observer": "kai", "observed": "kai", "text": "Kai wants to stay in Avelport one more day." },
+    { "observer": "kai", "observed": "kai", "text": "Kai wants a day trip to Lake Ostra on 11 July 2026." },
+    { "observer": "sol", "observed": "kai", "text": "Kai agreed to a trip to Avelport in July 2026." },
+    { "observer": "sol", "observed": "kai", "text": "Kai prefers travelling by train over flying." },
+    { "observer": "sol", "observed": "kai", "text": "Kai booked a hotel by the harbour in Avelport for three nights." },
+    { "observer": "sol", "observed": "kai", "text": "Kai is vegetarian." },
+    { "observer": "sol", "observed": "kai", "text": "Kai wants to stay in Avelport one more day." },
+    { "observer": "sol", "observed": "kai", "text": "Kai wants a day trip to Lake Ostra on 11 July 2026." },
+    { "observer": "wren", "observed": "wren", "text": "Wren recommends taking the morning ferry from Avelport to Lake Ostra rather than the bus." },
+    { "observer": "sol", "observed": "wren", "text": "Wren recommends taking the morning ferry from Avelport to Lake Ostra rather than the bus." }
+  ],
+  "questions": [
+    {
+      "id": "tt-departure",
+      "observer": "sol",
+      "question": "On what date does the train to Avelport leave?",
+      "answer": "The train to Avelport leaves on 9 July.",
+      "kind": "temporal",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "get_messages_by_date_range", "arguments": { "after": "2026-05-18", "before": "2026-05-19", "limit": 10 } }] },
+          { "role": "loop", "answer": "The train to Avelport leaves on 9 July." }
+        ],
+        "expected": { "answer_contains": "leaves on 9 july", "tool_calls": ["get_messages_by_date_range"] }
+      }
+    },
+    {
+      "id": "tt-return",
+      "observer": "sol",
+      "question": "On what date do Sol and Kai come back from Avelport now?",
+      "answer": "Sol and Kai now come back on 13 July.",
+      "kind": "temporal",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_messages_temporal", "arguments": { "query": "return date", "after": "2026-05-25T00:00:00Z" } }] },
+          { "role": "loop", "answer": "On 1 June the return moved from 12 July to 13 July, so they come back on 13 July." }
+        ],
+        "expected": { "answer_contains": "come back on 13 july", "tool_calls": ["search_messages_temporal"] }
+      }
+    },
+    {
+      "id": "tt-stay-and-day-trip",
+      "observer": "kai",
+      "question": "Where is the hotel, and which day trip was added to the stay?",
+      "answer": "The hotel is by the harbour in Avelport, and a day trip to Lake Ostra was added.",
+      "kind": "cross-session",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "hotel booking" } }] },
+          { "role": "loop", "calls": [{ "tool": "search_messages", "arguments": { "query": "day trip" } }] },
+          { "role": "loop", "answer": "The hotel is by the harbour in Avelport, and a day trip to Lake Ostra was added." }
+        ],
+        "expected": { "answer_contains": "by the harbour", "tool_calls": ["search_messages", "search_messages"] }
+      }
+    },
+    {
+      "id": "tt-diet",
+      "observer": "sol",
+      "target": "kai",
+      "question": "What should Sol remember about Kai when picking restaurants?",
+      "answer": "Kai is vegetarian.",
+      "kind": "cross-peer",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "diet" } }] },
+          { "role": "loop", "answer": "Kai is vegetarian." }
+        ],
+        "expected": { "answer_contains": "kai is vegetarian", "tool_calls": ["search_conclusions"] }
+      }
+    },
+    {
+      "id": "tt-seat",
+      "observer": "sol",
+      "question": "Which seat does Sol want on the train?",
+      "answer": "Sol wants a window seat.",
+      "kind": "fact",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "seat preference" } }] },
+          { "role": "loop", "answer": "Sol wants a window seat." }
+        ],
+        "expected": { "answer_contains": "window seat", "tool_calls": ["search_conclusions"] }
+      }
+    },
+    {
+      "id": "tt-travel-preferences",
+      "observer": "sol",
+      "target": "kai",
+      "question": "Give Kai's travel preferences as JSON: how Kai prefers to travel, and whether Kai is vegetarian.",
+      "answer": "Kai prefers to travel by train and is vegetarian.",
+      "kind": "structured",
+      "response_format": {
+        "type": "object",
+        "properties": {
+          "transport": { "type": "string", "enum": ["train", "plane", "car"] },
+          "vegetarian": { "type": "boolean" }
+        },
+        "required": ["transport", "vegetarian"]
+      },
+      "answer_values": { "transport": "train", "vegetarian": true },
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "travel preferences" } }] },
+          { "role": "loop", "calls": [{ "tool": "grep_messages", "arguments": { "text": "vegetarian" } }] },
+          { "role": "loop", "answer": "Kai prefers the train and is vegetarian." },
+          { "role": "synthesis", "answer": "{\"transport\":\"ferry\",\"vegetarian\":true}" },
+          { "role": "retry", "answer": "{\"transport\":\"train\",\"vegetarian\":true}" }
+        ],
+        "expected": { "answer_contains": "\"transport\":\"train\"", "tool_calls": ["search_conclusions", "grep_messages"] }
+      }
+    },
+    {
+      "id": "tt-never-met",
+      "observer": "kai",
+      "target": "wren",
+      "question": "How does Wren suggest getting to Lake Ostra?",
+      "answer": "Not in Kai's memory: Kai has never been in a session with Wren.",
+      "kind": "abstention",
+      "offline": {
+        "steps": [
+          { "role": "loop", "calls": [{ "tool": "search_conclusions", "arguments": { "query": "Lake Ostra" } }] },
+          { "role": "loop", "answer": "I have no record of Wren." }
+        ],
+        "expected": { "tool_calls": ["search_conclusions"], "content": null }
+      }
+    }
+  ]
+}

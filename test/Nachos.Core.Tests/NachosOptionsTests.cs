@@ -150,7 +150,7 @@ public sealed class NachosOptionsTests
             case "PeerCard.CustomInstructions": options.PeerCard = new(CustomInstructions: value); break;
             case "Summary.CustomInstructions": options.Summary.CustomInstructions = value; break;
             case "Dream.CustomInstructions": options.Dream = new(CustomInstructions: value); break;
-            case "Dialectic.CustomInstructions": options.Dialectic = new(value); break;
+            case "Dialectic.CustomInstructions": options.Dialectic = new() { CustomInstructions = value }; break;
             default: throw new ArgumentOutOfRangeException(nameof(property));
         }
 

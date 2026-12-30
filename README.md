@@ -16,7 +16,7 @@
 
 ---
 
-> **Status: pre-release source MVP (milestone M3).** No packages are published: no NuGet packages, no container images, no tagged release. Build it from this repository. The [documentation site](https://brendankowitz.github.io/nachos/) is published from `main`. Azure definitions in [`infra/`](infra) are validated offline only. The project is developed with AI agents under manual review, and it is a clean-room implementation of the [Honcho](https://honcho.dev) v3 API shape. No Honcho source is included; see [License](#-license) below.
+> **Status: pre-release source MVP (milestone M4).** No packages are published: no NuGet packages, no container images, no tagged release. Build it from this repository. The [documentation site](https://brendankowitz.github.io/nachos/) is published from `main`. Azure definitions in [`infra/`](infra) are validated offline only. The project is developed with AI agents under manual review, and it is a clean-room implementation of the [Honcho](https://honcho.dev) v3 API shape. No Honcho source is included; see [License](#-license) below.
 
 ---
 
@@ -26,7 +26,7 @@
 
 The same `INachosClient` surface is implemented in-process and over HTTP. Storage is either a non-durable in-memory provider or SQL Server, with the schema owned by a database project. Authentication fails closed unless you explicitly disable it for local development.
 
-A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. Dialectic chat, dreaming, webhooks, scopes and MCP answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
+A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. Workspace chat, dreaming, webhooks, scopes and MCP answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
 
 ## ✨ What works today
 
@@ -44,7 +44,7 @@ A background worker turns messages into conclusions, peer representations and ro
 - **Where the worker runs.** With SQL Server, `Nachos.Worker` is its own host; replicas share the queue through leases. With the in-memory provider the API runs the loops itself, because another process cannot see in-memory state.
 - **Azure OpenAI or fake AI.** Set `AzureOpenAI:Endpoint` to use your own Azure OpenAI resource with managed identity or `az login` (`DefaultAzureCredential`; never a key). Without an endpoint every local (Development) host runs the **fake AI**, which copies each message into a conclusion with a deterministic embedding. It exercises the pipeline offline and is **not a memory-quality mode**. Outside Development a host without an endpoint refuses to start unless `Nachos:Ai:Mode=Fake` asks for the fake AI explicitly.
 - **Local embeddings.** `Nachos:Ai:Embeddings=Local` embeds in-process on the CPU with a small ONNX model (`bge-small-en-v1.5` by default, or `all-minilm-l6-v2`), fetched once with `nachos models fetch`, so embeddings need no paid service; chat still needs Azure OpenAI or the fake AI. A database is stamped with one embedding model and hosts refuse another until `nachos embeddings reset` re-embeds it. See the [local embeddings guide](https://brendankowitz.github.io/nachos/guides/local-embeddings/).
-- **SQL Server needs the M3 schema.** The schema version stays `1`, so a database made by an earlier build lacks the new tables. Recreate a pre-release database, or run `nachos schema report` then `schema upgrade --approve-reviewed`.
+- **SQL Server needs the M4 schema.** For an existing pre-release database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` before starting M4. Follow the [M4 rollout guide](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#roll-out-m4-to-an-existing-sql-database).
 
 See [Memory formation](https://brendankowitz.github.io/nachos/concepts/memory-formation/) and [Run the worker](https://brendankowitz.github.io/nachos/guides/run-the-worker/).
 
@@ -56,6 +56,16 @@ See [Memory formation](https://brendankowitz.github.io/nachos/concepts/memory-fo
 - **Deletion as background jobs.** `DELETE` on a session or workspace answers `202`, blocks writes at once (`409` while it runs), and a resumable job removes the data. `GET .../jobs` (a Nachos extension) lists the jobs with their status and error.
 
 See [Search](https://brendankowitz.github.io/nachos/concepts/search/), [Session context](https://brendankowitz.github.io/nachos/concepts/session-context/) and [Delete sessions and workspaces](https://brendankowitz.github.io/nachos/guides/delete-data/).
+
+### 💬 Dialectic chat
+
+- **Ask a peer a question.** `POST /v3/workspaces/{id}/peers/{peer}/chat` answers from what the peer's observer knows, as `{"content": "..."}` or, with `"stream": true`, as server-sent events. `target` asks about another peer; `session_id` or a `filters` session allowlist narrows what may be read.
+- **Reasoning levels.** `reasoning_level` is `minimal`, `low` (the default), `medium`, `high` or `max`. Each level has its own model profile, tool-call budget and output cap, set under `Nachos:Dialectic:Levels`.
+- **A bounded tool loop.** The model can search conclusions and messages, read around a conclusion, grep messages, read a date range, and request a reasoning chain, through seven tools. In M4 a reasoning chain contains only the requested conclusion. Nachos owns the loop (it uses `Microsoft.Extensions.AI`, not Agent Framework), and every read goes through the same visibility policy as search.
+- **Structured output and evidence.** `response_format` takes a JSON Schema (a conservative subset) and returns a validated JSON answer. `include_evidence` adds the conclusions, message references and tool calls the answer was based on. A structured answer that stays invalid after one retry is a `422`.
+- **Needs a chat model on the API host.** The chat runs in the API, not the worker. Outside Development, the shipped API requires Azure OpenAI configuration or explicit fake AI at startup. Workspace chat (`POST /v3/workspaces/{id}/chat`) is still `501`.
+
+See [Dialectic chat and reasoning levels](https://brendankowitz.github.io/nachos/concepts/dialectic-chat/).
 
 ### 🧩 Embeddable .NET library
 
@@ -85,7 +95,7 @@ These are specified and, where a route exists, return **501**:
 
 | Area | Staged surface |
 | --- | --- |
-| Reasoning | workspace and peer chat |
+| Reasoning | workspace chat (`POST /v3/workspaces/{id}/chat`) |
 | Sessions | clone, `messages/upload`; a create with nonempty `scopes` |
 | Scopes | create, list, get, status, and scope-session link, list, delete, remove |
 | Webhooks | list, create, test, delete |
@@ -93,7 +103,7 @@ These are specified and, where a route exists, return **501**:
 
 The exact method and path pairs live in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs).
 
-Options on implemented routes that need a staged feature return **422** "... is not supported in this Nachos version" rather than being ignored: `cursor` pagination on every list route (including `jobs`), `scope_id` on `POST /v3/keys`, `include_scopes`, `scope` and `in_no_scope` on the session list, and the conclusion filter fields `source_ids` and `source_message_ids`. A request that omits them, or sends `include_scopes=false`, `"scope": null` or `"in_no_scope": false`, is accepted. Any `scope` on workspace search, session context or a peer representation is also a `422`, until scopes land.
+Options on implemented routes that need a staged feature return **422** "... is not supported in this Nachos version" rather than being ignored: `cursor` pagination on every list route (including `jobs`), `scope_id` on `POST /v3/keys`, `include_scopes`, `scope` and `in_no_scope` on the session list, and the conclusion filter fields `source_ids` and `source_message_ids`. A request that omits them, or sends `include_scopes=false`, `"scope": null` or `"in_no_scope": false`, is accepted. Until scopes land, a non-null `scope` is also a `422` on workspace search, session context, peer representation, and peer chat (`POST /v3/workspaces/{id}/peers/{peer_id}/chat`).
 
 The conclusion filter field `times_derived` is a Nachos extension: Honcho's public filter documentation does not list it.
 
@@ -112,6 +122,12 @@ dotnet test Nachos.slnx -c Release
 ```
 
 SQL Server tests start containers, so Docker must be running. Infrastructure tests that compile Bicep need a Bicep CLI of 0.48.1 or later on `PATH`.
+
+### Run the memory evals
+
+The [memory eval harness](test/evals/README.md) runs synthetic conversations through Nachos. The scripted tests check the dialectic loop against expected answers, tool calls and token counts. The separate fake-AI smoke checks the console harness and its JSON and Markdown output. Neither is a memory-quality measurement, and both run without Azure credentials.
+
+See [Run the memory evals](https://brendankowitz.github.io/nachos/guides/run-evals/) for the offline commands, results and pricing. Live Azure OpenAI evals are owner-only; agents never run them. The first Nachos baseline gates the release tag, not the merge.
 
 ### Run the API locally
 
@@ -160,6 +176,13 @@ Search and session context read the messages back. With the in-memory provider a
 ```bash
 curl -s -X POST http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1/search -H "Content-Type: application/json" -d '{"query":"hello"}'
 curl -s "http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1/context?tokens=500"
+```
+
+Dialectic chat answers about a peer from its conclusions. With the fake AI the answer quotes up to five of them, so it is a way to see the route work, not a memory-quality check. Ask once the conclusions above exist (`-N` keeps curl from buffering the stream):
+
+```bash
+curl -s -X POST http://127.0.0.1:5080/v3/workspaces/demo/peers/alice/chat -H "Content-Type: application/json" -d '{"query":"What do we know about alice?","include_evidence":true}'
+curl -sN -X POST http://127.0.0.1:5080/v3/workspaces/demo/peers/alice/chat -H "Content-Type: application/json" -d '{"query":"What do we know about alice?","stream":true}'
 ```
 
 To call an authenticated server, configure a signing key and send a NachosKey minted with that same secret. See the [authentication guide](https://brendankowitz.github.io/nachos/guides/auth/).
@@ -273,7 +296,7 @@ The [Architecture](https://brendankowitz.github.io/nachos/architecture/) page ha
 | Project | Role |
 | --- | --- |
 | [`Nachos.Abstractions`](src/Nachos.Abstractions) | Domain records, request and response contracts, `INachosClient`, store interfaces, filters. |
-| [`Nachos.Core`](src/Nachos.Core) | In-process `INachosClient`, validation, configuration resolution, key issuing, token counting, the LLM layer, the Deriver and the worker loops. |
+| [`Nachos.Core`](src/Nachos.Core) | In-process `INachosClient`, validation, configuration resolution, key issuing, token counting, the LLM layer, the Deriver, the dialectic (chat) and the worker loops. |
 | [`Nachos.Hosting`](src/Nachos.Hosting) | `AddNachos(...)`, the provider builder, and the AI and worker builders (`UseAzureOpenAI`, `UseFakeAI`, `AddNachosWorker`). |
 | [`Nachos.DataLayer.InMemory`](src/DataLayer/Nachos.DataLayer.InMemory) | Non-durable provider for tests and development. |
 | [`Nachos.DataLayer.SqlServer`](src/DataLayer/Nachos.DataLayer.SqlServer) | SQL Server provider and the `SchemaDeployer`. |
@@ -290,13 +313,13 @@ The full design is in [`docs/superpowers/specs/2026-10-07-nachos-design.md`](doc
 
 ## ✅ Compatibility and limits
 
-A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScript (`@honcho-ai/sdk` 2.5.1) SDKs against Nachos from [`test/conformance`](test/conformance). That subset is not full conformance ([#11](https://github.com/brendankowitz/nachos/issues/11)). Legacy `/v2` is tracked in [#4](https://github.com/brendankowitz/nachos/issues/4). Intentional behavior differences are listed in section 9.4 of the design spec.
+A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScript (`@honcho-ai/sdk` 2.5.1) SDKs against Nachos from [`test/conformance`](test/conformance). That subset is not full conformance ([#11](https://github.com/brendankowitz/nachos/issues/11)). Dialectic chat is **wire-only** for both SDKs: four calls (`chat`, `chat_structured`, `chat_evidence` and `chat_stream_evidence`) pass through both, but plain `chat_stream` is unconfirmed in either SDK and tested only over raw HTTP. Legacy `/v2` is tracked in [#4](https://github.com/brendankowitz/nachos/issues/4). Intentional behavior differences are listed in section 9.4 of the design spec.
 
 | Limit | What you will see |
 | --- | --- |
 | Tokenizer | `token_count` uses an interim `Microsoft.ML.Tokenizers` o200k counter in ordinary-text mode. Special-token spellings such as `<\|endoftext\|>` count as ordinary text. The embedded vocabulary is checked against a pinned SHA-256 and fails closed if it is missing or altered. Quadratic work per pre-token segment, ignored cancellation, and supplementary-Unicode parity remain a release gate: [#10](https://github.com/brendankowitz/nachos/issues/10). |
 | SQL filters | A metadata key longer than 4000 UTF-16 code units, or a single filter with more than 2000 SQL parameters, is rejected with `422`. A pathological unmergeable filter, or a long `contains` / `icontains` operand over repetitive text, can hit the 30 second command timeout and surface as `500` rather than `422`: [#18](https://github.com/brendankowitz/nachos/issues/18). |
-| Pre-release schema | The schema version stays `1` until the first release, so a database created by an earlier M1 build reads as current. Take the reviewed path once: `schema report`, then `schema upgrade --approve-reviewed`. New databases need nothing. See section 7.3 of the design spec. |
+| Pre-release schema | The version stays `1` until the first release. For an existing database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` before starting M4. See the [M4 rollout guide](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#roll-out-m4-to-an-existing-sql-database) for older changes that also require `--approve-reviewed`. |
 
 ## Third-party licenses
 

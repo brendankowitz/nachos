@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Nachos.Abstractions\Nachos.Abstractions.csproj" />
+    <InternalsVisibleTo Include="Nachos.Api" />
     <InternalsVisibleTo Include="Nachos.Core.Tests" />
     <InternalsVisibleTo Include="Nachos.Hosting" />
   </ItemGroup>
@@ -9,6 +10,8 @@
     <EmbeddedResource Include="Deriver\Prompts\deriver.v1.md" LogicalName="Nachos.Core.Deriver.Prompts.deriver.v1.md" />
     <EmbeddedResource Include="Summarizer\Prompts\summary-short.v1.md" LogicalName="Nachos.Core.Summarizer.Prompts.summary-short.v1.md" />
     <EmbeddedResource Include="Summarizer\Prompts\summary-long.v1.md" LogicalName="Nachos.Core.Summarizer.Prompts.summary-long.v1.md" />
+    <EmbeddedResource Include="Dialectic\Prompts\dialectic.v1.md" LogicalName="Nachos.Core.Dialectic.Prompts.dialectic.v1.md" />
+    <EmbeddedResource Include="Dialectic\Prompts\dialectic-synthesis.v1.md" LogicalName="Nachos.Core.Dialectic.Prompts.dialectic-synthesis.v1.md" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.AI" />

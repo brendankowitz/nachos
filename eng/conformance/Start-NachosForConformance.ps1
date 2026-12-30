@@ -252,6 +252,16 @@ try {
         $suiteSettings[$name] = $value
     }
 
+    # The suites append one JSON line per SDK call to NACHOS_SDK_RESULTS. A caller-supplied path is passed through
+    # unchanged (not truncated, printed or deleted); otherwise the launcher owns an empty file in its work directory,
+    # which the finally block removes with the directory.
+    $sdkResults = $null
+    if ([string]::IsNullOrEmpty($env:NACHOS_SDK_RESULTS)) {
+        $sdkResults = Join-Path $workDir 'sdk-results.jsonl'
+        New-Item -ItemType File -Path $sdkResults | Out-Null
+        $suiteSettings['NACHOS_SDK_RESULTS'] = $sdkResults
+    }
+
     # Both suites always run, so one language's failure does not hide the other's.
     $failed = $false
     $pythonDir = Join-Path $repoRoot 'test/conformance/python'
@@ -273,6 +283,13 @@ try {
         Invoke-Checked 'installing the TypeScript suite' { npm ci --ignore-scripts --no-audit --no-fund --silent }
         Invoke-WithEnvironment $suiteSettings { Invoke-Checked 'the TypeScript suite' { node --test --test-reporter=spec } }
     } catch { Write-Host "error: $_"; $failed = $true } finally { Pop-Location -ErrorAction SilentlyContinue }
+
+    # Printed even when a suite failed; the suites' exit status is kept.
+    if ($sdkResults) {
+        Write-Host '== SDK call records =='
+        try { Get-Content -LiteralPath $sdkResults | ForEach-Object { Write-Host $_ } }
+        catch { Write-Host "error: reading the SDK call records failed: $_" }
+    }
 
     if ($failed) { exit 1 }
 }

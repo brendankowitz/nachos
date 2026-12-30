@@ -20,6 +20,7 @@ internal sealed partial class NachosExceptionHandler(ILogger<NachosExceptionHand
             ConflictException => 409,
             RequestValidationException or NachosValidationException or IdempotencyKeyReusedException => 422,
             AuthException => 401,
+            ModelAnswerException => 502,
             ServiceUnavailableException => 503,
             BadHttpRequestException badRequest => badRequest.StatusCode,
             _ => 500,
@@ -38,16 +39,25 @@ internal sealed partial class NachosExceptionHandler(ILogger<NachosExceptionHand
             {
                 ServerFailure(logger, exception);
             }
+            else if (status == 502)
+            {
+                UnusableModelAnswer(logger, FailureTypes.Of(exception), FailureTypes.StatusOf(exception));
+            }
             else if (status == 503)
             {
-                ServiceUnavailable(logger, exception);
+                ServiceUnavailable(logger, FailureTypes.Of(exception), FailureTypes.StatusOf(exception));
                 if (exception is ServiceUnavailableException { RetryAfter: { } retryAfter })
                 {
                     context.Response.Headers.RetryAfter =
                         ((long)Math.Ceiling(retryAfter.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
                 }
             }
-            var detail = status == 500 ? "An unexpected error occurred." : exception.Message;
+            var detail = status switch
+            {
+                500 => "An unexpected error occurred.",
+                502 => "The model returned no usable answer.",
+                _ => exception.Message,
+            };
             var type = exception is IdempotencyKeyReusedException ? ProblemTypes.IdempotencyKeyReused : "about:blank";
             await context.Response.WriteAsJsonAsync(new ErrorResponse(detail, type, title, status),
                 NachosJsonContext.Default.ErrorResponse, cancellationToken: cancellationToken);
@@ -63,6 +73,11 @@ internal sealed partial class NachosExceptionHandler(ILogger<NachosExceptionHand
     [LoggerMessage(Level = LogLevel.Error, Message = "Unhandled Nachos request failure.")]
     private static partial void ServerFailure(ILogger logger, Exception exception);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "A Nachos request failed because a service it depends on is unavailable.")]
-    private static partial void ServiceUnavailable(ILogger logger, Exception exception);
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "A Nachos request failed because the model's reply was no answer. Failure: {Failure}; provider status: {Status}.")]
+    private static partial void UnusableModelAnswer(ILogger logger, string failure, string status);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "A Nachos request failed because a service it depends on is unavailable. Failure: {Failure}; provider status: {Status}.")]
+    private static partial void ServiceUnavailable(ILogger logger, string failure, string status);
 }

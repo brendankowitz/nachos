@@ -1,0 +1,10 @@
+[
+  { "sdk": "python", "call": "chat" },
+  { "sdk": "python", "call": "chat_structured" },
+  { "sdk": "python", "call": "chat_evidence" },
+  { "sdk": "python", "call": "chat_stream_evidence" },
+  { "sdk": "typescript", "call": "chat" },
+  { "sdk": "typescript", "call": "chat_structured" },
+  { "sdk": "typescript", "call": "chat_evidence" },
+  { "sdk": "typescript", "call": "chat_stream_evidence" }
+]
