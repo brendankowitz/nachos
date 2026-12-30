@@ -319,6 +319,12 @@ public sealed class ChatEndpointTests : ChatApiTest
         }
     }
 
+    [Fact]
+    public void TheApiRegistersTheCheckOfDialecticProfiles() =>
+        // What the check does is proved in Core, on a host the test starts itself.
+        Factory.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>()
+            .Select(service => service.GetType().Name).ShouldContain("DialecticProfileCheck");
+
     [Theory]
     [InlineData("unreachable")]
     [InlineData("filtered")]
