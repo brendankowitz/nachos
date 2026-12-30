@@ -276,6 +276,18 @@ public sealed class ChatEndpointTests : ChatApiTest
         response.Text.ShouldNotContain("tool exploded");
     }
 
+    [Fact]
+    public void ALevelNamingAProfileThatDoesNotExist_StopsStartup()
+    {
+        Model = new ScriptedChatClient();
+        Settings["Nachos:Dialectic:Levels:High:Profile"] = "no-such-profile";
+
+        var error = Should.Throw<OptionsValidationException>(() => CreateClient());
+
+        error.Message.ShouldContain("Nachos:Dialectic:Levels:High:Profile");
+        error.Message.ShouldContain("no-such-profile");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

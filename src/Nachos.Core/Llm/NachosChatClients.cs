@@ -58,6 +58,10 @@ public sealed class NachosChatClients : IDisposable
         }
     }
 
+    /// <summary>Checks that <paramref name="profileName"/> and its fallback chain are configured; builds no client.</summary>
+    /// <exception cref="InvalidOperationException">A profile of the chain is not configured, or appears twice.</exception>
+    internal void CheckProfile(string profileName) => ResolveChain(profileName);
+
     public void Dispose()
     {
         lock (_gate)
