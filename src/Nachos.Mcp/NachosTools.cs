@@ -61,7 +61,7 @@ internal sealed class NachosTools(ToolClient client)
 
     [McpServerTool(Name = "session_get_context", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("GET", Workspace + "/sessions/{session_id}/context")]
-    [Description("Loads what is needed to continue a session within a token budget: its most recent messages and a summary of earlier ones. Set peer_target to add what is known about that peer (a representation and a card).")]
+    [Description("Loads what is needed to continue a session within a token budget: its most recent messages and a summary of earlier ones. Set peer_target to add what is known about that peer (a representation and a card). When the result is too long, the oldest messages are left out first, and omitted.messages says how many.")]
     public async Task<CallToolResult> SessionGetContextAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The session id.")] string session_id,

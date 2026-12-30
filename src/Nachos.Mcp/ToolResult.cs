@@ -5,11 +5,18 @@ using ModelContextProtocol.Protocol;
 
 namespace Nachos.Mcp;
 
-/// <summary>Turns a tool's JSON into a result, as structured content and as the same JSON in text for clients without it.</summary>
+/// <summary>
+/// Turns a tool's JSON into a result, as structured content and as the same JSON in text for clients without it. A result that
+/// had to be shortened says so in <c>truncated</c>, and names each part that lost something: <c>cut</c> has the parts whose
+/// text ends early, <c>omitted</c> the number of entries dropped from a list or map. A part can be in both.
+/// </summary>
 internal static class ToolResult
 {
     /// <summary>The most characters of JSON one result holds.</summary>
     internal const int MaxCharacters = 60_000;
+
+    /// <summary>What a part in <c>cut</c> lost: characters at its end.</summary>
+    private const string Characters = "chars";
 
     // The result is JSON for a model, never markup, so text outside ASCII is not worth escaping (it would cost six times its length).
     private static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -31,17 +38,34 @@ internal static class ToolResult
         if (text.Length > MaxCharacters)
         {
             data["truncated"] = true;
+            // At their longest for now, so that shortening leaves room for them.
+            data["cut"] = new JsonObject(trimmable.Select(name => KeyValuePair.Create(name, (JsonNode?)Characters)));
+            data["omitted"] = new JsonObject(trimmable.Select(name => KeyValuePair.Create(name, (JsonNode?)int.MaxValue)));
+            JsonObject cut = [], omitted = [];
             // One share more than there are members, for everything else.
             var share = MaxCharacters / (trimmable.Length + 1);
             foreach (var name in trimmable)
             {
                 var excess = Math.Min(Length(data) - MaxCharacters, Length(data[name]) - share);
-                if (excess > 0)
+                if (excess <= 0)
                 {
-                    Trim(data, name, excess);
+                    continue;
+                }
+
+                var (dropped, textCut) = Trim(data, name, excess);
+                if (dropped > 0)
+                {
+                    omitted[name] = dropped;
+                }
+
+                if (textCut)
+                {
+                    cut[name] = Characters;
                 }
             }
 
+            Report("cut", cut);
+            Report("omitted", omitted);
             text = data.ToJsonString(Json);
         }
 
@@ -51,11 +75,25 @@ internal static class ToolResult
             StructuredContent = JsonElement.Parse(text),
             Content = [new TextContentBlock { Text = text }],
         };
+
+        void Report(string member, JsonObject parts)
+        {
+            if (parts.Count > 0)
+            {
+                data[member] = parts;
+            }
+            else
+            {
+                data.Remove(member);
+            }
+        }
     }
 
     /// <summary>Shortens one member by at least <paramref name="excess"/> characters of JSON, or as far as it goes.</summary>
-    private static void Trim(JsonObject owner, string name, int excess)
+    /// <returns>How many entries were dropped, and whether text was cut, in the member or in what is left of it.</returns>
+    private static (int Dropped, bool TextCut) Trim(JsonObject owner, string name, int excess)
     {
+        var dropped = 0;
         switch (owner[name])
         {
             case JsonArray list:
@@ -66,37 +104,39 @@ internal static class ToolResult
                     var index = fromStart ? 0 : list.Count - 1;
                     excess -= Length(list[index]) + 1;
                     list.RemoveAt(index);
+                    dropped++;
                 }
 
-                if (excess > 0 && list.Count == 1)
+                if (excess <= 0 || list.Count == 0)
                 {
-                    if (list[0] is JsonObject entry)
-                    {
-                        Trim(entry, "content", excess);
-                    }
-                    else
-                    {
-                        list[0] = Cut(list[0]!, excess);
-                    }
+                    return (dropped, false);
                 }
 
-                break;
+                if (list[0] is JsonObject entry)
+                {
+                    return (dropped, Trim(entry, "content", excess).TextCut);
+                }
+
+                list[0] = Cut(list[0]!, excess);
+                return (dropped, true);
             // By our own member name: the keys of the other objects are session ids, and those can be anything.
             case JsonObject summary when name == "summary":
-                Trim(summary, "content", excess);
-                break;
+                return Trim(summary, "content", excess);
             case JsonObject map:
                 while (excess > 0 && map.Count > 0)
                 {
                     var (key, value) = map.GetAt(map.Count - 1);
                     excess -= Length(JsonValue.Create(key)) + Length(value) + 2;
                     map.RemoveAt(map.Count - 1);
+                    dropped++;
                 }
 
-                break;
+                return (dropped, false);
             case JsonValue text:
                 owner[name] = Cut(text, excess);
-                break;
+                return (0, true);
+            default:
+                return (0, false);
         }
     }
 

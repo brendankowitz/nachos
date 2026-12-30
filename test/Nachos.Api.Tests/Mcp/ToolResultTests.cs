@@ -8,17 +8,36 @@ using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
 
-/// <summary>The per-result size cap.</summary>
+/// <summary>The per-result size cap, and INV-11: a shortened result says what it left out.</summary>
 public sealed class ToolResultTests
 {
+    private static readonly string[] LossMembers = ["omitted", "cut"];
+
     private static JsonElement Read(CallToolResult result)
     {
         var text = result.Content.ShouldHaveSingleItem().ShouldBeOfType<TextContentBlock>().Text;
         text.Length.ShouldBeLessThanOrEqualTo(ToolResult.MaxCharacters);
         var json = JsonElement.Parse(text);
         JsonElement.DeepEquals(json, result.StructuredContent!.Value).ShouldBeTrue();
+        // The three members come together: a result is complete, or it says what is missing.
+        var parts = Names(json, "cut").Concat(Names(json, "omitted")).ToArray();
+        json.TryGetProperty("truncated", out var truncated).ShouldBe(parts.Length > 0);
+        if (parts.Length > 0) truncated.ValueKind.ShouldBe(JsonValueKind.True);
+        foreach (var part in parts) json.TryGetProperty(part, out _).ShouldBeTrue(part);
         return json;
+
+        static IEnumerable<string> Names(JsonElement json, string member)
+        {
+            if (!json.TryGetProperty(member, out var value)) return [];
+            value.EnumerateObject().ShouldNotBeEmpty();
+            return value.EnumerateObject().Select(part => part.Name);
+        }
     }
+
+    /// <summary>Exactly what the result says it lost, such as <c>messages:3 summary:chars</c>.</summary>
+    private static string Lost(JsonElement json) => string.Join(' ', LossMembers
+        .Where(member => json.TryGetProperty(member, out _))
+        .SelectMany(member => json.GetProperty(member).EnumerateObject().Select(part => $"{part.Name}:{part.Value}")));
 
     private static JsonObject Message(int id, string content) => new() { ["id"] = $"m{id}", ["content"] = content };
 
@@ -49,6 +68,7 @@ public sealed class ToolResultTests
             var json = Read(ToolResult.Success(new JsonObject { ["id"] = "p", ["text"] = full }, "text"));
 
             json.GetProperty("truncated").GetBoolean().ShouldBeTrue();
+            Lost(json).ShouldBe("text:chars");
             json.GetProperty("id").GetString().ShouldBe("p");
             var text = json.GetProperty("text").GetString()!;
             full.StartsWith(text, StringComparison.Ordinal).ShouldBeTrue();
@@ -66,6 +86,7 @@ public sealed class ToolResultTests
 
         var ids = json.GetProperty("messages").EnumerateArray().Select(m => m.GetProperty("id").GetString()).ToArray();
         ids.Length.ShouldBeInRange(50, 60);
+        Lost(json).ShouldBe($"messages:{100 - ids.Length}");
         ids.ShouldBe(Enumerable.Range(100 - ids.Length, ids.Length).Select(i => $"m{i}"));
         json.GetProperty("peer_representation").GetString().ShouldBe("kept");
     }
@@ -81,6 +102,7 @@ public sealed class ToolResultTests
             ["messages"] = new JsonArray(Message(1, new string('x', 100_000)), Message(2, new string('y', 100_000))),
         }, "messages", "peer_representation", "summary", "peer_card"));
 
+        Lost(json).ShouldBe("messages:1 peer_card:1 messages:chars peer_representation:chars summary:chars peer_card:chars");
         json.GetProperty("messages").EnumerateArray().Single().GetProperty("id").GetString().ShouldBe("m2");
         json.GetProperty("peer_card").EnumerateArray().Single().GetString()!.ShouldStartWith("a");
     }
@@ -93,7 +115,47 @@ public sealed class ToolResultTests
         var json = Read(ToolResult.Success(new JsonObject { ["total"] = 1, ["sessions"] = sessions }, "sessions"));
 
         json.GetProperty("total").GetInt32().ShouldBe(1);
-        json.GetProperty("sessions").EnumerateObject().Count().ShouldBeInRange(500, 1_999);
+        var kept = json.GetProperty("sessions").EnumerateObject().Count();
+        kept.ShouldBeInRange(500, 1_999);
+        Lost(json).ShouldBe($"sessions:{2_000 - kept}");
+    }
+
+    // Around the limit, where the members that report the loss could themselves pass it.
+    [Fact]
+    public void AResultOfAnySizeNearTheLimit_Fits_AndIsCompleteExactlyWhenItSaysSo()
+    {
+        for (var size = ToolResult.MaxCharacters - 300; size < ToolResult.MaxCharacters + 300; size++)
+        {
+            string[] parts = ["messages", "peer_representation", "summary", "peer_card"];
+            var data = new JsonObject
+            {
+                ["messages"] = new JsonArray([.. Enumerable.Range(0, 15).Select(i => Message(i, new string('x', 1_000)))]),
+                ["peer_representation"] = new string('r', 14_000),
+                ["summary"] = Message(0, new string('s', 14_000)),
+                ["peer_card"] = new JsonArray([.. Enumerable.Range(0, 12).Select(i => (JsonNode?)new string('c', 1_000))]),
+                ["rest"] = "",
+            };
+            data["rest"] = new string('z', size - data.ToJsonString().Length);
+
+            var json = Read(ToolResult.Success(data, parts));
+
+            json.TryGetProperty("truncated", out _).ShouldBe(size > ToolResult.MaxCharacters, $"{size}");
+        }
+    }
+
+    [Fact]
+    public void ALongErrorDetail_SaysThatItWasCut() =>
+        Lost(Read(ToolResult.Error("invalid", new string('x', 70_000)))).ShouldBe("detail:chars");
+
+    [Fact]
+    public async Task TheInstructionsAndTheDescription_SayWhichMessagesAreLeftOut()
+    {
+        using var host = McpHost.Create();
+        await using var mcp = await host.Connect(AuthHost.Key("admin"));
+
+        mcp.ServerInstructions.ShouldNotBeNull().ShouldContain("messages lose the oldest first");
+        foreach (var member in new[] { "\"truncated\"", "\"cut\"", "\"omitted\"" }) mcp.ServerInstructions.ShouldContain(member);
+        (await mcp.ListToolsAsync()).Single(tool => tool.Name == "session_get_context").Description.ShouldContain("the oldest messages are left out first");
     }
 
     // Session ids are chosen by callers, so one may equal a member name of ours.
@@ -126,6 +188,7 @@ public sealed class ToolResultTests
         json.GetProperty("messages").GetArrayLength().ShouldBeInRange(15, 25);
         json.GetProperty("messages").EnumerateArray().Last().GetProperty("id").GetString().ShouldBe("m99");
         json.GetProperty("peer_representation").GetString()!.Length.ShouldBeGreaterThan(20_000);
+        Lost(json).ShouldBe($"messages:{100 - json.GetProperty("messages").GetArrayLength()} peer_representation:chars");
     }
 
     [Fact]
@@ -144,7 +207,10 @@ public sealed class ToolResultTests
 
         var json = await Capped(host, "admin", "workspace_queue_status", new() { ["workspace_id"] = "A" });
 
-        json.GetProperty("sessions").EnumerateObject().Count().ShouldBeInRange(100, 399);
+        var kept = json.GetProperty("sessions").EnumerateObject().Count();
+        kept.ShouldBeInRange(100, 399);
+        var all = (await admin.GetQueueStatusAsync("A")).Sessions!.Count;
+        Lost(json).ShouldBe($"sessions:{all - kept}");
         json.GetProperty("total_work_units").GetInt64().ShouldBeGreaterThanOrEqualTo(400);
     }
 
@@ -158,6 +224,7 @@ public sealed class ToolResultTests
         var json = await Capped(host, "peer", "peer_get_card", new() { ["workspace_id"] = "A", ["peer_id"] = "p1" });
 
         json.GetProperty("peer_card").GetArrayLength().ShouldBeInRange(50, 99);
+        Lost(json).ShouldBe($"peer_card:{100 - json.GetProperty("peer_card").GetArrayLength()}");
         json.GetProperty("peer_card")[0].GetString()!.ShouldStartWith("0 ");
     }
 
@@ -181,6 +248,7 @@ public sealed class ToolResultTests
         var json = await Capped(host, "workspace", "session_get_context", new() { ["workspace_id"] = "A", ["session_id"] = "s1" });
 
         var kept = json.GetProperty(part);
+        Lost(json).ShouldBe(kept.ValueKind == JsonValueKind.Array ? $"{part}:{entries.Length - kept.GetArrayLength()}" : $"{part}:chars");
         switch (part)
         {
             case "summary":
@@ -226,5 +294,6 @@ public sealed class ToolResultTests
 
         json.GetProperty("truncated").GetBoolean().ShouldBeTrue();
         json.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString()!.ShouldStartWith("39 remembering");
+        Lost(json).ShouldStartWith("messages:");
     }
 }
