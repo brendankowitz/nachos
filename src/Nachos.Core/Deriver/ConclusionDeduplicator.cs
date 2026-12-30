@@ -16,7 +16,8 @@ namespace Nachos.Core.Deriver;
 /// <see cref="DeriverOptions.DedupMaxDistance"/> of one. A duplicate corroborates the conclusion, or replaces its content
 /// when the fact is richer (see <see cref="IsRicher"/>). A fact without an embedding, or a conclusion still without one, only
 /// matches by content. Facts of the batch are also checked against each other, so duplicates within one batch insert once.
-/// Reads only; nothing is written until the caller commits the result.
+/// Reads only; nothing is written until the caller commits the result. The store is therefore asked once for each distinct
+/// content, while every statement of a repeated one is still weighed in its place.
 /// </remarks>
 public sealed partial class ConclusionDeduplicator
 {
@@ -42,6 +43,7 @@ public sealed partial class ConclusionDeduplicator
     /// Deduplicates <paramref name="facts"/> against the collection of <paramref name="observerName"/> about
     /// <paramref name="observedName"/>, restricted to <paramref name="sessionName"/>.
     /// </summary>
+    /// <param name="facts">In the order they were stated; facts with the same content have the same embedding.</param>
     public async Task<DeduplicationResult> DeduplicateAsync(
         string workspaceName,
         string observerName,
@@ -57,10 +59,17 @@ public sealed partial class ConclusionDeduplicator
         var matchedOrder = new List<string>();
         var matchedSources = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
 
+        var lookups = new Dictionary<string, ConclusionRecord?>(StringComparer.Ordinal);
+
         foreach (var fact in facts)
         {
-            var existing = await FindExistingAsync(workspaceName, observerName, observedName, sessionName, fact, ct)
-                .ConfigureAwait(false);
+            if (!lookups.TryGetValue(fact.Content, out var existing))
+            {
+                existing = await FindExistingAsync(workspaceName, observerName, observedName, sessionName, fact, ct)
+                    .ConfigureAwait(false);
+                lookups.Add(fact.Content, existing);
+            }
+
             if (existing is not null)
             {
                 if (!matched.TryGetValue(existing.PublicId, out var replacement))
