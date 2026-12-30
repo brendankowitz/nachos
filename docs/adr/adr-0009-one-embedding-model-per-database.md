@@ -28,7 +28,8 @@ results, and they are meaningless.
   save a vector, so stop every API and worker before a reset.
 - A database without a record is stamped automatically only if it holds no vectors, or if every vector is known to come from the
   configured model. Message chunk vectors do not record a model, so a database that has any is refused.
-- If the database cannot be reached at startup, embeddings wait until the check passes.
+- If the database cannot be reached at startup, no text is embedded until the check passes. Background work waits. A request that
+  needs an embedding of its query gets `503` and can be retried. `ClosedEmbeddingGateTests` covers the requests.
 - `VectorSpace.Dimensions` and the `VECTOR (1536)` columns change together. `M2SchemaTests` and `M3SchemaTests` pin the columns
   at 1536. No test compares them with the constant directly.
 
