@@ -4,7 +4,8 @@ namespace Nachos.Evals;
 
 /// <summary>
 /// Writes warnings and errors to standard error. The console app has no logging package of its own (none is pinned), and the
-/// worker's failures must still be visible in a run's output.
+/// worker's failures must still be visible in a run's output. A live run's output is public and an exception's message can
+/// echo what a model was sent, so an exception is written as its types only.
 /// </summary>
 internal sealed class StderrLogger<TCategory> : ILogger<TCategory>
 {
@@ -22,6 +23,10 @@ internal sealed class StderrLogger<TCategory> : ILogger<TCategory>
         }
 
         var text = $"{logLevel}: {typeof(TCategory).Name}: {formatter(state, exception)}";
-        Console.Error.WriteLine(exception is null ? text : $"{text}{Environment.NewLine}{exception}");
+        Console.Error.WriteLine(exception is null ? text : $"{text}{Environment.NewLine}{Types(exception)}");
     }
+
+    /// <summary>The exception's type and those of its inner exceptions, outermost first.</summary>
+    private static string Types(Exception exception) =>
+        exception.InnerException is { } inner ? $"{exception.GetType().FullName} <- {Types(inner)}" : exception.GetType().FullName!;
 }
