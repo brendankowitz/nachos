@@ -125,6 +125,25 @@ public sealed class DeriverEmbeddingTests : IDisposable
         }
     }
 
+    /// <summary>Case can carry meaning, so such facts are two texts to embed; only their vectors decide whether they are one fact.</summary>
+    [Fact]
+    public async Task FactsThatDifferOnlyInCase_AreEmbeddedAndStoredWithTheirOwnVectors()
+    {
+        string[] facts = ["Alice joined IT.", "Alice joined it."];
+
+        await _fixture.HandleAsync(await SayAndAnswerAsync(facts));
+
+        _embeddings.Calls.ShouldBe([facts]);
+        using var generator = new DeterministicEmbeddingGenerator();
+        foreach (var fact in facts)
+        {
+            var own = await _fixture.Store.Conclusions.QueryAsync(
+                WorkspaceId, await generator.GenerateVectorAsync(fact), 10, 0.0001, null, Ct);
+            own.Select(match => (match.Conclusion.ObserverName, match.Conclusion.Content))
+                .ShouldBe(Observers.Select(observer => (observer, fact)), ignoreOrder: true);
+        }
+    }
+
     [Fact]
     public async Task ARequestOfOnlyRefusedFacts_CostsAtMostTwoRequestsAFact()
     {
