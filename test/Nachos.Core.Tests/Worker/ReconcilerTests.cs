@@ -121,7 +121,7 @@ public sealed class ReconcilerTests
         var chunker = new MessageChunker(new EmbeddingChunking(tokenizer, 512), 512);
 
         await using var reconciler = await StartAsync(fixture, fixture.Store, generator: null, chunker: chunker);
-        tokenizer.Stop = () => reconciler.DisposeAsync().AsTask();
+        tokenizer.StopWith(() => reconciler.DisposeAsync().AsTask());
         await Pump.UntilAsync(fixture.Clock, () => tokenizer.Stopped is { IsCompleted: true }, Interval);
 
         tokenizer.Calls.ShouldBe(1);
@@ -130,7 +130,10 @@ public sealed class ReconcilerTests
 
     private sealed class StoppingTokenizer : Tokenizer
     {
-        public Func<Task>? Stop { get; set; }
+        // The first tick can reach the tokenizer before the test has the reconciler to stop.
+        private readonly TaskCompletionSource<Func<Task>> _stop = new();
+
+        public void StopWith(Func<Task> stop) => _stop.SetResult(stop);
 
         public Task? Stopped { get; private set; }
 
@@ -139,7 +142,7 @@ public sealed class ReconcilerTests
         protected override EncodeResults<EncodedToken> EncodeToTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings)
         {
             Calls++;
-            Stopped ??= Stop?.Invoke();
+            Stopped ??= _stop.Task.WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult().Invoke();
             return new EncodeResults<EncodedToken> { Tokens = [], NormalizedText = null, CharsConsumed = 0 };
         }
 
