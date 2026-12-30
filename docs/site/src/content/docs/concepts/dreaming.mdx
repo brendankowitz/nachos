@@ -211,7 +211,7 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   observer/observed pair, created strictly later than the one being deleted, and it must meet
   the evidence rules below. The limit is `Dream:MaxDeletionsPerSpecialist` (25) per specialist run,
   one replacement supersedes at most `Dream:MaxTargetsPerReplacement` (3) conclusions in a run, and
-  only a conclusion the run has read can be deleted.
+  only a conclusion the run has read in full can be deleted: one shown shortened does not count.
 - **Induction** finds patterns across conclusions. It needs at least two distinct sources, a
   `pattern_type` (`preference`, `behavior`, `personality`, `tendency`, `correlation`) and a
   `confidence` (`high`, `medium`, `low`).
