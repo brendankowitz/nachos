@@ -93,7 +93,7 @@ internal sealed class SessionTools(ToolClient client)
         return Listing.Entries(new() { ["workspace_id"] = workspace_id, ["session_id"] = session_id }, "messages", found, Listing.Message);
     }
 
-    [McpServerTool(Name = "session_create", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [McpServerTool(Name = "session_create", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Workspace + "/sessions")]
     [IfUnanswered("session_list and session_list_peers show the session and its members. Repeating the call changes nothing more.")]
     [Description("Makes sure that a session exists, and returns it. A session that exists already is returned unchanged, whatever metadata you give; created_at shows when it was created. The peers you give become its members in both cases, as with session_add_peers.")]
@@ -117,7 +117,7 @@ internal sealed class SessionTools(ToolClient client)
         });
     }
 
-    [McpServerTool(Name = "session_add_peers", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [McpServerTool(Name = "session_add_peers", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Session + "/peers")]
     [IfUnanswered("session_list_peers shows the members. Repeating the call changes nothing more.")]
     [Description("Adds peers to a session. For a peer that is a member already, the observe settings you give replace the ones it has in this session, and a setting you leave out goes back to its default.")]

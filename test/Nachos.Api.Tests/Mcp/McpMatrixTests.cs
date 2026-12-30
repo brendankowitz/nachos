@@ -331,8 +331,8 @@ public sealed partial class McpMatrixTests
     {
         ["peer_create"] = (false, true),
         ["peer_set_card"] = (true, true),
-        ["session_create"] = (false, true),
-        ["session_add_peers"] = (false, true),
+        ["session_create"] = (true, true),
+        ["session_add_peers"] = (true, true),
         ["session_remove_peers"] = (true, true),
         ["message_add"] = (false, false),
         ["conclusion_create"] = (false, false),
