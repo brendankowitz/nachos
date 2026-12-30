@@ -119,8 +119,8 @@ sequenceDiagram
 A **reconciler** runs alongside the consumer. It embeds conclusions that were created
 without a vector (for example through the API while a model was unavailable) and message
 chunks for [search](/nachos/concepts/search/), chunks messages stored before chunking existed, purges
-tombstoned conclusions, old completed queue items and expired idempotency keys after
-their retention period, reports the queue backlog gauges, and runs as a singleton
+tombstoned conclusions, old dream runs, old completed queue items and expired idempotency keys
+after their retention period, cleans the cards of dead-lettered deletion refreshes, reports the queue backlog gauges, and runs as a singleton
 through its own lease.
 
 Failures retry with exponential backoff. After `Nachos:Deriver:MaxAttempts` (5) the items

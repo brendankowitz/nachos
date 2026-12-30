@@ -45,19 +45,18 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1 -w "%{htt
 - The pairs whose conclusions were removed or tombstoned get a
   [card refresh](/nachos/concepts/dreaming/#deleting-data), queued five minutes later so that a
   burst of deletions makes one. That includes a pair whose own conclusions the purge removed, even
-  when nothing depended on them. Deletion never erases peer card entries by itself: only a refresh
-  that may write the card changes them. When the workspace's `peer_card.create` is `false`, the
-  refresh ends as `cancelled_disabled` and leaves the card unchanged, so an entry learned from
-  deleted content stays until you edit the card with `PUT .../card`, or card creation is enabled
-  again and a later dream updates it.
+  when nothing depended on them. The deletion itself does not change the card, so an entry that
+  rests on deleted content stays until the refresh has run. A refresh that ends without replacing
+  such entries, because its model wrote no card, or it was refused, cancelled or dead-lettered,
+  removes them and keeps the others. This also holds when the workspace's `peer_card.create` is
+  `false`.
 - The refresh removes or re-supports only the entries that rested on a deleted conclusion. An
   entry your application wrote with `PUT .../card`, including one it read, reworded and sent back,
   **stays** after the related memory is deleted: your application must remove that text itself.
   Cards written before entry sources were recorded count as written by the application.
-- **Text can also stay in two other cases.** A dream replaced conclusion A with B before A's session
-  was purged, so the entry rests on B and text learned only from A may stay; or the card refresh
-  finished without its model writing the card. Read the card after deleting and remove such text with
-  `PUT .../card`.
+- **Text can also stay in another case.** A dream replaced conclusion A with B before A's session
+  was purged, so the entry rests on B and text learned only from A may stay. Read the card after
+  deleting and remove such text with `PUT .../card`.
 - A session-scoped [dream](/nachos/concepts/dreaming/) that has started cannot commit once the
   purge has fenced it out, and a pending dream scoped to the session is removed with the
   session's other work. Only dreams scoped to the session are fenced: an unscoped dream of one of
@@ -85,9 +84,35 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo -w "%{http_code}\n"
 and answers `204`, then queues a delayed card refresh for its pair like the session job does. It
 answers `404` for an unknown workspace and `409` while the workspace is being deleted. A
 conclusion that does not exist, or that is already tombstoned, is not an error: the answer is
-`204` and nothing changes, so no refresh is queued. A delayed refresh counts as `Pending` in the
+`204` and nothing changes, so no refresh is queued. The exception is a conclusion a dream deleted
+that is [still kept](#what-a-deletion-does-to-dream-history): the call ends the keeping and queues
+the refresh. A delayed refresh counts as `Pending` in the
 worker's queue status from the moment it is queued until a worker leases its unit, even after its due
 time has passed.
+
+## What a deletion does to dream history
+
+A conclusion that a [dream](/nachos/concepts/dreaming/#what-a-dream-records) deletes is hidden at
+once but its row is kept for `Reconciler:DreamHistoryRetention` (30 days by default). A user's
+deletion ends that for everything derived from what it deletes, in its own transaction. "Derived"
+means through **any** source, not only the last one, at any distance and in any pair of the
+workspace.
+
+| You | Kept conclusions that stop being kept | Card copies removed from dream runs |
+| --- | --- | --- |
+| Delete a live conclusion | Every one derived from it | All runs of its pair and of each pair where something was hidden or stopped being kept |
+| Delete a conclusion a dream had already deleted | It and every one derived from it | The same |
+| Delete a conclusion that a dream had put in place of an older one | Every one derived from it. The older one **stays kept** unless it derives from it; delete it by its own id too | The same |
+| Delete a session | The session's own rows are removed, kept or not. Every one derived from them stops being kept, including in other sessions and pairs | All runs of each pair where something was removed, hidden or stopped being kept |
+| Delete a workspace | All of its rows are removed | All of its runs are removed |
+| Write a card with `PUT .../card` | None | All runs of that pair |
+
+A conclusion that stops being kept is purged like any other tombstone: at the reconciler's next tick
+once `Reconciler:TombstoneRetention` (24 hours) has passed since the dream deleted it. Until the
+purge its text is still in the database, unreadable through the API.
+
+Deleting messages by deleting their session removes the session's conclusions. A conclusion that
+belongs to no session, or to another one, is affected only when it derives from a removed one.
 
 ## What the job does
 

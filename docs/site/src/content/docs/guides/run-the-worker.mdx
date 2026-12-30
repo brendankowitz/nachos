@@ -116,6 +116,8 @@ which is written but commented out until a run proves it works with the managed 
 - The worker schedules and runs dreams. If `dream.enabled` or `reasoning.enabled` resolves to
   `false` for the workspace, both dream types are disabled. If `peer_card.create` resolves to
   `false`, omni dreams still run without writing the card, but card-only refreshes are cancelled.
+  What dreams delete is kept for `Reconciler:DreamHistoryRetention` (30 days; `0` keeps nothing), and
+  [a user's deletion ends that](/nachos/guides/delete-data/#what-a-deletion-does-to-dream-history).
   Dreams are tuned with the `Dream:*`
   options (how many new explicit
   conclusions make a pair due, the idle time, the minimum interval, the scan interval and the
@@ -133,6 +135,10 @@ which is written but commented out until a run proves it works with the managed 
   dead-letters the unit's items. The trade-off: a unit whose own database work always times out
   (for example a very large unit) is retried indefinitely rather than dead-lettered, and shows up
   only as those errors.
+- A card refresh queued by a deletion that ends without a full card write is logged as an **error**
+  when entries resting on deleted content had to be removed from the card. For a dead-lettered one
+  the reconciler does this and names the work item's id; the remaining card is refreshed again, but
+  fix what dead-lettered the first refresh.
 - When embedding fails with nothing embedded for `Reconciler:FailedEmbeddingTicksBeforeError`
   (20) reconciler ticks in a row, each further such tick is logged as an error.
 - An item the embedding model rejects (HTTP 400) does not hold back the items behind it. It
