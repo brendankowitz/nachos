@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 
 namespace Nachos.Core.Llm;
@@ -24,7 +25,7 @@ internal static class FailureTypes
 
         void Append(Exception current)
         {
-            frames.AppendLine(current.GetType().FullName).AppendLine(current.StackTrace);
+            frames.AppendLine(current.GetType().FullName).AppendLine(new StackTrace(current, fNeedFileInfo: true).ToString().TrimEnd());
             IEnumerable<Exception> inner = current is AggregateException aggregate ? aggregate.InnerExceptions
                 : current.InnerException is { } single ? [single]
                 : [];
