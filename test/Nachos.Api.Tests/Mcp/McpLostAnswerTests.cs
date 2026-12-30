@@ -216,6 +216,8 @@ public sealed class McpLostAnswerTests
     [InlineData("broken after a status", "ResponseEnded, status 200")]
     [InlineData("refusal without its reason", "ResponseEnded, status 404")]
     [InlineData("429", null)]
+    [InlineData("too large", null)]
+    [InlineData("busy", null)]
     public async Task AnAnswerThatWasLost_IsLogged_WithItsKindAndStatusOnly(string kind, string? logged)
     {
         var logs = new LogCapture();
@@ -228,6 +230,19 @@ public sealed class McpLostAnswerTests
 
         logs.Entries.Where(entry => entry.Level >= LogLevel.Warning).Select(entry => entry.Text.Split('|')[0])
             .ShouldBe(logged is null ? [] : [$"The MCP tool peer_list got no answer from Nachos: {logged}."]);
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void AToolThatDoesNotSayItOnlyReads_ChangesSomething(bool? readOnly, bool changes)
+    {
+        var tool = McpServerTool.Create(() => "", new() { Name = "tool" });
+        tool.ProtocolTool.Annotations.ShouldBeNull();
+        if (readOnly is not null) tool.ProtocolTool.Annotations = new() { ReadOnlyHint = readOnly };
+
+        tool.ChangesSomething().ShouldBe(changes);
     }
 
     // A host tells the changing calls apart by the route that the client names in its request.

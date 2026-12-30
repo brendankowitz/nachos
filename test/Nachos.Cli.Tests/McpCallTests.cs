@@ -242,6 +242,27 @@ public sealed class McpCallTests
         api.Requests.Count.ShouldBe(5);
     }
 
+    [Fact]
+    public async Task ACallThatIsCancelled_GivesItsPlaceBack()
+    {
+        using var api = new Api(async (number, ct) =>
+        {
+            if (number <= 4) await Task.Delay(Timeout.Infinite, ct);
+            return Page();
+        });
+        await using var session = await Session.Open(api, TimeSpan.FromMinutes(10));
+        using var withdrawn = new CancellationTokenSource();
+        var running = Enumerable.Range(0, 4).Select(_ => session.ListPeers("A", withdrawn.Token)).ToArray();
+        for (var i = 0; i < running.Length; i++) (await api.Arrived.WaitAsync(Limit)).ShouldBeTrue();
+
+        await withdrawn.CancelAsync();
+        foreach (var call in running) await Should.ThrowAsync<OperationCanceledException>(() => call);
+
+        // All four at the same time.
+        var next = Enumerable.Range(0, 4).Select(_ => session.ListPeers("A")).ToArray();
+        foreach (var answer in await Task.WhenAll(next)) answer.TryGetProperty("total", out _).ShouldBeTrue(answer.ToString());
+    }
+
     // To withdraw a call is no fault: a user reading the log has nothing to look into.
     [Theory]
     [InlineData(false)]

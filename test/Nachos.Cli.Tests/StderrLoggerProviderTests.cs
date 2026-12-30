@@ -55,6 +55,23 @@ public sealed partial class StderrLoggerProviderTests
     }
 
     [Fact]
+    public async Task TheEnd_WritesWhatIsLeft()
+    {
+        using var pipe = new FullPipe();
+        var logs = new StderrLoggerProvider(pipe);
+        var logger = logs.CreateLogger("category");
+        for (var i = 0; i < 100; i++) Entry(logger, i);
+        pipe.Writing.Wait(Limit).ShouldBeTrue();
+
+        var end = logs.DisposeAsync().AsTask();
+        end.IsCompleted.ShouldBeFalse();
+        pipe.Read.Set();
+        await end.WaitAsync(Limit);
+
+        pipe.Lines.Length.ShouldBe(100);
+    }
+
+    [Fact]
     public async Task TheEnd_DoesNotWaitForAReaderThatIsGone()
     {
         using var pipe = new FullPipe();

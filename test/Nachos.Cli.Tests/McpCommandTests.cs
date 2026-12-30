@@ -74,6 +74,35 @@ public sealed class McpCommandTests
         (await error).ShouldNotContain("directory");
     }
 
+    // Both the log and this command's own lines, after what is there and before what is written later.
+    [Fact]
+    public async Task AFileAsStandardError_IsAddedToAtItsEnd()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var file = Path.GetTempFileName();
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo("/bin/sh",
+                ["-c", "exec 2> \"$1\"; echo first >&2; dotnet \"$0\" mcp --server http://127.0.0.1:9 < /; echo last >&2", Path.Combine(AppContext.BaseDirectory, "Nachos.Cli.dll"), file])
+            {
+                RedirectStandardOutput = true, Environment = { ["NACHOS_API_KEY"] = null },
+            })!;
+            await process.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromMinutes(1));
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(1));
+
+            var lines = await File.ReadAllLinesAsync(file);
+            lines[0].ShouldBe("first");
+            lines[1].ShouldStartWith("warning: NACHOS_API_KEY is not set");
+            lines[2].ShouldStartWith("Warning: ModelContextProtocol");
+            lines[^2].ShouldBe("error: The connection to the MCP client failed (IOException).");
+            lines[^1].ShouldBe("last");
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
     [Fact]
     public async Task TheHelp_NamesTheVariables_AndNoOptionForTheKey()
     {

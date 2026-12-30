@@ -219,6 +219,22 @@ public sealed class McpStdioTests
     }
 
     [Fact]
+    public async Task AServerOnAnotherMachine_IsReachedThroughTheProxy()
+    {
+        using var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+        await using var server = StdioServer.StartIn("http://nachos.example", "a-good-key",
+            new Dictionary<string, string?> { ["http_proxy"] = $"http://127.0.0.1:{((IPEndPoint)proxy.LocalEndpoint).Port}" });
+        await server.Initialize();
+        await server.Line("""{"jsonrpc":"2.0","id":900,"method":"tools/call","params":{"name":"peer_list","arguments":{"workspace_id":"A"}}}""");
+
+        using var connection = await proxy.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromMinutes(1));
+        using var request = new StreamReader(connection.GetStream());
+
+        (await request.ReadLineAsync().WaitAsync(TimeSpan.FromMinutes(1))).ShouldStartWith("POST http://nachos.example/v3/workspaces/A/peers/list");
+    }
+
+    [Fact]
     public async Task WithoutAKey_ItSaysSoOnce_AndTheServerDecides()
     {
         var (host, _) = await Listen();
