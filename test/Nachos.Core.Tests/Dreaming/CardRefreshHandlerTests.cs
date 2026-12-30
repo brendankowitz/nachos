@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
@@ -93,8 +94,8 @@ public sealed class CardRefreshHandlerTests
         await using var host = new DreamHost();
         var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Deletion), "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Al"))
-            .EnqueueText("removed an entry no conclusion supports");
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Al").Removing(name.PublicId, "ATTRIBUTE: Likes coffee"))
+            .EnqueueText("removed an entry the evidence contradicts");
 
         await host.HandleAsync(await host.LeaseAsync());
 
@@ -115,7 +116,8 @@ public sealed class CardRefreshHandlerTests
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard,
                 DreamArgs.Card(DreamArgs.Entry("IDENTITY: Al", name.PublicId), DreamArgs.Entry("likes tea", tea.PublicId)))
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard,
-                DreamArgs.Card(DreamArgs.Entry("IDENTITY: Alice", name.PublicId), DreamArgs.Entry("ATTRIBUTE: Likes tea", tea.PublicId)))
+                DreamArgs.Card(DreamArgs.Entry("IDENTITY: Alice", name.PublicId), DreamArgs.Entry("ATTRIBUTE: Likes tea", tea.PublicId))
+                    .Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.Card(
                 DreamArgs.Entry("IDENTITY: Alice", name.PublicId),
                 DreamArgs.Entry("ATTRIBUTE: Likes tea", tea.PublicId),
@@ -150,7 +152,7 @@ public sealed class CardRefreshHandlerTests
             }
         };
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
 
@@ -175,7 +177,7 @@ public sealed class CardRefreshHandlerTests
         before.NewExplicitCount.ShouldBe(2, "the premise: two explicit conclusions to count");
         host.Clock.Advance(TimeSpan.FromMinutes(5));
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("renamed her");
 
         await host.HandleAsync(await host.LeaseAsync());
@@ -205,6 +207,114 @@ public sealed class CardRefreshHandlerTests
         item.State.ShouldBe(DreamItemState.Succeeded);
         item.Error.ShouldBeNull();
         probe.Outcomes.ShouldBe([("card_refresh", "succeeded")]);
+    }
+
+    [Theory]
+    [InlineData(DreamType.Omni)]
+    [InlineData(DreamType.CardRefresh)]
+    public async Task RunningOutOfInputBudgetIsAPartialSuccessWithAWarning(DreamType type)
+    {
+        await using var host = new DreamHost(dream: options => options.MaxInputTokens = 8000);
+        await ArrangeAsync(host, type == DreamType.Omni ? DreamHost.Omni() : DreamHost.Refresh(DreamTrigger.Manual));
+        // A call too large to charge ends the specialist's tool use; it then answers from what it has read.
+        var oversized = new JsonObject { ["query"] = string.Concat(Enumerable.Repeat("tea ", 20_000)) };
+        for (var specialist = 0; specialist < (type == DreamType.Omni ? 2 : 1); specialist++)
+        {
+            host.Chat.EnqueueToolCall(DreamToolNames.SearchMessages, oversized.DeepClone().AsObject()).EnqueueText("out of room");
+        }
+
+        using var probe = TelemetryProbe.Start();
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        host.Item(type).Error.ShouldBe("partially_succeeded:input_budget");
+        probe.Outcomes.ShouldHaveSingleItem().Outcome.ShouldBe("partially_succeeded");
+        host.Logs.At(LogLevel.Warning).ShouldContain(m => m.Contains("Dream:MaxInputTokens", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ACardWriteIsLoggedWithCountsAndTheIdsThatJustifiedARemoval()
+    {
+        await using var host = new DreamHost();
+        await host.SeedAsync();
+        var moved = await host.DeriveAsync("alice lives in Lisbon");
+        await host.Store.PeerCards.SetAsync(DreamHost.W, DreamHost.Observer, DreamHost.Observed,
+            ["ATTRIBUTE: Lives in Porto"], PeerCardAuthor.Api, CancellationToken.None);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        await host.ScheduleAsync(DreamHost.Refresh(DreamTrigger.Manual));
+        var arguments = DreamArgs.Card(DreamArgs.Entry("ATTRIBUTE: Lives in Lisbon", moved.PublicId));
+        arguments["removed"] = new JsonArray(DreamArgs.Entry("ATTRIBUTE: Lives in Porto", moved.PublicId));
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, arguments).EnqueueText("updated");
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        host.Logs.At(LogLevel.Information).ShouldContain(m =>
+            m.Contains("wrote the card: 1 entries, 1 removed", StringComparison.Ordinal)
+            && m.Contains(moved.PublicId, StringComparison.Ordinal));
+        host.Logs.Entries.ShouldNotContain(e => e.Message.Contains("Porto", StringComparison.Ordinal)
+            || e.Message.Contains("Lisbon", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task EachCommitLogsItsCountsAndItsDeletionsByIdOnly()
+    {
+        await using var host = new DreamHost();
+        await host.SeedAsync();
+        var old = await host.DeriveAsync("alice lives in Porto");
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var current = await host.DeriveAsync("alice lives in Lisbon");
+        await host.ScheduleAsync(DreamHost.Omni());
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject())
+            .EnqueueToolCall(DreamToolNames.DeleteConclusions, DreamArgs.Deletions(DreamArgs.Deletion(old.PublicId, current.PublicId)))
+            .EnqueueText("removed the old address")
+            .EnqueueText("no pattern");
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        var logged = host.Logs.At(LogLevel.Information).ToList();
+        logged.ShouldContain(m => m.Contains("0 created, 1 tombstoned, 0 dropped", StringComparison.Ordinal));
+        logged.ShouldContain(m => m.Contains(old.PublicId, StringComparison.Ordinal) && m.Contains(current.PublicId, StringComparison.Ordinal));
+        host.Logs.Entries.ShouldNotContain(e => e.Message.Contains("Porto", StringComparison.Ordinal)
+            || e.Message.Contains("Lisbon", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AConclusionChangedSinceTheModelReadItCannotBeDeleted()
+    {
+        await using var host = new DreamHost();
+        await host.SeedAsync();
+        var old = await host.DeriveAsync("alice lives in Porto");
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var current = await host.DeriveAsync("alice lives in Lisbon");
+        await host.ScheduleAsync(DreamHost.Omni());
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, new JsonObject())
+            .EnqueueToolCall(DreamToolNames.DeleteConclusions, DreamArgs.Deletions(DreamArgs.Deletion(old.PublicId, current.PublicId)))
+            .EnqueueText("done")
+            .EnqueueText("no pattern");
+        // A derivation enriches the conclusion after the model has read it.
+        host.Model.BeforeCall = async call =>
+        {
+            if (call != 2)
+            {
+                return;
+            }
+
+            await host.Fixture.SayAsync("near the river");
+            var policy = new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Representation] = WorkBatchPolicy.Immediate };
+            var lease = (await host.Store.WorkQueue.TryAcquireAsync("deriver", policy, WorkerFixture.Lease, CancellationToken.None))
+                .ShouldNotBeNull();
+            await host.Store.Conclusions.CommitDerivationAsync(lease, new DerivationChanges(
+                DreamHost.W, [], [], [new ConclusionReplacement(old.PublicId, "alice lives in Porto, near the river", null)]),
+                CancellationToken.None);
+        };
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        var result = host.Chat.Requests[2].Messages[^1].Contents.OfType<FunctionResultContent>().Single().Result!.ToString()!;
+        result.ShouldContain("changed since you read it");
+        (await host.ConclusionsAsync()).Select(c => c.Content).ShouldContain("alice lives in Porto, near the river");
     }
 
     [Fact]
@@ -288,7 +398,7 @@ public sealed class CardRefreshHandlerTests
         var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         // The agent stages a card, then gives a blank final answer: a single specialist cannot be partial.
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText(" ");
         var lease = await host.LeaseAsync();
         using var probe = TelemetryProbe.Start();
@@ -350,9 +460,9 @@ public sealed class CardRefreshHandlerTests
         await using var host = new DreamHost(maxAttempts: 1, services: ContendedStore.Register);
         var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Manual), "IDENTITY: Al");
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("renamed her")
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
             .EnqueueText("renamed her");
         using var probe = TelemetryProbe.Start();
         var store = host.Services.GetRequiredService<ContendedStore>();

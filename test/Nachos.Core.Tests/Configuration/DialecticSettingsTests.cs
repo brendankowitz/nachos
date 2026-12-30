@@ -241,6 +241,7 @@ public sealed class DialecticSettingsTests
         var dialectic = options.Dialectic;
         dialectic.SessionHistoryTokens = 0;
         dialectic.MaxInputTokens = 5;
+        dialectic.MaxToolCallsPerRound = 0;
         dialectic.Levels.Minimal.Tools =
             [DialecticToolNames.SearchMessages, DialecticToolNames.SearchMessages, DialecticToolNames.GrepMessages];
         dialectic.Levels.Low.MaxToolIterations = 0;
@@ -250,10 +251,10 @@ public sealed class DialecticSettingsTests
 
         var errors = options.ValidationErrors();
 
-        errors.Count.ShouldBe(8);
+        errors.Count.ShouldBe(9);
         foreach (var setting in new[]
                  {
-                     "Dialectic.SessionHistoryTokens", "Dialectic.MaxInputTokens",
+                     "Dialectic.SessionHistoryTokens", "Dialectic.MaxInputTokens", "Dialectic.MaxToolCallsPerRound",
                      "Dialectic.Levels.Low.MaxToolIterations", "Dialectic.Levels.Medium.MaxOutputTokens",
                      "Dialectic.Levels.High.Tools", "Dialectic.Levels.Max.Tools",
                  })
@@ -267,7 +268,20 @@ public sealed class DialecticSettingsTests
         errors.Count(error => error.Contains("Dialectic.Levels.Minimal.Tools must not name a tool twice",
             StringComparison.Ordinal)).ShouldBe(1);
 
-        Should.Throw<OptionsValidationException>(options.Validate).Failures.Count().ShouldBe(8);
+        Should.Throw<OptionsValidationException>(options.Validate).Failures.Count().ShouldBe(9);
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(128, true)]
+    [InlineData(0, false)]
+    [InlineData(129, false)]
+    public void ToolCallsPerRound_HasARange(int calls, bool valid)
+    {
+        var options = new NachosOptions();
+        options.Dialectic.MaxToolCallsPerRound = calls;
+
+        options.ValidationErrors().Count.ShouldBe(valid ? 0 : 1);
     }
 
     [Fact]

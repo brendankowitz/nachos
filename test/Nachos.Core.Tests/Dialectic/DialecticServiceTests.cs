@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -243,6 +244,233 @@ public sealed class DialecticServiceTests
             text.StartsWith("{\"query\":", StringComparison.Ordinal) && text.Contains(Marker, StringComparison.Ordinal) ? 1 : text.Length;
     }
 
+    /// <summary>A model reply of <paramref name="text"/> that ends for <paramref name="reason"/>; null is no reason given.</summary>
+    private static ChatResponse Ending(string text, string? reason) => new(new ChatMessage(ChatRole.Assistant, text))
+    {
+        FinishReason = reason is null ? null : new ChatFinishReason(reason),
+    };
+
+    /// <summary>The three ways a text answer reaches the caller, and the structured one.</summary>
+    private static async Task<DialecticFixture> ModelAnsweringAsync(string path, params ChatResponse[] replies)
+    {
+        var f = await new DialecticFixture().SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        if (path == "early")
+        {
+            // With tools offered, a first reply without calls is the answer.
+            f.Tools.Add(new StubTool(DialecticToolNames.SearchMessages));
+        }
+
+        foreach (var reply in replies)
+        {
+            f.Chat.EnqueueResponse(reply);
+        }
+
+        return f;
+    }
+
+    private static async Task<string> AnswerByAsync(DialecticFixture f, string path, CancellationToken ct = default)
+    {
+        if (path == "stream")
+        {
+            var frames = await f.StreamAsync(ct: ct);
+            return string.Concat(frames.Select(frame => frame.Delta?.Content));
+        }
+
+        var ask = DialecticFixture.Ask(responseFormat: path == "structured" ? DialecticFixture.DrinkSchema() : null);
+        return (await f.AnswerAsync(ask, ct)).Content!;
+    }
+
+    [Theory]
+    [InlineData("answer", "partial", "content_filter")]
+    [InlineData("answer", "", "stop")]
+    [InlineData("answer", " \n", "stop")]
+    [InlineData("answer", "", null)]
+    [InlineData("answer", "", "length")]
+    [InlineData("stream", "", "stop")]
+    [InlineData("stream", " \n", null)]
+    [InlineData("stream", "", "content_filter")]
+    [InlineData("early", "partial", "content_filter")]
+    [InlineData("early", "", "stop")]
+    [InlineData("structured", "{\"drink\":\"tea\"}", "content_filter")]
+    [InlineData("structured", "", "stop")]
+    // Cut short: a failure even when what arrived is valid, and never "invalid JSON".
+    [InlineData("structured", "{\"drink\":\"tea\"}", "length")]
+    [InlineData("structured", "{\"drink\":", "length")]
+    public async Task AReplyThatIsNoAnswer_IsAModelFailure(string path, string text, string? reason)
+    {
+        using var f = await ModelAnsweringAsync(path, Ending(text, reason));
+
+        var error = await Should.ThrowAsync<ModelAnswerException>(() => AnswerByAsync(f, path));
+
+        error.Message.ShouldStartWith("The model returned no usable answer");
+        f.Chat.Requests.ShouldHaveSingleItem("a model failure is not retried as an invalid structured answer");
+    }
+
+    [Theory]
+    [InlineData("stop", "content_filter")]
+    [InlineData("stop", "length")]
+    public async Task AStructuredRetryThatIsNoAnswer_IsAModelFailure(string first, string second)
+    {
+        using var f = await ModelAnsweringAsync("structured", Ending("""{"drink":1}""", first), Ending("""{"drink":"tea"}""", second));
+
+        await Should.ThrowAsync<ModelAnswerException>(() => AnswerByAsync(f, "structured"));
+    }
+
+    [Fact]
+    public async Task AToolCallReplyTheProviderFiltered_IsAModelFailure()
+    {
+        using var f = await ModelAnsweringAsync("early", new ChatResponse(new ChatMessage(ChatRole.Assistant,
+            [new FunctionCallContent("call-1", DialecticToolNames.SearchMessages)]))
+        {
+            FinishReason = ChatFinishReason.ContentFilter,
+        });
+
+        await Should.ThrowAsync<ModelAnswerException>(() => AnswerByAsync(f, "early"));
+    }
+
+    /// <summary>Text the provider sends with the filtered finish reason, or after it, is not part of an answer.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("stop")]
+    public async Task TextWithOrAfterAFilteredReason_IsNeverStreamed(string? last)
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        f.Models["filtered"] = new UpdatesClient(
+        [
+            new(ChatRole.Assistant, "clean "),
+            new(ChatRole.Assistant, "canary-with") { FinishReason = ChatFinishReason.ContentFilter },
+            new(ChatRole.Assistant, "canary-after") { FinishReason = last is null ? null : new ChatFinishReason(last) },
+        ]);
+        f.Llm.Profiles["default"].Model = "filtered";
+        var (request, format) = DialecticFixture.Read(DialecticFixture.Ask(level: "minimal"));
+        var streamed = new List<string?>();
+
+        await Should.ThrowAsync<ModelAnswerException>(async () =>
+        {
+            await foreach (var frame in f.CreateService().StreamAsync(request, format, default))
+            {
+                streamed.Add(frame.Delta?.Content);
+            }
+        });
+
+        streamed.ShouldBe(["clean "]);
+    }
+
+    private sealed class UpdatesClient(ChatResponseUpdate[] updates) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
+                [new FunctionCallContent("call-1", DialecticToolNames.SearchMessages)])));
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            foreach (var update in updates)
+            {
+                yield return update;
+            }
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    public static TheoryData<string, string> TransientModelFailures()
+    {
+        var data = new TheoryData<string, string>();
+        foreach (var path in new[] { "answer", "stream", "early", "structured" })
+        {
+            foreach (var failure in new[] { "unreachable", "throttled", "timeout", "attempt canceled" })
+            {
+                data.Add(path, failure);
+            }
+        }
+
+        return data;
+    }
+
+    private static Exception ModelError(string failure) => failure switch
+    {
+        "unreachable" => new HttpRequestException("canary: no route"),
+        "throttled" => new HttpRequestException("canary", null, HttpStatusCode.TooManyRequests),
+        "timeout" => new TimeoutException("canary"),
+        "attempt canceled" => new TaskCanceledException("canary"),
+        _ => new HttpRequestException("canary", null, HttpStatusCode.BadRequest),
+    };
+
+    private static async Task<DialecticFixture> ModelFailingAsync(string path, Exception error)
+    {
+        var f = await ModelAnsweringAsync(path);
+        f.Chat.EnqueueFailure(error);
+        return f;
+    }
+
+    [Theory]
+    [MemberData(nameof(TransientModelFailures))]
+    public async Task ATransientModelFailure_IsServiceUnavailable(string path, string failure)
+    {
+        var error = ModelError(failure);
+        using var f = await ModelFailingAsync(path, error);
+
+        var thrown = await Should.ThrowAsync<ServiceUnavailableException>(() => AnswerByAsync(f, path));
+
+        thrown.RetryAfter.ShouldNotBeNull();
+        thrown.InnerException.ShouldBeSameAs(error);
+        thrown.Message.ShouldNotContain("canary");
+    }
+
+    [Theory]
+    [InlineData("answer")]
+    [InlineData("stream")]
+    [InlineData("early")]
+    [InlineData("structured")]
+    public async Task APermanentModelFailure_IsThrownAsItIs(string path)
+    {
+        var error = ModelError("bad request");
+        using var f = await ModelFailingAsync(path, error);
+
+        (await Should.ThrowAsync<HttpRequestException>(() => AnswerByAsync(f, path))).ShouldBeSameAs(error);
+    }
+
+    [Theory]
+    [InlineData("answer")]
+    [InlineData("stream")]
+    [InlineData("early")]
+    [InlineData("structured")]
+    public async Task ACancellationByTheCaller_IsNotAnUnavailableModel(string path)
+    {
+        using var cancel = new CancellationTokenSource();
+        using var f = await ModelAnsweringAsync(path);
+        f.Chat.EnqueueFailure(() =>
+        {
+            cancel.Cancel();
+            return new TaskCanceledException();
+        });
+
+        await Should.ThrowAsync<OperationCanceledException>(() => AnswerByAsync(f, path, cancel.Token));
+    }
+
+    [Theory]
+    [InlineData("answer")]
+    [InlineData("stream")]
+    [InlineData("early")]
+    public async Task ACutAnswerWithText_IsReturnedWithAWarning(string path)
+    {
+        using var f = await ModelAnsweringAsync(path, Ending("alice drinks", "length"));
+
+        (await AnswerByAsync(f, path)).ShouldBe("alice drinks");
+
+        f.Memory.Logs.At(LogLevel.Warning).ShouldHaveSingleItem().ShouldNotContain("alice drinks");
+    }
+
     /// <summary>
     /// The request outcome the chat span carries when it ends, as the <c>nachos.dialectic.requests</c> counter records
     /// it; only <c>failed</c> marks the span as an error.
@@ -252,6 +480,7 @@ public sealed class DialecticServiceTests
     [InlineData(DialecticTelemetry.NothingRead)]
     [InlineData(DialecticTelemetry.StructuredInvalid)]
     [InlineData(DialecticTelemetry.Failed)]
+    [InlineData(DialecticTelemetry.Truncated)]
     public async Task ChatSpan_CarriesOutcome(string outcome)
     {
         using var f = await new DialecticFixture().SeedAsync();
@@ -263,6 +492,10 @@ public sealed class DialecticServiceTests
         if (outcome == DialecticTelemetry.StructuredInvalid)
         {
             f.Chat.EnqueueText("""{"drink":1}""").EnqueueText("""{"drink":1}""");
+        }
+        else if (outcome == DialecticTelemetry.Truncated)
+        {
+            f.Chat.EnqueueResponse(Ending("tea", "length"));
         }
         else
         {
@@ -304,7 +537,7 @@ public sealed class DialecticServiceTests
         }
         else
         {
-            (await answering).Content.ShouldBe(outcome == DialecticTelemetry.Answered ? "tea" : null);
+            (await answering).Content.ShouldBe(outcome == DialecticTelemetry.NothingRead ? null : "tea");
         }
 
         Activity span;

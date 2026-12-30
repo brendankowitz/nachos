@@ -29,6 +29,10 @@ namespace Nachos.Core.Dreaming;
 /// <see cref="DreamSpecialistException"/>, because the tool may have staged a change the agent would never see.
 /// </para>
 /// <para>
+/// One reply runs at most <see cref="DreamOptions.MaxToolCallsPerRound"/> of its calls, and none after a result was cut for
+/// the budget: each of the others is answered with a fixed error and stages nothing.
+/// </para>
+/// <para>
 /// Failures: a call the adapter could not parse or that names a tool not offered is answered with
 /// <see cref="BoundDialecticTool.ErrorResult"/>, as in M4; running past <see cref="DreamOptions.MaxToolRounds"/> rounds of
 /// tool calls throws <see cref="DreamSpecialistException"/> with <see cref="DreamPartialReason.ToolRoundCap"/>; an answer
@@ -56,6 +60,7 @@ public sealed class DreamAgentLoop
     private readonly NachosChatClients _chatClients;
     private readonly ITokenCounter _tokenCounter;
     private readonly int _maxToolRounds;
+    private readonly int _maxToolCallsPerRound;
 
     public DreamAgentLoop(NachosChatClients chatClients, ITokenCounter tokenCounter, IOptions<DreamOptions> options)
     {
@@ -65,6 +70,7 @@ public sealed class DreamAgentLoop
         _chatClients = chatClients;
         _tokenCounter = tokenCounter;
         _maxToolRounds = options.Value.MaxToolRounds;
+        _maxToolCallsPerRound = options.Value.MaxToolCallsPerRound;
     }
 
     /// <summary>The dream agents, as the <c>nachos.agent</c> tag and <c>Llm:Agents</c> name them (D8).</summary>
@@ -85,6 +91,7 @@ public sealed class DreamAgentLoop
     /// with <paramref name="toolset"/> (as <see cref="DreamToolset.For"/> bound it for this run) offered, until the model
     /// answers without calling a tool. <paramref name="budget"/> is the run's, sized by <see cref="DreamOptions.MaxInputTokens"/>.
     /// </summary>
+    /// <param name="inputExhausted">Called once when the budget ends the tool rounds before the model did.</param>
     /// <returns>The final answer's text, never blank.</returns>
     /// <exception cref="ArgumentException"><paramref name="agent"/> is not one of <see cref="Agents"/>.</exception>
     /// <exception cref="DreamSpecialistException">
@@ -98,7 +105,8 @@ public sealed class DreamAgentLoop
         DreamAgentContext userContext,
         IReadOnlyList<AIFunction> toolset,
         InputBudget budget,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action? inputExhausted = null)
     {
         ArgumentNullException.ThrowIfNull(systemPrompt);
         ArgumentNullException.ThrowIfNull(userContext);
@@ -147,6 +155,12 @@ public sealed class DreamAgentLoop
                     DreamPartialReason.ToolRoundCap);
             }
 
+            // Its calls are not run: what a filtered reply asks for must not stage a change (as the dialectic, M4).
+            if (response.FinishReason == ChatFinishReason.ContentFilter)
+            {
+                throw CutShort(agent, ChatFinishReason.ContentFilter);
+            }
+
             var toolMessage = await RunRoundAsync(reply, calls, offered, budget, ct).ConfigureAwait(false);
             if (toolMessage is null)
             {
@@ -161,6 +175,7 @@ public sealed class DreamAgentLoop
             }
         }
 
+        inputExhausted?.Invoke();
         // No room for another round: the agent answers from what it has read. The declarations it no longer gets were
         // charged with the fixed part, so this call fits.
         var final = options.Clone();
@@ -179,16 +194,18 @@ public sealed class DreamAgentLoop
     {
         if (finishReason is { } cut && (cut == ChatFinishReason.Length || cut == ChatFinishReason.ContentFilter))
         {
-            throw new DreamSpecialistException(
-                $"{DreamSpecialistException.FinalAnswerIncomplete}: the {agent} specialist's final answer stopped with finish "
-                + $"reason '{cut.Value}'.",
-                reason: null);
+            throw CutShort(agent, cut);
         }
 
         return string.IsNullOrWhiteSpace(reply.Text) || reply.Contents.OfType<FunctionCallContent>().Any()
             ? throw new DreamSpecialistException($"The {agent} specialist ended without a final answer.", reason: null)
             : reply.Text;
     }
+
+    private static DreamSpecialistException CutShort(string agent, ChatFinishReason reason) => new(
+        $"{DreamSpecialistException.FinalAnswerIncomplete}: the {agent} specialist's answer stopped with finish reason "
+        + $"'{reason.Value}'.",
+        reason: null);
 
     /// <summary>
     /// Answers every call of <paramref name="reply"/> in order, admitting the round whole before any tool runs.
@@ -201,13 +218,17 @@ public sealed class DreamAgentLoop
         InputBudget budget,
         CancellationToken ct)
     {
-        var planned = calls.Select(call =>
+        // A call that may run is held at the longest answer it can get without sending a row, so that answer always fits.
+        var mayRun = BoundDialecticTool.LongestResultWithoutRows(_tokenCounter);
+        var planned = calls.Select((call, index) =>
         {
-            // A call that will not run is answered with a fixed error; one that will is held at the empty result until it runs.
-            var tool = call.Exception is null ? offered.GetValueOrDefault(call.Name) : null;
+            // A call that will not run is answered with a fixed error; one that may run is held until it does.
+            var tool = call.Exception is null && index < _maxToolCallsPerRound ? offered.GetValueOrDefault(call.Name) : null;
             var held = tool is not null
-                ? BoundDialecticTool.EmptyResult
-                : BoundDialecticTool.ErrorResult(call.Exception is not null ? InvalidArguments : UnknownTool);
+                ? mayRun
+                : index >= _maxToolCallsPerRound
+                    ? BoundDialecticTool.OverLimitResult(_maxToolCallsPerRound)
+                    : BoundDialecticTool.ErrorResult(call.Exception is not null ? InvalidArguments : UnknownTool);
             return (Call: call, Tool: tool, Held: held);
         }).ToList();
         var reserve = new ChatMessage(ChatRole.Tool, [.. planned.Select(p => new FunctionResultContent(p.Call.CallId, p.Held))]);
@@ -222,7 +243,13 @@ public sealed class DreamAgentLoop
         foreach (var (call, tool, held) in planned)
         {
             var result = held;
-            if (tool is not null)
+            if (tool is not null && budget.ToolResultCut)
+            {
+                // No longer than what the call was held at.
+                result = BoundDialecticTool.NotRunResult;
+                budget.Refund(_tokenCounter.Count(held) - _tokenCounter.Count(result));
+            }
+            else if (tool is not null)
             {
                 budget.Refund(_tokenCounter.Count(held));
                 result = ModelInputRendering.ResultJson(
@@ -247,7 +274,7 @@ public sealed class DreamAgentLoop
     {
         var last = response.Messages.LastOrDefault(message => message.Role == ChatRole.Assistant);
         return new ChatMessage(ChatRole.Assistant,
-            [.. last?.Contents.Where(content => content is TextContent or FunctionCallContent) ?? []]);
+            [.. last?.Contents.Where(content => content is TextContent or FunctionCallContent).Select(DialecticService.Writable) ?? []]);
     }
 
     private static bool IsError(string result) => JsonNode.Parse(result) is JsonObject json && json.ContainsKey("error");

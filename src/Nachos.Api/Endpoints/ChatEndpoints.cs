@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Frozen;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
@@ -7,6 +8,7 @@ using Microsoft.AspNetCore.OpenApi;
 using Microsoft.OpenApi;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Api.Errors;
 using Nachos.Api.Json;
 using Nachos.Core;
 using Nachos.Core.Dialectic;
@@ -17,7 +19,10 @@ namespace Nachos.Api.Endpoints;
 /// <summary><c>POST P/chat</c>: one JSON answer, or Server-Sent Events when the body sets <c>stream</c> (§9.1, D6).</summary>
 internal static partial class ChatEndpoints
 {
+    private const int MaxUnknownMemberCharacters = 64;
     private static readonly object ChatKey = new();
+    private static readonly FrozenSet<string> Members = NachosJsonContext.Default.DialecticOptions.Properties
+        .Select(property => property.Name).ToFrozenSet(StringComparer.Ordinal);
     private const int MaxBodyBytes = 2 * 1024 * 1024;
 
     public static void MapChatEndpoints(this IEndpointRouteBuilder endpoints)
@@ -56,7 +61,11 @@ internal static partial class ChatEndpoints
                 "first frame is a normal JSON error; a failure after it aborts the connection without a terminal frame. " +
                 "A non-null scope is a 422 until scopes land (M6); explicit null is accepted. Under a peer-scoped key, the key's peer must be peer_id " +
                 "and an active member of session_id and of every session in the filters allowlist; otherwise the answer is " +
-                "401. A session-scoped key is 401. Not retried by the Nachos client.");
+                "401. A session-scoped key is 401. Unlike Honcho, a body member this operation does not define is a 422. " +
+                "A model that is throttled, unreachable or too slow is a 503 with Retry-After; a reply that is no answer " +
+                "(filtered, blank, or a structured answer cut short) is a 502. A prompt the model provider's content filter " +
+                "refuses is a 422. " +
+                "Not retried by the Nachos client.");
     }
 
     // Each SSE data: frame is one DialecticStreamFrame. A schema created by an operation transformer is inlined unless it
@@ -153,6 +162,12 @@ internal static partial class ChatEndpoints
             }
         }
 
+        // An unknown member may be a restriction that would not be applied (a misspelt session_id), so it is refused.
+        if (seen.FirstOrDefault(name => !Members.Contains(name)) is { } unknown)
+        {
+            throw RequestBody.Invalid(["body", Cut(unknown)], "Unknown member.", "extra_forbidden");
+        }
+
         if (body.Root.TryGetProperty("filters", out var filters))
         {
             SessionAllowlist.CheckRaw(filters);
@@ -220,6 +235,19 @@ internal static partial class ChatEndpoints
         }
     }
 
+    private static string Cut(string name)
+    {
+        if (name.Length <= MaxUnknownMemberCharacters)
+        {
+            return name;
+        }
+
+        var length = char.IsHighSurrogate(name[MaxUnknownMemberCharacters - 1])
+            ? MaxUnknownMemberCharacters - 1
+            : MaxUnknownMemberCharacters;
+        return name[..length];
+    }
+
     private static RequestValidationException Duplicate(string member) =>
         RequestBody.Invalid(["body", member], "Duplicate property name.", "value_error");
 
@@ -256,13 +284,14 @@ internal static partial class ChatEndpoints
         {
             if (!ct.IsCancellationRequested)
             {
-                StreamFailed(logger, error);
+                StreamFailed(logger, FailureTypes.Of(error), FailureTypes.StatusOf(error));
             }
 
             http.Abort();
         }
     }
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "A chat stream failed after its first frame; the connection was aborted.")]
-    private static partial void StreamFailed(ILogger logger, Exception exception);
+    [LoggerMessage(Level = LogLevel.Error,
+        Message = "A chat stream failed after its first frame; the connection was aborted. Failure: {Failure}; provider status: {Status}.")]
+    private static partial void StreamFailed(ILogger logger, string failure, string status);
 }

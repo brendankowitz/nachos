@@ -13,6 +13,9 @@ internal enum AnswerVerdict
     Correct,
     Incorrect,
     Abstained,
+
+    /// <summary>No verdict: a model call failed (<see cref="QuestionResult.Failure"/>).</summary>
+    Failed,
 }
 
 /// <summary>Scores answers and rolls verdicts up into the run's accuracy and precision metrics.</summary>
@@ -105,11 +108,14 @@ internal static class AnswerScorer
 
     /// <summary>The share of judged conclusions the judge found supported by the corpus facts.</summary>
     public static PrecisionMetric Precision(IReadOnlyList<ConclusionVerdict> verdicts) =>
-        new(verdicts.Count(verdict => verdict.Supported), verdicts.Count);
+        new(verdicts.Count(verdict => verdict.Supported == true), verdicts.Count(verdict => verdict.Supported is not null),
+            verdicts.Count(verdict => verdict.Supported is null));
 
     private static List<AccuracyRow> Rows(IEnumerable<IGrouping<string, QuestionResult>> groups) =>
-        [.. groups.Select(group => new AccuracyRow(group.Key, group.Count(r => r.Verdict == AnswerVerdict.Correct), group.Count()))];
+        [.. groups.Select(group => new AccuracyRow(group.Key, group.Count(r => r.Verdict == AnswerVerdict.Correct),
+            group.Count(r => r.Verdict != AnswerVerdict.Failed), group.Count(r => r.Verdict == AnswerVerdict.Failed)))];
 }
 
 /// <summary>The judge's verdict on one derived explicit conclusion, against the corpus facts.</summary>
-internal sealed record ConclusionVerdict(string Corpus, string Content, bool Supported);
+/// <param name="Supported">Null when the judge's call failed.</param>
+internal sealed record ConclusionVerdict(string Corpus, string Content, bool? Supported);

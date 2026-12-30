@@ -20,8 +20,8 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// (<see cref="SqlConclusionStore.LockSupportAsync"/>), the lease's dream item (update-locked, so the started state and
 /// the persisted progress it reads are authoritative), the pair's collection (update-locked), then the conclusions
 /// (tombstones, their cascade, the created rows' sources, the inserts), the peer card, the item's progress and completion,
-/// and last the lease release. None of them takes a dream unit's application lock: only producers do
-/// (<see cref="DreamEnqueue"/>). Caller input is validated and copied before the transaction opens.
+/// and last the lease release. Only producers take a dream unit's application lock (<see cref="DreamEnqueue"/>), and a card
+/// refresh's commit is one: it takes that lock between the support lock and its item. Caller input is validated and copied before the transaction opens.
 /// </remarks>
 internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 {
@@ -148,8 +148,8 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
 
         var (observer, observed) = RequirePeers(peers, request);
-        var collection = await LockCollectionAsync(
-            db, await EnsureCollectionAsync(db, workspaceId, observer, observed, now, ct), ct);
+        var collectionId = await EnsureCollectionAsync(db, workspaceId, observer, observed, now, ct);
+        var collection = await LockCollectionAsync(db, collectionId, ct);
         if (!started)
         {
             DreamPayload.MarkStarted(payload, collection.NewExplicitCount, now);
@@ -157,6 +157,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
 
         var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: false, ct);
+        var lost = card is null ? [] : await LostEntriesAsync(db, workspaceId, collectionId, card, ct);
         await transaction.CommitAsync(ct);
         return new DreamBegin(
             request,
@@ -165,7 +166,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 collection.LastDreamAt,
                 card,
                 DreamPayload.PhasesDone(payload),
-                DreamPayload.PartialReasons(payload)),
+                DreamPayload.PartialReasons(payload))
+            {
+                CoversDeletion = DreamPayload.CoversDeletion(payload),
+                CardEntriesLostEvidence = lost,
+            },
             Ended: null);
     }
 
@@ -187,7 +192,10 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             throw new ArgumentException($"The request names '{key}', but the lease holds '{lease.WorkUnitKey}'.", nameof(request));
         }
 
-        var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceId, workspaceName, lockSupport: true, ct);
+        // A card refresh may enqueue its own successor, which needs the unit's application lock: every producer takes it
+        // before the unit's item rows, so this transaction does too.
+        var (item, admitted) = await AdmitAndLockItemAsync(
+            db, lease, workspaceId, workspaceName, lockSupport: true, ct, lockUnit: request.Type == DreamType.CardRefresh);
         if (!admitted)
         {
             await CompleteAsync(db, transaction, lease, item.Id, payload: null, DreamOutcomes.ResourceDeleted, now, ct);
@@ -210,25 +218,56 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 ct);
         }
 
-        var (tombstoned, droppedTombstones) = await TombstoneAsync(db, workspaceId, collectionId, owned.TombstonedIds, now, ct);
+        var evidence = await LockEvidenceAsync(db, workspaceId, collectionId, owned, ct);
+        var (tombstoned, droppedTombstones, applied) = await TombstoneAsync(db, workspaceId, collectionId, owned.Tombstones, evidence, now, ct);
         var (created, droppedRows) = await CreateAsync(db, workspaceId, collectionId, request, owned.Created, now, ct);
         var dropped = droppedTombstones + droppedRows;
 
+        // A superseded source is not a lost one: the card's ids follow the replacement.
+        var superseded = applied.ToDictionary(t => t.ConclusionId, t => t.ReplacedById, StringComparer.Ordinal);
         var reasons = DreamPayload.PartialReasons(payload).Concat(owned.PartialReasons).ToList();
         var cardConflict = false;
-        if (owned.CardEntries is { } entries
-            && !await TrySetCardAsync(db, workspaceId, observer, observed, request, entries, owned.ExpectedCardUpdatedAt, now, ct))
+        // The card is written whole or not at all: an entry's source that is gone by now would stay on the card. Read after
+        // the tombstones and their cascade, under the locks taken before them.
+        var cardSourceGone = owned.CardEntries is not null && !await AreLiveAsync(db, collectionId, evidence, owned.CardSourceIds, ct);
+        var cardWritten = false;
+        if (!cardSourceGone && owned.CardEntries is { } entries)
         {
-            cardConflict = true;
-            reasons.Add(DreamPartialReason.CardConflict);
+            var replaces = request.Type == DreamType.CardRefresh && DreamPayload.CoversDeletion(payload);
+            cardWritten = await TrySetCardAsync(
+                db, workspaceId, observer, observed, request, entries, owned.ExpectedCardUpdatedAt, now,
+                current => MergeSourcesAsync(db, workspaceId, collectionId, current, entries, owned.CardEntrySources, superseded, replaces, ct),
+                ct);
+            if (!cardWritten)
+            {
+                cardConflict = true;
+                reasons.Add(DreamPartialReason.CardConflict);
+            }
         }
 
-        if (dropped > 0)
+        if (!cardWritten && superseded.Count > 0)
+        {
+            await SupersedeCardSourcesAsync(db, workspaceId, observer, observed, request, superseded, ct);
+        }
+
+        if (dropped > 0 || cardSourceGone)
         {
             reasons.Add(DreamPartialReason.InvalidReference);
         }
 
+        DreamPartialReason? gaveUp = null;
+        if (owned.Complete && (cardConflict || cardSourceGone) && request.Type == DreamType.CardRefresh
+            && DreamPayload.CoversDeletion(payload))
+        {
+            gaveUp = await RefusedDeletionRefreshAsync(db, workspaceId, collectionId, observer, observed, payload, request, now, ct);
+            if (gaveUp is { } reason)
+            {
+                reasons.Add(reason);
+            }
+        }
+
         DreamPayload.RecordProgress(payload, owned.Phase, reasons);
+
         var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: false, ct);
         DreamOutcome? terminal = null;
         if (owned.Complete)
@@ -243,7 +282,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             await transaction.CommitAsync(ct);
         }
 
-        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, card, terminal);
+        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, card, terminal)
+        {
+            Applied = applied,
+            CardCleared = gaveUp == DreamPartialReason.CardCleared,
+        };
     }
 
     public async Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct)
@@ -315,7 +358,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     /// <exception cref="LeaseLostException">The lease's item no longer exists (its session was purged).</exception>
     /// <exception cref="DreamEnqueueContentionException">The support lock timed out or was a deadlock victim (transient).</exception>
     private static async Task<(ItemRow Item, bool Admitted)> AdmitAndLockItemAsync(
-        NachosDbContext db, WorkLease lease, long workspaceId, string workspaceName, bool lockSupport, CancellationToken ct)
+        NachosDbContext db, WorkLease lease, long workspaceId, string workspaceName, bool lockSupport, CancellationToken ct, bool lockUnit = false)
     {
         var seen = await ReadItemAsync(db, lease, locked: false, ct);
         var admitted = await WriteAdmission.AdmitWorkerAsync(db, workspaceName, SessionsOf(seen), [], ct);
@@ -327,6 +370,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             {
                 await SqlConclusionStore.LockSupportAsync(db, [collectionId], ct);
             }
+        }
+
+        if (lockUnit)
+        {
+            await DreamEnqueue.LockAsync(db, lease.WorkUnitKey, ct);
         }
 
         var item = await ReadItemAsync(db, lease, locked: true, ct);
@@ -433,39 +481,161 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         .SingleOrDefault();
 
     /// <summary>
-    /// Tombstones the requested conclusions that are live in the pair's collection (in <c>Id</c> order), then runs the
-    /// support cascade; returns the rows tombstoned in all and how many ids were dropped because they name no conclusion of
-    /// the collection. An id already tombstoned is neither.
+    /// A card refresh that covered a deletion was refused its card write, so the deleted evidence could stay on the card.
+    /// It is enqueued again at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times. After that the entries that lost
+    /// evidence, read under the card's lock, are dropped, the others kept, and one fresh refresh queued. With none lost there
+    /// is nothing to drop and nothing is queued, so this cannot repeat by itself.
     /// </summary>
-    private static async Task<(int Tombstoned, int Dropped)> TombstoneAsync(
-        NachosDbContext db, long workspaceId, long collectionId, string[] publicIds, DateTimeOffset now, CancellationToken ct)
+    /// <returns><see cref="DreamPartialReason.CardCleared"/> when entries were dropped.</returns>
+    private static async Task<DreamPartialReason?> RefusedDeletionRefreshAsync(
+        NachosDbContext db,
+        long workspaceId,
+        long collectionId,
+        long observer,
+        long observed,
+        JsonObject payload,
+        DreamRequest request,
+        DateTimeOffset now,
+        CancellationToken ct)
     {
-        if (publicIds.Length == 0)
+        var requeues = DreamPayload.ConflictRequeues(payload);
+        if (requeues < DreamCommit.MaxCardConflictRequeues)
         {
-            return (0, 0);
+            await EnqueueAsync(requeues + 1);
+            return null;
         }
 
-        var found = await ResolveConclusionsAsync(db, workspaceId, publicIds, ct);
-        var targets = found.Values.Where(row => row.CollectionId == collectionId).Select(row => row.Id).Order().ToList();
-        var dropped = publicIds.Length - targets.Count;
+        var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: true, ct);
+        if (card is null)
+        {
+            return null;
+        }
+
+        var lost = await LostEntriesAsync(db, workspaceId, collectionId, card, ct);
+        if (lost.Count == 0)
+        {
+            return null;
+        }
+
+        string[] kept = [.. card.Entries.Except(lost, StringComparer.Ordinal)];
+        await TrySetCardAsync(
+            db, workspaceId, observer, observed, request, kept, card.UpdatedAt, now,
+            current => Task.FromResult(CardProvenance.Retain(card.Entries, card.EntrySources, kept)),
+            ct);
+        await EnqueueAsync(0);
+        return DreamPartialReason.CardCleared;
+
+        Task EnqueueAsync(int count) => DreamEnqueue.RequeueAfterConflictAsync(
+            db,
+            workspaceId,
+            new DreamRequest(
+                request.WorkspaceName, DreamType.CardRefresh, request.ObserverName, request.ObservedName,
+                Rebuild: false, SessionName: null, DreamTrigger.Deletion),
+            count,
+            now + DreamDefaults.DeletionRefreshDelay,
+            now,
+            ct);
+    }
+
+    /// <summary>
+    /// Resolves every conclusion the commit deletes or rests a deletion or the card on, and update-locks those of the pair's
+    /// collection in one pass in <c>Id</c> order, before anything is tombstoned.
+    /// </summary>
+    private static async Task<Dictionary<string, ConclusionRow>> LockEvidenceAsync(
+        NachosDbContext db, long workspaceId, long collectionId, OwnedCommit commit, CancellationToken ct)
+    {
+        var rows = await ResolveConclusionsAsync(
+            db,
+            workspaceId,
+            commit.Tombstones.SelectMany(t => new[] { t.ConclusionId, t.ReplacedById })
+                .Concat(commit.CardEntries is null ? [] : commit.CardSourceIds),
+            ct);
+        await LockLiveSourcesAsync(db, collectionId, rows.Values.Where(row => row.CollectionId == collectionId).Select(row => row.Id), ct);
+        return rows;
+    }
+
+    /// <summary>True when every id is a live conclusion of the pair's collection now.</summary>
+    private static async Task<bool> AreLiveAsync(
+        NachosDbContext db, long collectionId, Dictionary<string, ConclusionRow> evidence, string[] publicIds, CancellationToken ct)
+    {
+        var ids = publicIds.Where(evidence.ContainsKey).Select(id => evidence[id]).Where(row => row.CollectionId == collectionId)
+            .Select(row => row.Id).ToList();
+        return ids.Count == publicIds.Length && (await LockLiveSourcesAsync(db, collectionId, ids, ct)).Count == ids.Count;
+    }
+
+    /// <summary>
+    /// Tombstones the requested conclusions that are live in the pair's collection and whose replacement still is (in
+    /// <c>Id</c> order), then runs the support cascade; returns the rows tombstoned in all and how many deletions were dropped:
+    /// a target that names no conclusion of the collection or whose content changed since it was staged, or a replacement that is gone or is itself being deleted, so a
+    /// target and its replacement are never both lost. A target already tombstoned is neither.
+    /// </summary>
+    private static async Task<(int Tombstoned, int Dropped, DreamAppliedTombstone[] Applied)> TombstoneAsync(
+        NachosDbContext db,
+        long workspaceId,
+        long collectionId,
+        DreamTombstone[] tombstones,
+        Dictionary<string, ConclusionRow> evidence,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (tombstones.Length == 0)
+        {
+            return (0, 0, []);
+        }
+
+        var live = await LockLiveSourcesAsync(
+            db, collectionId, evidence.Values.Where(row => row.CollectionId == collectionId).Select(row => row.Id), ct);
+        var deleting = tombstones.Select(t => t.ConclusionId).ToHashSet(StringComparer.Ordinal);
+        var dropped = 0;
+        var targets = new List<TargetContent>();
+        var requested = new Dictionary<long, DreamAppliedTombstone>();
+        foreach (var (id, replacedBy, expected) in tombstones)
+        {
+            if (!evidence.TryGetValue(id, out var target) || target.CollectionId != collectionId)
+            {
+                dropped++;
+            }
+            else if (!live.Contains(target.Id))
+            {
+                continue;
+            }
+            else if (deleting.Contains(replacedBy)
+                || !evidence.TryGetValue(replacedBy, out var replacement) || !live.Contains(replacement.Id))
+            {
+                dropped++;
+            }
+            else
+            {
+                targets.Add(new TargetContent(target.Id, Convert.ToHexString(ContentHash.Of(expected))));
+                requested.TryAdd(target.Id, new DreamAppliedTombstone(id, replacedBy));
+            }
+        }
+
         if (targets.Count == 0)
         {
-            return (0, dropped);
+            return (0, dropped, []);
         }
 
+        targets.Sort((left, right) => left.Id.CompareTo(right.Id));
+        // A target whose text changed since the deletion was staged says something the dream never judged, so its hash must
+        // still match.
         var tombstoned = await db.Database
             .SqlQueryRaw<long>(
                 """
                 UPDATE c SET DeletedAt = @now
                 OUTPUT inserted.Id AS [Value]
-                FROM dbo.Conclusions AS c WITH (FORCESEEK) JOIN OPENJSON(@ids) WITH (Id bigint '$') AS j ON c.Id = j.Id
-                WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL
+                FROM dbo.Conclusions AS c WITH (FORCESEEK)
+                JOIN OPENJSON(@targets) WITH (Id bigint, Hash char(64)) AS j ON c.Id = j.Id
+                WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL AND c.ContentHash = CONVERT(binary(32), j.Hash, 2)
                 """,
                 SqlParameters.Time("@now", now),
-                SqlParameters.LongText("@ids", JsonSerializer.Serialize(targets)),
+                SqlParameters.LongText("@targets", JsonSerializer.Serialize(targets)),
                 SqlParameters.Long("@collection", collectionId))
             .ToListAsync(ct);
-        return (tombstoned.Count + await ConclusionSupportCascade.RunAsync(db, workspaceId, tombstoned, now, ct), dropped);
+        // Every target was live and locked above, so one the update passed over has changed text.
+        dropped += targets.Count - tombstoned.Count;
+        var applied = tombstoned.Select(row => requested[row]).ToArray();
+        return (tombstoned.Count + await ConclusionSupportCascade.RunAsync(db, workspaceId, tombstoned, now, ct), dropped, applied);
     }
 
     /// <summary>
@@ -620,6 +790,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         string[] entries,
         DateTimeOffset? expected,
         DateTimeOffset now,
+        Func<PeerCardRecord?, Task<IReadOnlyDictionary<string, IReadOnlyList<string>>>> sourcesOf,
         CancellationToken ct)
     {
         var current = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: true, ct);
@@ -634,6 +805,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             SqlParameters.Long("@observer", observer),
             SqlParameters.Long("@observed", observed),
             SqlParameters.LongText("@entries", JsonSerializer.Serialize(entries)),
+            SqlPeerCardStore.SourcesParameter(await sourcesOf(current)),
             SqlParameters.Time("@now", now),
             SqlParameters.Byte("@by", (byte)PeerCardAuthor.Dream),
         ];
@@ -641,7 +813,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         {
             await db.Database.ExecuteSqlRawAsync(
                 """
-                UPDATE dbo.PeerCards SET Entries = @entries, UpdatedAt = @now, UpdatedBy = @by
+                UPDATE dbo.PeerCards SET Entries = @entries, EntrySources = @sources, UpdatedAt = @now, UpdatedBy = @by
                 WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer AND ObservedPeerId = @observed
                 """,
                 parameters,
@@ -653,8 +825,8 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         {
             await db.Database.ExecuteSqlRawAsync(
                 """
-                INSERT dbo.PeerCards (WorkspaceId, ObserverPeerId, ObservedPeerId, Entries, UpdatedAt, UpdatedBy)
-                VALUES (@workspace, @observer, @observed, @entries, @now, @by)
+                INSERT dbo.PeerCards (WorkspaceId, ObserverPeerId, ObservedPeerId, Entries, EntrySources, UpdatedAt, UpdatedBy)
+                VALUES (@workspace, @observer, @observed, @entries, @sources, @now, @by)
                 """,
                 parameters,
                 ct);
@@ -670,9 +842,9 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         NachosDbContext db, long workspaceId, long observer, long observed, DreamRequest request, bool locked, CancellationToken ct)
     {
         var row = (await db.Database
-                .SqlQueryRaw<CardRow>(
+                .SqlQueryRaw<SqlPeerCardStore.CardRow>(
                     string.Concat(
-                        "SELECT Entries, UpdatedAt, UpdatedBy FROM dbo.PeerCards",
+                        "SELECT Entries, EntrySources, UpdatedAt, UpdatedBy FROM dbo.PeerCards",
                         locked ? " WITH (UPDLOCK, ROWLOCK)" : string.Empty,
                         " WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer AND ObservedPeerId = @observed"),
                     SqlParameters.Long("@workspace", workspaceId),
@@ -682,19 +854,95 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             .SingleOrDefault();
         return row is null
             ? null
-            : new PeerCardRecord(
-                request.WorkspaceName,
-                request.ObserverName,
-                request.ObservedName,
-                JsonSerializer.Deserialize<string[]>(row.Entries) ?? throw new InvalidOperationException("A stored peer card is JSON null."),
-                row.UpdatedAt,
-                (PeerCardAuthor)row.UpdatedBy);
+            : SqlPeerCardStore.ToRecord(row, request.WorkspaceName, request.ObserverName, request.ObservedName);
+    }
+
+    /// <summary>The ids of <paramref name="publicIds"/> that name live conclusions of the collection.</summary>
+    private static async Task<HashSet<string>> LiveIdsAsync(
+        NachosDbContext db, long workspaceId, long collectionId, IEnumerable<string> publicIds, CancellationToken ct)
+    {
+        var distinct = publicIds.Distinct(StringComparer.Ordinal).ToList();
+        if (distinct.Count == 0)
+        {
+            return new HashSet<string>(StringComparer.Ordinal);
+        }
+
+        var rows = await db.Database
+            .SqlQueryRaw<string>(
+                """
+                SELECT c.PublicId AS [Value] FROM dbo.Conclusions AS c
+                JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
+                WHERE c.WorkspaceId = @workspace AND c.CollectionId = @collection AND c.DeletedAt IS NULL
+                """,
+                SqlParameters.LongText("@ids", JsonSerializer.Serialize(distinct)),
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Long("@collection", collectionId))
+            .ToListAsync(ct);
+        return rows.ToHashSet(StringComparer.Ordinal);
+    }
+
+    private static async Task<IReadOnlyList<string>> LostEntriesAsync(
+        NachosDbContext db, long workspaceId, long collectionId, PeerCardRecord card, CancellationToken ct)
+    {
+        var live = await LiveIdsAsync(db, workspaceId, collectionId, card.EntrySources.Values.SelectMany(ids => ids), ct);
+        return CardProvenance.Lost(card.Entries, card.EntrySources, live.Contains);
+    }
+
+    private static async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> MergeSourcesAsync(
+        NachosDbContext db,
+        long workspaceId,
+        long collectionId,
+        PeerCardRecord? current,
+        string[] entries,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> cited,
+        Dictionary<string, string> superseded,
+        bool replaces,
+        CancellationToken ct)
+    {
+        var previous = CardProvenance.Supersede(current?.EntrySources ?? CardProvenance.None, superseded);
+        var live = await LiveIdsAsync(db, workspaceId, collectionId, previous.Values.SelectMany(ids => ids), ct);
+        return CardProvenance.Merge(
+            current?.Entries ?? [], previous, entries, cited, ids => replaces && !ids.All(live.Contains));
+    }
+
+    /// <summary>Follows this commit's replacements in the ids of a card it does not write; the card is otherwise untouched.</summary>
+    private static async Task SupersedeCardSourcesAsync(
+        NachosDbContext db,
+        long workspaceId,
+        long observer,
+        long observed,
+        DreamRequest request,
+        Dictionary<string, string> superseded,
+        CancellationToken ct)
+    {
+        var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: true, ct);
+        if (card is null || !card.EntrySources.Values.Any(ids => ids.Any(superseded.ContainsKey)))
+        {
+            return;
+        }
+
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            UPDATE dbo.PeerCards SET EntrySources = @sources
+            WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer AND ObservedPeerId = @observed
+            """,
+            [
+                SqlPeerCardStore.SourcesParameter(CardProvenance.Supersede(card.EntrySources, superseded)),
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Long("@observer", observer),
+                SqlParameters.Long("@observed", observed),
+            ],
+            ct);
     }
 
     /// <summary>
     /// Completes the lease's dream item with exactly <paramref name="error"/> (null clears an earlier attempt's) and, when
     /// given, its final <paramref name="payload"/>; frees the lease and commits.
     /// </summary>
+    /// <exception cref="LeaseLostException">
+    /// The row written is not the lease's claimed item (it is gone or closed), so the caller's transaction rolls back (the
+    /// rule of <see cref="SqlWorkQueue.CompleteResultItemsAsync"/>).
+    /// </exception>
     private static async Task CompleteAsync(
         NachosDbContext db,
         IDbContextTransaction transaction,
@@ -705,7 +953,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         DateTimeOffset now,
         CancellationToken ct)
     {
-        await db.Database.ExecuteSqlRawAsync(
+        var completed = await db.Database.ExecuteSqlRawAsync(
             """
             UPDATE i SET Status = 2, CompletedAt = @now, Error = @error, Payload = COALESCE(@payload, i.Payload)
             FROM dbo.WorkItems AS i WITH (FORCESEEK)
@@ -718,6 +966,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 SqlParameters.Long("@id", itemId),
             ],
             ct);
+        if (completed != lease.Items.Count)
+        {
+            throw new LeaseLostException(lease.WorkUnitKey);
+        }
+
         await SqlWorkQueue.FreeLeaseAsync(db, lease, ct);
         await transaction.CommitAsync(ct);
     }
@@ -824,7 +1077,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     private static OwnedCommit Own(DreamCommit commit)
     {
         ArgumentNullException.ThrowIfNull(commit.Created);
-        ArgumentNullException.ThrowIfNull(commit.TombstonedConclusionIds);
+        ArgumentNullException.ThrowIfNull(commit.Tombstones);
         ArgumentNullException.ThrowIfNull(commit.PartialReasons);
         if (commit.Created.FirstOrDefault(c => c.Level is not (ConclusionLevel.Deductive or ConclusionLevel.Inductive or ConclusionLevel.Contradiction)) is { } misplaced)
         {
@@ -844,12 +1097,15 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                     Vectors.RequireOptional(c.Embedding, nameof(commit)),
                     [.. c.SourceIds.Distinct(StringComparer.Ordinal)])),
             ],
-            [.. commit.TombstonedConclusionIds.Distinct(StringComparer.Ordinal)],
+            [.. commit.Tombstones.DistinctBy(t => t.ConclusionId, StringComparer.Ordinal)],
             commit.CardEntries is null ? null : [.. commit.CardEntries],
             commit.ExpectedCardUpdatedAt,
             commit.Phase,
             [.. commit.PartialReasons],
-            commit.Complete);
+            commit.Complete,
+            [.. commit.CardSourceIds.Distinct(StringComparer.Ordinal)],
+            commit.CardEntrySources.ToDictionary(
+                pair => pair.Key, pair => (IReadOnlyList<string>)[.. pair.Value], StringComparer.Ordinal));
     }
 
     /// <summary>A validated created conclusion: its stored metadata JSON, its embedding and its distinct source ids.</summary>
@@ -857,12 +1113,14 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 
     private sealed record OwnedCommit(
         List<OwnedConclusion> Created,
-        string[] TombstonedIds,
+        DreamTombstone[] Tombstones,
         string[]? CardEntries,
         DateTimeOffset? ExpectedCardUpdatedAt,
         DreamPhase? Phase,
         DreamPartialReason[] PartialReasons,
-        bool Complete);
+        bool Complete,
+        string[] CardSourceIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> CardEntrySources);
 
     private sealed record ItemRow(long Id, string Payload, long? SessionId, string? SessionName);
 
@@ -880,11 +1138,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 
     private sealed record CandidateFactRow(int Position, DateTimeOffset? LastFailedOmniAt, bool HasPendingDerivation);
 
+    private sealed record TargetContent(long Id, string Hash);
+
     private sealed record ConclusionRow(long Id, string PublicId, long CollectionId);
 
     private sealed record LockedSourceRow(long Id, long CollectionId, bool IsLive);
 
     private sealed record TwinRow(long DerivedId, string? SourceId);
-
-    private sealed record CardRow(string Entries, DateTimeOffset UpdatedAt, byte UpdatedBy);
 }

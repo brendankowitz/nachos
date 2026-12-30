@@ -258,8 +258,9 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// deleted, or a lease session that is gone, the result is discarded and the items complete as
     /// <see cref="SqlWorkQueue.ResourceDeleted"/>), the lease's work items (succeeded), the collections (created for
     /// inserts; then the dream counters, in <c>Id</c> order), the conclusions (inserts; then one update per corroborated or replaced row, in <c>Id</c> order), and last the
-    /// lease release. Corroboration and replacement targets are read first, from the snapshot: a target tombstoned after
-    /// that read still has its collection's <c>LastActivityAt</c> bumped, but its row is not changed.
+    /// lease release. Corroboration and replacement targets are read first, from the snapshot: a corroboration target
+    /// tombstoned after that read still has its collection's <c>LastActivityAt</c> bumped, but its row is not changed, and a
+    /// replacement target gone by its update fails the whole commit (<see cref="RequireReplaced"/>).
     /// </remarks>
     public async Task CommitDerivationAsync(WorkLease lease, DerivationChanges changes, CancellationToken ct)
     {
@@ -295,8 +296,11 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         }
 
         var targets = await ResolveTargetsAsync(db, workspaceId, changes.Corroborations, changes.CorroborationSources, replacements, ct);
+        // A tombstone is never undone, so a target already gone here stays gone; one that goes later is caught by its update.
+        var found = targets.Where(t => t.Replacement is not null).Select(t => t.Replacement!.ConclusionId).ToHashSet(StringComparer.Ordinal);
+        RequireReplaced([.. replacements.Select(r => r.ConclusionId).Where(id => !found.Contains(id))]);
 
-        await SqlWorkQueue.CompleteItemsAsync(db, lease, now, error: null, ct);
+        await SqlWorkQueue.CompleteResultItemsAsync(db, lease, now, ct);
 
         var resolved = await ResolveReferencesAsync(db, workspaceId, changes.WorkspaceName, inserts, now, ct);
         var counters = new SortedDictionary<long, int>();
@@ -354,11 +358,26 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// One transaction (D37): the workspace's S admission (<see cref="WriteAdmission.AdmitWorkspaceAsync"/>), the row's
     /// collection support lock (<see cref="LockSupportAsync"/>), the row's tombstone, then
     /// <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when no live row matched.
+    /// <para>
+    /// Retried as a dream producer is (<see cref="DeadlockRetry"/>): each attempt is its own transaction, and a tombstone
+    /// of a row already tombstoned writes nothing.
+    /// </para>
     /// </remarks>
     public async Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct)
     {
         ReentryGuard.ThrowIfReentered();
         ArgumentNullException.ThrowIfNull(publicId);
+        await DeadlockRetry.RunAsync(
+            async attempt =>
+            {
+                await TombstoneOnceAsync(workspaceName, publicId, attempt);
+                return true;
+            },
+            ct);
+    }
+
+    private async Task TombstoneOnceAsync(string workspaceName, string publicId, CancellationToken ct)
+    {
         await using var db = await runtime.OpenAsync(ct);
         var now = runtime.Clock.GetUtcNow();
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
@@ -896,8 +915,22 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     }
 
     /// <summary>
+    /// Fails a derivation that replaces a conclusion no longer there: the replacement's text is new, so skipping it would
+    /// lose it. The transaction rolls back, and the queue's retry derives the batch again over what is live.
+    /// </summary>
+    /// <exception cref="ConflictException"><paramref name="goneIds"/> is not empty; the message names ids only.</exception>
+    private static void RequireReplaced(string[] goneIds)
+    {
+        if (goneIds.Length > 0)
+        {
+            throw new ConflictException(
+                $"Replaced conclusions no longer exist: {string.Join(", ", goneIds.Distinct(StringComparer.Ordinal))}. The batch is derived again.");
+        }
+    }
+
+    /// <summary>
     /// Applies corroborations and replacements, one row at a time in <c>Id</c> order; a row tombstoned meanwhile is left
-    /// alone. A row with corroborating message ids is first read under an update lock, so the merge of its
+    /// alone when only corroborated, and fails the commit when replaced (<see cref="RequireReplaced"/>). A row with corroborating message ids is first read under an update lock, so the merge of its
     /// <c>source_message_ids</c> loses no concurrent metadata write.
     /// </summary>
     private static async Task RederiveAsync(NachosDbContext db, List<Target> targets, CancellationToken ct)
@@ -932,7 +965,12 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             }
 
             var sql = string.Concat("UPDATE dbo.Conclusions SET ", assignments, " WHERE Id = @id AND DeletedAt IS NULL");
-            await db.Database.ExecuteSqlRawAsync(sql, parameters, ct);
+            var updated = await db.Database.ExecuteSqlRawAsync(sql, parameters, ct);
+            // The update waits for a tombstone in flight: no row means the replaced conclusion is gone.
+            if (updated == 0 && target.Replacement is { } lost)
+            {
+                RequireReplaced([lost.ConclusionId]);
+            }
         }
     }
 

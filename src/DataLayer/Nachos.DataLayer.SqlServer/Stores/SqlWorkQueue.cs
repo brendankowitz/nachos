@@ -366,10 +366,11 @@ internal sealed partial class SqlWorkQueue(SqlStoreRuntime runtime) : IWorkQueue
     /// <summary>
     /// Marks the lease's items succeeded, with <c>error</c> as the reason they had no effect (<see cref="ResourceDeleted"/>),
     /// or, when it is null, keeping each item's error. The caller holds the lease (<see cref="RequireHeldAsync"/>).
+    /// Returns how many of them were still there and open.
     /// </summary>
-    internal static Task CompleteItemsAsync(NachosDbContext db, WorkLease lease, DateTimeOffset now, string? error, CancellationToken ct) =>
+    internal static Task<int> CompleteItemsAsync(NachosDbContext db, WorkLease lease, DateTimeOffset now, string? error, CancellationToken ct) =>
         lease.Items.Count == 0
-            ? Task.CompletedTask
+            ? Task.FromResult(0)
             : db.Database.ExecuteSqlRawAsync(
                 """
                 UPDATE i SET Status = 2, CompletedAt = @now, Error = COALESCE(@error, i.Error)
@@ -384,6 +385,22 @@ internal sealed partial class SqlWorkQueue(SqlStoreRuntime runtime) : IWorkQueue
                     SqlParameters.Text("@key", lease.WorkUnitKey),
                 ],
                 ct);
+
+    /// <summary>
+    /// Completes the items of a commit that goes on to write results. A deletion job can cancel a unit's items without
+    /// fencing a lease first taken while the job was running, so an item that is gone makes this a lost lease: the caller's
+    /// transaction rolls back, and a result derived from deleted data cannot reach a new resource of the same name.
+    /// The rollback also leaves the lease row held, so the unit can be leased again only once the lease expires.
+    /// </summary>
+    /// <exception cref="LeaseLostException">An item the lease claimed is gone or closed.</exception>
+    internal static async Task CompleteResultItemsAsync(
+        NachosDbContext db, WorkLease lease, DateTimeOffset now, CancellationToken ct)
+    {
+        if (await CompleteItemsAsync(db, lease, now, error: null, ct) != lease.Items.Count)
+        {
+            throw new LeaseLostException(lease.WorkUnitKey);
+        }
+    }
 
     /// <summary>
     /// Ends a worker commit whose result is discarded because its workspace or session is being deleted or is gone (spec

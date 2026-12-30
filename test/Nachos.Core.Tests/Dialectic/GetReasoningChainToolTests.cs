@@ -40,6 +40,25 @@ public sealed class GetReasoningChainToolTests
     private static IReadOnlyList<string> SourcesOf(ToolResult result, ConclusionRecord conclusion) =>
         result.Conclusions.Single(c => c.PublicId == conclusion.PublicId).SourceIds;
 
+    /// <summary>The chat is bob asking about alice: a conclusion that shares only one of the two names is not his to read.</summary>
+    [Theory]
+    [InlineData("bob", "bob")]
+    [InlineData("alice", "alice")]
+    public async Task ConclusionOfAnotherPair_IsUnavailableToBothTools(string observer, string observed)
+    {
+        using var fixture = await new MemoryFixture().SeedAsync();
+        var other = await fixture.AddAsync("likes tea", observer: observer, observed: observed);
+        IDialecticTool[] tools = [new GetReasoningChainTool(fixture.Conclusions), MessageToolKit.ConclusionContext(fixture)];
+
+        foreach (var tool in tools)
+        {
+            var error = await Should.ThrowAsync<ToolArgumentException>(
+                () => tool.InvokeAsync(ToolKit.Context(), Args(other.PublicId), CancellationToken.None));
+
+            error.Message.ShouldBe($"No conclusion '{other.PublicId}' is available.", tool.Name);
+        }
+    }
+
     [Fact]
     public async Task ExplicitConclusion_ChainIsItself()
     {

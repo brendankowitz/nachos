@@ -41,6 +41,7 @@ internal static class DacpacModel
 {
     private static readonly ConcurrentDictionary<string, Lazy<IReadOnlyDictionary<string, string>>> ConstraintCache = new();
     private static readonly ConcurrentDictionary<string, Lazy<IReadOnlyList<string>>> TableCache = new();
+    private static readonly ConcurrentDictionary<string, Lazy<IReadOnlySet<string>>> UniqueIndexCache = new();
 
     /// <summary>
     /// Maps each constraint's name (<c>[dbo].[CK_x]</c>, as a DeployReport item spells it) to the table that owns it
@@ -59,6 +60,18 @@ internal static class DacpacModel
         TableCache.GetOrAdd(
             target.ResourceName,
             _ => new Lazy<IReadOnlyList<string>>(() => ReadTableNames(target), LazyThreadSafetyMode.PublicationOnly)).Value;
+
+    /// <summary>Every unique index the model defines, as <c>table.index</c> without brackets.</summary>
+    public static IReadOnlySet<string> UniqueIndexes(DacpacTarget target) =>
+        UniqueIndexCache.GetOrAdd(
+            target.ResourceName,
+            _ => new Lazy<IReadOnlySet<string>>(() => WithModel(target, LoadUniqueIndexes))).Value;
+
+    private static IReadOnlySet<string> LoadUniqueIndexes(TSqlModel model) =>
+        model.GetObjects(DacQueryScopes.UserDefined, ModelSchema.Index)
+            .Where(index => index.GetProperty<bool>(Microsoft.SqlServer.Dac.Model.Index.Unique))
+            .Select(index => $"{index.Name.Parts[^2]}.{index.Name.Parts[^1]}")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     private static string[] ReadTableNames(DacpacTarget target)
     {

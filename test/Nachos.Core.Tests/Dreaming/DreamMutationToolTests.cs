@@ -98,7 +98,7 @@ public sealed class DreamMutationToolTests
         var foreign = await f.AddAsync("bob likes coffee", observer: "alice", observed: "bob");
         var newer = await f.AddAsync("alice likes green tea");
         var staged = new DreamStagedChanges();
-        var context = DreamToolKit.Context();
+        var context = await DreamToolKit.ReadAsync(f, DreamToolKit.Context());
 
         var deductive = new CreateDeductiveConclusionsTool(f.Conclusions, context, staged);
         Error(await CallAsync(deductive, Items(Deduction("alice drinks tea", tea.PublicId, foreign.PublicId))))
@@ -122,7 +122,7 @@ public sealed class DreamMutationToolTests
         var newer = await f.AddAsync("alice likes green tea");
         await f.Store.Conclusions.TombstoneAsync(MemoryFixture.W, coffee.PublicId, Ct);
         var staged = new DreamStagedChanges();
-        var context = DreamToolKit.Context();
+        var context = await DreamToolKit.ReadAsync(f, DreamToolKit.Context());
 
         Error(await CallAsync(new CreateDeductiveConclusionsTool(f.Conclusions, context, staged),
             Items(Deduction("alice drinks", tea.PublicId, coffee.PublicId)))).ShouldContain($"'{coffee.PublicId}'");
@@ -183,7 +183,7 @@ public sealed class DreamMutationToolTests
         var same = await f.AddAsync("alice likes tea");
         var newer = await f.AddAsync("alice lives in Lisbon and likes green tea");
         var staged = new DreamStagedChanges();
-        var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 25);
+        var tool = new DeleteConclusionsTool(f.Conclusions, await DreamToolKit.ReadAsync(f, DreamToolKit.Context()), staged, maxDeletions: 25);
 
         Error(await CallAsync(tool, Items(Deletion(old.PublicId, "wrong", newer.PublicId)))).ShouldContain("reason");
         var missing = Items(Deletion(old.PublicId, "outdated", newer.PublicId));
@@ -206,7 +206,7 @@ public sealed class DreamMutationToolTests
         var third = await f.AddAsync("alice has a cat");
         var newer = await f.AddAsync("alice lives in Lisbon, works from home and has a dog");
         var staged = new DreamStagedChanges();
-        var tool = new DeleteConclusionsTool(f.Conclusions, DreamToolKit.Context(), staged, maxDeletions: 2);
+        var tool = new DeleteConclusionsTool(f.Conclusions, await DreamToolKit.ReadAsync(f, DreamToolKit.Context()), staged, maxDeletions: 2);
 
         Error(await CallAsync(tool, Items(Deletion(first.PublicId, "outdated", newer.PublicId),
             Deletion(second.PublicId, "outdated", newer.PublicId), Deletion(third.PublicId, "outdated", newer.PublicId))))

@@ -61,6 +61,8 @@ public sealed partial class OmniDream : IDreamRun
         // Reasons of this run that no commit has carried to the store yet.
         var reasons = new List<DreamPartialReason>();
         var failures = new List<DreamSpecialistException>();
+        // Shared by both specialists: the caps on what may be removed from the card are per run.
+        var cardRemovals = new CardRemovalTally();
         foreach (var phase in pending)
         {
             DreamStagedChanges staged;
@@ -69,7 +71,11 @@ public sealed partial class OmniDream : IDreamRun
                 // The agents read as the observer (M4 D8): the observer's own memory, unrestricted by any caller's policy.
                 staged = await RunSpecialistAsync(
                     phase,
-                    new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted) { MayWriteCard = context.MayWriteCard },
+                    new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted) 
+                    {
+                        MayWriteCard = context.MayWriteCard,
+                        CardRemovals = cardRemovals,
+                    },
                     ct).ConfigureAwait(false);
             }
             catch (DreamSpecialistException ex)
@@ -85,9 +91,16 @@ public sealed partial class OmniDream : IDreamRun
                 continue;
             }
 
+            if (staged.InputExhausted)
+            {
+                LogInputExhausted(phase, request.WorkspaceName, request.ObserverName, request.ObservedName);
+                reasons.Add(DreamPartialReason.InputBudget);
+            }
+
             var last = phase == pending[^1];
             var result = await _store.Dreams.CommitAsync(
                 lease, request, staged.ToCommit(phase, card?.UpdatedAt, reasons, complete: last), ct).ConfigureAwait(false);
+            DreamCommitLog.Write(_logger, request, result, staged, card?.UpdatedAt);
             reasons.Clear();
             if (last)
             {
@@ -121,6 +134,9 @@ public sealed partial class OmniDream : IDreamRun
     /// <exception cref="InvalidOperationException">The store broke its contract: a completing commit reported no outcome.</exception>
     private static DreamOutcome Terminal(DreamCommitResult completion) =>
         completion.Terminal ?? throw new InvalidOperationException("The dream store completed a dream without reporting its outcome.");
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The {Phase} specialist of the omni dream of {Workspace} ({Observer}, {Observed}) ran out of Dream:MaxInputTokens before it was done.")]
+    private partial void LogInputExhausted(DreamPhase phase, string workspace, string observer, string observed);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The {Phase} specialist of the omni dream of {Workspace} ({Observer}, {Observed}) failed; its phase commits nothing.")]
     private partial void LogSpecialistFailed(Exception exception, DreamPhase phase, string workspace, string observer, string observed);

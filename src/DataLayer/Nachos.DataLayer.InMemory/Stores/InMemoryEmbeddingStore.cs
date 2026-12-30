@@ -7,11 +7,12 @@ namespace Nachos.DataLayer.InMemory.Stores;
 
 internal sealed class InMemoryEmbeddingStore(InMemoryState state) : IEmbeddingStore
 {
-    public Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, CancellationToken ct) =>
+    public Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, int skip, CancellationToken ct) =>
         state.Run<IReadOnlyList<PendingEmbedding>>(
             () =>
             {
                 ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+                ArgumentOutOfRangeException.ThrowIfNegative(skip);
                 var pending = new List<(DateTimeOffset CreatedAt, long Order, PendingEmbedding Item)>();
                 foreach (var workspace in state.AllWorkspaces())
                 {
@@ -26,7 +27,7 @@ internal sealed class InMemoryEmbeddingStore(InMemoryState state) : IEmbeddingSt
                     }
                 }
 
-                return [.. pending.OrderBy(p => p.CreatedAt).ThenBy(p => p.Order).Take(limit).Select(p => p.Item)];
+                return [.. pending.OrderBy(p => p.CreatedAt).ThenBy(p => p.Order).Skip(skip).Take(limit).Select(p => p.Item)];
             },
             ct);
 

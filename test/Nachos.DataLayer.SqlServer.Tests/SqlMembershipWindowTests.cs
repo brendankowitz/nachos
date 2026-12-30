@@ -891,6 +891,9 @@ public sealed partial class SqlMembershipWindowTests(SqlServerFixture fixture)
             INSERT [dbo].[SessionPeers] ([WorkspaceId], [SessionId], [PeerId], [JoinedAt], [LeftAt])
                 SELECT s.[WorkspaceId], s.[Id], p.[Id], '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00'
                 FROM [dbo].[Sessions] AS s JOIN [dbo].[Peers] AS p ON p.[WorkspaceId] = s.[WorkspaceId];
+            -- A card of the earlier shape: no EntrySources column.
+            INSERT [dbo].[PeerCards] ([WorkspaceId], [ObserverPeerId], [ObservedPeerId], [Entries], [UpdatedAt], [UpdatedBy])
+                SELECT [WorkspaceId], [Id], [Id], N'["IDENTITY: Al"]', '2026-01-01T00:00:00+00:00', 1 FROM [dbo].[Peers];
             """);
         var deployer = Deployer(connectionString);
 
@@ -911,7 +914,9 @@ public sealed partial class SqlMembershipWindowTests(SqlServerFixture fixture)
                     .Select(item => (Value: (string)item.Attribute("Value")!, Type: (string)item.Attribute("Type")!))
                     .ToList());
         operations.Keys.ShouldBe(["Alter", "Create"], ignoreOrder: true);
-        operations["Alter"].ShouldBe([("[dbo].[SessionPeers]", "SqlTable"), ("[dbo].[Sessions]", "SqlTable")], ignoreOrder: true);
+        operations["Alter"].ShouldBe(
+            [("[dbo].[PeerCards]", "SqlTable"), ("[dbo].[SessionPeers]", "SqlTable"), ("[dbo].[Sessions]", "SqlTable")],
+            ignoreOrder: true);
         operations["Create"].ShouldBe(
             [
                 ("[dbo].[CK_SessionPeerWindows_FromSeq]", "SqlCheckConstraint"),
@@ -925,6 +930,13 @@ public sealed partial class SqlMembershipWindowTests(SqlServerFixture fixture)
 
         (await deployer.DeployAsync(DeployApproval.AutoSafeOnly, allowDataLoss: false, adoptUnstamped: false, Ct)).Applied.ShouldBeTrue();
 
+        (await SchemaTestSql.ScalarAsync<int>(
+            connectionString,
+            """
+            SELECT COUNT(*) FROM [dbo].[PeerCards]
+            WHERE [Entries] = N'["IDENTITY: Al"]' AND [UpdatedAt] = '2026-01-01T00:00:00+00:00' AND [UpdatedBy] = 1
+              AND [EntrySources] IS NULL
+            """)).ShouldBe(1);
         (await SchemaTestSql.ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM [dbo].[Workspaces] WHERE [Name] = N'kept'")).ShouldBe(1);
         (await SchemaTestSql.ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM [dbo].[Sessions] WHERE [Name] = N'old' AND [MembershipFenceSeq] IS NULL")).ShouldBe(1);
         // The legacy membership survives with its interval intact; the added Legacy* columns are nullable and unset.

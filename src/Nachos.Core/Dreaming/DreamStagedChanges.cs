@@ -7,14 +7,18 @@ namespace Nachos.Core.Dreaming;
 /// (<see cref="ToCommit"/>). A model's call reaches storage only through it.
 /// </summary>
 /// <remarks>
-/// It never holds a conclusion both staged for deletion and cited as evidence (a deletion's replacement or a card source)
+/// It never holds a conclusion both staged for deletion and cited as evidence (a new conclusion's source, a deletion's replacement or a card
+/// source)
 /// in this run: the commit's support cascade would otherwise take the evidence with the deletion (dream-evidence@2). Not
 /// thread-safe: the agent loop invokes one tool at a time.
 /// </remarks>
 public sealed class DreamStagedChanges
 {
     private readonly List<NewConclusion> _created = [];
-    private readonly List<string> _tombstoned = [];
+    private readonly List<DreamTombstone> _tombstones = [];
+    // What the staged card rests on; a later card replaces both.
+    private string[] _cardSourceIds = [];
+    private IReadOnlyDictionary<string, IReadOnlyList<string>> _cardEntrySources = CardProvenance.None;
     // Every conclusion cited in this run, including by a card a later call replaced: what it supported may still be staged.
     private readonly HashSet<string> _cited = new(StringComparer.Ordinal);
 
@@ -22,15 +26,34 @@ public sealed class DreamStagedChanges
     public IReadOnlyList<NewConclusion> Created => _created;
 
     /// <summary>The public ids of the conclusions to tombstone, each once, in the order they were staged.</summary>
-    public IReadOnlyList<string> TombstonedConclusionIds => _tombstoned;
+    public IReadOnlyList<string> TombstonedConclusionIds => [.. _tombstones.Select(t => t.ConclusionId)];
+
+    /// <summary>How many staged deletions name <paramref name="replacementId"/> as their replacement.</summary>
+    public int TargetsReplacedBy(string replacementId) =>
+        _tombstones.Count(t => string.Equals(t.ReplacedById, replacementId, StringComparison.Ordinal));
+
+    /// <summary>Whether the run's input budget ended its tool rounds, so what is staged may be incomplete.</summary>
+    public bool InputExhausted { get; private set; }
+
+    /// <summary>Records that the input budget ran out.</summary>
+    public void ExhaustInput() => InputExhausted = true;
 
     /// <summary>The whole card the run proposes, or null when no tool changed it.</summary>
     public IReadOnlyList<string>? CardEntries { get; private set; }
 
+    /// <summary>How many entries of the card the run started from the staged card leaves out or changes.</summary>
+    public int CardEntriesRemoved { get; private set; }
+
+    /// <summary>How many of <see cref="CardEntriesRemoved"/> had lost their evidence.</summary>
+    public int CardEntriesRemovedForLostEvidence { get; internal set; }
+
+    /// <summary>The conclusions the run listed as justifying those removals; none for a removal that needs no list.</summary>
+    public IReadOnlyList<string> CardRemovalSourceIds { get; internal set; } = [];
+
     /// <summary>Stages <paramref name="conclusions"/> for creation, after those staged before.</summary>
     /// <exception cref="ArgumentException">
     /// A conclusion is not one a dream creates: its level is explicit, or it has fewer sources than its level needs (two
-    /// distinct for an inductive one, one otherwise).
+    /// distinct for an inductive one, one otherwise), or a source is staged for deletion. Nothing is staged.
     /// </exception>
     public void Create(IReadOnlyList<NewConclusion> conclusions)
     {
@@ -51,35 +74,39 @@ public sealed class DreamStagedChanges
             }
         }
 
+        string[] sources = [.. conclusions.SelectMany(c => c.SourceIds)];
+        RequireNotTombstoned(sources, nameof(conclusions));
         _created.AddRange(conclusions);
+        _cited.UnionWith(sources);
     }
 
-    /// <summary>The public ids of every conclusion this run cited as a replacement or a card source, in any call.</summary>
+    /// <summary>The public ids of every conclusion this run cited as a source, a replacement or a card source, in any call.</summary>
     public IReadOnlySet<string> CitedConclusionIds => _cited;
 
     /// <summary>
-    /// Stages the conclusions <paramref name="ids"/> for tombstoning, and cites <paramref name="replacements"/>, the
-    /// conclusions that replace them; an id staged before is not staged twice.
+    /// Stages <paramref name="tombstones"/> and cites their replacements; a conclusion staged before is not staged twice,
+    /// and keeps its first replacement.
     /// </summary>
     /// <exception cref="ArgumentException">
-    /// An id is cited in this run, or among <paramref name="replacements"/>; or a replacement is staged for deletion. Nothing
-    /// is staged.
+    /// A target is cited in this run or is a replacement of this call; or a replacement is staged for deletion. Nothing is
+    /// staged.
     /// </exception>
-    public void Tombstone(IReadOnlyList<string> ids, IReadOnlyCollection<string> replacements)
+    public void Tombstone(IReadOnlyList<DreamTombstone> tombstones)
     {
-        ArgumentNullException.ThrowIfNull(ids);
-        ArgumentNullException.ThrowIfNull(replacements);
-        if (ids.FirstOrDefault(id => _cited.Contains(id) || replacements.Contains(id, StringComparer.Ordinal)) is { } cited)
+        ArgumentNullException.ThrowIfNull(tombstones);
+        string[] replacements = [.. tombstones.Select(t => t.ReplacedById)];
+        if (tombstones.FirstOrDefault(t => _cited.Contains(t.ConclusionId) || replacements.Contains(t.ConclusionId, StringComparer.Ordinal))
+            is { } cited)
         {
-            throw new ArgumentException($"Conclusion '{cited}' is cited in this run and cannot be deleted.", nameof(ids));
+            throw new ArgumentException($"Conclusion '{cited.ConclusionId}' is cited in this run and cannot be deleted.", nameof(tombstones));
         }
 
-        RequireNotTombstoned(replacements, nameof(replacements));
-        foreach (var id in ids)
+        RequireNotTombstoned(replacements, nameof(tombstones));
+        foreach (var tombstone in tombstones)
         {
-            if (!_tombstoned.Contains(id, StringComparer.Ordinal))
+            if (!IsTombstoned(tombstone.ConclusionId))
             {
-                _tombstoned.Add(id);
+                _tombstones.Add(tombstone);
             }
         }
 
@@ -95,34 +122,50 @@ public sealed class DreamStagedChanges
     {
         ArgumentNullException.ThrowIfNull(partialReasons);
         return new DreamCommit(
-            [.. _created], [.. _tombstoned], CardEntries, expectedCardUpdatedAt, phase, [.. partialReasons], complete);
+            [.. _created], [.. _tombstones], CardEntries, expectedCardUpdatedAt, phase, [.. partialReasons], complete)
+        {
+            CardSourceIds = [.. _cardSourceIds],
+            CardEntrySources = _cardEntrySources,
+        };
     }
 
     /// <summary>
     /// Replaces the staged card with <paramref name="entries"/>, and cites <paramref name="sourceIds"/>, the conclusions its
-    /// entries rest on; a later call replaces the card again.
+    /// entries newly rest on; <paramref name="entrySources"/> says which entry rests on which. A later call replaces the card
+    /// again.
     /// </summary>
     /// <exception cref="ArgumentException">
     /// <paramref name="entries"/> breaks <see cref="PeerCardPolicy"/>, or a source is staged for deletion. Nothing is staged.
     /// </exception>
-    public void SetCard(IReadOnlyList<string> entries, IReadOnlyCollection<string> sourceIds)
+    public void SetCard(
+        IReadOnlyList<string> entries,
+        IReadOnlyCollection<string> sourceIds,
+        IReadOnlyList<string>? existing = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? entrySources = null)
     {
         ArgumentNullException.ThrowIfNull(entries);
         ArgumentNullException.ThrowIfNull(sourceIds);
-        if (PeerCardPolicy.Validate(entries) is { } reason)
+        if (PeerCardPolicy.Validate(entries, existing) is { } reason)
         {
             throw new ArgumentException($"The card breaks the peer card policy: {reason}", nameof(entries));
         }
 
         RequireNotTombstoned(sourceIds, nameof(sourceIds));
         CardEntries = [.. entries];
+        CardEntriesRemoved = existing?.Distinct(StringComparer.Ordinal).Count(entry => !entries.Contains(entry, StringComparer.Ordinal)) ?? 0;
+        CardRemovalSourceIds = [];
+        CardEntriesRemovedForLostEvidence = 0;
+        _cardEntrySources = entrySources ?? CardProvenance.None;
+        _cardSourceIds = [.. sourceIds.Distinct(StringComparer.Ordinal)];
         _cited.UnionWith(sourceIds);
     }
+
+    private bool IsTombstoned(string id) => _tombstones.Exists(t => string.Equals(t.ConclusionId, id, StringComparison.Ordinal));
 
     /// <exception cref="ArgumentException">One of <paramref name="evidence"/> is staged for deletion.</exception>
     private void RequireNotTombstoned(IReadOnlyCollection<string> evidence, string parameterName)
     {
-        if (evidence.FirstOrDefault(id => _tombstoned.Contains(id, StringComparer.Ordinal)) is { } staged)
+        if (evidence.FirstOrDefault(IsTombstoned) is { } staged)
         {
             throw new ArgumentException($"Conclusion '{staged}' is staged for deletion and cannot be cited.", parameterName);
         }

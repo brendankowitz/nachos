@@ -15,6 +15,9 @@ public static class DialecticTelemetry
     /// <summary>The request was answered with content (text or a validated JSON object).</summary>
     public const string Answered = "answered";
 
+    /// <summary>The text answer was cut at the model's output limit and returned as far as it got.</summary>
+    public const string Truncated = "truncated";
+
     /// <summary>Nothing was read, so the answer is <c>content: null</c> (D7).</summary>
     public const string NothingRead = "nothing_read";
 

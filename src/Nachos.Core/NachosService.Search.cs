@@ -60,6 +60,7 @@ public sealed partial class NachosService
             throw Invalid(["body", "query"], "Input should be a valid string", "string_type");
         }
 
+        CheckQueryLength(query, "body", "query");
         CheckCount(limit, "body", "limit");
         var filter = FilterParser.Parse(filters, ResourceKind.Message);
         var found = await search.SearchAsync(new MessageSearchRequest(workspaceId, scope, filter), query, limit, policy, ct)
