@@ -73,7 +73,7 @@ public sealed partial class ConclusionService(
         ArgumentNullException.ThrowIfNull(policy);
         if (string.IsNullOrWhiteSpace(query))
         {
-            // No rows, but a workspace that does not exist is still said to be missing, as with any other query.
+            // No rows, but a workspace that does not exist is still said to be missing.
             _ = await store.Workspaces.GetAsync(workspaceName, ct).ConfigureAwait(false)
                 ?? throw new NotFoundException($"Workspace '{workspaceName}' not found.");
             return [];

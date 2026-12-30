@@ -91,6 +91,16 @@ public sealed class HybridSearchTests
     }
 
     [Fact]
+    public async Task AQueryWithoutWords_IsStillRankedByItsVector()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        f.Embeddings.Vectors["!!!"] = FlakyEmbeddingGenerator.Axis(0);
+        await f.PostAsync("alice", "tea", vector: FlakyEmbeddingGenerator.Axis(0));
+
+        (await SessionSearchAsync(f, "!!!")).ShouldBe(["tea"]);
+    }
+
+    [Fact]
     public async Task BlankQuery_ReturnsEmpty_WithoutEmbedding()
     {
         using var f = await new MemoryFixture().SeedAsync();
