@@ -243,7 +243,9 @@ public sealed class EvalHostTests
         // and only once the services started before the faulted one have stopped too.
         using var test = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var startedFirst = new SlowToStopService(onStopping: () => { });
-        var faulting = new FaultingService();
+        // With no work to wait for, the host stops its services at once, which could cancel this work before it faults;
+        // so its start returns only once it has.
+        var faulting = new FaultingService(faultsBeforeStartReturns: true);
         var host = EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
         {
             nachos.UseFakeAI();
@@ -521,12 +523,47 @@ public sealed class EvalHostTests
         }
     }
 
+    /// <summary>
+    /// A background service whose start returns only once its work has been entered. .NET runs all of
+    /// <c>ExecuteAsync</c> on the thread pool, so a host with nothing to wait for could otherwise stop the service, and
+    /// cancel its work, before any of it had run.
+    /// </summary>
+    private abstract class RunningService : BackgroundService
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async Task StartAsync(CancellationToken cancellationToken)
+        {
+            await base.StartAsync(cancellationToken).ConfigureAwait(false);
+            // A start whose token is already cancelled never runs the work.
+            await Task.WhenAny(_entered.Task, ExecuteTask!).ConfigureAwait(false);
+        }
+
+        protected sealed override Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            var work = RunAsync(stoppingToken);
+            _entered.TrySetResult();
+            return work;
+        }
+
+        protected abstract Task RunAsync(CancellationToken stoppingToken);
+    }
+
     /// <summary>A service whose work faults soon after it starts, before it is asked to stop, as a worker's bad wait would.</summary>
-    private sealed class FaultingService : BackgroundService
+    private sealed class FaultingService(bool faultsBeforeStartReturns = false) : RunningService
     {
         private volatile bool _disposed;
 
         public bool Disposed => _disposed;
+
+        public override async Task StartAsync(CancellationToken cancellationToken)
+        {
+            await base.StartAsync(cancellationToken).ConfigureAwait(false);
+            if (faultsBeforeStartReturns)
+            {
+                await ExecuteTask!.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+        }
 
         public override void Dispose()
         {
@@ -534,7 +571,7 @@ public sealed class EvalHostTests
             base.Dispose();
         }
 
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        protected override async Task RunAsync(CancellationToken stoppingToken)
         {
             // Past the start, so the fault is the work's rather than the start's; then a wait longer than Task.Delay allows,
             // as a reconciler configured with a 50-day interval makes.
@@ -544,7 +581,7 @@ public sealed class EvalHostTests
     }
 
     /// <summary>A service whose work waits for its stopping token and lets the cancellation escape, as most do.</summary>
-    private sealed class CancelledOnStopService : BackgroundService
+    private sealed class CancelledOnStopService : RunningService
     {
         private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private volatile bool _disposed;
@@ -559,7 +596,7 @@ public sealed class EvalHostTests
             base.Dispose();
         }
 
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        protected override async Task RunAsync(CancellationToken stoppingToken)
         {
             _started.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(false);
@@ -567,7 +604,7 @@ public sealed class EvalHostTests
     }
 
     /// <summary>A service whose work ignores its stopping token and runs until <see cref="Finish"/>.</summary>
-    private sealed class StuckService : BackgroundService
+    private sealed class StuckService : RunningService
     {
         private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private volatile bool _disposed;
@@ -582,14 +619,14 @@ public sealed class EvalHostTests
             base.Dispose();
         }
 
-        protected override Task ExecuteAsync(CancellationToken stoppingToken) => _finished.Task;
+        protected override Task RunAsync(CancellationToken stoppingToken) => _finished.Task;
     }
 
     /// <summary>
     /// A service that calls <paramref name="onStopping"/> once asked to stop, then takes a while to finish, as a worker
     /// handler finishing its unit does; it records being disposed before it finished.
     /// </summary>
-    private sealed class SlowToStopService(Action onStopping) : BackgroundService
+    private sealed class SlowToStopService(Action onStopping) : RunningService
     {
         private volatile bool _stopped;
         private volatile bool _disposedWhileRunning;
@@ -604,7 +641,7 @@ public sealed class EvalHostTests
             base.Dispose();
         }
 
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        protected override async Task RunAsync(CancellationToken stoppingToken)
         {
             await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             _stopped = true;
