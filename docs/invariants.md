@@ -573,7 +573,7 @@ Scopes are not built yet. This covers representations, workspace search, session
 ### INV-22: A host checks at startup that its embedding model is the one the database records, and does not keep running after a mismatch.
 
 Vectors of different models must not be compared. A mismatch fails startup. If the database cannot be reached at startup,
-nothing is embedded until the check has passed, and a mismatch then stops the host. Until then, background work waits, and a
+no stored text or query is embedded until the check has passed, and a mismatch then stops the host. Until then, background work waits, and a
 request that needs an embedding of its query gets 503. See
 [ADR-0009](adr/adr-0009-one-embedding-model-per-database.md).
 

@@ -322,7 +322,7 @@ The [Architecture](https://brendankowitz.github.io/nachos/architecture/) page ha
 | [`Nachos.DataLayer.InMemory`](src/DataLayer/Nachos.DataLayer.InMemory) | Non-durable provider for tests and development. |
 | [`Nachos.DataLayer.SqlServer`](src/DataLayer/Nachos.DataLayer.SqlServer) | SQL Server provider and the `SchemaDeployer`. |
 | [`Nachos.DataLayer.SqlServer.Database`](src/DataLayer/Nachos.DataLayer.SqlServer.Database) and [`.Sql2025`](src/DataLayer/Nachos.DataLayer.SqlServer.Database.Sql2025) | Database projects that own the DDL and produce the embedded dacpacs. |
-| [`Nachos.Api`](src/Nachos.Api) | ASP.NET Core minimal API for `/v3`, authentication and idempotency. |
+| [`Nachos.Api`](src/Nachos.Api) | ASP.NET Core minimal API for `/v3`, the MCP endpoint `/mcp`, authentication and idempotency. |
 | [`Nachos.Mcp`](src/Nachos.Mcp) | The MCP tools, served by the API at `/mcp` and by the CLI over stdio. |
 | [`Nachos.Client`](src/Nachos.Client) | HTTP implementation of `INachosClient`. |
 | [`Nachos.Cli`](src/Nachos.Cli) | The `nachos` command line: bootstrap tooling and the stdio MCP server. |
@@ -345,7 +345,7 @@ A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScr
 
 ## Third-party licenses
 
-[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime, `Microsoft.SqlServer.Types`, the tokenizer and its Unicode 16.0.0 data, and the MCP C# SDK with its license text. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime, `Microsoft.SqlServer.Types`, the tokenizer and its Unicode 16.0.0 data, and the MCP C# SDK with its license text, among others. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
 
 ## Roadmap
 
