@@ -146,7 +146,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
         var from = _profileNames[failedAttempt];
         var to = _profileNames[failedAttempt + 1];
         var status = ProviderFailure.StatusOf(exception);
-        LogFallback(_logger, exception, from, exception.GetType().Name, status, to);
+        LogFallback(_logger, from, FailureTypes.Of(exception), status, to, FailureTypes.FramesOf(exception));
         AgentCallTags.InvocationSpan()?.AddEvent(new ActivityEvent("nachos.llm.fallback", tags: new ActivityTagsCollection
         {
             ["nachos.llm.from_profile"] = from,
@@ -156,6 +156,6 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
         }));
     }
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Chat profile {FromProfile} failed with {ExceptionType} (status {Status}); falling back to {ToProfile}.")]
-    private static partial void LogFallback(ILogger logger, Exception exception, string fromProfile, string exceptionType, int? status, string toProfile);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Chat profile {FromProfile} failed with {Failure} (status {Status}); falling back to {ToProfile}.\n{Frames}")]
+    private static partial void LogFallback(ILogger logger, string fromProfile, string failure, int? status, string toProfile, string frames);
 }

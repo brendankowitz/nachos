@@ -301,6 +301,23 @@ public sealed partial class SummarizerService : IWorkHandler
             [new ChatMessage(ChatRole.System, system), new ChatMessage(ChatRole.User, input)],
             options,
             ct).ConfigureAwait(false);
+        // A cut answer reads as a whole summary, and the next one would build on it. Failing keeps the prior summary and
+        // its coverage, so the next due one covers the same messages.
+        var summary = $"{kind} summary of session '{sessionName}' in workspace '{workspaceName}'";
+        if (response.FinishReason == ChatFinishReason.Length)
+        {
+            var option = kind == SummaryKind.Short ? nameof(SummaryOptions.MaxTokensShort) : nameof(SummaryOptions.MaxTokensLong);
+            throw new InvalidOperationException(
+                $"The summarizer model's {summary} was cut off at the output limit. Raise Nachos:Summary:{option} " +
+                $"(now {maxOutputTokens}); the unit will be retried.");
+        }
+
+        if (response.FinishReason == ChatFinishReason.ContentFilter)
+        {
+            throw new InvalidOperationException(
+                $"The model provider's content filter cut off the summarizer model's {summary}; the unit will be retried.");
+        }
+
         var text = response.Text.Trim();
         return text.Length > 0
             ? text

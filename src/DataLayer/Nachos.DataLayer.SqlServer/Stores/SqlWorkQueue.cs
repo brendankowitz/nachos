@@ -16,11 +16,12 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// <summary>The fenced work queue over <c>dbo.WorkItems</c> and <c>dbo.WorkUnitLeases</c> (spec §10.3).</summary>
 /// <remarks>
 /// <para>
-/// <b>Leases.</b> A unit's <c>WorkUnitLeases</c> row is never deleted, so its <c>FencingToken</c> only grows. A lease is
-/// held while the row carries its owner and token. Completing, failing or releasing it ends the lease by moving the token past the lease's
-/// and the expiry to <see cref="DateTimeOffset.MinValue"/>: the released lease no longer matches, and the unit is free.
+/// <b>Leases.</b> A lease is held while the unit's <c>WorkUnitLeases</c> row carries its owner and token. Completing,
+/// failing or releasing it, or a deletion that fences it, deletes the row, so no row outlives the names in its key.
+/// Tokens come from <c>FencingTokens</c>, so a unit's next token is greater than every earlier one all the same; one is
+/// taken only while the unit's row is held, or a slower claimer could store an older token over a newer lease's.
 /// Expired means the clock is strictly past <c>ExpiresAt</c>; an expired row keeps proving its lease until another owner
-/// takes it with the single-statement reclaim <c>UPDATE … SET FencingToken = FencingToken + 1 … WHERE ExpiresAt &lt; @now</c>.
+/// reclaims it, or until it has been expired for <see cref="AbandonedAfter"/> and is pruned.
 /// </para>
 /// <para>
 /// <b>Claim</b>, normative (spec §10.3), under <c>READ COMMITTED</c> with read committed snapshot ON:
@@ -41,8 +42,9 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// (<see cref="WriteAdmission.AdmitWorkerAsync"/>: the workspace row, then session rows in <c>Id</c> order); then work
 /// items, then collections or summaries, then conclusions. Deletion acceptance takes parent rows but never a lease row, so
 /// it cannot close a cycle with a commit. A deletion job step (<see cref="SqlDeletionStore"/>) takes its own lease row and
-/// every lease row it fences before any parent row, so it never waits for a lease while holding a parent. A claim takes an item before the lease row but never waits for the
-/// lease row, so the two orders cannot form a cycle. Every item read and update seeks (<c>FORCESEEK</c>): a scan would
+/// every lease row it fences before any parent row, so it never waits for a lease while holding a parent. A claim takes an item before the lease row and skips a locked lease row;
+/// its insert can still wait for another claimer's uncommitted insert of the same key, and a deadlock that leads to is
+/// skipped like a lost race. Every item read and update seeks (<c>FORCESEEK</c>): a scan would
 /// lock other units' rows and deadlock with their claimers. A deadlock victim of anything else is skipped like a lost race.
 /// </para>
 /// </remarks>
@@ -297,9 +299,33 @@ internal sealed partial class SqlWorkQueue(SqlStoreRuntime runtime) : IWorkQueue
             total += pruned;
             if (pruned < SqlConclusionStore.PurgeBatch)
             {
-                return total;
+                break;
             }
         }
+
+        // What no lease's end removed: rows of holders that stopped without ending them, and the spent tokens.
+        await PruneInBatchesAsync(
+            db,
+            "DELETE TOP (@size) dbo.WorkUnitLeases WITH (READPAST, READCOMMITTEDLOCK) WHERE ExpiresAt < @cutoff",
+            Clamp.Subtract(runtime.Clock.GetUtcNow(), AbandonedAfter),
+            ct);
+        await PruneInBatchesAsync(db, "DELETE TOP (@size) dbo.FencingTokens WITH (READPAST, READCOMMITTEDLOCK)", null, ct);
+        return total;
+    }
+
+    private static readonly TimeSpan AbandonedAfter = TimeSpan.FromHours(24);
+
+    private static async Task PruneInBatchesAsync(NachosDbContext db, string delete, DateTimeOffset? cutoff, CancellationToken ct)
+    {
+        int pruned;
+        do
+        {
+            SqlParameter[] parameters = cutoff is { } before
+                ? [SqlParameters.Int("@size", SqlConclusionStore.PurgeBatch), SqlParameters.Time("@cutoff", before)]
+                : [SqlParameters.Int("@size", SqlConclusionStore.PurgeBatch)];
+            pruned = await db.Database.ExecuteSqlRawAsync(delete, parameters, ct);
+        }
+        while (pruned == SqlConclusionStore.PurgeBatch);
     }
 
     /// <remarks>One snapshot statement; due-ness is the claim's own (<see cref="DueUnitsQuery"/>).</remarks>
@@ -415,12 +441,14 @@ internal sealed partial class SqlWorkQueue(SqlStoreRuntime runtime) : IWorkQueue
         await transaction.CommitAsync(ct);
     }
 
-    /// <summary>Releases a held lease: its token no longer matches and the unit is free. The row stays, so tokens keep growing.</summary>
+    /// <summary>Releases a held lease: it no longer matches and the unit is free.</summary>
     internal static Task FreeLeaseAsync(NachosDbContext db, WorkLease lease, CancellationToken ct) =>
+        DeleteLeaseAsync(db, lease.WorkUnitKey, ct);
+
+    /// <summary>Ends whatever lease the unit has.</summary>
+    internal static Task DeleteLeaseAsync(NachosDbContext db, string workUnitKey, CancellationToken ct) =>
         db.Database.ExecuteSqlRawAsync(
-            "UPDATE dbo.WorkUnitLeases SET FencingToken = FencingToken + 1, ExpiresAt = @released WHERE WorkUnitKey = @key",
-            [SqlParameters.Time("@released", DateTimeOffset.MinValue), SqlParameters.Text("@key", lease.WorkUnitKey)],
-            ct);
+            "DELETE dbo.WorkUnitLeases WHERE WorkUnitKey = @key", [SqlParameters.Text("@key", workUnitKey)], ct);
 
     /// <summary>
     /// The predicate of a held lease over <see cref="LeaseKeys"/>. <c>Owner</c> uses the database collation, so it is
@@ -627,19 +655,17 @@ internal sealed partial class SqlWorkQueue(SqlStoreRuntime runtime) : IWorkQueue
             SqlParameters.Time("@now", now),
         ];
 
-        var reclaimed = await db.Database
-            .SqlQueryRaw<long>(
-                """
-                UPDATE dbo.WorkUnitLeases WITH (READPAST, READCOMMITTEDLOCK)
-                SET Owner = @owner, ExpiresAt = @expiresAt, FencingToken = FencingToken + 1
-                OUTPUT inserted.FencingToken AS [Value]
-                WHERE WorkUnitKey = @key AND ExpiresAt < @now
-                """,
-                Parameters())
-            .ToListAsync(ct);
-        if (reclaimed.Count == 1)
+        var reclaimed = await db.Database.ExecuteSqlRawAsync(
+            """
+            UPDATE dbo.WorkUnitLeases WITH (READPAST, READCOMMITTEDLOCK)
+            SET Owner = @owner, ExpiresAt = @expiresAt
+            WHERE WorkUnitKey = @key AND ExpiresAt < @now
+            """,
+            Parameters(),
+            ct);
+        if (reclaimed == 1)
         {
-            return reclaimed[0];
+            return await StampTokenAsync(db, workUnitKey, ct);
         }
 
         // A row that exists (held, or locked by its holder's commit) is seen here in the snapshot, without waiting for it.
@@ -653,22 +679,33 @@ internal sealed partial class SqlWorkQueue(SqlStoreRuntime runtime) : IWorkQueue
 
         try
         {
-            var inserted = await db.Database
-                .SqlQueryRaw<long>(
-                    """
-                    INSERT dbo.WorkUnitLeases (WorkUnitKey, Owner, ExpiresAt, FencingToken)
-                    OUTPUT inserted.FencingToken AS [Value]
-                    VALUES (@key, @owner, @expiresAt, 1)
-                    """,
-                    Parameters())
-                .ToListAsync(ct);
-            return inserted.Single();
+            await db.Database.ExecuteSqlRawAsync(
+                "INSERT dbo.WorkUnitLeases (WorkUnitKey, Owner, ExpiresAt, FencingToken) VALUES (@key, @owner, @expiresAt, 0)",
+                Parameters(),
+                ct);
         }
         catch (Exception ex) when (SqlErrors.IsUniqueViolation(ex))
         {
             return null;
         }
+
+        return await StampTokenAsync(db, workUnitKey, ct);
     }
+
+    /// <summary>Takes a new token and puts it on the lease row, which the caller's transaction holds.</summary>
+    private static async Task<long> StampTokenAsync(NachosDbContext db, string workUnitKey, CancellationToken ct) =>
+        (await db.Database
+            .SqlQueryRaw<long>(
+                """
+                DECLARE @token TABLE (Id bigint);
+                INSERT dbo.FencingTokens OUTPUT inserted.Id INTO @token DEFAULT VALUES;
+                UPDATE dbo.WorkUnitLeases SET FencingToken = (SELECT Id FROM @token)
+                OUTPUT inserted.FencingToken AS [Value]
+                WHERE WorkUnitKey = @key;
+                """,
+                SqlParameters.Text("@key", workUnitKey))
+            .ToListAsync(ct))
+        .Single();
 
     /// <summary>The bound of the <c>Owner nvarchar(128)</c> column, checked before the round trip.</summary>
     private static void RequireOwner(string owner)

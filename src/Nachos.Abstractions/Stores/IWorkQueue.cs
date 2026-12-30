@@ -102,7 +102,10 @@ public interface IWorkQueue
     /// <exception cref="NotFoundException">The workspace does not exist.</exception>
     Task<int> CountOutstandingAsync(string workspaceName, CancellationToken ct);
 
-    /// <summary>Deletes succeeded items completed at least <paramref name="retention"/> ago, in every workspace.</summary>
+    /// <summary>
+    /// Deletes succeeded items completed at least <paramref name="retention"/> ago, in every workspace. A store that keeps
+    /// lease state also drops what no lease's end removed.
+    /// </summary>
     /// <returns>How many items were deleted.</returns>
     Task<int> PruneSucceededAsync(TimeSpan retention, CancellationToken ct);
 }

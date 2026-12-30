@@ -323,11 +323,17 @@ public sealed class ChatEndpointTests : ChatApiTest
             JsonNode.Parse(text)!["detail"]!.GetValue<string>().ShouldBe("The model returned no usable answer.");
         }
 
-        // A permanent failure is an unexpected one, logged whole by the general handler.
-        if (status is 502 or 503)
+        // A permanent failure is an unexpected one; its log too names types and the provider's status only.
+        logs.Text.ShouldNotContain("canary");
+        logs.Text.ShouldContain($"Failure: {status switch
         {
-            logs.Text.ShouldNotContain("canary");
-            logs.Text.ShouldContain($"Failure: Nachos.Abstractions.{(status == 502 ? "ModelAnswerException" : "ServiceUnavailableException")}");
+            502 => "Nachos.Abstractions.ModelAnswerException",
+            503 => "Nachos.Abstractions.ServiceUnavailableException",
+            _ => "System.Net.Http.HttpRequestException",
+        }}");
+        if (status == 500)
+        {
+            logs.Text.ShouldContain("provider status: 400");
         }
     }
 

@@ -22,7 +22,7 @@ public sealed class CaptureOptionsXmlTests
         var before = ProductOutputs(root);
         before.ShouldNotBeEmpty();
 
-        // A version of its own gives the compile new inputs, so it cannot pass by being up to date.
+        // A version no earlier run used gives the compile new inputs, so it cannot pass by being up to date.
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
         {
             WorkingDirectory = root,
@@ -31,7 +31,7 @@ public sealed class CaptureOptionsXmlTests
         foreach (var argument in new[]
         {
             "msbuild", "eng/DocsGen/DocsGen.csproj", "-t:CaptureOptionsXml", $"-p:Configuration={Configuration}",
-            "-p:Version=0.0.1-capture-check", "-nr:false", "-v:quiet", "-nologo",
+            $"-p:Version=0.0.1-capture-{Guid.NewGuid():N}", "-nr:false", "-v:quiet", "-nologo",
         })
         {
             start.ArgumentList.Add(argument);
