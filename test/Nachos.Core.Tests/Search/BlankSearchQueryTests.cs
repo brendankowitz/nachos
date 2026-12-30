@@ -8,6 +8,7 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Core.Configuration;
 using Nachos.Core.Llm;
+using Nachos.Core.Memory;
 using Nachos.Core.Search;
 using Nachos.DataLayer.InMemory;
 using Nachos.Testing;
