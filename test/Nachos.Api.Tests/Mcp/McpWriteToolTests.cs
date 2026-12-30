@@ -105,6 +105,14 @@ public sealed class McpWriteToolTests
     [InlineData("conclusion_create", """{"workspace_id":"A","conclusions":[null]}""", "invalid: conclusions must not hold null.")]
     [InlineData("conclusion_create", """{"workspace_id":"A","conclusions":[{"content":"x","observer_id":"p1"}]}""", "invalid: observed_id must be")]
     [InlineData("conclusion_create", """{"workspace_id":"A","conclusions":[{"content":"x","observer_id":"p1","observed_id":null}]}""", "invalid: ")]
+    [InlineData("workspace_schedule_dream", """{"workspace_id":"A","dream_type":"OMNI","observer":"p1"}""", "invalid: dream_type must be omni or card_refresh.")]
+    [InlineData("workspace_schedule_dream", """{"workspace_id":"A","dream_type":null,"observer":"p1"}""", "invalid: ")]
+    [InlineData("workspace_schedule_dream", """{"workspace_id":"A","dream_type":"omni","observer":null}""", WrongForm)]
+    [InlineData("workspace_schedule_dream", """{"workspace_id":"A","dream_type":"card_refresh","observer":"p1","rebuild":"yes"}""", WrongForm)]
+    [InlineData("session_delete", """{"workspace_id":"A","session_id":""}""", "invalid: ")]
+    [InlineData("session_delete", """{"workspace_id":"A","session_id":null}""", WrongForm)]
+    [InlineData("conclusion_delete", """{"workspace_id":"A","conclusion_id":null}""", WrongForm)]
+    [InlineData("conclusion_delete", """{"workspace_id":"A"}""", WrongForm)]
     public async Task IllFormedArguments_AreTheCallersMistake_AndStoreNothing(string tool, string arguments, string error)
     {
         var logs = new LogCapture();
@@ -181,6 +189,44 @@ public sealed class McpWriteToolTests
         };
     }
 
+    [Fact]
+    public async Task ASessionBeingDeleted_IsShownAsNotActive_AndTakesNothing()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        for (var i = 0; i < 2; i++)
+        {
+            (await Call(host, "session_delete", """{"workspace_id":"A","session_id":"s1"}""")).GetProperty("structuredContent").GetRawText()
+                .ShouldBe("""{"workspace_id":"A","session_id":"s1","accepted":true}""");
+        }
+
+        (await Call(host, "session_list", """{"workspace_id":"A"}""")).GetProperty("structuredContent").GetProperty("sessions").EnumerateArray()
+            .Single(session => session.GetProperty("id").GetString() == "s1").GetProperty("is_active").GetBoolean().ShouldBeFalse();
+        Code(await Call(host, "message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}]}"""))
+            .ShouldStartWith("conflict: ");
+    }
+
+    [Fact]
+    public async Task ADream_IsCountedWhileItWaits_AndQueuedOnce()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var before = await Pending();
+        for (var i = 0; i < 2; i++)
+        {
+            (await Call(host, "workspace_schedule_dream", """{"workspace_id":"A","dream_type":"omni","observer":"p1"}"""))
+                .GetProperty("structuredContent").GetRawText()
+                .ShouldBe("""{"workspace_id":"A","dream_type":"omni","observer":"p1","observed":"p1","accepted":true}""");
+            (await Pending()).ShouldBe(before + 1);
+        }
+
+        host.Tools().Single(tool => tool.ProtocolTool.Name == "workspace_schedule_dream").ProtocolTool.InputSchema.GetProperty("properties")
+            .GetProperty("dream_type").GetProperty("enum").GetRawText().ShouldBe("""["omni","card_refresh"]""");
+
+        async Task<int> Pending() => (await Call(host, "workspace_queue_status", """{"workspace_id":"A"}"""))
+            .GetProperty("structuredContent").GetProperty("pending_work_units").GetInt32();
+    }
+
     [Theory]
     [InlineData("peer_create", "A peer that exists already is returned unchanged")]
     [InlineData("session_create", "A session that exists already is returned unchanged")]
@@ -190,6 +236,9 @@ public sealed class McpWriteToolTests
     [InlineData("peer_set_card", "Entries you leave out are gone")]
     [InlineData("message_add", "Repeating the call stores the messages twice, unless both calls have the same idempotency_key")]
     [InlineData("conclusion_create", "Repeating the call stores them again")]
+    [InlineData("session_delete", "it finishes later, in the background")]
+    [InlineData("conclusion_delete", "every conclusion that was reasoned only from it")]
+    [InlineData("workspace_schedule_dream", "costs tokens. It can add conclusions, delete conclusions and rewrite the peer card")]
     public void TheDescriptions_SayWhatACallDoes(string tool, string text)
     {
         using var host = McpHost.Create();

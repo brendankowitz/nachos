@@ -6,8 +6,10 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Server;
 using Nachos.Abstractions;
@@ -27,16 +29,23 @@ internal static class McpHost
 {
     internal const string Url = "/mcp";
 
-    /// <summary>A host whose <paramref name="probe"/> sees the HttpContext of every /v3 request, inner ones included.</summary>
+    /// <summary>
+    /// A host whose <paramref name="probe"/> sees the HttpContext of every /v3 request, inner ones included. It offers every
+    /// tool, those that are off by default too.
+    /// </summary>
     internal static AuthHost Create(Func<HttpContext, Task>? probe = null, OfflineEntra? entra = null, LogCapture? logs = null) => new()
     {
         Entra = entra,
+        ConfigurationOverride = Switches("true", "true"),
         ServicesOverride = services =>
         {
             if (probe is not null) services.AddSingleton<IAuthorizationHandler>(new Probe(probe));
             if (logs is not null) services.AddSingleton<ILoggerProvider>(logs);
         },
     };
+
+    internal static Action<IConfigurationBuilder> Switches(string? deletes, string? dreams) => configuration => configuration.AddInMemoryCollection(
+        new Dictionary<string, string?> { ["Nachos:Mcp:EnableDeletes"] = deletes, ["Nachos:Mcp:EnableDreams"] = dreams }.Where(entry => entry.Value is not null));
 
     /// <summary>Gives the tools a client whose every call has this outcome, whatever the store holds.</summary>
     internal static void AnswerToolsWith(this AuthHost host, Func<Task> outcome) => host.AnswerToolsWith(_ => outcome());
@@ -137,10 +146,10 @@ internal static class McpHost
     internal static StringContent CallContext(string session = "s1") => Rpc("tools/call",
         new { name = "session_get_context", arguments = new { workspace_id = "A", session_id = session } });
 
-    /// <summary>Every tool the host registers, for tests that must cover each one.</summary>
+    /// <summary>Every tool the host offers, before any is hidden from a caller.</summary>
     internal static McpServerTool[] Tools(this AuthHost host)
     {
-        McpServerTool[] tools = [.. host.Services.GetServices<McpServerTool>()];
+        McpServerTool[] tools = [.. host.Services.GetRequiredService<IOptions<McpServerOptions>>().Value.ToolCollection!];
         tools.ShouldNotBeEmpty();
         return tools;
     }
@@ -158,6 +167,8 @@ internal static class McpHost
                 "message_id" => seeded.Message1,
                 "conclusion_id" => seeded.Conclusion1,
                 "query" => "tea",
+                "dream_type" => "omni",
+                "observer" => "p1",
                 "peer_card" => new JsonArray("likes tea"),
                 "peer_ids" => new JsonArray("p1"),
                 "peers" => new JsonArray(new JsonObject { ["peer_id"] = "p1" }),

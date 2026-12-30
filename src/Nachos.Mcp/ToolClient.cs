@@ -33,4 +33,11 @@ public sealed class ToolClient(INachosClient client)
 
         static bool At(ValidationError error, string member) => error.Loc is ["body", string name] && name == member;
     }
+
+    /// <summary>The same for a request that is answered without a body.</summary>
+    internal Task CallAsync(Func<INachosClient, Task> call) => CallAsync(async c =>
+    {
+        await call(c).ConfigureAwait(false);
+        return true;
+    });
 }

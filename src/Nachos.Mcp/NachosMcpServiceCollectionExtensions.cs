@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
@@ -22,9 +23,30 @@ public static class NachosMcpServiceCollectionExtensions
     /// Call it after logging is registered. The host does not start if an <see cref="ILoggerFactory"/> is registered later,
     /// because that would replace the one that keeps request text out of the SDK's log entries; log providers may be.
     /// </summary>
-    public static IMcpServerBuilder AddNachosMcp(this IServiceCollection services)
+    /// <param name="services">The services of the host.</param>
+    /// <param name="configure">Turns on the tools that are off by default. A host can also configure <see cref="NachosMcpOptions"/> itself.</param>
+    public static IMcpServerBuilder AddNachosMcp(this IServiceCollection services, Action<NachosMcpOptions>? configure = null)
     {
         SdkLoggerFactory.Wrap(services);
+        if (configure is not null)
+        {
+            services.Configure(configure);
+        }
+
+        McpServerTool[] tools = [.. ToolMethods(typeof(AssemblyMarker).Assembly).Select(CreateTool)];
+        // A tool that is off is in no list of the server's, so the SDK answers for it as for any name it does not know. The
+        // collection is a new one each time, because a host may take tools out of the one it gets.
+        services.AddOptions<McpServerOptions>().Configure<IOptions<NachosMcpOptions>>((server, options) =>
+        {
+            server.ToolCollection = [];
+            foreach (var tool in tools)
+            {
+                if (tool.Metadata.OfType<OffByDefaultAttribute>().All(off => options.Value.Offers(off.Needed)))
+                {
+                    server.ToolCollection.Add(tool);
+                }
+            }
+        });
         return services.AddMcpServer(options =>
             {
                 options.ServerInfo = new Implementation
@@ -34,7 +56,6 @@ public static class NachosMcpServiceCollectionExtensions
                 };
                 options.ServerInstructions = Instructions;
             })
-            .WithTools(ToolMethods(typeof(AssemblyMarker).Assembly).Select(CreateTool))
             // The first filter is the outermost, so the result of the second one's refusal comes from the first.
             .WithRequestFilters(filters => filters.AddCallToolFilter(ToolErrors.Filter).AddCallToolFilter(ToolArguments.Filter));
     }

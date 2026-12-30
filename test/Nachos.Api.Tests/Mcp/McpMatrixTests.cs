@@ -336,6 +336,9 @@ public sealed partial class McpMatrixTests
         ["session_remove_peers"] = (true, true),
         ["message_add"] = (false, false),
         ["conclusion_create"] = (false, false),
+        ["session_delete"] = (true, true),
+        ["conclusion_delete"] = (true, true),
+        ["workspace_schedule_dream"] = (true, false),
     };
 
     [Fact]

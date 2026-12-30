@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using ModelContextProtocol.Client;
 using ModelContextProtocol;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Work;
 using Nachos.Abstractions.Contracts;
 using Nachos.Api.Tests.Auth;
 using Shouldly;
@@ -102,6 +103,29 @@ public sealed partial class McpMatrixTests
             """{"workspace_id":"A","conclusions":[{"content":"x","observer_id":"p1","observed_id":"missing"}]}"""),
         new("conclusion_create", No, new Rest("POST", A + "/conclusions", """{"conclusions":[{"content":"x","observer_id":"p1","observed_id":"p1","session_id":"deleting"}]}"""),
             """{"workspace_id":"A","conclusions":[{"content":"x","observer_id":"p1","observed_id":"p1","session_id":"deleting"}]}"""),
+
+        new("workspace_schedule_dream", Workspace, new Rest("POST", A + "/schedule_dream", """{"dream_type":"omni","observer":"p1"}"""),
+            """{"workspace_id":"A","dream_type":"omni","observer":"p1"}"""),
+        new("workspace_schedule_dream", Workspace, new Rest("POST", A + "/schedule_dream", """{"dream_type":"omni","observer":"p1"}"""),
+            """{"workspace_id":"A","dream_type":"omni","observer":"p1"}"""),
+        new("workspace_schedule_dream", Workspace, new Rest("POST", A + "/schedule_dream", """{"dream_type":"card_refresh","observer":"p1","observed":"p2","rebuild":true,"session_id":"s2"}"""),
+            """{"workspace_id":"A","dream_type":"card_refresh","observer":"p1","observed":"p2","rebuild":true,"session_id":"s2"}"""),
+        new("workspace_schedule_dream", No, new Rest("POST", A + "/schedule_dream", """{"dream_type":"omni","observer":"p1","rebuild":true}"""),
+            """{"workspace_id":"A","dream_type":"omni","observer":"p1","rebuild":true}"""),
+        new("workspace_schedule_dream", No, new Rest("POST", A + "/schedule_dream", """{"dream_type":"omni","observer":"missing"}"""),
+            """{"workspace_id":"A","dream_type":"omni","observer":"missing"}"""),
+        new("workspace_schedule_dream", No, new Rest("POST", A + "/schedule_dream", """{"dream_type":"omni","observer":"p1","session_id":"deleting"}"""),
+            """{"workspace_id":"A","dream_type":"omni","observer":"p1","session_id":"deleting"}"""),
+        new("workspace_schedule_dream", No, new Rest("POST", "/v3/workspaces/missing/schedule_dream", """{"dream_type":"omni","observer":"p1"}"""),
+            """{"workspace_id":"missing","dream_type":"omni","observer":"p1"}"""),
+
+        new("conclusion_delete", Workspace, new Rest("DELETE", A + "/conclusions/{c2}"), """{"workspace_id":"A","conclusion_id":"{c2}"}"""),
+        new("conclusion_delete", Workspace, new Rest("DELETE", A + "/conclusions/{c2}"), """{"workspace_id":"A","conclusion_id":"{c2}"}"""),
+        new("conclusion_delete", Workspace, new Rest("DELETE", A + "/conclusions/missing"), """{"workspace_id":"A","conclusion_id":"missing"}"""),
+
+        new("session_delete", Workspace, new Rest("DELETE", A + "/sessions/s1"), """{"workspace_id":"A","session_id":"s1"}"""),
+        new("session_delete", Workspace, new Rest("DELETE", A + "/sessions/s1"), """{"workspace_id":"A","session_id":"s1"}"""),
+        new("session_delete", No, new Rest("DELETE", A + "/sessions/missing"), """{"workspace_id":"A","session_id":"missing"}"""),
     ];
 
     [Theory]
@@ -149,6 +173,8 @@ public sealed partial class McpMatrixTests
             if (outcome != "ok") after.ShouldBe(before, name + ": what is refused changes nothing");
             before = after;
         }
+
+        await sides.Dreams();
     }
 
     /// <summary>An optional argument that changes what is stored, over REST and through the tool, when the call is made twice.</summary>
@@ -166,6 +192,18 @@ public sealed partial class McpMatrixTests
                 """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}]}"""),
             new("message_add", [], new Rest("POST", A + "/sessions/s1/messages", """{"messages":[{"peer_id":"p1","content":"x"}]}""", "key 1"),
                 """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}],"idempotency_key":"key 1"}""")),
+        ("observed", new("workspace_schedule_dream", [], new Rest("POST", A + "/schedule_dream", """{"dream_type":"card_refresh","observer":"p1"}"""),
+                """{"workspace_id":"A","dream_type":"card_refresh","observer":"p1"}"""),
+            new("workspace_schedule_dream", [], new Rest("POST", A + "/schedule_dream", """{"dream_type":"card_refresh","observer":"p1","observed":"p2"}"""),
+                """{"workspace_id":"A","dream_type":"card_refresh","observer":"p1","observed":"p2"}""")),
+        ("rebuild", new("workspace_schedule_dream", [], new Rest("POST", A + "/schedule_dream", """{"dream_type":"card_refresh","observer":"p1"}"""),
+                """{"workspace_id":"A","dream_type":"card_refresh","observer":"p1"}"""),
+            new("workspace_schedule_dream", [], new Rest("POST", A + "/schedule_dream", """{"dream_type":"card_refresh","observer":"p1","rebuild":true}"""),
+                """{"workspace_id":"A","dream_type":"card_refresh","observer":"p1","rebuild":true}""")),
+        ("session_id", new("workspace_schedule_dream", [], new Rest("POST", A + "/schedule_dream", """{"dream_type":"card_refresh","observer":"p1"}"""),
+                """{"workspace_id":"A","dream_type":"card_refresh","observer":"p1"}"""),
+            new("workspace_schedule_dream", [], new Rest("POST", A + "/schedule_dream", """{"dream_type":"card_refresh","observer":"p1","session_id":"s2"}"""),
+                """{"workspace_id":"A","dream_type":"card_refresh","observer":"p1","session_id":"s2"}""")),
     ];
 
     [Fact]
@@ -183,7 +221,7 @@ public sealed partial class McpMatrixTests
             await using var sides = await Sides.Create();
             await using var mcp = await sides.Tool.Connect(AuthHost.Key("admin"));
             for (var i = 0; i < 2; i++) (await sides.Make(call, AuthHost.Key("admin"), mcp, [call.Tool])).Outcome.ShouldBe("ok");
-            return await sides.State(call.Arguments);
+            return await sides.State(call.Arguments) + await sides.Dreams();
         }
     }
 
@@ -257,6 +295,31 @@ public sealed partial class McpMatrixTests
             var written = await Alike(tool, await Stored(tool));
             written.ShouldBe(await Alike(rest, await Stored(rest)), because);
             return written;
+        }
+
+        /// <summary>
+        /// What each queued dream will do, which no route tells and which must be the same on both sides. Takes the dreams off
+        /// the queue.
+        /// </summary>
+        internal async Task<string> Dreams()
+        {
+            var queued = await Taken(tool);
+            queued.ShouldBe(await Taken(rest));
+            return queued;
+
+            static async Task<string> Taken(AuthHost host)
+            {
+                var policy = new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Dream] = WorkBatchPolicy.Immediate };
+                var taken = new List<string>();
+                while (await host.Store.WorkQueue.TryAcquireAsync("test", policy, TimeSpan.FromMinutes(5), default) is { } lease)
+                {
+                    taken.AddRange(lease.Items.Select(item => new JsonObject(item.Payload.Where(entry => entry.Key != "enqueued_at")
+                        .Select(entry => KeyValuePair.Create(entry.Key, entry.Value?.DeepClone()))).ToJsonString()));
+                    await host.Store.WorkQueue.CompleteAsync(lease, default);
+                }
+
+                return string.Join('\n', taken);
+            }
         }
 
         public async ValueTask DisposeAsync()

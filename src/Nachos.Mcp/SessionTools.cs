@@ -145,4 +145,18 @@ internal sealed class SessionTools(ToolClient client)
         await client.CallAsync(c => c.RemoveSessionPeersAsync(workspace_id, session_id, peer_ids, cancellationToken)).ConfigureAwait(false);
         return ToolResult.Success(new JsonObject { ["workspace_id"] = workspace_id, ["session_id"] = session_id });
     }
+
+    [McpServerTool(Name = "session_delete", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
+    [RestRoute("DELETE", Routes.Session)]
+    [OffByDefault(ToolSwitch.Deletes)]
+    [IfUnanswered("session_list shows the session as not active once its deletion is accepted, and no longer when it is finished. Repeating the call changes nothing more.")]
+    [Description("Deletes a session for good, with its messages, its summaries and the conclusions that belong to it. The result says that the deletion was accepted; it finishes later, in the background. From then on nothing can be written to the session, and until it is finished session_list still shows it, as not active.")]
+    public async Task<CallToolResult> SessionDeleteAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The session id.")] string session_id,
+        CancellationToken cancellationToken = default)
+    {
+        await client.CallAsync(c => c.DeleteSessionAsync(workspace_id, session_id, cancellationToken)).ConfigureAwait(false);
+        return ToolResult.Success(new() { ["workspace_id"] = workspace_id, ["session_id"] = session_id, ["accepted"] = true });
+    }
 }

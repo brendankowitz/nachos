@@ -346,7 +346,8 @@ public sealed class McpDispatchTests
         using var host = McpHost.Create(logs: logs);
         var damage = CorruptStore.AddTo(host);
         var seeded = await host.SeedAll();
-        foreach (var tool in host.Tools())
+        // Those that delete come last: the others need what is there.
+        foreach (var tool in host.Tools().OrderBy(tool => tool.ProtocolTool.Name.EndsWith("_delete", StringComparison.Ordinal)))
         {
             damage.Text = null;
             (await Call(tool)).ShouldNotContain("\"isError\":true");

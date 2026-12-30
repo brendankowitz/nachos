@@ -78,7 +78,9 @@ public sealed class McpLostAnswerTests
     public void EveryToolThatChangesSomething_HasALargeAnswer()
     {
         using var host = McpHost.Create();
-        LargeAnswers.Keys.ShouldBe(Changing(host).Select(tool => tool.ProtocolTool.Name), ignoreOrder: true);
+        // The others are answered without a body.
+        LargeAnswers.Keys.Concat(["session_delete", "conclusion_delete", "workspace_schedule_dream"])
+            .ShouldBe(Changing(host).Select(tool => tool.ProtocolTool.Name), ignoreOrder: true);
     }
 
     private static IEnumerable<McpServerTool> Changing(AuthHost host) =>
@@ -162,7 +164,8 @@ public sealed class McpLostAnswerTests
             detail.ShouldContain("The change may have been made", Case.Sensitive, name);
             detail.ShouldNotContain("ry again", Case.Sensitive, name);
             detail.ShouldNotContain("will fail again", Case.Sensitive, name);
-            detail.ShouldContain(tool.ProtocolTool.Annotations.IdempotentHint == true ? "changes nothing more" : "twice", Case.Insensitive, name);
+            detail.ShouldContain(tool.ProtocolTool.Annotations.IdempotentHint == true ? "changes nothing more"
+                : name == "workspace_schedule_dream" ? "queues nothing more until then, and another dream after that" : "twice", Case.Insensitive, name);
             // The tool it names to check with is one there is.
             var others = host.Tools().Where(other => other.ProtocolTool.Annotations!.ReadOnlyHint == true).Select(other => other.ProtocolTool.Name);
             others.ShouldContain(other => detail.Contains(other, StringComparison.Ordinal), name);

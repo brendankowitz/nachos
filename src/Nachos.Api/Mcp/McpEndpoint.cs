@@ -21,6 +21,8 @@ internal static class McpEndpoint
         services.AddScoped(provider => new ToolClient(new NachosHttpClient(
             new HttpClient(provider.GetRequiredService<InProcessHandler>(), disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan },
             new NachosClientOptions { BaseAddress = new Uri("http://localhost/") })));
+        // A value that is not a boolean stops the start.
+        services.AddOptions<NachosMcpOptions>().BindConfiguration("Nachos:Mcp").ValidateOnStart();
         services.AddNachosMcp().WithHttpTransport(options =>
         {
             // GHSA-x863-g495-4cjc concerns servers that keep sessions, and it is inconsistent about which version fixes it, so

@@ -219,7 +219,8 @@ public sealed class McpLongResultTests
         using var host = McpHost.Create();
         // An overview is a few numbers; ToolResultTests has the long parts of a session's context. The others give ids, at most a time.
         Cases.Select(entry => entry.Tool).Distinct().Concat(["workspace_inspect", "session_get_context",
-                "peer_create", "peer_set_card", "session_create", "session_add_peers", "session_remove_peers"])
+                "peer_create", "peer_set_card", "session_create", "session_add_peers", "session_remove_peers",
+                "session_delete", "conclusion_delete", "workspace_schedule_dream"])
             .ShouldBe(host.Tools().Select(tool => tool.ProtocolTool.Name), ignoreOrder: true);
     }
 }
