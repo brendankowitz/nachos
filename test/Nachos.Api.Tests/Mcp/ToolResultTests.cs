@@ -111,6 +111,23 @@ public sealed class ToolResultTests
         Lost(json).ShouldBe($"{name}:{100 - ids.Length} {name}:chars");
     }
 
+    // The length can be in the text, which is cut, or elsewhere, and then no part of the entry can stay.
+    [Theory]
+    [InlineData(1, 100_000, 1, "entries:chars")]
+    [InlineData(100_000, 100, 0, "entries:1 entries:chars")]
+    [InlineData(100_000, 100_000, 0, "entries:1 entries:chars")]
+    [InlineData(100_000, null, 0, "entries:1 entries:chars")]
+    public void OneOversizedEntry_IsCutInItsContent_OrLeftOut(int id, int? content, int kept, string lost)
+    {
+        var entry = new JsonObject { ["id"] = new string('i', id) };
+        if (content is { } length) entry["content"] = new string('x', length);
+
+        var json = Read(ToolResult.Success(new JsonObject { ["entries"] = new JsonArray(entry) }, "entries"));
+
+        json.GetProperty("entries").GetArrayLength().ShouldBe(kept);
+        Lost(json).ShouldBe(lost);
+    }
+
     [Fact]
     public void WhenEverythingIsLong_TheResultStillFits()
     {

@@ -110,7 +110,16 @@ internal static class ToolResult
                 {
                     if (list[0] is JsonObject entry)
                     {
-                        Trim(entry, "content", excess);
+                        if (entry["content"] is JsonValue content && Length(content) - 2 >= excess)
+                        {
+                            Trim(entry, "content", excess);
+                        }
+                        else
+                        {
+                            // Its length is not in its text, and cutting an id would make another id of it.
+                            list.RemoveAt(0);
+                            dropped++;
+                        }
                     }
                     else
                     {
