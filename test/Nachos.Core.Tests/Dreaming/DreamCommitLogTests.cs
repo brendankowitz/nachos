@@ -48,4 +48,32 @@ public sealed class DreamCommitLogTests
         logged.ShouldContain("discarded");
         logged.ShouldNotContain("committed");
     }
+
+    [Theory]
+    [InlineData("written", true)]
+    [InlineData("card_conflict", false)]
+    [InlineData("card_cleared", false)]
+    [InlineData("not newer than the card read", false)]
+    public void OnlyACardThisCommitWroteIsLoggedAsWritten(string outcome, bool logged)
+    {
+        var logs = new RecordingLogs();
+        var request = new DreamRequest("w", DreamType.CardRefresh, "bob", "alice", Rebuild: false, SessionName: null, DreamTrigger.Deletion);
+        var staged = new DreamStagedChanges();
+        staged.SetCard(["IDENTITY: Al"], ["c"]);
+        var read = DateTimeOffset.UnixEpoch;
+        var written = outcome == "not newer than the card read" ? read : read.AddMinutes(1);
+        var card = new PeerCardRecord("w", "bob", "alice", ["IDENTITY: Al"], written, PeerCardAuthor.Dream);
+
+        DreamCommitLog.Write(
+            new RecordingLogger<DreamCommitLogTests>(logs),
+            request,
+            new DreamCommitResult(outcome == "card_conflict", 0, 0, 0, Discarded: false, card, DreamOutcome.Succeeded)
+            {
+                CardCleared = outcome == "card_cleared",
+            },
+            staged,
+            read);
+
+        logs.Entries.Any(e => e.Message.Contains("wrote the card", StringComparison.Ordinal)).ShouldBe(logged);
+    }
 }

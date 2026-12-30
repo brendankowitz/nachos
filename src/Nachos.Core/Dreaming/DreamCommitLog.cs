@@ -52,7 +52,7 @@ internal static partial class DreamCommitLog
     private static partial void LogCounts(
         ILogger logger, DreamType type, string workspace, string observer, string observed, int created, int tombstoned, int dropped);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Dream {Type} of {Workspace} ({Observer}, {Observed}) wrote the card: {Entries} entries, {Removed} removed, justified by [{ConclusionIds}].")]
+    [LoggerMessage(Level = LogLevel.Information, Message = "Dream {Type} of {Workspace} ({Observer}, {Observed}) wrote the card: {Entries} entries, {Removed} removed, justified by {ConclusionIds}.")]
     private static partial void LogCardWritten(
         ILogger logger, DreamType type, string workspace, string observer, string observed, int entries, int removed, IReadOnlyList<string> conclusionIds);
 

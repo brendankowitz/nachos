@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 using Nachos.Abstractions.Domain;
 using Nachos.Core.Dreaming;
 using Nachos.Testing;
@@ -297,6 +298,60 @@ public sealed class DreamEvidenceHandlerTests
 
         ErrorOf(host.Chat.Requests[3]).ShouldContain("MaxCardRemovalsPerRun");
         (await host.CardAsync()).ShouldNotBeNull().Entries.ShouldBe(entries[9..]);
+    }
+
+    /// <summary>Each card cap set to 1: two removals by one conclusion, or by two, are refused.</summary>
+    [Theory]
+    [InlineData(DreamType.Omni, "MaxTargetsPerReplacement")]
+    [InlineData(DreamType.Omni, "MaxCardRemovalsPerRun")]
+    [InlineData(DreamType.CardRefresh, "MaxTargetsPerReplacement")]
+    [InlineData(DreamType.CardRefresh, "MaxCardRemovalsPerRun")]
+    public async Task TheConfiguredCardCapsReachEverySpecialist(DreamType type, string cap)
+    {
+        var perConclusion = cap == "MaxTargetsPerReplacement";
+        await using var host = new DreamHost(dream: options =>
+        {
+            options.MaxTargetsPerReplacement = perConclusion ? 1 : 3;
+            options.MaxCardRemovalsPerRun = perConclusion ? 10 : 1;
+        });
+        string[] entries = ["ATTRIBUTE: fact 0", "ATTRIBUTE: fact 1", "ATTRIBUTE: fact 2"];
+        await ArrangeCardAsync(host, type == DreamType.Omni ? DreamHost.Omni() : DreamHost.Refresh(DreamTrigger.Manual), entries);
+        var first = (await host.ConclusionsAsync()).Single().PublicId;
+        var second = perConclusion ? first : (await host.DeriveAsync("alice likes coffee")).PublicId;
+        var arguments = DreamArgs.Card(DreamArgs.Unsourced(entries[2]));
+        arguments["removed"] = new JsonArray(DreamArgs.Entry(entries[0], first), DreamArgs.Entry(entries[1], second));
+        // An omni dream runs two specialists, deduction then induction; a card refresh runs one.
+        var specialists = type == DreamType.Omni ? 2 : 1;
+        for (var i = 0; i < specialists; i++)
+        {
+            host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, arguments.DeepClone().AsObject()).EnqueueText("refused");
+        }
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        for (var i = 0; i < specialists; i++)
+        {
+            ErrorOf(host.Chat.Requests[(2 * i) + 1]).ShouldContain(perConclusion ? first : cap, Case.Sensitive, $"specialist {i}");
+        }
+
+        (await host.CardAsync()).ShouldNotBeNull().Entries.ShouldBe(entries);
+    }
+
+    [Fact]
+    public async Task ACoveringRefreshRecordsNoListedRemovals()
+    {
+        await using var host = new DreamHost();
+        await ArrangeCardAsync(host, DreamHost.Refresh(DreamTrigger.Deletion), "ATTRIBUTE: fact 0", "ATTRIBUTE: fact 1");
+        var source = (await host.ConclusionsAsync()).Single().PublicId;
+        var arguments = DreamArgs.Card(DreamArgs.Entry("ATTRIBUTE: fact 1", source));
+        arguments["removed"] = new JsonArray(DreamArgs.Entry("ATTRIBUTE: fact 0", source));
+        host.Chat.EnqueueToolCall(DreamToolNames.UpdatePeerCard, arguments).EnqueueText("dropped one");
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        host.Logs.At(LogLevel.Information).ShouldContain(m =>
+            m.Contains("1 entries, 1 removed, justified by []", StringComparison.Ordinal));
+        Console.WriteLine(string.Join("\n", host.Logs.Entries.Select(e => e.Message)));
     }
 
     /// <summary>A deductive conclusion of bob about alice whose only source is <paramref name="source"/>, stored now.</summary>
