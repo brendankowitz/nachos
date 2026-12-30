@@ -3,7 +3,7 @@ using System.CommandLine.Parsing;
 
 namespace Nachos.Cli;
 
-/// <summary>The <c>nachos</c> bootstrap command line: schema management, role grants, offline key minting and local embedding models.</summary>
+/// <summary>The <c>nachos</c> bootstrap command line: schema management, role grants, offline key minting, local embedding models and the MCP server over stdio.</summary>
 public static class CliApp
 {
     /// <summary>
@@ -14,13 +14,14 @@ public static class CliApp
     /// </summary>
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error, CancellationToken ct)
     {
-        var root = new RootCommand("Nachos bootstrap tool: database schema management, role grants, offline key minting and local embedding models.")
+        var root = new RootCommand("Nachos bootstrap tool: database schema management, role grants, offline key minting, local embedding models and an MCP server.")
         {
             SchemaCommands.Create(),
             GrantCommands.Create(),
             KeyCommands.Create(),
             ModelCommands.Create(),
             EmbeddingCommands.Create(),
+            McpCommands.Create(),
         };
 
         return await RunAsync(root, args, output, error, ct);

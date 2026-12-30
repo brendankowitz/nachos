@@ -23,6 +23,8 @@ unresolved license gates. Source availability is not production-release approval
   inductions and, where the workspace allows it, peer-card updates from a peer's conclusions, and `POST .../schedule_dream` to
   run one on demand (see [Dreaming](/nachos/concepts/dreaming/)). Whether it improves answers is
   unmeasured: the live M4-versus-M5 comparison is outstanding (a release prerequisite).
+- An MCP server with the same tools at `/mcp` on the API and, over stdio, in `nachos mcp`
+  (see [Connect an MCP client](/nachos/guides/mcp/)).
 - NachosKey and Microsoft Entra authentication with scoped authorization and grants.
 - In-memory and SQL storage, a schema/bootstrap CLI, Aspire orchestration,
   offline-validated Azure infrastructure and a .NET HTTP client.
@@ -32,7 +34,7 @@ unresolved license gates. Source availability is not production-release approval
 
 ## What is not implemented
 
-Workspace chat, webhooks, scopes and native MCP remain future milestones.
+Workspace chat, webhooks and scopes remain future milestones.
 Their staged routes return **501**, as do the dream run history routes
 (`POST .../dreams/list` and `GET .../dreams/{run_id}`). Conclusions, peer cards, representations, summaries
 and the queue status route work, formed by a background worker; with the offline fake AI
