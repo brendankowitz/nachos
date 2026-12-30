@@ -1,5 +1,8 @@
 using System.Net;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -18,117 +21,115 @@ using Shouldly;
 namespace Nachos.Api.Tests.Mcp;
 
 /// <summary>INV-1 and INV-8: a tool call has exactly the outcome of its REST request, for every kind of credential.</summary>
-public sealed class McpMatrixTests
+public sealed partial class McpMatrixTests
 {
-    private sealed record Call(string Tool, string Path, params (string Name, object Value)[] Arguments);
-
-    private static readonly string[] MessageFields = ["id", "peer_id", "created_at", "token_count", "content"];
-
-    private static readonly Call[] Calls =
-    [
-        new("workspace_queue_status", "/v3/workspaces/A/queue/status", ("workspace_id", "A")),
-        new("workspace_queue_status", "/v3/workspaces/A/queue/status?session_id=s1&sender_id=p1&observer_id=p1",
-            ("workspace_id", "A"), ("session_id", "s1"), ("sender_id", "p1"), ("observer_id", "p1")),
-        new("workspace_queue_status", "/v3/workspaces/missing/queue/status", ("workspace_id", "missing")),
-        new("workspace_queue_status", "/v3/workspaces/not%20an%20id/queue/status", ("workspace_id", "not an id")),
-        new("peer_get_card", "/v3/workspaces/A/peers/p1/card", ("workspace_id", "A"), ("peer_id", "p1")),
-        new("peer_get_card", "/v3/workspaces/A/peers/p1/card?target=p2",
-            ("workspace_id", "A"), ("peer_id", "p1"), ("target", "p2")),
-        new("peer_get_card", "/v3/workspaces/A/peers/p2/card", ("workspace_id", "A"), ("peer_id", "p2")),
-        new("peer_get_card", "/v3/workspaces/A/peers/missing/card", ("workspace_id", "A"), ("peer_id", "missing")),
-        // An escaped slash stays part of the id: it must not turn into another route.
-        new("peer_get_card", "/v3/workspaces/A/peers/p1%2Fcontext/card", ("workspace_id", "A"), ("peer_id", "p1/context")),
-        new("session_get_context", "/v3/workspaces/A/sessions/s1/context?tokens=4000", ("workspace_id", "A"), ("session_id", "s1")),
-        new("session_get_context", "/v3/workspaces/A/sessions/s2/context?tokens=4000", ("workspace_id", "A"), ("session_id", "s2")),
-        new("session_get_context", "/v3/workspaces/A/sessions/missing/context?tokens=4000",
-            ("workspace_id", "A"), ("session_id", "missing")),
-        new("session_get_context", "/v3/workspaces/A/sessions/s1/context?tokens=0",
-            ("workspace_id", "A"), ("session_id", "s1"), ("tokens", 0)),
-        new("session_get_context", "/v3/workspaces/A/sessions/s1/context?tokens=4000&peer_target=p1&summary=false",
-            ("workspace_id", "A"), ("session_id", "s1"), ("peer_target", "p1"), ("summary", false)),
-        new("session_get_context", "/v3/workspaces/A/sessions/s1/context?tokens=4000&peer_target=p2&peer_perspective=p1&search_query=tea",
-            ("workspace_id", "A"), ("session_id", "s1"), ("peer_target", "p2"), ("peer_perspective", "p1"), ("search_query", "tea")),
-        new("session_get_context", "/v3/workspaces/A/sessions/s1/context?tokens=4000&peer_target=p2",
-            ("workspace_id", "A"), ("session_id", "s1"), ("peer_target", "p2")),
-        new("session_get_context", "/v3/workspaces/A/sessions/s1/context?tokens=4000&peer_target=p1&limit_to_session=true",
-            ("workspace_id", "A"), ("session_id", "s1"), ("peer_target", "p1"), ("limit_to_session", true)),
-    ];
-
-    // The tools offered, and the indexes of the calls above that succeed; so both sides cannot be wrong together.
     [Theory]
-    [InlineData("admin", 3, new[] { 0, 1, 4, 5, 6, 7, 9, 10, 13, 14, 15, 16 })]
-    [InlineData("workspace", 3, new[] { 0, 1, 4, 5, 6, 7, 9, 10, 13, 14, 15, 16 })]
-    [InlineData("other", 3, new int[0])]
-    [InlineData("peer", 2, new[] { 4, 5, 9, 13, 14, 16 })]
-    [InlineData("scoped-admin", 2, new[] { 4, 5, 9, 13, 14, 16 })]
-    [InlineData("nonmember", 2, new[] { 6, 10 })]
-    [InlineData("session", 1, new[] { 9, 16 })]
-    [InlineData("wrong-session", 1, new[] { 10 })]
-    public async Task EveryCall_MatchesRest_UnderAKey(string identity, int tools, int[] allowed)
+    [InlineData("admin")]
+    [InlineData("workspace")]
+    [InlineData("other")]
+    [InlineData("peer")]
+    [InlineData("scoped-admin")]
+    [InlineData("nonmember")]
+    [InlineData("session")]
+    [InlineData("wrong-session")]
+    public async Task EveryCall_MatchesRest_UnderAKey(string identity)
     {
         using var host = McpHost.Create();
-        await host.SeedAll();
-        await AssertMatchesRest(host, AuthHost.Key(identity), tools, allowed);
+        await AssertMatchesRest(host, await host.SeedAll(), AuthHost.Key(identity), identity);
     }
 
+    /// <summary>An Entra token has the same outcomes as the key it corresponds to.</summary>
     [Theory]
-    [InlineData("Nachos.Admin", null, new[] { 0, 1, 4, 5, 6, 7, 9, 10, 13, 14, 15, 16 })]
-    [InlineData("Nachos.Workspace", "A", new[] { 0, 1, 4, 5, 6, 7, 9, 10, 13, 14, 15, 16 })]
-    [InlineData("Nachos.Workspace", "B", new int[0])]
-    public async Task EveryCall_MatchesRest_UnderAnEntraToken(string role, string? workspace, int[] allowed)
+    [InlineData("Nachos.Admin", null, "admin")]
+    [InlineData("Nachos.Workspace", "A", "workspace")]
+    [InlineData("Nachos.Workspace", "B", "other")]
+    public async Task EveryCall_MatchesRest_UnderAnEntraToken(string role, string? workspace, string identity)
     {
         using var entra = new OfflineEntra();
         using var host = McpHost.Create(entra: entra);
-        await host.SeedAll();
+        var seeded = await host.SeedAll();
         if (workspace is not null)
         {
             await host.Store.Grants.AddAsync(new("object-id", workspace, GrantRoles.Workspace), default);
         }
 
-        await AssertMatchesRest(host, entra.Token(role), 3, allowed);
+        await AssertMatchesRest(host, seeded, entra.Token(role), identity);
     }
 
-    private static async Task AssertMatchesRest(AuthHost host, string token, int tools, int[] allowed)
+    private static async Task AssertMatchesRest(AuthHost host, McpHost.Seeded seeded, string token, string identity)
     {
         await using var mcp = await host.Connect(token);
         var offered = (await mcp.ListToolsAsync()).Select(tool => tool.Name).ToHashSet();
-        offered.Count.ShouldBe(tools);
-        var succeeded = new List<int>();
-        for (var i = 0; i < Calls.Length; i++)
+        // Exactly the tools that work for some ids. What is offered looks at no grant, so a key of another workspace sees the same.
+        var kind = identity == "other" ? "workspace" : identity;
+        offered.ShouldBe(Calls.Where(call => call.Allowed.Contains(kind)).Select(call => call.Tool).Distinct(), ignoreOrder: true);
+        foreach (var call in Calls)
         {
-            var call = Calls[i];
-            var (status, rest) = await Get(host, token, call.Path);
+            var arguments = JsonNode.Parse(seeded.Fill(call.Arguments))!.AsObject();
+            var name = $"{call.Tool} {arguments.ToJsonString()}";
+            var answers = new List<JsonElement>();
+            var status = HttpStatusCode.OK;
+            foreach (var request in call.Requests)
+            {
+                (status, var answer) = await Send(host, token, request.Method, seeded.Fill(request.Path), request.Body is { } body ? seeded.Fill(body) : null);
+                answers.Add(answer);
+                if (status != HttpStatusCode.OK) break;
+            }
+
+            (status == HttpStatusCode.OK).ShouldBe(call.Allowed.Contains(identity), $"{name}: {status}");
+            var wire = arguments.ToDictionary(argument => argument.Key, argument => (object?)argument.Value);
             if (!offered.Contains(call.Tool))
             {
-                status.ShouldBe(HttpStatusCode.Unauthorized, $"{call.Path} is allowed over REST but its tool is hidden");
-                await Should.ThrowAsync<McpProtocolException>(async () => await mcp.CallToolAsync(call.Tool, Arguments(call)));
+                status.ShouldBe(HttpStatusCode.Unauthorized, $"{name} is allowed over REST but its tool is hidden");
+                await Should.ThrowAsync<McpProtocolException>(async () => await mcp.CallToolAsync(call.Tool, wire));
                 continue;
             }
 
-            var result = await mcp.CallToolAsync(call.Tool, Arguments(call));
+            var result = await mcp.CallToolAsync(call.Tool, wire);
             var tool = result.StructuredContent!.Value;
             if (status == HttpStatusCode.OK)
             {
-                result.IsError.ShouldNotBe(true, call.Path + tool);
-                SameData(tool, rest);
-                succeeded.Add(i);
+                result.IsError.ShouldNotBe(true, name + tool);
+                var expected = JsonSerializer.SerializeToElement(Counterparts[call.Tool]([.. answers], arguments));
+                JsonElement.DeepEquals(tool, expected).ShouldBeTrue($"{name}\n{tool}\n{expected}");
                 continue;
             }
 
-            result.IsError.ShouldBe(true, call.Path);
+            result.IsError.ShouldBe(true, name);
             tool.GetProperty("code").GetString().ShouldBe(status switch
             {
                 HttpStatusCode.Unauthorized => "unauthorized",
                 HttpStatusCode.NotFound => "not_found",
                 HttpStatusCode.UnprocessableEntity => "invalid",
-                _ => throw new InvalidOperationException($"{call.Path}: {status}"),
-            }, call.Path);
-            var detail = rest.GetProperty("detail");
+                _ => throw new InvalidOperationException($"{name}: {status}"),
+            }, name);
+            var detail = answers[^1].GetProperty("detail");
             tool.GetProperty("detail").GetString()!.ShouldContain(
-                detail.ValueKind == JsonValueKind.String ? detail.GetString()! : detail[0].GetProperty("msg").GetString()!);
+                detail.ValueKind == JsonValueKind.String ? detail.GetString()! : detail[0].GetProperty("msg").GetString()!, Case.Sensitive, name);
         }
+    }
 
-        succeeded.ShouldBe(allowed);
+    [Fact]
+    public void EveryRegisteredTool_HasARestCounterpartAndACallHere()
+    {
+        using var host = McpHost.Create();
+        string[] tools = [.. host.Tools().Select(tool => tool.ProtocolTool.Name)];
+        Counterparts.Keys.ShouldBe(tools, ignoreOrder: true);
+        Calls.Select(call => call.Tool).Distinct().ShouldBe(tools, ignoreOrder: true);
+        foreach (var tool in host.Tools())
+        {
+            // The requests of the calls are those of the routes the tool declares, one of each.
+            var routes = tool.Metadata.OfType<RestRouteAttribute>().ToArray();
+            foreach (var call in Calls.Where(call => call.Tool == tool.ProtocolTool.Name))
+            {
+                call.Requests.Length.ShouldBe(routes.Length, call.Arguments);
+                foreach (var (request, route) in call.Requests.Zip(routes))
+                {
+                    request.Method.ShouldBe(route.Method, call.Arguments);
+                    Regex.IsMatch(request.Path.Split('?')[0], $"^{Regex.Replace(route.Template, @"\{\w+\}", "[^/]+")}$").ShouldBeTrue(request.Path + " " + route.Template);
+                }
+            }
+        }
     }
 
     [Fact]
@@ -153,38 +154,18 @@ public sealed class McpMatrixTests
         }
     }
 
-    private static Dictionary<string, object?> Arguments(Call call) =>
-        call.Arguments.ToDictionary(argument => argument.Name, argument => (object?)argument.Value);
+    private static Task<(HttpStatusCode, JsonElement)> Get(AuthHost host, string? token, string path) => Send(host, token, "GET", path, null);
 
-    private static async Task<(HttpStatusCode, JsonElement)> Get(AuthHost host, string? token, string path)
+    private static async Task<(HttpStatusCode, JsonElement)> Send(AuthHost host, string? token, string method, string path, string? body)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        using var request = new HttpRequestMessage(new(method), path);
+        if (body is not null) request.Content = new StringContent(body, Encoding.UTF8, "application/json");
         if (token is not null) request.Headers.Authorization = new("Bearer", token);
         using var response = await host.Http.SendAsync(request);
         return (response.StatusCode, JsonElement.Parse(await response.Content.ReadAsStringAsync()));
     }
 
-    private static void SameData(JsonElement tool, JsonElement rest)
-    {
-        var compared = 0;
-        foreach (var member in rest.EnumerateObject().Where(member => member.Name is not ("id" or "messages")))
-        {
-            JsonElement.DeepEquals(tool.GetProperty(member.Name), member.Value).ShouldBeTrue(member.Name);
-            compared++;
-        }
-
-        compared.ShouldBeGreaterThan(0);
-        if (rest.TryGetProperty("messages", out var messages))
-        {
-            tool.GetProperty("messages").EnumerateArray().Select(Fields).ShouldBe(messages.EnumerateArray().Select(Fields));
-            messages.GetArrayLength().ShouldBe(1);
-        }
-
-        static string Fields(JsonElement message) =>
-            string.Join('|', MessageFields.Select(name => message.GetProperty(name)));
-    }
-
-    /// <summary>Requests no tool makes yet, through the same handler: a body, a write, and authorization that reads the body.</summary>
+    /// <summary>The handler itself, also for what no tool does: a body, a write, and authorization that reads the body.</summary>
     [Theory]
     [InlineData("admin")]
     [InlineData("workspace")]
@@ -273,8 +254,10 @@ public sealed class McpMatrixTests
     [Fact]
     public async Task ParallelLists_EachGetTheirOwnTools()
     {
-        string[] context = ["session_get_context"], peer = [.. context, "peer_get_card"], all = [.. peer, "workspace_queue_status"];
-        (string Identity, string[] Tools)[] callers = [("admin", all), ("peer", peer), ("session", context), ("other", all), ("nonmember", peer)];
+        string[] Works(string identity) => [.. Calls.Where(call => call.Allowed.Contains(identity)).Select(call => call.Tool).Distinct()];
+        (string Identity, string[] Tools)[] callers = [("admin", Works("admin")), ("peer", Works("peer")), ("session", Works("session")),
+            ("other", Works("workspace")), ("nonmember", Works("nonmember"))];
+        callers.Select(caller => caller.Tools.Length).Distinct().Count().ShouldBe(3);
         using var host = McpHost.Create();
         _ = host.Http;
 
@@ -337,6 +320,9 @@ public sealed class McpMatrixTests
         public static void None() { }
     }
 
+    // The POST routes that only read.
+    private static readonly string[] Reads = ["list", "search", "query", "representation", "chat"];
+
     [Fact]
     public void EveryTool_DeclaresAMappedRoute_AndIsAReadOnlyTool()
     {
@@ -345,16 +331,19 @@ public sealed class McpMatrixTests
         var routes = host.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>()
             .SelectMany(e => (e.Metadata.GetMetadata<HttpMethodMetadata>()?.HttpMethods ?? []).Select(m => m + " " + e.RoutePattern.RawText))
             .ToHashSet();
-        var tools = host.Services.GetServices<McpServerTool>().ToArray();
-
-        tools.Select(tool => tool.ProtocolTool.Name).ShouldBe(["workspace_queue_status", "peer_get_card", "session_get_context"], ignoreOrder: true);
+        var tools = host.Tools();
         foreach (var tool in tools)
         {
-            var route = tool.Metadata.OfType<RestRouteAttribute>().ShouldHaveSingleItem();
-            routes.ShouldContain(route.Method + " " + route.Template);
-            route.Method.ShouldBe("GET");
+            var name = tool.ProtocolTool.Name;
+            foreach (var route in tool.Metadata.OfType<RestRouteAttribute>())
+            {
+                routes.ShouldContain(route.Method + " " + route.Template);
+                (route.Method == "GET" || route.Method == "POST" && Reads.Contains(route.Template.Split('/')[^1])).ShouldBeTrue(name);
+            }
+
             var hints = tool.ProtocolTool.Annotations.ShouldNotBeNull();
-            (hints.ReadOnlyHint, hints.DestructiveHint, hints.IdempotentHint, hints.OpenWorldHint).ShouldBe((true, false, true, false));
+            // Each run of the model may answer differently.
+            (hints.ReadOnlyHint, hints.DestructiveHint, hints.IdempotentHint, hints.OpenWorldHint).ShouldBe((true, false, name != "peer_chat", false), name);
         }
 
         var tokens = tools.Single(tool => tool.ProtocolTool.Name == "session_get_context").ProtocolTool.InputSchema

@@ -345,7 +345,7 @@ public sealed class McpDispatchTests
         var logs = new LogCapture();
         using var host = McpHost.Create(logs: logs);
         var damage = CorruptStore.AddTo(host);
-        await host.SeedAll();
+        var seeded = await host.SeedAll();
         foreach (var tool in host.Tools())
         {
             damage.Text = null;
@@ -355,7 +355,7 @@ public sealed class McpDispatchTests
         }
 
         async Task<string> Call(McpServerTool tool) => (await host.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/call",
-            new JsonObject { ["name"] = tool.ProtocolTool.Name, ["arguments"] = McpHost.Required(tool) }))).Body;
+            new JsonObject { ["name"] = tool.ProtocolTool.Name, ["arguments"] = McpHost.Required(tool, seeded) }))).Body;
     }
 
     // Text that parses gets past the store. Ill-formed text fails when the route writes its answer, with a part of a long one

@@ -33,7 +33,7 @@ public sealed class McpArgumentTests
             Interlocked.Increment(ref reached);
             return Task.CompletedTask;
         });
-        await host.SeedAll();
+        var seeded = await host.SeedAll();
         foreach (var tool in host.Tools())
         {
             var name = tool.ProtocolTool.Name;
@@ -45,13 +45,13 @@ public sealed class McpArgumentTests
                 (" workspace_id", "x", "?workspace_id"), ("WORKSPACE_ID", "x", "WORKSPACE_ID"),
             })
             {
-                var arguments = McpHost.Required(tool);
+                var arguments = McpHost.Required(tool, seeded);
                 arguments[argument] = value;
                 ShouldBeInvalid(await Call(host, name, arguments), $"Unknown argument: {shown}.", name);
             }
 
             reached.ShouldBe(0, name);
-            await Call(host, name, McpHost.Required(tool));
+            await Call(host, name, McpHost.Required(tool, seeded));
             reached.ShouldBeGreaterThan(0, name);
         }
     }
@@ -90,7 +90,7 @@ public sealed class McpArgumentTests
     public async Task AHiddenTool_AnswersAsAnUnknownOne_WhateverItsArguments()
     {
         using var host = McpHost.Create();
-        await host.SeedAll();
+        var seeded = await host.SeedAll();
         var visible = JsonElement.Parse(Json((await host.Post(AuthHost.Key("session"), McpHost.Rpc("tools/list"))).Body))
             .GetProperty("result").GetProperty("tools").EnumerateArray().Select(tool => tool.GetProperty("name").GetString()).ToHashSet();
         var hidden = host.Tools().Where(tool => !visible.Contains(tool.ProtocolTool.Name)).ToArray();
@@ -98,7 +98,7 @@ public sealed class McpArgumentTests
         foreach (var tool in hidden)
         {
             var name = tool.ProtocolTool.Name;
-            foreach (var arguments in new[] { McpHost.Required(tool), new JsonObject(), new JsonObject { ["other"] = 1 } })
+            foreach (var arguments in new[] { McpHost.Required(tool, seeded), new JsonObject(), new JsonObject { ["other"] = 1 } })
             {
                 var answer = (await Call(host, name, (JsonObject)arguments.DeepClone(), "session")).GetRawText();
                 answer.ShouldBe((await Call(host, "no_such_tool", arguments, "session")).GetRawText().Replace("no_such_tool", name, StringComparison.Ordinal));

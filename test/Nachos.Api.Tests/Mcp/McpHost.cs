@@ -54,16 +54,35 @@ internal static class McpHost
         };
     }
 
-    /// <summary>A: s1 (p1, one message) and s2 (p2). B exists too. p1 has a card and a view of p2.</summary>
-    internal static async Task SeedAll(this AuthHost host)
+    /// <summary>The ids the store chose: a message of each session, and what p1 concluded about itself in s1 and about p2.</summary>
+    internal sealed record Seeded(string Message1, string Message2, string Conclusion1, string Conclusion2)
+    {
+        /// <summary>Puts the ids in place of {m1}, {m2}, {c1} and {c2}.</summary>
+        internal string Fill(string text) => text.Replace("{m1}", Message1, StringComparison.Ordinal)
+            .Replace("{m2}", Message2, StringComparison.Ordinal).Replace("{c1}", Conclusion1, StringComparison.Ordinal)
+            .Replace("{c2}", Conclusion2, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A: s1 (p1, one message) and s2 (p2). B exists too. p1 has a card, a view of p2 and two conclusions. Everything that can
+    /// have metadata has some.
+    /// </summary>
+    internal static async Task<Seeded> SeedAll(this AuthHost host)
     {
         await host.Seed();
         var admin = host.Rest(AuthHost.Key("admin"));
         await admin.GetOrCreateSessionAsync("A", "s2", peers: new Dictionary<string, SessionPeerConfig> { ["p2"] = new() });
-        await admin.CreateMessagesAsync("A", "s1", [new MessageCreate("hello from p1", "p1")]);
-        await admin.CreateMessagesAsync("A", "s2", [new MessageCreate("hello from p2", "p2")]);
+        await admin.UpdatePeerAsync("A", "p1", Metadata());
+        await admin.UpdateSessionAsync("A", "s1", Metadata());
+        var first = await admin.CreateMessagesAsync("A", "s1", [new MessageCreate("hello from p1", "p1", Metadata())]);
+        var second = await admin.CreateMessagesAsync("A", "s2", [new MessageCreate("hello from p2", "p2", Metadata())]);
+        var conclusions = await admin.CreateConclusionsAsync("A",
+            [new ConclusionCreate("p1 likes tea", "p1", "p1", "s1"), new ConclusionCreate("p2 likes coffee", "p1", "p2")]);
         await admin.SetPeerCardAsync("A", "p1", ["likes tea"]);
         await admin.SetPeerCardAsync("A", "p1", ["p2 likes coffee"], "p2");
+        return new(first[0].Id, second[0].Id, conclusions[0].Id, conclusions[1].Id);
+
+        static JsonObject Metadata() => new() { ["seeded-key"] = "seeded-value" };
     }
 
     /// <summary>Adds a message to s1 and saves a summary that covers it, as the summarizer would.</summary>
@@ -120,16 +139,21 @@ internal static class McpHost
         return tools;
     }
 
-    /// <summary>A value of the declared type for every argument the tool requires.</summary>
-    internal static JsonObject Required(McpServerTool tool)
+    /// <summary>A value for every argument the tool requires, with which the call succeeds.</summary>
+    internal static JsonObject Required(McpServerTool tool, Seeded seeded)
     {
         var schema = tool.ProtocolTool.InputSchema;
         return new(schema.GetProperty("required").EnumerateArray().Select(name => name.GetString()!).Select(name =>
-            KeyValuePair.Create(name, schema.GetProperty("properties").GetProperty(name).GetProperty("type").ToString() switch
+            KeyValuePair.Create(name, (JsonNode?)(name switch
             {
-                "string" => (JsonNode?)(name == "session_id" ? "s1" : name == "workspace_id" ? "A" : "p1"),
-                var type => throw new InvalidOperationException($"{tool.ProtocolTool.Name}.{name}: add a value of type {type} here."),
-            })));
+                "workspace_id" => "A",
+                "session_id" => "s1",
+                "peer_id" => "p1",
+                "message_id" => seeded.Message1,
+                "conclusion_id" => seeded.Conclusion1,
+                "query" => "tea",
+                _ => throw new InvalidOperationException($"{tool.ProtocolTool.Name}.{name}: add a value here."),
+            }))));
     }
 
     /// <summary>The in-process handler as a request with this token gets it, in a scope of its own.</summary>
