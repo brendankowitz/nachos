@@ -6,3 +6,14 @@ description: Actual first-party option defaults and compiler XML documentation.
 import { Content as OptionsReference } from './_generated/options.md';
 
 <OptionsReference />
+
+## MCP server
+
+The API reads these settings for `/mcp`. They are off or empty by default. For `nachos mcp`,
+use its [options](/nachos/reference/cli/) instead. See [Connect an MCP client](/nachos/guides/mcp/).
+
+| Configuration path | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `Nachos:Mcp:EnableDeletes` | `bool` | `false` | Offers `session_delete` and `conclusion_delete`, which remove stored data for good. A deletion queues an update of the peer cards concerned, which can run a model, also when `EnableDreams` is false. |
+| `Nachos:Mcp:EnableDreams` | `bool` | `false` | Offers `workspace_schedule_dream`, with which a caller asks for a dream: a model run that can delete conclusions and rewrite a card. It does not turn dreams on or off; the server also starts them by itself. |
+| `Nachos:Mcp:AllowedOrigins` | `string[]` | `[]` | Origins that `/mcp` does not refuse when a request names one. It is not CORS: a page in a browser cannot call `/mcp` from another origin; other clients that send an `Origin` can. |
