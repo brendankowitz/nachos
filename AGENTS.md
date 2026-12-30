@@ -2,7 +2,7 @@
 
 Nachos is an MIT-licensed .NET 10 memory service for stateful agents. It stores workspaces, peers, sessions and messages, and forms conclusions from them in the background. It runs in process (`INachosClient`) or as an HTTP API that follows the Honcho v3 API shape, on an in-memory or SQL Server store.
 
-It is pre-release and publishes no packages or images. Routes that are not built (workspace chat, webhooks, scopes, session clone, message upload, dream runs) answer `501`; the list is in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs). There is no MCP server yet. See the [README](README.md) for what works today and its limits. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) also describes work that does not exist yet.
+It is pre-release and publishes no packages or images. Routes that are not built (workspace chat, webhooks, scopes, session clone, message upload, dream runs) answer `501`; the list is in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs). See the [README](README.md) for what works today and its limits. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) also describes work that does not exist yet.
 
 ## Project map
 
@@ -12,7 +12,8 @@ It is pre-release and publishes no packages or images. Routes that are not built
 | `src/Nachos.Core` | In-process client, validation, LLM layer, Deriver, dialectic, dreaming, worker loops |
 | `src/Nachos.Hosting` | `AddNachos` and the builders |
 | `src/DataLayer` | In-memory and SQL Server providers; two database projects that own the DDL |
-| `src/Nachos.Api`, `Nachos.Client`, `Nachos.Cli` | HTTP API, HTTP client, `nachos` command line |
+| `src/Nachos.Api`, `Nachos.Client`, `Nachos.Cli` | HTTP API with `/v3` and `/mcp`, HTTP client, `nachos` command line |
+| `src/Nachos.Mcp` | The MCP tools that the API and `nachos mcp` serve |
 | `src/Nachos.Worker`, `Nachos.AppHost`, `Nachos.ServiceDefaults` | Background host, Aspire local host, telemetry and health |
 | `test` | One test project per area; `Nachos.Testing` (shared contract tests), `Nachos.Benchmarks`, `evals`, `conformance` (Python and TypeScript SDK smoke), `contracts` (wire manifest) |
 | `eng` | `ci` scripts and workflow guards, `conformance` launcher, `contracts` exporter, `docker`, `DocsGen`, third-party `licenses` |
@@ -25,17 +26,19 @@ It is pre-release and publishes no packages or images. Routes that are not built
 [`test/Nachos.Architecture.Tests`](test/Nachos.Architecture.Tests) enforces these:
 
 - `Abstractions` references no other Nachos project, and only `System*`, `netstandard` and `Microsoft.Extensions.*.Abstractions` assemblies.
-- `Core` has no dependency on the data layers, `Api`, `Hosting`, `Client` or `Cli`, and its assembly references no `Microsoft.Data.SqlClient`, EF Core or ASP.NET Core.
-- `Hosting` has no dependency on `Api`, `Client` or `Cli`, and its assembly references no data layer.
-- `Client` depends on no Nachos project except `Abstractions`.
-- Projects under `src/DataLayer` declare no reference to `Api`, `Client` or `Cli`. They may reference `Core` and `Hosting`.
+- `Core` has no dependency on the data layers, `Api`, `Hosting`, `Client`, `Cli` or `Mcp`, and its assembly references no `Microsoft.Data.SqlClient`, EF Core or ASP.NET Core.
+- `Hosting` has no dependency on `Api`, `Client`, `Cli` or `Mcp`, and its assembly references no data layer.
+- `Client` depends on no Nachos project except `Abstractions`. The same holds for `Mcp`, whose only package is `ModelContextProtocol`.
+- `Api` uses `Client` and `Mcp`, but not `Cli`, `Worker` or `AppHost`.
+- `Cli` uses `Client` and `Mcp`, but not `Api`, `Worker` or `AppHost`, so it reaches the API only through `Client`.
+- Projects under `src/DataLayer` declare no reference to `Api`, `Client`, `Cli` or `Mcp`. They may reference `Core` and `Hosting`.
 - Only `Nachos.AppHost.Tests` may reference `Nachos.AppHost`.
 - Outside the storage providers and the AppHost, a method that reads memory (conclusions, peer cards, message search, summaries) must take a `VisibilityPolicy`. The few exemptions are listed in `ArchitectureTests.cs`.
 - Dialectic code reads no membership windows directly.
 - The telemetry names in `ServiceDefaults` match the ones `Core` emits.
 - A new `src` project (other than a data layer or the AppHost) fails the tests until `Nachos.Architecture.Tests` references it.
 
-Any other direction, such as what `Api`, `Cli` or `Worker` reference, is convention only.
+Any other direction, such as what `Worker` references, is convention only.
 
 ## Build and test
 
@@ -61,7 +64,7 @@ The SQL Server and CLI tests that the `Portable` slice runs without Docker (bash
 
 ```bash
 dotnet test test/Nachos.DataLayer.SqlServer.Tests -c Release --filter 'FullyQualifiedName~.DacpacCatalogTests.|FullyQualifiedName~.DatabaseOptionsTests.|FullyQualifiedName~.DeployReportClassifierTests.|FullyQualifiedName~.DeployScriptAnalysisTests.|FullyQualifiedName~.NoEfMigrationsTests.|FullyQualifiedName~.SchemaDeployerGuardTests.|FullyQualifiedName~.SchemaGateTests.|FullyQualifiedName~.SqlFilterCompilerTests.'
-dotnet test test/Nachos.Cli.Tests -c Release --filter 'FullyQualifiedName!~.GrantCommandTests.&FullyQualifiedName!~.SchemaCommandTests.&FullyQualifiedName!~.ServerErrorDisclosureTests.&FullyQualifiedName!~.EmbeddingCommandTests.'
+dotnet test test/Nachos.Cli.Tests -c Release --filter 'FullyQualifiedName!~.GrantCommandTests.&FullyQualifiedName!~.SchemaCommandTests.&FullyQualifiedName!~.ServerErrorDisclosureTests.&FullyQualifiedName!~.EmbeddingCommandTests.&FullyQualifiedName!~.McpSqlServerTests.'
 ```
 
 ### The CI slices (PowerShell 7)
