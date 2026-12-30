@@ -362,8 +362,8 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     /// <summary>
     /// A workspace's purge order: the rows of all its sessions table by table (chunks, summaries, then every conclusion of
     /// the workspace with its source rows, work items other than the job's own, membership windows, memberships, messages,
-    /// the sessions), then collections, peer cards, idempotency records, its grants and its peers. No conclusion is
-    /// tombstoned: all of them go.
+    /// scope memberships, the sessions), then scopes (before the peers that observe them), collections, peer cards,
+    /// idempotency records, its grants and its peers. No conclusion is tombstoned: all of them go.
     /// </summary>
     private static readonly PurgeStep[] WorkspaceSteps =
     [
