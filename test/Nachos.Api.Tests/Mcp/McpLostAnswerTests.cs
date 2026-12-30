@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -10,6 +11,7 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
 using Nachos.Core.Llm;
+using Nachos.Core.Validation;
 using Nachos.Mcp;
 using Shouldly;
 
@@ -32,12 +34,16 @@ public sealed class McpLostAnswerTests
 
     private static JsonArray Many(int count, Func<int, JsonObject> entry) => [.. Enumerable.Range(0, count).Select(entry)];
 
+    // As large as REST accepts: its limit counts characters, and these take twelve bytes each in its answer.
+    private static JsonArray LargestCard() => [.. Enumerable.Range(0, InputLimits.MaxPeerCardEntries).Select(_ =>
+        JsonValue.Create(string.Concat(Enumerable.Repeat("\U0001F600", InputLimits.MaxPeerCardCharacters / InputLimits.MaxPeerCardEntries))))];
+
     // Each answer over REST, which holds what is stored with the resource and what was sent, is larger than a call may keep on
     // its own.
     private static readonly Dictionary<string, JsonObject> LargeAnswers = new()
     {
         ["peer_create"] = new() { ["peer_id"] = "p1" },
-        ["peer_set_card"] = new() { ["peer_id"] = "p1", ["peer_card"] = new JsonArray([.. Enumerable.Range(0, 60).Select(i => JsonValue.Create($"{i} {Large[..5_000]}"))]) },
+        ["peer_set_card"] = new() { ["peer_id"] = "p1", ["peer_card"] = LargestCard() },
         ["session_create"] = new() { ["session_id"] = "s1", ["peers"] = new JsonArray(new JsonObject { ["peer_id"] = "n1" }) },
         ["session_add_peers"] = new() { ["session_id"] = "s1", ["peers"] = new JsonArray(new JsonObject { ["peer_id"] = "n2" }) },
         ["session_remove_peers"] = new() { ["session_id"] = "s1", ["peer_ids"] = new JsonArray("n1") },
@@ -74,6 +80,23 @@ public sealed class McpLostAnswerTests
         result.GetProperty("structuredContent").TryGetProperty("truncated", out _).ShouldBeFalse();
         // A tool that reads still needs them.
         (await Call(host, "peer_list", new() { ["workspace_id"] = "A" })).GetProperty("structuredContent").GetProperty("code").GetString().ShouldBe("unavailable");
+    }
+
+    [Fact]
+    public async Task TheAnswerToTheLargestCard_IsMoreThanACallMayKeepOnItsOwn()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        using var request = new HttpRequestMessage(HttpMethod.Put, "/v3/workspaces/A/peers/p1/card")
+        {
+            Content = new StringContent(new JsonObject { ["peer_card"] = LargestCard() }.ToJsonString(), Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new("Bearer", AuthHost.Key("admin"));
+
+        using var response = await host.Http.SendAsync(request);
+
+        response.IsSuccessStatusCode.ShouldBeTrue();
+        (await response.Content.ReadAsByteArrayAsync()).Length.ShouldBeGreaterThan(ResponseBudget.FreeBytes);
     }
 
     [Fact]

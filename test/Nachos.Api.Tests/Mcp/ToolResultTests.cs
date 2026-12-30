@@ -2,7 +2,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
 using Nachos.Api.Tests.Auth;
+using Nachos.Core.Validation;
 using Nachos.Mcp;
 using Shouldly;
 
@@ -269,18 +271,34 @@ public sealed class ToolResultTests
         json.GetProperty("total_work_units").GetInt64().ShouldBeGreaterThanOrEqualTo(400);
     }
 
-    [Fact]
-    public async Task ALongCard_IsCappedThroughTheTool()
+    // Neither is long by the plain text of a new card: a quote takes two characters in the result, and a card stored by another
+    // writer than the API can be larger than the API accepts.
+    [Theory]
+    [InlineData("quotes")]
+    [InlineData("stored")]
+    public async Task ALongCard_IsCappedThroughTheTool(string kind)
     {
         using var host = McpHost.Create();
         await host.SeedAll();
-        await host.Rest(AuthHost.Key("admin")).SetPeerCardAsync("A", "p1", [.. Enumerable.Range(0, 100).Select(i => $"{i} {new string('x', 900)}")]);
+        string[] entries = [.. Enumerable.Range(0, InputLimits.MaxPeerCardEntries).Select(i => kind == "quotes"
+            ? $"{i} ".PadRight(InputLimits.MaxPeerCardCharacters / InputLimits.MaxPeerCardEntries, '"')
+            : $"{i} {new string('x', 900)}")];
+        if (kind == "quotes")
+        {
+            await host.Rest(AuthHost.Key("admin")).SetPeerCardAsync("A", "p1", entries);
+        }
+        else
+        {
+            await host.Store.PeerCards.SetAsync("A", "p1", "p1", entries, PeerCardAuthor.Api, default);
+        }
 
         var json = await Capped(host, "peer", "peer_get_card", new() { ["workspace_id"] = "A", ["peer_id"] = "p1" });
 
-        json.GetProperty("peer_card").GetArrayLength().ShouldBeInRange(50, 99);
-        Lost(json).ShouldBe($"peer_card:{100 - json.GetProperty("peer_card").GetArrayLength()} peer_card:chars");
-        json.GetProperty("peer_card")[0].GetString()!.ShouldStartWith("0 ");
+        var kept = json.GetProperty("peer_card").EnumerateArray().Select(entry => entry.GetString()!).ToArray();
+        kept.Length.ShouldBeInRange(50, 99);
+        Lost(json).ShouldBe($"peer_card:{entries.Length - kept.Length} peer_card:chars");
+        kept[..^1].ShouldBe(entries[..(kept.Length - 1)]);
+        entries[kept.Length - 1].ShouldStartWith(kept[^1].TrimEnd('…'));
     }
 
     [Theory]
