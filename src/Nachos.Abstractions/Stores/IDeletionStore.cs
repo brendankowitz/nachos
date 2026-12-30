@@ -55,8 +55,8 @@ public interface IDeletionStore
     /// session's rows go in this order: message chunks, summaries, its explicit conclusions (then the support cascade
     /// tombstones, to a fixpoint, every conclusion left with sources none of which is still live, present and not
     /// tombstoned), its work items other than its deletion (which include its pending and started session-scoped dreams),
-    /// memberships, messages. A workspace's rows go children first, ending with collections, peer cards, idempotency
-    /// records, its grants and peers: its sessions' rows (a provider may take them session by session or table by table)
+    /// memberships, messages. A workspace's rows go children first, ending with dream runs, collections, peer cards,
+    /// idempotency records, its grants and peers: its sessions' rows (a provider may take them session by session or table by table)
     /// and all its conclusions, none of them tombstoned, and all its work items, pending card refreshes included, before
     /// the sessions themselves.
     /// </summary>

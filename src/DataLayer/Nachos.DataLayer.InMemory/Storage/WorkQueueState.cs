@@ -488,6 +488,10 @@ internal sealed class WorkQueueState
         public static DateTimeOffset EnqueuedAt(JsonObject payload) =>
             DateTimeOffset.Parse((string)payload["enqueued_at"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
 
+        /// <summary>When the dream first started.</summary>
+        public static DateTimeOffset StartedAt(JsonObject payload) =>
+            DateTimeOffset.Parse((string)payload["started_at"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+
         /// <summary>The <c>NewExplicitCount</c> persisted when the dream first started.</summary>
         public static int SnapshotNewExplicit(JsonObject payload) => (int)payload["snapshot_new_explicit"]!;
 

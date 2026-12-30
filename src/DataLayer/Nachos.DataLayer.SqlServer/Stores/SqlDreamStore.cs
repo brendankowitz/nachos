@@ -5,6 +5,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
@@ -20,6 +21,7 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// (<see cref="SqlConclusionStore.LockSupportAsync"/>), the lease's dream item (update-locked, so the started state and
 /// the persisted progress it reads are authoritative), the pair's collection (update-locked), then the conclusions
 /// (tombstones, their cascade, the created rows' sources, the inserts), the peer card, the item's progress and completion,
+/// with the item's own dream run row (<see cref="SqlDreamRunWriter"/>) written wherever one of these first needs it,
 /// and last the lease release. Only producers take a dream unit's application lock (<see cref="DreamEnqueue"/>), and a card
 /// refresh's commit is one: it takes that lock between the support lock and its item. Caller input is validated and copied before the transaction opens.
 /// </remarks>
@@ -219,8 +221,9 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
 
         var evidence = await LockEvidenceAsync(db, workspaceId, collectionId, owned, ct);
-        var (tombstoned, droppedTombstones, applied) = await TombstoneAsync(db, workspaceId, collectionId, owned.Tombstones, evidence, now, ct);
-        var (created, droppedRows) = await CreateAsync(db, workspaceId, collectionId, request, owned.Created, now, ct);
+        var run = new SqlDreamRunWriter(db, workspaceId, collectionId, item.Id, request, payload);
+        var (tombstoned, droppedTombstones, applied) = await TombstoneAsync(db, workspaceId, collectionId, owned.Tombstones, evidence, run, now, ct);
+        var (created, droppedRows) = await CreateAsync(db, workspaceId, collectionId, request, owned.Created, run, now, ct);
         var dropped = droppedTombstones + droppedRows;
 
         // A superseded source is not a lost one: the card's ids follow the replacement.
@@ -231,12 +234,17 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         // the tombstones and their cascade, under the locks taken before them.
         var cardSourceGone = owned.CardEntries is not null && !await AreLiveAsync(db, collectionId, evidence, owned.CardSourceIds, ct);
         var cardWritten = false;
+        PeerCardRecord? cardBefore = null;
         if (!cardSourceGone && owned.CardEntries is { } entries)
         {
             var replaces = request.Type == DreamType.CardRefresh && DreamPayload.CoversDeletion(payload);
             cardWritten = await TrySetCardAsync(
                 db, workspaceId, observer, observed, request, entries, owned.ExpectedCardUpdatedAt, now,
-                current => MergeSourcesAsync(db, workspaceId, collectionId, current, entries, owned.CardEntrySources, superseded, replaces, ct),
+                current =>
+                {
+                    cardBefore = current;
+                    return MergeSourcesAsync(db, workspaceId, collectionId, current, entries, owned.CardEntrySources, superseded, replaces, ct);
+                },
                 ct);
             if (!cardWritten)
             {
@@ -247,7 +255,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 
         if (!cardWritten && superseded.Count > 0)
         {
-            await SupersedeCardSourcesAsync(db, workspaceId, observer, observed, request, superseded, ct);
+            cardBefore = await SupersedeCardSourcesAsync(db, workspaceId, observer, observed, request, superseded, ct);
         }
 
         if (dropped > 0 || cardSourceGone)
@@ -269,12 +277,19 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         DreamPayload.RecordProgress(payload, owned.Phase, reasons);
 
         var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: false, ct);
+        if (card is not null && (cardWritten || cardBefore is not null || gaveUp == DreamPartialReason.CardCleared))
+        {
+            await run.RecordCardAsync(cardBefore, card, ct);
+        }
+
         DreamOutcome? terminal = null;
         if (owned.Complete)
         {
             var persisted = DreamPayload.PartialReasons(payload);
+            var outcome = persisted.Count == 0 ? DreamOutcome.Succeeded : DreamOutcome.PartiallySucceeded;
+            await run.CompleteAsync(outcome, now, ct);
             await CompleteAsync(db, transaction, lease, item.Id, payload, DreamOutcomes.PartialError(persisted), now, ct);
-            terminal = persisted.Count == 0 ? DreamOutcome.Succeeded : DreamOutcome.PartiallySucceeded;
+            terminal = outcome;
         }
         else
         {
@@ -306,6 +321,31 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         var (item, admitted) = await AdmitAndLockItemAsync(db, lease, workspaceId, workspaceName, lockSupport: false, ct);
         await CompleteAsync(db, transaction, lease, item.Id, payload: null, admitted ? error : DreamOutcomes.ResourceDeleted, now, ct);
         return admitted ? DreamOutcome.Cancelled : DreamOutcome.Deleted;
+    }
+
+    public async Task<Page<DreamRunRecord>> ListRunsAsync(
+        string workspaceName, string observerName, string observedName, PageRequest page, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(page);
+        await using var db = await runtime.OpenAsync(ct);
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
+        var collectionId = await FindPeerIdAsync(db, workspaceId, observerName, ct) is { } observer
+            && await FindPeerIdAsync(db, workspaceId, observedName, ct) is { } observed
+                ? await FindCollectionIdAsync(db, workspaceId, observer, observed, ct)
+                : null;
+        return collectionId is { } id
+            ? await SqlDreamRunReader.ListAsync(db, workspaceId, workspaceName, id, page, ct)
+            : new Page<DreamRunRecord>([], 0, page.Page, page.Size, 0);
+    }
+
+    public async Task<DreamRunDetail?> GetRunAsync(string workspaceName, string runId, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(runId);
+        await using var db = await runtime.OpenAsync(ct);
+        var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
+        return await SqlDreamRunReader.FindAsync(db, workspaceId, workspaceName, runId, ct);
     }
 
     private async Task<DreamScheduleResult> ScheduleOnceAsync(DreamRequest request, DateTimeOffset availableAt, CancellationToken ct)
@@ -567,7 +607,8 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     /// Tombstones the requested conclusions that are live in the pair's collection and whose replacement still is (in
     /// <c>Id</c> order), then runs the support cascade; returns the rows tombstoned in all and how many deletions were dropped:
     /// a target that names no conclusion of the collection or whose content changed since it was staged, or a replacement that is gone or is itself being deleted, so a
-    /// target and its replacement are never both lost. A target already tombstoned is neither.
+    /// target and its replacement are never both lost. A target already tombstoned is neither. Every row tombstoned is marked
+    /// with the dream run.
     /// </summary>
     private static async Task<(int Tombstoned, int Dropped, DreamAppliedTombstone[] Applied)> TombstoneAsync(
         NachosDbContext db,
@@ -575,6 +616,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         long collectionId,
         DreamTombstone[] tombstones,
         Dictionary<string, ConclusionRow> evidence,
+        SqlDreamRunWriter run,
         DateTimeOffset now,
         CancellationToken ct)
     {
@@ -588,9 +630,10 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         var deleting = tombstones.Select(t => t.ConclusionId).ToHashSet(StringComparer.Ordinal);
         var dropped = 0;
         var targets = new List<TargetContent>();
-        var requested = new Dictionary<long, DreamAppliedTombstone>();
-        foreach (var (id, replacedBy, expected) in tombstones)
+        var requested = new Dictionary<long, (DreamAppliedTombstone Applied, DeletionMark Mark)>();
+        foreach (var tombstone in tombstones)
         {
+            var (id, replacedBy, expected) = tombstone;
             if (!evidence.TryGetValue(id, out var target) || target.CollectionId != collectionId)
             {
                 dropped++;
@@ -607,7 +650,9 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             else
             {
                 targets.Add(new TargetContent(target.Id, Convert.ToHexString(ContentHash.Of(expected))));
-                requested.TryAdd(target.Id, new DreamAppliedTombstone(id, replacedBy));
+                requested.TryAdd(
+                    target.Id,
+                    (new DreamAppliedTombstone(id, replacedBy), new DeletionMark(target.Id, replacement.Id, (byte?)tombstone.Reason)));
             }
         }
 
@@ -634,8 +679,27 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             .ToListAsync(ct);
         // Every target was live and locked above, so one the update passed over has changed text.
         dropped += targets.Count - tombstoned.Count;
-        var applied = tombstoned.Select(row => requested[row]).ToArray();
-        return (tombstoned.Count + await ConclusionSupportCascade.RunAsync(db, workspaceId, tombstoned, now, ct), dropped, applied);
+        if (tombstoned.Count == 0)
+        {
+            return (0, dropped, []);
+        }
+
+        // Marked by a second statement: only the rows the update took show that the commit changes anything, and a run is
+        // recorded for nothing less.
+        var runId = await run.IdAsync(ct);
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            UPDATE c SET DreamDeletedRunId = @run, DreamReplacedById = j.ReplacedById, DreamDeleteCause = j.Cause
+            FROM dbo.Conclusions AS c WITH (FORCESEEK)
+            JOIN OPENJSON(@marks) WITH (Id bigint, ReplacedById bigint, Cause tinyint) AS j ON c.Id = j.Id
+            """,
+            [
+                SqlParameters.Long("@run", runId),
+                SqlParameters.LongText("@marks", JsonSerializer.Serialize(tombstoned.Order().Select(row => requested[row].Mark))),
+            ],
+            ct);
+        var applied = tombstoned.Select(row => requested[row].Applied).ToArray();
+        return (tombstoned.Count + await ConclusionSupportCascade.RunAsync(db, workspaceId, tombstoned, now, ct, runId), dropped, applied);
     }
 
     /// <summary>
@@ -645,7 +709,14 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     /// how many were inserted and how many dropped as unsupported.
     /// </summary>
     private static async Task<(int Created, int Dropped)> CreateAsync(
-        NachosDbContext db, long workspaceId, long collectionId, DreamRequest request, List<OwnedConclusion> rows, DateTimeOffset now, CancellationToken ct)
+        NachosDbContext db,
+        long workspaceId,
+        long collectionId,
+        DreamRequest request,
+        List<OwnedConclusion> rows,
+        SqlDreamRunWriter run,
+        DateTimeOffset now,
+        CancellationToken ct)
     {
         if (rows.Count == 0)
         {
@@ -676,7 +747,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 continue;
             }
 
-            await InsertAsync(db, workspaceId, collectionId, row, [.. row.SourceIds.Select(id => sources[id].Id)], now, ct);
+            await InsertAsync(db, workspaceId, collectionId, row, [.. row.SourceIds.Select(id => sources[id].Id)], await run.IdAsync(ct), now, ct);
             created++;
         }
 
@@ -737,7 +808,14 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 
     /// <summary>Inserts one dream conclusion (no session, derived once; pending unless an embedding is given) and its sources.</summary>
     private static async Task InsertAsync(
-        NachosDbContext db, long workspaceId, long collectionId, OwnedConclusion row, long[] sourceIds, DateTimeOffset now, CancellationToken ct)
+        NachosDbContext db,
+        long workspaceId,
+        long collectionId,
+        OwnedConclusion row,
+        long[] sourceIds,
+        long runId,
+        DateTimeOffset now,
+        CancellationToken ct)
     {
         var parameters = new List<SqlParameter>
         {
@@ -750,6 +828,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             SqlParameters.Byte("@state", row.Embedding is null ? (byte)0 : (byte)1),
             SqlParameters.LongText("@metadata", row.InternalMetadata),
             SqlParameters.Time("@now", now),
+            SqlParameters.Long("@run", runId),
         };
         if (row.Embedding is { } vector)
         {
@@ -758,14 +837,14 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 
         var sql = row.Embedding is null
             ? """
-              INSERT dbo.Conclusions (WorkspaceId, PublicId, CollectionId, SessionId, Level, Content, ContentHash, EmbeddingState, InternalMetadata, CreatedAt)
+              INSERT dbo.Conclusions (WorkspaceId, PublicId, CollectionId, SessionId, Level, Content, ContentHash, EmbeddingState, InternalMetadata, CreatedAt, DreamCreatedRunId)
               OUTPUT inserted.Id AS [Value]
-              VALUES (@workspace, @publicId, @collection, NULL, @level, @content, @hash, @state, @metadata, @now)
+              VALUES (@workspace, @publicId, @collection, NULL, @level, @content, @hash, @state, @metadata, @now, @run)
               """
             : """
-              INSERT dbo.Conclusions (WorkspaceId, PublicId, CollectionId, SessionId, Level, Content, ContentHash, Embedding, EmbeddingState, InternalMetadata, CreatedAt)
+              INSERT dbo.Conclusions (WorkspaceId, PublicId, CollectionId, SessionId, Level, Content, ContentHash, Embedding, EmbeddingState, InternalMetadata, CreatedAt, DreamCreatedRunId)
               OUTPUT inserted.Id AS [Value]
-              VALUES (@workspace, @publicId, @collection, NULL, @level, @content, @hash, @embedding, @state, @metadata, @now)
+              VALUES (@workspace, @publicId, @collection, NULL, @level, @content, @hash, @embedding, @state, @metadata, @now, @run)
               """;
         var id = (await db.Database.SqlQueryRaw<long>(sql, [.. parameters]).ToListAsync(ct)).Single();
         await db.Database.ExecuteSqlRawAsync(
@@ -905,8 +984,11 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             current?.Entries ?? [], previous, entries, cited, ids => replaces && !ids.All(live.Contains));
     }
 
-    /// <summary>Follows this commit's replacements in the ids of a card it does not write; the card is otherwise untouched.</summary>
-    private static async Task SupersedeCardSourcesAsync(
+    /// <summary>
+    /// Follows this commit's replacements in the ids of a card it does not write; the card is otherwise untouched. Returns
+    /// the card as it was, or null when there was nothing to change.
+    /// </summary>
+    private static async Task<PeerCardRecord?> SupersedeCardSourcesAsync(
         NachosDbContext db,
         long workspaceId,
         long observer,
@@ -918,7 +1000,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         var card = await ReadCardAsync(db, workspaceId, observer, observed, request, locked: true, ct);
         if (card is null || !card.EntrySources.Values.Any(ids => ids.Any(superseded.ContainsKey)))
         {
-            return;
+            return null;
         }
 
         await db.Database.ExecuteSqlRawAsync(
@@ -933,6 +1015,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 SqlParameters.Long("@observed", observed),
             ],
             ct);
+        return card;
     }
 
     /// <summary>
@@ -1139,6 +1222,8 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     private sealed record CandidateFactRow(int Position, DateTimeOffset? LastFailedOmniAt, bool HasPendingDerivation);
 
     private sealed record TargetContent(long Id, string Hash);
+
+    private sealed record DeletionMark(long Id, long ReplacedById, byte? Cause);
 
     private sealed record ConclusionRow(long Id, string PublicId, long CollectionId);
 

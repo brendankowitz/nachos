@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
@@ -196,6 +197,57 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             },
             ct);
 
+    public Task<Page<DreamRunRecord>> ListRunsAsync(
+        string workspaceName, string observerName, string observedName, PageRequest page, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(page);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    var runs = workspace.DreamRuns.Values
+                        .Where(run => string.Equals(run.Record.ObserverName, observerName, StringComparison.Ordinal)
+                            && string.Equals(run.Record.ObservedName, observedName, StringComparison.Ordinal))
+                        .OrderBy(run => run.Record.StartedAt)
+                        .ThenBy(run => run.Order);
+                    return Paging.ToPage(runs, page, run => run.Out());
+                }
+            },
+            ct);
+
+    public Task<DreamRunDetail?> GetRunAsync(string workspaceName, string runId, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(runId);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    if (workspace.DreamRuns.Values.FirstOrDefault(r => string.Equals(r.Record.Id, runId, StringComparison.Ordinal)) is not { } run)
+                    {
+                        return null;
+                    }
+
+                    var conclusions = workspace.Conclusions.Values.OrderBy(c => c.Order).ToList();
+                    return new DreamRunDetail(
+                        run.Out(),
+                        [
+                            .. conclusions.Where(c => c.DreamCreatedRunId == runId)
+                                .Select(c => new DreamRunCreation(c.Record.PublicId, c.Record.ObserverName, c.Record.ObservedName)),
+                        ],
+                        [
+                            .. conclusions.Where(c => c.DreamDeletion?.RunId == runId).Select(c => new DreamRunDeletion(
+                                c.Record.PublicId,
+                                c.Record.ObserverName,
+                                c.Record.ObservedName,
+                                c.DreamDeletion!.ReplacedById is { } id && workspace.Conclusions.ContainsKey(id) ? id : null,
+                                c.DreamDeletion.Cause)),
+                        ]);
+                }
+            },
+            ct);
+
     /// <summary>
     /// The phase's writes (D7, D22, D27), in the SQL provider's order: the collection, the tombstones and their cascade, the
     /// created conclusions re-resolved against what is live now, the card, then the item's progress and completion.
@@ -204,6 +256,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         WorkspaceEntry workspace, QueuedItem item, WorkLease lease, DreamRequest request, OwnedCommit commit, DateTimeOffset now)
     {
         var (observer, observed) = (request.ObserverName, request.ObservedName);
+        var card = workspace.PeerCards.GetValueOrDefault((observer, observed));
         var collection = workspace.GetOrAddCollection(observer, observed, now);
         if (commit.Complete && request.Type == DreamType.Omni)
         {
@@ -220,10 +273,11 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         // Evidence is rechecked before anything is tombstoned: a deletion whose replacement is gone, or is itself being
         // deleted, is skipped, so the target and its replacement are never both lost.
         var dropped = 0;
-        var tombstonedIds = new List<string>();
+        var applied = new List<DreamTombstone>();
         var targets = commit.Tombstones.Select(t => t.ConclusionId).ToHashSet(StringComparer.Ordinal);
-        foreach (var (id, replacedBy, expected) in commit.Tombstones)
+        foreach (var tombstone in commit.Tombstones)
         {
+            var (id, replacedBy, expected) = tombstone;
             if (workspace.Conclusions.GetValueOrDefault(id) is not { } stored || !stored.InCollection(observer, observed))
             {
                 dropped++;
@@ -240,20 +294,31 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             }
             else
             {
-                tombstonedIds.Add(id);
+                applied.Add(tombstone);
             }
         }
 
-        foreach (var id in tombstonedIds)
+        // One record per work item, created by the first change of any of its commits.
+        string RunId() => RunOf(workspace, item).Record.Id;
+
+        var tombstoned = 0;
+        if (applied.Count > 0)
         {
-            workspace.Conclusions[id] = workspace.Conclusions[id] with { DeletedAt = now };
+            var runId = RunId();
+            foreach (var target in applied)
+            {
+                workspace.Conclusions[target.ConclusionId] = workspace.Conclusions[target.ConclusionId] with
+                {
+                    DeletedAt = now,
+                    DreamDeletion = new DreamDeletionMark(runId, target.ReplacedById, target.Reason),
+                };
+            }
+
+            tombstoned = applied.Count + ConclusionSupportCascade.Run(workspace, applied.Select(t => t.ConclusionId), now, runId);
         }
 
-        var tombstoned = tombstonedIds.Count + ConclusionSupportCascade.Run(workspace, tombstonedIds, now);
-
         // A superseded source is not a lost one: the card's ids follow the replacement.
-        var superseded = commit.Tombstones.Where(t => tombstonedIds.Contains(t.ConclusionId, StringComparer.Ordinal))
-            .ToDictionary(t => t.ConclusionId, t => t.ReplacedById, StringComparer.Ordinal);
+        var superseded = applied.ToDictionary(t => t.ConclusionId, t => t.ReplacedById, StringComparer.Ordinal);
 
         var created = 0;
 
@@ -289,19 +354,23 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                 row.Metadata,
                 now);
             var embeddingState = row.Embedding is null ? EmbeddingState.Pending : EmbeddingState.Synced;
-            workspace.Conclusions.Add(record.PublicId, new StoredConclusion(record, row.Embedding, embeddingState, null, state.NextOrder()));
+            workspace.Conclusions.Add(record.PublicId, new StoredConclusion(record, row.Embedding, embeddingState, null, state.NextOrder())
+            {
+                DreamCreatedRunId = RunId(),
+            });
             created++;
         }
 
         var reasons = DreamPayload.PartialReasons(item.Payload).Concat(commit.PartialReasons).ToList();
         var cardConflict = false;
+        var cardChanged = false;
         // The card is written whole or not at all: an entry's source that is gone by now would stay on the card.
         var cardSourceGone = commit.CardEntries is not null && !commit.CardSourceIds.All(IsLiveHere);
         if (commit.CardEntries is { } entries && !cardSourceGone)
         {
-            var current = workspace.PeerCards.GetValueOrDefault((observer, observed));
-            if (current?.UpdatedAt == commit.ExpectedCardUpdatedAt)
+            if (card?.UpdatedAt == commit.ExpectedCardUpdatedAt)
             {
+                cardChanged = true;
                 var replaces = request.Type == DreamType.CardRefresh && DreamPayload.CoversDeletion(item.Payload);
                 workspace.PeerCards[(observer, observed)] = InMemoryPeerCardStore.Out(
                     new PeerCardRecord(
@@ -309,12 +378,12 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                         observer,
                         observed,
                         entries,
-                        PeerCardRecord.NextUpdatedAt(now, current?.UpdatedAt),
+                        PeerCardRecord.NextUpdatedAt(now, card?.UpdatedAt),
                         PeerCardAuthor.Dream)
                     {
                         EntrySources = CardProvenance.Merge(
-                            current?.Entries ?? [],
-                            CardProvenance.Supersede(current?.EntrySources ?? CardProvenance.None, superseded),
+                            card?.Entries ?? [],
+                            CardProvenance.Supersede(card?.EntrySources ?? CardProvenance.None, superseded),
                             entries,
                             commit.CardEntrySources,
                             ids => replaces && !ids.All(IsLiveHere)),
@@ -328,8 +397,10 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         }
 
         // The card this commit did not write (or wrote, where this changes nothing) follows the replacements too.
-        if (superseded.Count > 0 && workspace.PeerCards.GetValueOrDefault((observer, observed)) is { } stale)
+        if (workspace.PeerCards.GetValueOrDefault((observer, observed)) is { } stale
+            && stale.EntrySources.Values.Any(ids => ids.Any(superseded.ContainsKey)))
         {
+            cardChanged = true;
             workspace.PeerCards[(observer, observed)] =
                 stale with { EntrySources = CardProvenance.Supersede(stale.EntrySources, superseded) };
         }
@@ -350,6 +421,11 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             }
         }
 
+        if (cardChanged || gaveUp == DreamPartialReason.CardCleared)
+        {
+            RecordCard(workspace, item, card, workspace.PeerCards[(observer, observed)]);
+        }
+
         DreamPayload.RecordProgress(item.Payload, commit.Phase, reasons);
 
         DreamOutcome? terminal = null;
@@ -358,15 +434,56 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             var persisted = DreamPayload.PartialReasons(item.Payload);
             state.Queue.CompleteWithError(lease, DreamOutcomes.PartialError(persisted), now);
             terminal = persisted.Count == 0 ? DreamOutcome.Succeeded : DreamOutcome.PartiallySucceeded;
+            if (workspace.DreamRuns.TryGetValue(item.Id, out var run))
+            {
+                workspace.DreamRuns[item.Id] = run with { Record = run.Record with { CompletedAt = now, Outcome = terminal } };
+            }
         }
 
-        var applied = tombstonedIds.ToHashSet(StringComparer.Ordinal);
         return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, CardOf(workspace, request), terminal)
         {
-            Applied = [.. commit.Tombstones.Where(t => applied.Remove(t.ConclusionId))
-                .Select(t => new DreamAppliedTombstone(t.ConclusionId, t.ReplacedById))],
+            Applied = [.. applied.Select(t => new DreamAppliedTombstone(t.ConclusionId, t.ReplacedById))],
             CardCleared = gaveUp == DreamPartialReason.CardCleared,
         };
+    }
+
+    /// <summary>The item's dream run, created on first use.</summary>
+    private StoredDreamRun RunOf(WorkspaceEntry workspace, QueuedItem item)
+    {
+        if (!workspace.DreamRuns.TryGetValue(item.Id, out var run))
+        {
+            var request = DreamPayload.RequestOf(workspace.Name, item.Payload);
+            run = new StoredDreamRun(
+                new DreamRunRecord(
+                    PublicId.New(),
+                    workspace.Name,
+                    request.ObserverName,
+                    request.ObservedName,
+                    request.Type,
+                    request.Trigger,
+                    DreamPayload.StartedAt(item.Payload),
+                    CompletedAt: null,
+                    Outcome: null,
+                    DreamCardHistory.Unchanged),
+                state.NextOrder());
+            workspace.DreamRuns.Add(item.Id, run);
+        }
+
+        return run;
+    }
+
+    /// <summary>Records on the item's run that this commit changed the card.</summary>
+    private void RecordCard(WorkspaceEntry workspace, QueuedItem item, PeerCardRecord? before, PeerCardRecord after)
+    {
+        var run = RunOf(workspace, item);
+        var history = run.Record.Card.Record(
+            before,
+            after,
+            DreamPayload.CoversDeletion(item.Payload),
+            id => workspace.Conclusions.GetValueOrDefault(id) is { } source
+                && source.InCollection(run.Record.ObserverName, run.Record.ObservedName)
+                && (source.IsLive || source.DreamDeletion?.RunId == run.Record.Id));
+        workspace.DreamRuns[item.Id] = run with { Record = run.Record with { Card = history } };
     }
 
     /// <summary>

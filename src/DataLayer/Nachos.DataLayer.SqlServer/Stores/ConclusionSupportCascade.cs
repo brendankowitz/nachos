@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Nachos.Abstractions.Domain;
 using Nachos.DataLayer.SqlServer.Storage;
 
 namespace Nachos.DataLayer.SqlServer.Stores;
@@ -23,7 +24,8 @@ internal static class ConclusionSupportCascade
         UPDATE d SET DeletedAt = d.DeletedAt
         FROM dbo.Conclusions AS d WITH (FORCESEEK) JOIN @dependents AS x ON x.Id = d.Id
         WHERE d.WorkspaceId = @workspace AND d.DeletedAt IS NULL;
-        UPDATE d SET DeletedAt = @now
+        UPDATE d SET DeletedAt = @now, DreamDeletedRunId = @dreamRun,
+                     DreamDeleteCause = CASE WHEN @dreamRun IS NULL THEN NULL ELSE @unsupported END
         OUTPUT inserted.Id AS [Value]
         FROM dbo.Conclusions AS d WITH (FORCESEEK) JOIN @dependents AS x ON x.Id = d.Id
         WHERE d.WorkspaceId = @workspace AND d.DeletedAt IS NULL AND NOT EXISTS (
@@ -31,9 +33,17 @@ internal static class ConclusionSupportCascade
             WHERE cs.DerivedId = d.Id AND src.WorkspaceId = d.WorkspaceId AND src.DeletedAt IS NULL);
         """;
 
-    /// <summary>Tombstones the unsupported dependents of <paramref name="tombstonedIds"/>, transitively, and returns how many.</summary>
+    /// <summary>
+    /// Tombstones the unsupported dependents of <paramref name="tombstonedIds"/>, transitively, marked with
+    /// <paramref name="dreamRunId"/> when a dream run caused it, and returns how many.
+    /// </summary>
     public static async Task<int> RunAsync(
-        NachosDbContext db, long workspaceId, IReadOnlyCollection<long> tombstonedIds, DateTimeOffset now, CancellationToken ct)
+        NachosDbContext db,
+        long workspaceId,
+        IReadOnlyCollection<long> tombstonedIds,
+        DateTimeOffset now,
+        CancellationToken ct,
+        long? dreamRunId = null)
     {
         ArgumentNullException.ThrowIfNull(tombstonedIds);
         var total = 0;
@@ -45,7 +55,9 @@ internal static class ConclusionSupportCascade
                     Round,
                     SqlParameters.LongText("@frontier", JsonSerializer.Serialize(frontier.Distinct().Order())),
                     SqlParameters.Long("@workspace", workspaceId),
-                    SqlParameters.Time("@now", now))
+                    SqlParameters.Time("@now", now),
+                    SqlParameters.OptionalLong("@dreamRun", dreamRunId),
+                    SqlParameters.Byte("@unsupported", (byte)DreamDeleteCause.Unsupported))
                 .ToListAsync(ct);
             total += fallen.Count;
             frontier = fallen;

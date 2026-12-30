@@ -225,6 +225,7 @@ internal sealed class InMemoryDeletionStore(InMemoryState state) : IDeletionStor
         }
 
         steps.Add(() => Each(workspace.Conclusions.Keys, id => workspace.Conclusions.Remove(id)));
+        steps.Add(() => Each(workspace.DreamRuns.Keys, id => workspace.DreamRuns.Remove(id)));
         steps.Add(() => Each(workspace.Collections.Keys, key => workspace.Collections.Remove(key)));
         steps.Add(() => Each(workspace.PeerCards.Keys, key => workspace.PeerCards.Remove(key)));
         steps.Add(() => Each(workspace.Idempotency.Keys, key => workspace.Idempotency.Remove(key)));

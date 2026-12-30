@@ -374,6 +374,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         PurgeStep.Rows("dbo.SessionPeers", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.Messages", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.Sessions", "r.WorkspaceId = @workspace"),
+        PurgeStep.Rows("dbo.DreamRuns", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.Collections", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.PeerCards", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.IdempotencyRecords", "r.WorkspaceId = @workspace"),

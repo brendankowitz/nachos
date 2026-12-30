@@ -1,3 +1,4 @@
+using Nachos.Abstractions.Domain;
 using Nachos.DataLayer.InMemory.Storage;
 
 namespace Nachos.DataLayer.InMemory.Stores;
@@ -13,9 +14,14 @@ namespace Nachos.DataLayer.InMemory.Stores;
 /// </remarks>
 internal static class ConclusionSupportCascade
 {
-    /// <summary>Tombstones every conclusion left without a live source; returns how many.</summary>
-    public static int Run(WorkspaceEntry workspace, IEnumerable<string> tombstonedIds, DateTimeOffset now)
+    /// <summary>
+    /// Tombstones every conclusion left without a live source, marked with <paramref name="dreamRunId"/> when a dream run
+    /// caused it; returns how many.
+    /// </summary>
+    public static int Run(
+        WorkspaceEntry workspace, IEnumerable<string> tombstonedIds, DateTimeOffset now, string? dreamRunId = null)
     {
+        var mark = dreamRunId is null ? null : new DreamDeletionMark(dreamRunId, null, DreamDeleteCause.Unsupported);
         var frontier = tombstonedIds.ToHashSet(StringComparer.Ordinal);
         var tombstoned = 0;
         while (frontier.Count > 0)
@@ -28,7 +34,7 @@ internal static class ConclusionSupportCascade
                 .ToList();
             foreach (var conclusion in unsupported)
             {
-                workspace.Conclusions[conclusion.Record.PublicId] = conclusion with { DeletedAt = now };
+                workspace.Conclusions[conclusion.Record.PublicId] = conclusion with { DeletedAt = now, DreamDeletion = mark };
             }
 
             tombstoned += unsupported.Count;

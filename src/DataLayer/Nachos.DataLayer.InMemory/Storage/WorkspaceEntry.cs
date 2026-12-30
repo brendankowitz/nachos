@@ -71,6 +71,9 @@ internal sealed class WorkspaceEntry(WorkspaceRecord record, long order)
     /// <summary>Peer cards by (observer, observed). Entries are store-owned arrays.</summary>
     public Dictionary<(string Observer, string Observed), PeerCardRecord> PeerCards { get; } = [];
 
+    /// <summary>Dream runs by the id of their work item, so an item never has two.</summary>
+    public Dictionary<long, StoredDreamRun> DreamRuns { get; } = [];
+
     /// <exception cref="NotFoundException">The peer does not exist.</exception>
     public PeerEntry RequirePeer(string name) =>
         Peers.GetValueOrDefault(name) ?? throw new NotFoundException($"Peer '{name}' not found in workspace '{Name}'.");

@@ -43,6 +43,14 @@ internal static class SqlParameters
     public static SqlParameter OptionalLong(string name, long? value) =>
         new(name, SqlDbType.BigInt) { Value = value is { } set ? set : DBNull.Value };
 
+    /// <summary>A <c>datetimeoffset(7)</c> that may be <c>NULL</c>.</summary>
+    public static SqlParameter OptionalTime(string name, DateTimeOffset? value) =>
+        new(name, SqlDbType.DateTimeOffset) { Scale = 7, Value = value is { } set ? set : DBNull.Value };
+
+    /// <summary>Unbounded text that may be <c>NULL</c>.</summary>
+    public static SqlParameter OptionalLongText(string name, string? value) =>
+        new(name, SqlDbType.NVarChar, -1) { Value = (object?)value ?? DBNull.Value };
+
     /// <summary>A <c>vector</c>; the caller has checked its length (<see cref="Vectors.Require"/>).</summary>
     public static SqlParameter Vector(string name, ReadOnlyMemory<float> value) =>
         new(name, SqlDbTypeExtensions.Vector) { Value = new SqlVector<float>(value) };

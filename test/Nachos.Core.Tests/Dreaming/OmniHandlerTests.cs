@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Dialectic;
@@ -562,6 +563,13 @@ public sealed class OmniHandlerTests
 
         public Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
             inner.Dreams.CancelAsync(lease, reason, ct);
+
+        public Task<Page<DreamRunRecord>> ListRunsAsync(
+            string workspaceName, string observerName, string observedName, PageRequest page, CancellationToken ct) =>
+            inner.Dreams.ListRunsAsync(workspaceName, observerName, observedName, page, ct);
+
+        public Task<DreamRunDetail?> GetRunAsync(string workspaceName, string runId, CancellationToken ct) =>
+            inner.Dreams.GetRunAsync(workspaceName, runId, ct);
 
         private bool Contend() => Interlocked.Exchange(ref _contentions, 0) == 1;
     }

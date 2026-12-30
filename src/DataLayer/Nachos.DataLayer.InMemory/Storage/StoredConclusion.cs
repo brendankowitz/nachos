@@ -28,6 +28,12 @@ internal sealed record StoredConclusion(
     DateTimeOffset? DeletedAt,
     long Order)
 {
+    /// <summary>The dream run that inserted it, by public id; null for one no dream created.</summary>
+    public string? DreamCreatedRunId { get; init; }
+
+    /// <summary>What a dream run recorded when it tombstoned this; null while live, and for any other deletion.</summary>
+    public DreamDeletionMark? DreamDeletion { get; init; }
+
     public bool IsLive => DeletedAt is null;
 
     public bool IsSearchable => IsLive && State == EmbeddingState.Synced;

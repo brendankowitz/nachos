@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
+using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
@@ -468,6 +469,13 @@ public sealed class DreamSchedulerTests
 
         public Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
             real.CancelAsync(lease, reason, ct);
+
+        public Task<Page<DreamRunRecord>> ListRunsAsync(
+            string workspaceName, string observerName, string observedName, PageRequest page, CancellationToken ct) =>
+            real.ListRunsAsync(workspaceName, observerName, observedName, page, ct);
+
+        public Task<DreamRunDetail?> GetRunAsync(string workspaceName, string runId, CancellationToken ct) =>
+            real.GetRunAsync(workspaceName, runId, ct);
     }
 
     /// <summary>The in-memory store with its dream store replaced.</summary>

@@ -4,6 +4,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
@@ -609,6 +610,13 @@ public sealed class CardRefreshHandlerTests
 
         public Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
             inner.Dreams.CancelAsync(lease, reason, ct);
+
+        public Task<Page<DreamRunRecord>> ListRunsAsync(
+            string workspaceName, string observerName, string observedName, PageRequest page, CancellationToken ct) =>
+            inner.Dreams.ListRunsAsync(workspaceName, observerName, observedName, page, ct);
+
+        public Task<DreamRunDetail?> GetRunAsync(string workspaceName, string runId, CancellationToken ct) =>
+            inner.Dreams.GetRunAsync(workspaceName, runId, ct);
     }
 
     private sealed class StoreContentionException()

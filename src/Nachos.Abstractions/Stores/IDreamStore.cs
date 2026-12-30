@@ -1,3 +1,4 @@
+using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 
 namespace Nachos.Abstractions.Stores;
@@ -37,6 +38,9 @@ public interface IDreamStore
     /// dropped, and a card one of whose source conclusions is no longer live is left unchanged; either adds
     /// <see cref="DreamPartialReason.InvalidReference"/>. A card refresh that covers a deletion and whose card write is refused
     /// for either reason is enqueued again, at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times in a row.
+    /// The first commit that changes a conclusion or the card also creates the item's one <see cref="DreamRunRecord"/>; every
+    /// commit of the item marks the conclusions it created or deleted, the support cascade's included, with that run and
+    /// records the card (<see cref="DreamCardHistory"/>). A commit that changes nothing creates no run.
     /// </summary>
     /// <exception cref="LeaseLostException">The lease is no longer held, or its item is gone; nothing was written.</exception>
     /// <exception cref="ArgumentOutOfRangeException">
@@ -49,4 +53,16 @@ public interface IDreamStore
     /// <exception cref="LeaseLostException">The lease is no longer held, or its item is gone.</exception>
     /// <exception cref="ArgumentException">The lease does not hold exactly one dream item.</exception>
     Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct);
+
+    /// <summary>
+    /// The dream runs that changed something in the collection (<paramref name="observerName"/>,
+    /// <paramref name="observedName"/>), by <see cref="DreamRunRecord.StartedAt"/>; none when there is no such collection.
+    /// </summary>
+    /// <exception cref="NotFoundException">The workspace does not exist.</exception>
+    Task<Page<DreamRunRecord>> ListRunsAsync(
+        string workspaceName, string observerName, string observedName, PageRequest page, CancellationToken ct);
+
+    /// <summary>The workspace's dream run <paramref name="runId"/> with the conclusions it marked, or null.</summary>
+    /// <exception cref="NotFoundException">The workspace does not exist.</exception>
+    Task<DreamRunDetail?> GetRunAsync(string workspaceName, string runId, CancellationToken ct);
 }
