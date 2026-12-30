@@ -101,6 +101,7 @@ public sealed partial class SchemaDeployerTests
         var report = await Deployer(database.ConnectionString).ReportAsync(default);
 
         report.HasPendingChanges.ShouldBe(reported);
+        report.Classification.ShouldBe(reported ? DeployClassification.Unsafe : DeployClassification.AutoSafe);
         report.Reasons.Any(reason => reason.Contains("Peers.UX_Added", StringComparison.Ordinal)).ShouldBe(reported);
     }
 }
