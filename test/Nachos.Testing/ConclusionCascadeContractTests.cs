@@ -165,19 +165,26 @@ public abstract class ConclusionCascadeContractTests : M3ContractTestBase
         return record.PublicId;
     }
 
+    /// <summary>The content prefix of the replacements the helper states, which <see cref="LiveAsync"/> leaves out.</summary>
+    private const string Replacement = "replacement of";
+
     /// <summary>Tombstones <paramref name="id"/> by a completed manual omni dream; returns the commit's tombstone count.</summary>
     private static async Task<int> TombstoneByDreamAsync(IMemoryStore store, string workspace, string id)
     {
+        var replacement = (await store.Conclusions.InsertAsync(
+            workspace, [new NewConclusion(Alice, Bob, null, ConclusionLevel.Explicit, $"{Replacement} {id}", null, [], null)], Ct))
+            .Single().PublicId;
+        var content = (await store.Conclusions.GetAsync(workspace, id, Ct)).ShouldNotBeNull().Content;
         var request = new DreamRequest(workspace, DreamType.Omni, Alice, Bob, false, null, DreamTrigger.Manual);
         (await store.Dreams.ScheduleAsync(request, Start, Ct)).ShouldBe(DreamScheduleResult.Scheduled);
         var lease = (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull();
         (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
         var result = await store.Dreams.CommitAsync(
-            lease, request, new DreamCommit([], [id], null, null, DreamPhase.Induction, [], Complete: true), Ct);
+            lease, request, new DreamCommit([], [new(id, replacement, content)], null, null, DreamPhase.Induction, [], Complete: true), Ct);
         return result.Tombstoned;
     }
 
     private static async Task<IReadOnlyList<string>> LiveAsync(IMemoryStore store, string workspace) =>
         [.. (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: PageRequest.MaxSize), Ct))
-            .Items.Select(c => c.Content)];
+            .Items.Select(c => c.Content).Where(content => !content.StartsWith(Replacement, StringComparison.Ordinal))];
 }

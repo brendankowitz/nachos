@@ -243,7 +243,9 @@ public sealed class EvalHostTests
         // and only once the services started before the faulted one have stopped too.
         using var test = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var startedFirst = new SlowToStopService(onStopping: () => { });
-        var faulting = new FaultingService();
+        // With no work to wait for, the host stops its services at once, which could cancel this work before it faults;
+        // so its start returns only once it has.
+        var faulting = new FaultingService(faultsBeforeStartReturns: true);
         var host = EvalHost.Create(new ConfigurationBuilder().Build(), EvalRunner.NewRunId(DateTimeOffset.UtcNow), nachos =>
         {
             nachos.UseFakeAI();
@@ -522,11 +524,20 @@ public sealed class EvalHostTests
     }
 
     /// <summary>A service whose work faults soon after it starts, before it is asked to stop, as a worker's bad wait would.</summary>
-    private sealed class FaultingService : StartedBackgroundService
+    private sealed class FaultingService(bool faultsBeforeStartReturns = false) : StartedBackgroundService
     {
         private volatile bool _disposed;
 
         public bool Disposed => _disposed;
+
+        public override async Task StartAsync(CancellationToken cancellationToken)
+        {
+            await base.StartAsync(cancellationToken).ConfigureAwait(false);
+            if (faultsBeforeStartReturns)
+            {
+                await ExecuteTask!.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+        }
 
         public override void Dispose()
         {

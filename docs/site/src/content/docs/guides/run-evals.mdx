@@ -62,6 +62,18 @@ code `2`.
 `NACHOS_EVALS_LIVE_APPROVED` or create, store or rotate its credentials. The owner's live
 run uses Azure OpenAI and a model judge to score answers and derived explicit conclusions.
 
+**A live run is public.** This repository is public, so
+[any signed-in GitHub user can download](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+the `evals-live-results` artifact, and can read the run's logs. The results hold the answers, the token counts and the
+deployment and model names. The logs show the endpoint, the deployment names and the Azure client, tenant and subscription
+IDs, because the workflow reads them as variables, which
+[GitHub renders unmasked](https://docs.github.com/en/actions/concepts/workflows-and-actions/variables); a failed run can
+also print a provider's error message. GitHub
+[redacts secrets from workflow logs](https://docs.github.com/en/actions/concepts/security/secrets), without guaranteeing
+it, and that does nothing for the files in an artifact. The reviewed workflow reads no secrets, so keeping a value out of
+the logs takes storing it as a secret and changing the workflow and its reviewed profile to read it. Use names you are
+content to publish.
+
 Before any dispatch, the owner configures the `azure-live` environment in repository
 **Settings > Environments**:
 
@@ -116,6 +128,13 @@ Markdown summary is rendered from the same record. Both a fresh run and `report`
 corpus and result text literally, not as Markdown formatting. This does not alter the
 structured values in JSON. Some Markdown renderers may still turn a bare email address
 into a link. Neither output file is overwritten. The JSON uses `snake_case` and includes:
+
+A failed model call is recorded, not fatal: the answer's verdict is `failed` with a `failure`
+category and no provider text, and a conclusion the judge cannot be asked about is counted in
+`conclusion_precision.failed`. Neither counts as wrong. The console exits `1` when more than 10%
+of the answers, or of the conclusion judgments, failed, and still writes the results. A run that
+stops early leaves `<out>/<run-id>.partial.json` with the answers it had; the workflow uploads
+whatever was written, also after a failure or timeout.
 
 | Field | What it records |
 | --- | --- |

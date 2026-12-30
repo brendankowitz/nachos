@@ -36,8 +36,14 @@ internal sealed class InMemoryPeerCardStore(InMemoryState state) : IPeerCardStor
                     workspace.RequireNotDeleting();
                     workspace.RequirePeer(observerName);
                     workspace.RequirePeer(observedName);
+                    var previous = workspace.PeerCards.GetValueOrDefault((observerName, observedName));
                     var card = new PeerCardRecord(
-                        workspaceName, observerName, observedName, owned, state.Clock.GetUtcNow(), updatedBy);
+                        workspaceName, observerName, observedName, owned, state.Clock.GetUtcNow(), updatedBy)
+                    {
+                        EntrySources = previous is null
+                            ? CardProvenance.None
+                            : CardProvenance.Retain(previous.Entries, previous.EntrySources, owned),
+                    };
                     workspace.PeerCards[(observerName, observedName)] = card;
                     return Out(card);
                 }

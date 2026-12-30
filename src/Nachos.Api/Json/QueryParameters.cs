@@ -62,6 +62,7 @@ internal static class QueryParameters
                         Type = parameter.Type | JsonSchemaType.Null, Minimum = parameter.Minimum, Maximum = parameter.Maximum,
                         Items = parameter.Items is { } items ? new OpenApiSchema { Type = items } : null,
                         MaxItems = parameter.MaxItems,
+                        MaxLength = parameter.MaxLength,
                     },
                 });
             }
@@ -74,4 +75,4 @@ internal static class QueryParameters
 /// type of a repeated (array) parameter, and <paramref name="MaxItems"/> its most values.
 /// </summary>
 internal sealed record QueryParameter(string Name, JsonSchemaType Type, string? Minimum = null, string? Maximum = null,
-    JsonSchemaType? Items = null, int? MaxItems = null);
+    JsonSchemaType? Items = null, int? MaxItems = null, int? MaxLength = null);

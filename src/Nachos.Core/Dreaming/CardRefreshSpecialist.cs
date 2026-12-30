@@ -48,13 +48,15 @@ public sealed class CardRefreshSpecialist
         var staged = new DreamStagedChanges();
         var budget = new InputBudget(_options.MaxInputTokens);
         IReadOnlyList<AIFunction> tools =
-            _toolset.For(Agent, context, budget, [new UpdatePeerCardTool(_conclusions, context, staged)]);
+            _toolset.For(Agent, context, budget, [new UpdatePeerCardTool(
+                _conclusions, context, staged, _options.MaxTargetsPerReplacement, _options.MaxCardRemovalsPerRun)]);
         if (!tools.Any(tool => tool.Name == DreamToolNames.SearchConclusions))
         {
             tools = [.. tools.Where(tool => tool.Name != DreamToolNames.UpdatePeerCard)];
         }
 
-        await _loop.RunAsync(Agent, DreamAgentLoop.Prompt(Agent), context, tools, budget, ct).ConfigureAwait(false);
+        await _loop.RunAsync(Agent, DreamAgentLoop.Prompt(Agent), context, tools, budget, ct, staged.ExhaustInput)
+            .ConfigureAwait(false);
         return staged;
     }
 }

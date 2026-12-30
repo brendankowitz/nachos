@@ -54,10 +54,20 @@ database instead.
    `--approve-reviewed` only after you have reviewed and accepted them.
 4. Start the M4 API and worker only after the upgrade succeeds.
 
+Do not run an older build against an upgraded database, not even to roll back:
+its purge does not know the `SessionPeerWindows` table and would fail on that
+table's foreign key.
+
 The pre-release schema version remains `1`. The startup gate does not deploy
 changes just because a version-1 database is missing M4 objects; it refuses a
 database missing an expected table. Do not skip the manual upgrade based on the
 version stamp or rely on Development auto-deployment for this rollout.
+
+Report and upgrade leave indexes the schema does not define in place, including
+the full-text index on `dbo.Messages` that the runtime creates itself. An upgrade
+that has to remove an old index therefore ships an explicit script for it. A
+unique index the schema does not define is still reported, because it can make
+writes fail.
 
 Automatic schema deployment is **off by default**. AppHost enables it only for
 Development run mode, not a published manifest. A production runtime identity

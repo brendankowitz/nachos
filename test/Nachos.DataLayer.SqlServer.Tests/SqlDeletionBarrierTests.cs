@@ -566,6 +566,101 @@ public sealed class SqlDeletionBarrierTests(SqlServerFixture fixture) : IAsyncLi
     }
 
     /// <summary>
+    /// The cancel step fences the leases that exist when it reads them. A unit first leased after that, and before the
+    /// items go, holds a lease nothing bumped: once its items are gone its late result is a lost lease, even after the
+    /// session's name is in use again. The control leases the unit before the cancel step, which the fence itself covers.
+    /// </summary>
+    [Theory]
+    [InlineData("leased after the fence")]
+    [InlineData("leased before the cancel")]
+    public async Task ResultFromCancelledUnit_IsALostLease_AfterTheNameIsReused(string order)
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, session) = await NewSessionAsync(store);
+        await store.Sessions.AddPeersAsync(
+            workspace, session, new Dictionary<string, SessionPeerConfig> { ["alice"] = new(ObserveOthers: true) }, Ct);
+        await store.Messages.AppendAsync(workspace, session, [Msg("hello")], null, [DeriveIntent.Derive], Ct);
+        var derivation = order == "leased before the cancel"
+            ? await AcquireAsync(store, WorkTaskType.Representation)
+            : null;
+        var target = DeletionTarget.Session(workspace, session);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var own = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+
+        await using (var blocker = await OpenAsync())
+        {
+            await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+            await ExecuteAsync(
+                blocker,
+                blocking,
+                "UPDATE dbo.Workspaces SET LifecycleVersion = LifecycleVersion WHERE Name = @workspace",
+                ("@workspace", workspace));
+            var cancel = store.Deletion.CancelOtherWorkAsync(own, target, Ct);
+            await WaitForLockWaitersAsync(1);
+            derivation ??= await AcquireAsync(store, WorkTaskType.Representation);
+            await blocking.RollbackAsync();
+            await cancel;
+        }
+
+        derivation.ShouldNotBeNull();
+        while (await store.Deletion.PurgeBatchAsync(own, target, 500, Ct))
+        {
+        }
+
+        await store.Deletion.RemoveAsync(own, target, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, null, Ct);
+
+        await Should.ThrowAsync<LeaseLostException>(() => store.Conclusions.CommitDerivationAsync(
+            derivation,
+            new DerivationChanges(workspace, [Conclusion("bob says hello", session)], [], []),
+            Ct));
+        (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(), Ct)).Total.ShouldBe(0);
+    }
+
+    /// <summary>As above for a summary unit, first leased between the fence and the item removal.</summary>
+    [Fact]
+    public async Task SummaryFromCancelledUnit_IsALostLease_AfterTheNameIsReused()
+    {
+        var store = Database.CreateStore(new FakeTimeProvider(Start));
+        var (workspace, session) = await NewSessionAsync(store);
+        var messages = await store.Messages.AppendAsync(
+            workspace,
+            session,
+            new MessageAppend([.. Enumerable.Range(0, 20).Select(i => Msg($"m{i}"))], Summary: new SummaryIntent(20, 60)),
+            Ct);
+        var target = DeletionTarget.Session(workspace, session);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var own = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+
+        WorkLease? summary;
+        await using (var blocker = await OpenAsync())
+        {
+            await using var blocking = (SqlTransaction)await blocker.BeginTransactionAsync();
+            await ExecuteAsync(
+                blocker,
+                blocking,
+                "UPDATE dbo.Workspaces SET LifecycleVersion = LifecycleVersion WHERE Name = @workspace",
+                ("@workspace", workspace));
+            var cancel = store.Deletion.CancelOtherWorkAsync(own, target, Ct);
+            await WaitForLockWaitersAsync(1);
+            summary = await AcquireAsync(store, WorkTaskType.Summary);
+            await blocking.RollbackAsync();
+            await cancel;
+        }
+
+        summary.ShouldNotBeNull();
+        while (await store.Deletion.PurgeBatchAsync(own, target, 500, Ct))
+        {
+        }
+
+        await store.Deletion.RemoveAsync(own, target, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, null, Ct);
+
+        await Should.ThrowAsync<LeaseLostException>(() => store.Summaries.SaveAsync(
+            summary, workspace, session, [new NewSummary(SummaryKind.Short, "late", messages[19].PublicId, 20, 1)], Ct));
+    }
+
+    /// <summary>
     /// The deadlock the lock order rules out: a worker commit holds its lease row and waits for the workspace row (here
     /// behind an exclusive lock, with a workspace acceptance queued too), while the deletion job's cancel step waits for that
     /// lease row. The cancel step must hold no workspace or session lock while it waits; then everything completes.

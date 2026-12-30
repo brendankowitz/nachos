@@ -52,25 +52,26 @@ internal sealed partial class SqlEmbeddingStore(SqlStoreRuntime runtime) : IEmbe
 
     private const string PendingConclusionsWhere = "WHERE c.EmbeddingState = 0 AND c.DeletedAt IS NULL AND w.LifecycleState <> 2";
 
-    public async Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, CancellationToken ct)
+    public async Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, int skip, CancellationToken ct)
     {
         ReentryGuard.ThrowIfReentered();
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfNegative(skip);
         await using var db = await runtime.OpenAsync(ct);
         var rows = await db.Database
             .SqlQueryRaw<PendingRow>(
                 $"""
-                SELECT TOP (@limit) p.Kind, p.WorkspaceName, p.SourceId, p.ChunkIndex, p.Content
+                SELECT p.Kind, p.WorkspaceName, p.SourceId, p.ChunkIndex, p.Content
                 FROM (
                     SELECT * FROM (
-                        SELECT TOP (@limit) {(int)PendingEmbeddingKind.Conclusion} AS Kind, w.Name AS WorkspaceName,
+                        SELECT TOP (@through) {(int)PendingEmbeddingKind.Conclusion} AS Kind, w.Name AS WorkspaceName,
                                c.PublicId AS SourceId, 0 AS ChunkIndex, c.Content, c.CreatedAt, c.Id
                         {PendingConclusionsFrom}
                         {PendingConclusionsWhere}
                         ORDER BY c.CreatedAt, c.Id) AS conclusions
                     UNION ALL
                     SELECT * FROM (
-                        SELECT TOP (@limit) {(int)PendingEmbeddingKind.MessageChunk} AS Kind, w.Name AS WorkspaceName,
+                        SELECT TOP (@through) {(int)PendingEmbeddingKind.MessageChunk} AS Kind, w.Name AS WorkspaceName,
                                m.PublicId AS SourceId, CAST(e.ChunkIndex AS int) AS ChunkIndex, e.Content, e.CreatedAt, e.Id
                         {PendingChunksFrom}
                         JOIN dbo.Messages AS m ON m.Id = e.MessageId
@@ -78,8 +79,11 @@ internal sealed partial class SqlEmbeddingStore(SqlStoreRuntime runtime) : IEmbe
                         ORDER BY e.CreatedAt, e.Id) AS chunks
                 ) AS p
                 ORDER BY p.CreatedAt, p.Kind, p.Id
+                OFFSET @skip ROWS FETCH NEXT @limit ROWS ONLY
                 """,
-                SqlParameters.Int("@limit", limit))
+                SqlParameters.Int("@limit", limit),
+                SqlParameters.Int("@skip", skip),
+                SqlParameters.Int("@through", checked(limit + skip)))
             .ToListAsync(ct);
         return [.. rows.Select(row => new PendingEmbedding((PendingEmbeddingKind)row.Kind, row.WorkspaceName, row.SourceId, row.ChunkIndex, row.Content))];
     }

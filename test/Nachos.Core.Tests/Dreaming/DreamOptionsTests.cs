@@ -22,8 +22,11 @@ public sealed class DreamOptionsTests
         options.ScanIntervalSeconds.ShouldBe(60);
         options.CandidateBatchSize.ShouldBe(200);
         options.MaxToolRounds.ShouldBe(12);
+        options.MaxToolCallsPerRound.ShouldBe(16);
         options.MaxInputTokens.ShouldBe(32000);
         options.MaxDeletionsPerSpecialist.ShouldBe(25);
+        options.MaxTargetsPerReplacement.ShouldBe(3);
+        options.MaxCardRemovalsPerRun.ShouldBe(10);
     }
 
     [Theory]
@@ -33,8 +36,12 @@ public sealed class DreamOptionsTests
     [InlineData(nameof(DreamOptions.ScanIntervalSeconds), "0")]
     [InlineData(nameof(DreamOptions.CandidateBatchSize), "0")]
     [InlineData(nameof(DreamOptions.MaxToolRounds), "-5")]
+    [InlineData(nameof(DreamOptions.MaxToolCallsPerRound), "0")]
+    [InlineData(nameof(DreamOptions.MaxToolCallsPerRound), "65")]
     [InlineData(nameof(DreamOptions.MaxInputTokens), "0")]
     [InlineData(nameof(DreamOptions.MaxDeletionsPerSpecialist), "0")]
+    [InlineData(nameof(DreamOptions.MaxTargetsPerReplacement), "0")]
+    [InlineData(nameof(DreamOptions.MaxCardRemovalsPerRun), "0")]
     [InlineData(nameof(DreamOptions.CandidateBatchSize), "1001")]
     [InlineData(nameof(DreamOptions.MaxToolRounds), "51")]
     public void RejectsNonPositiveValues(string key, string value)

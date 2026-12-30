@@ -181,9 +181,12 @@ public sealed class AdmissionReplayTests
         // Peer-map routes accept arbitrary peer names, not arbitrary root fields. Put the ignored field in a config.
         if (template == ScopeMatrixTests.S + "/peers")
             body = "{\"p1\":{\"future\":" + new string('[', depth - 2) + "0" + new string(']', depth - 2) + "}}";
+        // Chat refuses a member it does not define, but only after the body has parsed.
+        var refusesUnknown = template.EndsWith("/chat", StringComparison.Ordinal);
         var result = await host.Send(method, ScopeMatrixTests.Concrete(template, messageId), body,
-            AuthHost.Key(template == "/v3/workspaces" ? "workspace" : "admin"), depth > 1000 ? 422 : route.Status);
+            AuthHost.Key(template == "/v3/workspaces" ? "workspace" : "admin"), depth > 1000 || refusesUnknown ? 422 : route.Status);
         if (depth > 1000) AssertDepthError(result.GetRawText());
+        else if (refusesUnknown) result.GetProperty("detail")[0].GetProperty("type").GetString().ShouldBe("extra_forbidden");
     }
 
     [Fact]

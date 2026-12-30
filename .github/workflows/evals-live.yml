@@ -69,7 +69,10 @@ jobs:
           corpus=()
           if [ "$CORPORA" != 'all' ]; then corpus=(--corpus "$CORPORA"); fi
           dotnet run --project test/evals/Nachos.Evals -c Release -- --mode live --corpora-dir test/evals/corpora --levels "$LEVELS" --out artifacts/evals "${corpus[@]}"
+      # Also after a failed, cancelled or timed-out run, for the answers already paid for. Nothing written, nothing
+      # uploaded, so a refused ref or a failed login still ends here.
       - name: Upload the results
+        if: ${{ always() && hashFiles('artifacts/evals/**') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: evals-live-results

@@ -6,6 +6,7 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Api.Endpoints;
 using Nachos.Core.Dialectic;
+using Nachos.Core.Validation;
 
 namespace Nachos.Api.Json;
 
@@ -82,6 +83,21 @@ internal static class NachosOpenApi
             schema.Minimum = "1";
             schema.Maximum = "100";
         }
+        else if ((declaringType == typeof(MessageSearchOptions) || declaringType == typeof(WorkspaceMessageSearchOptions)) &&
+            property!.Name == "query")
+        {
+            schema.MaxLength = InputLimits.MaxQueryCharacters;
+        }
+        else if (declaringType == typeof(PeerCardSet) && property!.Name == "peer_card")
+        {
+            schema.MaxItems = InputLimits.MaxPeerCardEntries;
+            if (schema.Items is OpenApiSchema entry)
+            {
+                entry.MaxLength = InputLimits.MaxPeerCardEntryCharacters;
+            }
+
+            schema.Description = $"At most {InputLimits.MaxPeerCardCharacters} characters in all.";
+        }
         if (type == typeof(Workspace) || type == typeof(Peer) || type == typeof(Session) || type == typeof(Message))
         {
             schema.Required?.Remove("metadata");
@@ -124,6 +140,9 @@ internal static class NachosOpenApi
     {
         switch (property)
         {
+            case "query" or "search_query":
+                schema.MaxLength = InputLimits.MaxQueryCharacters;
+                break;
             case "top_k" or "search_top_k" or "max_conclusions":
                 schema.Minimum = "1";
                 schema.Maximum = "100";

@@ -6,6 +6,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Nachos.Core.Dialectic;
 using Nachos.Core.Llm;
 using Nachos.Hosting;
 using Shouldly;
@@ -108,11 +109,14 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         "request-failed",
         "http-request",
         "http-timeout",
+        // What a retry policy throws when every attempt failed: the attempts' exceptions, wrapped.
+        "retried-client-result",
+        "retried-http-request",
     ];
 
     [Theory]
     [MemberData(nameof(ProviderFailures))]
-    public async Task LiveRun_ProviderFailureInTheJudge_ExitsFailed(string failure)
+    public async Task LiveRun_AProviderFailingEveryJudgeCall_RecordsEachFailureAndExitsFailed(string failure)
     {
         const string message = "the provider failed this judge call";
         Exception error = failure switch
@@ -120,6 +124,8 @@ public sealed class FakeAiSmokeRunTests : IDisposable
             "client-result" => new ClientResultException(message),
             "request-failed" => new RequestFailedException(403, message),
             "http-request" => new HttpRequestException(message),
+            "retried-client-result" => Retried(new ClientResultException(message)),
+            "retried-http-request" => Retried(new HttpRequestException(message)),
             // How HttpClient, under the OpenAI and Azure SDK pipelines, reports a request that ran out of time.
             "http-timeout" => new TaskCanceledException(message, new TimeoutException(message)),
             // Azure.Identity and the newer Azure.Core both define the credential failures, so each is thrown in both forms.
@@ -129,7 +135,8 @@ public sealed class FakeAiSmokeRunTests : IDisposable
         await using var fake = EvalHost.Create(new ConfigurationBuilder().Build(), "judge-failure-fake", EvalHost.FakeAI);
         var provider = new FailingJudgeClient(fake.ChatClients, error);
         Action<NachosBuilder> liveAI(LiveSettings _) => nachos => nachos.UseFakeAI().UseChatClient((_, _) => provider);
-        var output = Path.Combine(_directory, failure);
+        // A colon is not allowed in a Windows directory name.
+        var output = Path.Combine(_directory, failure.Replace(':', '-'));
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["AzureOpenAI:Endpoint"] = "https://eval-judge-failure.invalid/",
@@ -143,10 +150,187 @@ public sealed class FakeAiSmokeRunTests : IDisposable
             ["--mode", "live", "--corpora-dir", CorpusTests.CorporaDirectory, "--corpus", "team-project", "--levels", "low", "--out", output],
             LiveGuard.ApprovalValue, configuration, liveAI, new StringWriter(), stderr, CancellationToken.None);
 
+        exit.ShouldBe(Program.Failed, stderr.ToString());
+        var run = await ReadResultsAsync(output);
+        var questions = run.Questions;
+        // Every question reached the judge (a question with no answer is scored without it), and the run finished.
+        var failed = questions.Where(question => question.Verdict == AnswerVerdict.Failed).ToList();
+        failed.ShouldNotBeEmpty();
+        failed.Count.ShouldBe(questions.Count(question => question.Content is not null));
+        failed.ShouldAllBe(question => question.Failure == Category(failure));
+        run.Metrics.Accuracy.ByLevel.ShouldHaveSingleItem().Failed.ShouldBe(failed.Count);
+        run.Metrics.Accuracy.ByLevel[0].Total.ShouldBe(questions.Count - failed.Count);
+        stderr.ToString().ShouldContain($"{failed.Count} of {questions.Count} answers failed: {Category(failure)}.");
+        // The provider's text reaches neither the results nor the run's output.
+        stderr.ToString().ShouldNotContain(message);
+        run.ToJson().ShouldNotContain(message);
+    }
+
+    [Fact]
+    public async Task LiveRun_ARetriedProviderFailureOutsideAQuestion_ExitsFailedRatherThanCrashing()
+    {
+        Action<NachosBuilder> liveAI(LiveSettings _) => throw Retried(new HttpRequestException("canary"));
+        var stderr = new StringWriter();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AzureOpenAI:Endpoint"] = "https://eval-retried.invalid/",
+            ["AzureOpenAI:ChatDeployment"] = "chat-deployment",
+            ["AzureOpenAI:EmbeddingDeployment"] = "embedding-deployment",
+        }).Build();
+
+        var exit = await Program.RunAsync(
+            ["--mode", "live", "--corpora-dir", CorpusTests.CorporaDirectory, "--corpus", "team-project", "--levels", "low",
+                "--out", Path.Combine(_directory, "retried")],
+            LiveGuard.ApprovalValue, configuration, liveAI, new StringWriter(), stderr, CancellationToken.None);
+
         exit.ShouldBe(Program.Failed);
-        stderr.ToString().ShouldContain(message);
-        provider.JudgeCalls.ShouldBe(1);
-        Directory.Exists(output).ShouldBeFalse();
+        stderr.ToString().ShouldNotContain("canary");
+        stderr.ToString().ShouldContain($"error: {typeof(AggregateException).FullName} <- {typeof(HttpRequestException).FullName}");
+    }
+
+    private static AggregateException Retried(Exception attempt) => new("Retry failed after 4 tries.", attempt, attempt);
+
+    private static string Category(string failure) => failure switch
+    {
+        "client-result" or "retried-client-result" or "request-failed" => "provider-error",
+        "http-request" or "retried-http-request" or "http-timeout" => "provider-unavailable",
+        _ => "authentication",
+    };
+
+    [Theory]
+    [InlineData(1, "judge")]
+    [InlineData(1, "dialectic")]
+    [InlineData(int.MaxValue, "dialectic")]
+    public async Task LiveRun_FailedCallsUpToTheShare_AreCountedApartAndTheRunSucceeds(int failures, string agent)
+    {
+        var made = 0;
+        Func<string, string?> fail = called => called == agent && Interlocked.Increment(ref made) <= failures
+            ? "the provider failed this call"
+            : null;
+        var (exit, output, stderr) = await LiveRunAsync($"{agent}-{failures}", fail, agent == "judge"
+            ? () => "not the JSON the judge was asked for"
+            : null);
+
+        var run = await ReadResultsAsync(output);
+        var failed = run.Questions.Where(question => question.Verdict == AnswerVerdict.Failed).ToList();
+        if (failures == 1)
+        {
+            // One failure among all the corpora's questions is within the share.
+            run.Questions.Count.ShouldBeGreaterThanOrEqualTo(10);
+            exit.ShouldBe(Program.Succeeded, stderr);
+            var only = failed.ShouldHaveSingleItem();
+            only.Failure.ShouldBe(agent == "judge" ? "unreadable-judge-reply" : "provider-error");
+            run.Metrics.Accuracy.ByLevel.ShouldHaveSingleItem().Failed.ShouldBe(1);
+        }
+        else
+        {
+            exit.ShouldBe(Program.Failed, stderr);
+            failed.Count.ShouldBe(run.Questions.Count);
+            run.Metrics.Accuracy.ByLevel.ShouldHaveSingleItem().Accuracy.ShouldBeNull();
+        }
+
+        // The finished run replaces its partial file.
+        Directory.GetFiles(output, "*.partial.*").ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task LiveRun_ThatStopsMidway_LeavesTheAnswersSoFar()
+    {
+        // Not a model call's failure, so it ends the run: the third question's dialectic call throws it.
+        var calls = 0;
+        var (exit, output, stderr) = await LiveRunAsync("stopped", agent =>
+            agent == DialecticService.AgentName && Interlocked.Increment(ref calls) == 3
+                ? throw new InvalidOperationException("the harness broke")
+                : null, null);
+
+        exit.ShouldBe(Program.Failed, stderr);
+        var partial = Directory.GetFiles(output).ShouldHaveSingleItem();
+        partial.ShouldEndWith(".partial.json");
+        EvalResults.FromJson(await File.ReadAllTextAsync(partial)).Questions.Count.ShouldBe(2);
+    }
+
+    [Theory]
+    [InlineData(0, 0, false)]
+    [InlineData(1, 10, false)]
+    [InlineData(2, 19, true)]
+    [InlineData(1, 9, true)]
+    public void TooMany_IsMoreThanTheShare(int failed, int total, bool tooMany) =>
+        EvalFailure.TooMany(failed, total).ShouldBe(tooMany);
+
+    private static async Task<EvalResults> ReadResultsAsync(string output) =>
+        EvalResults.FromJson(await File.ReadAllTextAsync(Directory.GetFiles(output, "*.json").ShouldHaveSingleItem()));
+
+    /// <summary>
+    /// A live run of every corpus with no call leaving the process: the fake AI answers, and the judge replies that everything
+    /// is correct. <paramref name="fail"/> may name a message for the agent's call to fail with; for the judge,
+    /// <paramref name="judgeReply"/> then replaces the reply instead of throwing.
+    /// </summary>
+    [Fact]
+    public async Task LiveRun_TooManyConclusionsNotJudged_ExitsFailedThoughEveryAnswerWas()
+    {
+        var (exit, output, stderr) = await LiveRunAsync(
+            "conclusions", agent => agent == "judge-conclusion" ? "the provider failed this call" : null, null);
+
+        exit.ShouldBe(Program.Failed, stderr);
+        var run = await ReadResultsAsync(output);
+        run.Questions.ShouldNotContain(question => question.Verdict == AnswerVerdict.Failed);
+        var precision = run.Metrics.ConclusionPrecision.ShouldNotBeNull();
+        precision.Failed.ShouldBeGreaterThan(0);
+        stderr.ShouldContain($"{precision.Failed} of {precision.Total + precision.Failed} conclusions could not be judged.");
+    }
+
+    private async Task<(int Exit, string Output, string Error)> LiveRunAsync(
+        string name, Func<string, string?> fail, Func<string>? judgeReply)
+    {
+        await using var fake = EvalHost.Create(new ConfigurationBuilder().Build(), $"{name}-fake", EvalHost.FakeAI);
+        var provider = new ScriptedProvider(fake.ChatClients, fail, judgeReply);
+        Action<NachosBuilder> liveAI(LiveSettings _) => nachos => nachos.UseFakeAI().UseChatClient((_, _) => provider);
+        var output = Path.Combine(_directory, name);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AzureOpenAI:Endpoint"] = "https://eval-failures.invalid/",
+            ["AzureOpenAI:ChatDeployment"] = "chat-deployment",
+            ["AzureOpenAI:EmbeddingDeployment"] = "embedding-deployment",
+        }).Build();
+        var stderr = new StringWriter();
+        var exit = await Program.RunAsync(
+            ["--mode", "live", "--corpora-dir", CorpusTests.CorporaDirectory, "--levels", "low", "--out", output],
+            LiveGuard.ApprovalValue, configuration, liveAI, new StringWriter(), stderr, CancellationToken.None);
+        return (exit, output, stderr.ToString());
+    }
+
+    private sealed class ScriptedProvider(NachosChatClients fake, Func<string, string?> fail, Func<string>? judgeReply) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var agent = (string)options!.AdditionalProperties![AgentCallTags.AgentTag]!;
+            // The judge grades answers ("judge") and checks conclusions ("judge-conclusion"); a test may fail either.
+            var failure = fail(agent != LlmJudge.AgentName ? agent
+                : messages.Last().Text.Contains("grade_answer", StringComparison.Ordinal) ? "judge" : "judge-conclusion");
+            if (agent != LlmJudge.AgentName)
+            {
+                return failure is null
+                    ? fake.ForAgent(agent).GetResponseAsync(messages, options, cancellationToken)
+                    : throw new ClientResultException(failure);
+            }
+
+            var verdict = messages.Last().Text.Contains("grade_answer", StringComparison.Ordinal)
+                ? """{"verdict":"correct"}"""
+                : """{"supported":true}""";
+            return Task.FromResult(new ChatResponse(new ChatMessage(
+                ChatRole.Assistant, failure is null ? verdict : judgeReply?.Invoke() ?? throw new ClientResultException(failure))));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("A run asks without streaming.");
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
     }
 
     [Fact]

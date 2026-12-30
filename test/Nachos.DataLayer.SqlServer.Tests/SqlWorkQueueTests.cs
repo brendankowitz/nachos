@@ -245,30 +245,36 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
         var appending = Appenders;
         var completed = 0;
         var failed = 0;
-        var appendTasks = RunConcurrentlyAsync(Appenders, async appender =>
+        using var stop = new CancellationTokenSource(RaceDeadline);
+        var appendTasks = RunConcurrentlyAsync(Appenders, appender => StopOthersOnFailureAsync(stop, async () =>
         {
-            for (var i = 0; i < AppendsEach; i++)
+            try
             {
-                await store.Messages.AppendAsync(
-                    workspace,
-                    sessions[(appender + i) % sessions.Length],
-                    [new NewMessage(senders[i % senders.Length], "hi", 2, null, null), new NewMessage(senders[(i + 1) % senders.Length], "hey", 2, null, null)],
-                    null,
-                    [DeriveIntent.Derive, DeriveIntent.Derive],
-                    Ct);
+                for (var i = 0; i < AppendsEach; i++)
+                {
+                    await store.Messages.AppendAsync(
+                        workspace,
+                        sessions[(appender + i) % sessions.Length],
+                        [new NewMessage(senders[i % senders.Length], "hi", 2, null, null), new NewMessage(senders[(i + 1) % senders.Length], "hey", 2, null, null)],
+                        null,
+                        [DeriveIntent.Derive, DeriveIntent.Derive],
+                        Ct);
+                }
             }
-
-            Interlocked.Decrement(ref appending);
+            finally
+            {
+                Interlocked.Decrement(ref appending);
+            }
             return 0;
-        });
+        }));
 
-        var workerTasks = RunConcurrentlyAsync(8, async worker =>
+        var workerTasks = RunConcurrentlyAsync(8, worker => StopOthersOnFailureAsync(stop, async () =>
         {
             var random = new Random(worker);
             var hasFailed = false;
             while (true)
             {
-                var lease = await store.WorkQueue.TryAcquireAsync($"worker-{worker}", Batching, TimeSpan.FromMinutes(1), Ct);
+                var lease = await store.WorkQueue.TryAcquireAsync($"worker-{worker}", Batching, TimeSpan.FromMinutes(1), stop.Token);
                 if (lease is null)
                 {
                     if (Volatile.Read(ref appending) == 0
@@ -277,7 +283,7 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
                         return 0;
                     }
 
-                    await Task.Delay(5, Ct);
+                    await Task.Delay(5, stop.Token);
                     continue;
                 }
 
@@ -303,7 +309,7 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
                     Ct);
                 Interlocked.Increment(ref completed);
             }
-        });
+        }));
 
         await Task.WhenAll(appendTasks, workerTasks);
 
@@ -358,23 +364,30 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
         var appending = Appenders;
         var appended = 0;
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stop = new CancellationTokenSource(RaceDeadline);
         Task Run(Func<int, Task> loop, int count) =>
-            Task.WhenAll(Enumerable.Range(0, count).Select(i => Task.Run(async () =>
+            Task.WhenAll(Enumerable.Range(0, count).Select(i => Task.Run(() => StopOthersOnFailureAsync(stop, async () =>
             {
                 await gate.Task;
                 await loop(i);
-            })));
+                return 0;
+            }))));
 
         var appends = Run(
             async appender =>
             {
-                for (var i = 0; i < AppendsEach; i++)
+                try
                 {
-                    await AppendAsync(store, workspace, sessions[(appender + i) % sessions.Length], senders[i % senders.Length], count: 2);
-                    Interlocked.Increment(ref appended);
+                    for (var i = 0; i < AppendsEach; i++)
+                    {
+                        await AppendAsync(store, workspace, sessions[(appender + i) % sessions.Length], senders[i % senders.Length], count: 2);
+                        Interlocked.Increment(ref appended);
+                    }
                 }
-
-                Interlocked.Decrement(ref appending);
+                finally
+                {
+                    Interlocked.Decrement(ref appending);
+                }
             },
             Appenders);
         var workers = Run(
@@ -382,7 +395,7 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
             {
                 while (true)
                 {
-                    var lease = await store.WorkQueue.TryAcquireAsync($"worker-{worker}", Batching, TimeSpan.FromMinutes(1), Ct);
+                    var lease = await store.WorkQueue.TryAcquireAsync($"worker-{worker}", Batching, TimeSpan.FromMinutes(1), stop.Token);
                     if (lease is null)
                     {
                         if (Volatile.Read(ref appending) == 0 && await OpenRepresentationItemsAsync(database, workspace) == 0)
@@ -390,7 +403,7 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
                             return;
                         }
 
-                        await Task.Delay(5, Ct);
+                        await Task.Delay(5, stop.Token);
                         continue;
                     }
 
@@ -473,7 +486,7 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
             {
                 while (Volatile.Read(ref appended) < Appenders * AppendsEach / 2)
                 {
-                    await Task.Delay(5, Ct);
+                    await Task.Delay(5, stop.Token);
                 }
 
                 (await store.Deletion.BeginDeleteSessionAsync(workspace, spare, Ct)).AlreadyDeleting.ShouldBeFalse();
@@ -488,6 +501,25 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
         (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(1, 1), Ct)).Total
             .ShouldBeGreaterThanOrEqualTo(2 * 10 * sessions.Length);
         (await DeadlockCountAsync(database) - deadlocksBefore).ShouldBe(0, "deadlocks during the run");
+    }
+
+    /// <summary>
+    /// The end of a race whose workers poll until the appenders are done: the first failing loop, or this deadline,
+    /// stops the polling loops, so a failure is reported instead of the run hanging until the job times out.
+    /// </summary>
+    private static readonly TimeSpan RaceDeadline = TimeSpan.FromMinutes(5);
+
+    private static async Task<T> StopOthersOnFailureAsync<T>(CancellationTokenSource stop, Func<Task<T>> loop)
+    {
+        try
+        {
+            return await loop();
+        }
+        catch
+        {
+            await stop.CancelAsync();
+            throw;
+        }
     }
 
     private static Task<int> OpenRepresentationItemsAsync(SqlTestDatabase database, string workspace) =>

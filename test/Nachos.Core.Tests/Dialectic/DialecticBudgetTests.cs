@@ -9,6 +9,7 @@ using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.Tools;
 using Nachos.Core.Tests.Memory;
 using Nachos.Core.Tokens;
+using Nachos.Core.Validation;
 using Nachos.Testing;
 using Shouldly;
 
@@ -18,7 +19,8 @@ namespace Nachos.Core.Tests.Dialectic;
 public sealed class DialecticBudgetTests
 {
     private static readonly JsonObject Tea = new() { ["q"] = "tea" };
-    private static readonly string StoredInstruction = new('i', 20_000);
+    // Over today's token limit (one token a character here) and within the character limit, so it is counted.
+    private static readonly string StoredInstruction = new('i', 15_000);
 
     [Fact]
     public void EmptyResult_IsTheRenderedEmptyWrapper()
@@ -65,7 +67,8 @@ public sealed class DialecticBudgetTests
         using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
         var large = await f.Memory.AddAsync(new string('z', 65_535));
         var small = await f.Memory.AddAsync("likes tea");
-        await f.SetCardAsync(new string('c', 20_000));
+        // Within the card's own limits, so it is the budget that leaves it out.
+        await f.SetCardAsync([.. Enumerable.Repeat(new string('c', 1_000), 20)]);
         var messages = Enumerable.Range(0, 40).Select(i => ToolKit.Message($"m{i}", new string('m', 100))).ToList();
         f.Tools.Add(new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult([], messages)));
         // The row fills well under half of what remains after the fixed part; then less than one result's cap is left.
@@ -139,15 +142,15 @@ public sealed class DialecticBudgetTests
         var arguments = new JsonObject { ["q"] = new string('a', 300) };
         var reserve = DialecticPrompts.Measure(counter,
             DialecticPrompts.Round([(DialecticToolNames.SearchMessages, arguments), (DialecticToolNames.GrepMessages, arguments)],
-                BoundDialecticTool.EmptyResult));
-        // Each call's empty result is reserved; running a call replaces it with its actual result.
-        var empty = counter.Count(BoundDialecticTool.EmptyResult);
+                BoundDialecticTool.NotRunResult));
+        // Each call is reserved at its "not run" text; running a call replaces it with its actual result.
+        var held = counter.Count(BoundDialecticTool.NotRunResult);
         var firstGrowth = counter.Count(new JsonObject
         {
             ["conclusions"] = new JsonArray(),
             ["messages"] = new JsonArray([.. firstRows.Select(JsonNode (m) => ToolProjection.Message(m))]),
-        }.ToJsonString(DialecticPrompts.ModelText)) - empty;
-        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - empty;
+        }.ToJsonString(DialecticPrompts.ModelText)) - held;
+        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - held;
         // Above the reserve: room for every row of the first result, and one token less than the error then needs.
         var spare = firstGrowth + errorGrowth - 1;
         firstGrowth.ShouldBeGreaterThan(0);
@@ -206,14 +209,14 @@ public sealed class DialecticBudgetTests
             (DialecticToolNames.GetMessagesByDateRange, arguments),
             (DialecticToolNames.GrepMessages, arguments),
         ];
-        var reserve = DialecticPrompts.Measure(counter, DialecticPrompts.Round(calls, BoundDialecticTool.EmptyResult));
-        var empty = counter.Count(BoundDialecticTool.EmptyResult);
+        var reserve = DialecticPrompts.Measure(counter, DialecticPrompts.Round(calls, BoundDialecticTool.NotRunResult));
+        var held = counter.Count(BoundDialecticTool.NotRunResult);
         int Growth(MessageRecord[] rows) => counter.Count(new JsonObject
         {
             ["conclusions"] = new JsonArray(),
             ["messages"] = new JsonArray([.. rows.Select(JsonNode (m) => ToolProjection.Message(m))]),
-        }.ToJsonString(DialecticPrompts.ModelText)) - empty;
-        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - empty;
+        }.ToJsonString(DialecticPrompts.ModelText)) - held;
+        var errorGrowth = counter.Count(BoundDialecticTool.ErrorResult(errorMessage)) - held;
         // Both successful calls return every row; the third call's argument error is one token over what is left.
         f.Nachos.Dialectic.MaxInputTokens =
             prompts.Fixed(counter, DialecticPrompts.Document(DialecticFixture.Query, "low", null), f.Tools, PadFixedPart(f))
@@ -245,8 +248,8 @@ public sealed class DialecticBudgetTests
         f.Tools.AddRange([search, grep]);
         var arguments = new JsonObject { ["q"] = new string('a', 300) };
         (string, JsonObject)[] calls = [(DialecticToolNames.SearchMessages, arguments), (DialecticToolNames.GrepMessages, arguments)];
-        var round = DialecticPrompts.Round(calls, BoundDialecticTool.EmptyResult);
-        var jsonAlone = DialecticPrompts.Measure(counter, [round[0]]) + 2 * counter.Count(BoundDialecticTool.EmptyResult);
+        var round = DialecticPrompts.Round(calls, BoundDialecticTool.NotRunResult);
+        var jsonAlone = DialecticPrompts.Measure(counter, [round[0]]) + 2 * counter.Count(BoundDialecticTool.NotRunResult);
         var asMessages = DialecticPrompts.Measure(counter, round);
         var remaining = asMessages - 1;
         jsonAlone.ShouldBeLessThanOrEqualTo(remaining);
@@ -417,6 +420,141 @@ public sealed class DialecticBudgetTests
         await Should.ThrowAsync<InvalidOperationException>(() => f.AnswerAsync(DialecticFixture.Ask(query: "drink?")));
 
         f.Chat.Requests.ShouldBeEmpty();
+        var logged = f.Memory.Logs.At(LogLevel.Error).ShouldHaveSingleItem();
+        logged.ShouldContain("custom_instructions");
+        logged.ShouldContain("workspace");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AfterTheBudgetCutsAResult_NoFurtherCallOfTheRoundRuns(bool streaming)
+    {
+        var counter = new CharTokenCounter();
+        var prompts = await DialecticPrompts.CaptureAsync();
+        using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
+        var messages = Enumerable.Range(0, 40).Select(i => ToolKit.Message($"m{i}", new string('m', 100))).ToList();
+        var search = new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult([], messages));
+        f.Tools.Add(search);
+        var fixedTokens = prompts.Fixed(counter, DialecticPrompts.Document(DialecticFixture.Query, "low", null), f.Tools, PadFixedPart(f));
+        f.Nachos.Dialectic.MaxInputTokens = fixedTokens + 2_500;
+        f.Chat.EnqueueToolCalls([.. Enumerable.Repeat((DialecticToolNames.SearchMessages, Tea), 3)]).EnqueueText("answer");
+
+        if (streaming)
+        {
+            await f.StreamAsync();
+        }
+        else
+        {
+            await f.AnswerAsync();
+        }
+
+        search.Received.ShouldHaveSingleItem();
+        // Not an empty result, which the model could read as "nothing is stored".
+        var results = f.Chat.Requests[^1].Messages.Single(m => m.Role == ChatRole.Tool)
+            .Contents.OfType<FunctionResultContent>().Select(r => (string)r.Result!).ToList();
+        results.Count.ShouldBe(3);
+        results.Skip(1).ShouldAllBe(r => r == """{"error":"this call was not run: the input budget is used up"}""");
+    }
+
+    /// <summary>Every call of a round is reserved at its "not run" text, the longer of the two it can be answered with unrun.</summary>
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(-1, 0)]
+    public async Task RoundReservesEveryCallAtTheNotRunText(int slack, int executed)
+    {
+        var counter = new CharTokenCounter();
+        var prompts = await DialecticPrompts.CaptureAsync();
+        using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
+        // A prefetched row, so that there is evidence to synthesize from whether or not the round is admitted.
+        var row = await f.Memory.AddAsync("likes tea");
+        var messages = Enumerable.Range(0, 40).Select(i => ToolKit.Message($"m{i}", new string('m', 100))).ToList();
+        var search = new StubTool(DialecticToolNames.SearchMessages, (_, _) => new ToolResult([], messages));
+        f.Tools.Add(search);
+        var fixedTokens = prompts.Fixed(counter, DialecticPrompts.Document(DialecticFixture.Query, "low", null), f.Tools, PadFixedPart(f))
+            + DialecticPrompts.RowTokens(counter, row);
+        (string, JsonObject)[] calls = [.. Enumerable.Repeat((DialecticToolNames.SearchMessages, Tea), 3)];
+        var reserve = DialecticPrompts.Measure(counter, DialecticPrompts.Round(calls, BoundDialecticTool.NotRunResult));
+        f.Nachos.Dialectic.MaxInputTokens = fixedTokens + reserve + slack;
+        f.Chat.EnqueueToolCalls(calls).EnqueueText("answer");
+
+        await f.AnswerAsync();
+
+        search.Received.Count.ShouldBe(executed);
+        f.Chat.Requests.ShouldAllBe(request => DialecticPrompts.Measure(counter, request) <= f.Nachos.Dialectic.MaxInputTokens);
+        f.Chat.Requests[^1].Messages.Count(m => m.Role == ChatRole.Tool).ShouldBe(executed);
+    }
+
+    /// <summary>
+    /// The round's last check, on the whole round as it will be sent: it holds even when a result counts for more than
+    /// the running charges took for it.
+    /// </summary>
+    [Fact]
+    public async Task RoundOverItsStartingBalanceAtTheEnd_IsDropped()
+    {
+        var counter = new GrowingCounter("canary-row");
+        using var f = await new DialecticFixture(counter) { WithEmbeddings = false }.SeedAsync();
+        var row = await f.Memory.AddAsync("likes tea");
+        var search = new StubTool(DialecticToolNames.SearchMessages,
+            (_, _) => new ToolResult([], [ToolKit.Message("m0", "canary-row")]));
+        f.Tools.Add(search);
+        f.Chat.EnqueueToolCall(DialecticToolNames.SearchMessages, Tea).EnqueueText("answer");
+
+        var answer = await f.AnswerAsync();
+
+        answer.Content.ShouldBe("answer");
+        search.Received.ShouldHaveSingleItem();
+        f.Chat.Requests[^1].Messages.ShouldNotContain(m => m.Role == ChatRole.Tool);
+        answer.Evidence.Conclusions.Select(c => c.Id).ShouldBe([row.PublicId]);
+        answer.Evidence.Messages.ShouldBeEmpty();
+        answer.Evidence.ToolCalls.ShouldHaveSingleItem();
+    }
+
+    /// <summary>Counts a text holding <paramref name="marker"/> once as its length, and as far over any budget after that.</summary>
+    private sealed class GrowingCounter(string marker) : ITokenCounter
+    {
+        private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
+
+        public int Count(string text) =>
+            !text.Contains(marker, StringComparison.Ordinal) || _seen.Add(text) ? text.Length : 1_000_000;
+    }
+
+    [Fact]
+    public async Task StoredCardOverTheLimits_OnlyItsLeadingEntriesAreSentOrCounted()
+    {
+        var counter = new RecordingCharCounter();
+        using var f = await new DialecticFixture(counter).SeedAsync();
+        var oversized = new string('c', InputLimits.MaxPeerCardEntryCharacters + 1);
+        await f.SetCardAsync("drinks tea", oversized, "likes rain");
+        f.Chat.EnqueueText("answer");
+
+        await f.AnswerAsync();
+
+        var card = DialecticFixture.Document(f.Chat.Requests.ShouldHaveSingleItem())["peer_card"].ShouldNotBeNull();
+        card.AsArray().Select(entry => entry!.GetValue<string>()).ShouldBe(["drinks tea"]);
+        counter.Counted.ShouldNotContain(text => text.Contains(oversized, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("custom_instructions")]
+    [InlineData("dialectic")]
+    public async Task StoredInstructionOverTheCharacterLimit_IsRefusedUncounted(string setting)
+    {
+        var counter = new RecordingCharCounter();
+        using var f = await new DialecticFixture(counter).SeedAsync();
+        // Within any token budget, so only the character limit can refuse it.
+        var instruction = new string('i',
+            f.Nachos.Deriver.MaxCustomInstructionsTokens * InputLimits.MaxInstructionCharactersPerToken + 1);
+        f.Nachos.Dialectic.MaxInputTokens = 200_000;
+        await f.Memory.Store.Workspaces.UpdateAsync(MemoryFixture.W, null, setting == "dialectic"
+            ? new JsonObject { ["dialectic"] = new JsonObject { ["custom_instructions"] = instruction } }
+            : new JsonObject { ["custom_instructions"] = instruction }, CancellationToken.None);
+
+        var thrown = await Should.ThrowAsync<InvalidOperationException>(() => f.AnswerAsync());
+
+        thrown.Message.ShouldContain("Nachos:Deriver:MaxCustomInstructionsTokens");
+        f.Chat.Requests.ShouldBeEmpty();
+        counter.Counted.ShouldNotContain(text => text.Contains(instruction, StringComparison.Ordinal));
         var logged = f.Memory.Logs.At(LogLevel.Error).ShouldHaveSingleItem();
         logged.ShouldContain("custom_instructions");
         logged.ShouldContain("workspace");

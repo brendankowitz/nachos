@@ -55,6 +55,12 @@ member. The SDK's high-level `peer()`/`session()` handles perform get-or-create
 writes first, so they cannot be treated as read-only scoped handles.
 See the [SDK guide](/nachos/guides/honcho-sdks/).
 
+A session-scoped key can update its session, including the session's
+`custom_instructions`. Chat adds those instructions to the model's system text
+for every caller who names that session, including callers with other keys. Give
+a session-scoped key only to a holder you would trust to instruct the model on
+their behalf.
+
 The API uses 401 for refused authorization as well as authentication, including
 non-member reads, to avoid exposing membership. Never include keys, bearer
 tokens or connection strings in logs, issue comments or documentation output.

@@ -26,7 +26,7 @@ public static class AgentCallTags
     /// the span: Microsoft.Extensions.AI adds those only when all data is requested, and a propagation-only span has none.
     /// Outside any invocation this is null.
     /// </summary>
-    internal static Activity? ChatActivity() =>
+    internal static Activity? InvocationSpan() =>
         CurrentInvocation.Value is { } invocation && Activity.Current is { } activity && invocation.Started(activity)
             ? activity
             : null;
