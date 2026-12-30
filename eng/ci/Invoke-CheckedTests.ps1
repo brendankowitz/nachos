@@ -1,5 +1,11 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)] [ValidateSet('Portable', 'Sql', 'Schema', 'Infra')] [string] $Slice)
+param(
+    [Parameter(Mandatory)] [ValidateSet('Portable', 'Sql', 'Schema', 'Infra')] [string] $Slice,
+    # One of the parallel parts of the Sql or Schema slice (TestParts.ps1); empty runs the whole slice.
+    [string] $Part,
+    # With -Part: where to append the step outputs the final job checks.
+    [string] $OutputFile
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -26,6 +32,8 @@ if (Compare-Object ($portableProjects + 'Nachos.Infra.Tests' | Sort-Object) ($de
     throw 'Solution test projects changed: update the complete CI lane mapping.'
 }
 $filters = @{}
+. (Join-Path $PSScriptRoot 'TestParts.ps1')
+if ($Part -and -not $CiTestSlices.ContainsKey($Slice)) { throw "Slice $Slice has no parts." }
 $env:NACHOS_DOCSGEN_TEST_ROOT = $root
 switch ($Slice) {
     Portable {
@@ -46,12 +54,36 @@ switch ($Slice) {
     Sql { $projects = @('Nachos.DataLayer.SqlServer.Tests', 'Nachos.Cli.Tests', 'Nachos.AppHost.Tests') }
     Schema {
         $projects = @('Nachos.DataLayer.SqlServer.Tests', 'Nachos.Cli.Tests')
-        $filters['Nachos.DataLayer.SqlServer.Tests'] = 'FullyQualifiedName~.DacpacCatalogTests.|FullyQualifiedName~.DatabaseOptionsTests.|FullyQualifiedName~.SchemaDeployerTests.|FullyQualifiedName~.SqlSchemaTransitionTests.'
-        $filters['Nachos.Cli.Tests'] = 'FullyQualifiedName~.SchemaCommandTests.'
+        foreach ($project in $projects) {
+            $filters[$project] = Get-CiTestFilter @{ Base = $CiTestSlices.Schema.Base[$project]; Match = @(); Not = @() }
+        }
     }
     Infra { $projects = @('Nachos.Infra.Tests') }
 }
+$sliceProjects = $projects
+$selections = @{}
+if ($Part) {
+    if (-not $CiTestSlices[$Slice].Parts.Contains($Part)) { throw "Slice $Slice has no part '$Part'." }
+    $projects = @($CiTestSlices[$Slice].Parts[$Part] | ForEach-Object { $_.Project })
+    foreach ($project in $projects) {
+        $selections[$project] = Get-CiTestSelection $Slice $Part $project
+        $filters[$project] = Get-CiTestFilter $selections[$project]
+        if (-not $filters[$project]) { $filters.Remove($project) }
+    }
+}
+
+# Every test discovery finds, unfiltered (--list-tests ignores --filter).
+function Get-ListedTests {
+    param([string] $Project)
+    $output = @(& dotnet test (Join-Path $root "test/$Project/$Project.csproj") -c Release --no-build --no-restore --list-tests)
+    if ($LASTEXITCODE -ne 0) { throw "Listing the tests of $Project failed." }
+    $names = @($output | Where-Object { $_ -match '^    \S' } | ForEach-Object { $_.Trim() })
+    if (-not $names) { throw "$Project lists no tests." }
+    return $names
+}
+
 $failedSuites = 0
+$ran = 0
 foreach ($project in $projects) {
     try {
         $projectPath = Join-Path $root "test/$project/$project.csproj"
@@ -68,6 +100,11 @@ foreach ($project in $projects) {
         & dotnet @arguments
         $nativeExit = $LASTEXITCODE
         Assert-CiTestResult -Path (Join-Path $results 'results.trx') -Suite $project -NativeExitCode $nativeExit
+        if ($Part) {
+            [xml] $trx = Get-Content -LiteralPath (Join-Path $results 'results.trx') -Raw
+            $names = @($trx.SelectNodes('//*[local-name()="UnitTestResult"]') | ForEach-Object { $_.testName })
+            $ran += Assert-CiPartRan $selections[$project] (Get-ListedTests $project) $names "$project in part $Part"
+        }
     }
     catch {
         # Run every selected suite, but make any failure fail this step and job.
@@ -76,3 +113,13 @@ foreach ($project in $projects) {
     }
 }
 if ($failedSuites) { throw "$failedSuites suite(s) failed in $Slice." }
+if ($Part) {
+    $listed = 0
+    foreach ($project in $sliceProjects) {
+        $base = if ($CiTestSlices[$Slice].Base.ContainsKey($project)) { @($CiTestSlices[$Slice].Base[$project]) } else { @() }
+        $selection = @{ Base = $base; Match = @(); Not = @() }
+        $listed += (Get-CiSelectedTestMethods $selection (Get-ListedTests $project)).Count
+    }
+    Write-Host "Part $Part of $Slice ran $ran of $listed listed test methods."
+    if ($OutputFile) { Add-Content -LiteralPath $OutputFile -Value "listed=$listed", "ran_$Part=$ran" }
+}
