@@ -203,7 +203,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
     }
 
     public static TheoryData<string> OtherFailures =>
-        ["401", "403", "404", "408", "429", "500", "503", "connection", "timeout", "count", "size", "NaN", "infinity", "400 and 503"];
+        ["401", "403", "404", "408", "409", "429", "500", "503", "connection", "timeout", "count", "size", "NaN", "infinity", "400 and 503"];
 
     /// <summary>Nothing is split: the failure would meet any input, or is not known to be of one.</summary>
     [Theory]

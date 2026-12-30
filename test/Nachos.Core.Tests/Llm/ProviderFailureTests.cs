@@ -71,6 +71,7 @@ public sealed class ProviderFailureTests
         { "http 403", new HttpRequestException("rbac", null, HttpStatusCode.Forbidden), false },
         { "http 404", new HttpRequestException("no deployment", null, HttpStatusCode.NotFound), false },
         { "http 408", new HttpRequestException("slow", null, HttpStatusCode.RequestTimeout), false },
+        { "http 409", new HttpRequestException("conflict", null, HttpStatusCode.Conflict), false },
         { "http 429", new HttpRequestException("throttled", null, HttpStatusCode.TooManyRequests), false },
         { "http 500", new HttpRequestException("error", null, HttpStatusCode.InternalServerError), false },
         { "connection", new HttpRequestException("refused"), false },
