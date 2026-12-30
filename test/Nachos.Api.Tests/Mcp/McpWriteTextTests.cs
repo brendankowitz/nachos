@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 using ModelContextProtocol.Client;
@@ -11,6 +12,8 @@ using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Work;
 using Nachos.Api.Tests.Auth;
 using Nachos.Core.Deletion;
+using Nachos.Core.Dreaming;
+using Nachos.Core.Memory;
 using Nachos.Mcp;
 using Shouldly;
 
@@ -622,5 +625,60 @@ public sealed class McpWriteTextTests
         Advice(host, "peer_set_card").ShouldStartWith("peer_get_card shows the card as it is.");
 
         async Task<string> Card() => (await Ok(host, "peer_get_card", """{"workspace_id":"A","peer_id":"p1"}""")).GetProperty("peer_card").GetRawText();
+    }
+
+    /// <summary>The tools of the model that dreams, called as it would call them.</summary>
+    [Theory]
+    [InlineData("omni", DreamAgentLoop.DeductionAgent)]
+    [InlineData("omni", DreamAgentLoop.InductionAgent)]
+    [InlineData("card_refresh", DreamAgentLoop.CardRefreshAgent)]
+    public async Task ADreamForASession_IsLimitedInWhatTheTextNames(string type, string agent)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        // p1 concluded something about itself in s1 and in no session. It said hello in each session.
+        const string InSession = "p1 likes tea", Elsewhere = "p1 speaks Danish", SaidInSession = "hello from p1", SaidElsewhere = "hello once more";
+        await Ok(host, "message_add", $$"""{"workspace_id":"A","session_id":"s2","messages":[{"peer_id":"p1","content":"{{SaidElsewhere}}"}]}""");
+        using var scope = host.Services.CreateScope();
+        var toolset = ActivatorUtilities.CreateInstance<DreamToolset>(scope.ServiceProvider);
+
+        foreach (var session in new[] { "s1", null })
+        {
+            var request = new DreamRequest("A", type == "omni" ? DreamType.Omni : DreamType.CardRefresh, "p1", "p1", false, session, DreamTrigger.Manual);
+            var tools = toolset.For(agent, new(request, null, VisibilityPolicy.Unrestricted), new(1_000_000), []);
+            var messages = await Read(tools, DreamToolNames.SearchMessages, new() { ["query"] = "hello" });
+            messages.ShouldContain(SaidInSession);
+            messages.Contains(SaidElsewhere, StringComparison.Ordinal).ShouldBe(session is null);
+            var found = await Read(tools, DreamToolNames.SearchConclusions, new() { ["query"] = InSession });
+            found.ShouldContain(InSession);
+            found.ShouldContain(Elsewhere);
+
+            tools.Any(tool => tool.Name == DreamToolNames.GetRecentConclusions).ShouldBe(type == "omni");
+            if (type == "omni")
+            {
+                var recent = await Read(tools, DreamToolNames.GetRecentConclusions, []);
+                recent.ShouldContain(InSession);
+                recent.Contains(Elsewhere, StringComparison.Ordinal).ShouldBe(session is null);
+            }
+        }
+
+        Text(host, "workspace_schedule_dream", "session_id").ShouldBe("Read only this session's messages and, for omni, its recent conclusions. "
+            + "A search in the conclusions still finds those of every session.");
+
+        static async Task<string> Read(IReadOnlyList<AIFunction> tools, string name, AIFunctionArguments arguments) =>
+            (await tools.Single(tool => tool.Name == name).InvokeAsync(arguments)).ShouldNotBeNull().ToString()!;
+    }
+
+    [Fact]
+    public void ADream_CanDoWhatItsToolsAllow()
+    {
+        using var host = McpHost.Create();
+        IReadOnlyList<string> omni = DreamToolNames.ForAgent(DreamAgentLoop.DeductionAgent), refresh = DreamToolNames.ForAgent(DreamAgentLoop.CardRefreshAgent);
+        string[] changes = [DreamToolNames.CreateDeductiveConclusions, DreamToolNames.DeleteConclusions, DreamToolNames.UpdatePeerCard];
+
+        omni.Intersect(changes).ShouldBe(changes);
+        refresh.Intersect(changes).ShouldBe([DreamToolNames.UpdatePeerCard]);
+        Text(host, "workspace_schedule_dream").ShouldContain("costs tokens. It can add conclusions, delete conclusions and rewrite the peer card.");
+        Text(host, "workspace_schedule_dream", "dream_type").ShouldEndWith("card_refresh only updates the peer card.");
     }
 }
