@@ -19,8 +19,8 @@ public sealed class DialecticOptionsReferenceTests
         rows["Nachos:Dialectic:Levels:Low:Profile"][2].ShouldBe("`string?`");
         rows["Nachos:Dialectic:Levels:Low:MaxOutputTokens"][2].ShouldBe("`int?`");
         rows["Nachos:Dialectic:MaxInputTokens"][4].ShouldContain("not the provider's tokenization");
-        // Five levels of four keys, and the three scalar settings of the section itself.
-        rows.Count.ShouldBe(5 * 4 + 3);
+        // Five levels of four keys, and the four scalar settings of the section itself.
+        rows.Count.ShouldBe(5 * 4 + 4);
         foreach (var (path, cells) in rows)
         {
             cells[4].ShouldNotBeEmpty(path);
