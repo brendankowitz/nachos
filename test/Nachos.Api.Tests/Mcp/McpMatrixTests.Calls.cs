@@ -24,6 +24,9 @@ public sealed partial class McpMatrixTests
 
     private static readonly string[] MessageFields = ["id", "peer_id", "created_at", "token_count", "content"];
 
+    private static readonly string[] ConclusionFields =
+        ["id", "observer_id", "observed_id", "session_id", "level", "times_derived", "created_at", "content"];
+
     /// <summary>For every tool, its whole result as made from the answers of its REST requests and its arguments.</summary>
     private static readonly Dictionary<string, Func<JsonElement[], JsonObject, JsonObject>> Counterparts = new()
     {
@@ -51,6 +54,10 @@ public sealed partial class McpMatrixTests
         ["session_search"] = (rest, args) => Join(Pick(args, "workspace_id", "session_id"), new() { ["messages"] = Each(rest[0], MessageFields) }),
         ["message_list"] = (rest, args) => Join(Pick(args, "workspace_id", "session_id"), Paged(rest[0], "messages", MessageFields)),
         ["message_get"] = (rest, args) => Pick(rest[0], [.. MessageFields, "workspace_id", "session_id", "metadata"]),
+        ["conclusion_list"] = (rest, args) => Join(Pick(args, "workspace_id"), Paged(rest[0], "conclusions", ConclusionFields)),
+        ["conclusion_query"] = (rest, args) => Join(Pick(args, "workspace_id"), new() { ["conclusions"] = Each(rest[0], ConclusionFields) }),
+        ["conclusion_get"] = (rest, args) => Join(Pick(args, "workspace_id"), Optional(rest[0], "source_message_ids"),
+            Pick(rest[0], [.. ConclusionFields, "source_ids"])),
         ["workspace_search"] = (rest, args) => Join(Pick(args, "workspace_id"),
             new() { ["messages"] = Each(rest[0], [.. MessageFields, "session_id"]) }),
     };
@@ -215,6 +222,35 @@ public sealed partial class McpMatrixTests
             """{"workspace_id":"A","session_id":"s1","message_id":"missing"}"""),
         new("message_get", No, new Rest("GET", A + "/sessions/missing/messages/{m1}"),
             """{"workspace_id":"A","session_id":"missing","message_id":"{m1}"}"""),
+
+        new("conclusion_list", Workspace, new Rest("POST", "/v3/workspaces/A/conclusions/list?page=1&size=20&reverse=false", """{}"""),
+            """{"workspace_id":"A"}"""),
+        new("conclusion_list", Workspace, new Rest("POST", "/v3/workspaces/A/conclusions/list?page=2&size=1&reverse=true", """{}"""),
+            """{"workspace_id":"A","page":2,"size":1,"reverse":true}"""),
+        new("conclusion_list", Workspace, new Rest("POST", "/v3/workspaces/A/conclusions/list?size=20", """{"filters":{"observer_id":"p1","observed_id":"p2"}}"""),
+            """{"workspace_id":"A","filters":{"observer_id":"p1","observed_id":"p2"}}"""),
+        new("conclusion_list", No, new Rest("POST", "/v3/workspaces/A/conclusions/list", """{"filters":{"level":"certain"}}"""),
+            """{"workspace_id":"A","filters":{"level":"certain"}}"""),
+        new("conclusion_list", No, new Rest("POST", "/v3/workspaces/missing/conclusions/list", """{}"""),
+            """{"workspace_id":"missing"}"""),
+
+        new("conclusion_query", Workspace, new Rest("POST", "/v3/workspaces/A/conclusions/query", """{"query":"tea"}"""),
+            """{"workspace_id":"A","query":"tea"}"""),
+        new("conclusion_query", Workspace, new Rest("POST", "/v3/workspaces/A/conclusions/query", """{"query":"tea","top_k":1,"filters":{"observer_id":"p1","observed_id":"p2"}}"""),
+            """{"workspace_id":"A","query":"tea","limit":1,"filters":{"observer_id":"p1","observed_id":"p2"}}"""),
+        new("conclusion_query", No, new Rest("POST", "/v3/workspaces/A/conclusions/query", """{"query":"tea","top_k":0}"""),
+            """{"workspace_id":"A","query":"tea","limit":0}"""),
+        new("conclusion_query", No, new Rest("POST", "/v3/workspaces/missing/conclusions/query", """{"query":"tea"}"""),
+            """{"workspace_id":"missing","query":"tea"}"""),
+
+        new("conclusion_get", Workspace, new Rest("GET", "/v3/workspaces/A/conclusions/{c1}"),
+            """{"workspace_id":"A","conclusion_id":"{c1}"}"""),
+        new("conclusion_get", Workspace, new Rest("GET", "/v3/workspaces/A/conclusions/{c2}"),
+            """{"workspace_id":"A","conclusion_id":"{c2}"}"""),
+        new("conclusion_get", No, new Rest("GET", "/v3/workspaces/A/conclusions/missing"),
+            """{"workspace_id":"A","conclusion_id":"missing"}"""),
+        new("conclusion_get", No, new Rest("GET", "/v3/workspaces/B/conclusions/{c1}"),
+            """{"workspace_id":"B","conclusion_id":"{c1}"}"""),
     ];
 
     private static Rest[] Inspect(string workspace) =>
@@ -230,6 +266,10 @@ public sealed partial class McpMatrixTests
 
     private static JsonObject Pick(JsonObject source, params string[] names) =>
         new(names.Select(name => KeyValuePair.Create(name, source[name]?.DeepClone())));
+
+    /// <summary>A member that REST may leave out, and that a tool gives as null then.</summary>
+    private static JsonObject Optional(JsonElement source, string name) =>
+        new() { [name] = source.TryGetProperty(name, out var value) ? JsonSerializer.SerializeToNode(value) : null };
 
     private static JsonObject All(JsonElement source) => JsonObject.Create(source)!;
 
