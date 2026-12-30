@@ -252,11 +252,14 @@ The API's MCP endpoint, `Nachos.Mcp` and the CLI's `nachos mcp` use
 **Apache License 2.0** from
 [modelcontextprotocol/csharp-sdk](https://github.com/modelcontextprotocol/csharp-sdk).
 They are used unmodified. The packages carry no license file of their own. The
-repository's `LICENSE`, at the commit the packages name
-(`668a3f817e379f3b74353328ea75b9ac476c56eb`), is reproduced at the end of this
-section and must accompany a redistributed build; this file ships with the API
-and CLI output. It holds the Apache-2.0 text, and the MIT text for contributions
-that are not relicensed yet. The repository has no `NOTICE` file at that commit.
+repository's `LICENSE` and `THIRD-PARTY-NOTICES.txt`, at the commit the packages
+name (`668a3f817e379f3b74353328ea75b9ac476c56eb`), are reproduced at the end of
+this section and must accompany a redistributed build; this file ships with the
+API and CLI output. `LICENSE` holds the Apache-2.0 text, the MIT text for
+contributions that are not relicensed yet, and a paragraph that puts
+documentation under CC-BY-4.0. `THIRD-PARTY-NOTICES.txt` holds the notices for
+mcpdotnet (MIT), Polyfills (MIT) and URI Template Tests (Apache-2.0). The
+repository has no `NOTICE` file at that commit.
 
 The advisory GHSA-x863-g495-4cjc concerns servers that keep sessions. It is
 inconsistent about which version fixes it, so Nachos does not rely on the
@@ -264,7 +267,7 @@ package version: `/mcp` runs stateless and never issues or uses a session id,
 which a test enforces. Do not change that setting without reviewing the
 advisory.
 
-The license:
+`LICENSE`:
 
 ```text
 The MCP project is undergoing a licensing transition from the MIT License to the Apache License, Version 2.0 ("Apache-2.0"). All new code and specification contributions to the project are licensed under Apache-2.0. Documentation contributions (excluding specifications) are licensed under CC-BY-4.0.
@@ -483,4 +486,87 @@ Creative Commons Attribution 4.0 International (CC-BY-4.0)
 Documentation in this project (excluding specifications) is licensed under
 CC-BY-4.0. See https://creativecommons.org/licenses/by/4.0/legalcode for
 the full license text.
+```
+
+`THIRD-PARTY-NOTICES.txt`:
+
+```text
+The MCP C# SDK uses third-party libraries or other resources that may be
+distributed under licenses different than the MCP C# SDK software.
+
+In the event that we accidentally failed to list a required notice, please
+bring it to our attention. Post an issue or email us:
+
+           dotnet@microsoft.com
+
+The attached notices are provided for information only.
+
+License notice for mcpdotnet
+----------------------------
+
+MIT License
+
+Copyright (c) 2024 Peder Holdgaard Pedersen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+License notice for Polyfills
+----------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) .NET Foundation and Contributors
+
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+License notice for URI Template Tests
+-------------------------------------
+
+Copyright 2011- The Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 ```
