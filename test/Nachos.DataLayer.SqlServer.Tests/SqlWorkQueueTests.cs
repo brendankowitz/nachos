@@ -99,12 +99,10 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
     {
         var database = await DatabaseAsync();
         var store = database.CreateStore(TimeProvider.System);
-        var workspace = Unique("ws");
-        var session = Unique("session");
-        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
-        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, null, Ct);
-        var held = (await store.WorkQueue.TryLeaseAsync(
-            WorkUnitKeys.Summary(workspace, session), "w", TimeSpan.FromMinutes(5), Ct)).ShouldNotBeNull();
+        var (workspace, session) = await ArrangeAsync(store);
+        await AppendAsync(store, workspace, session, "bob");
+        var held = (await store.WorkQueue.TryAcquireAsync("w", Immediate, TimeSpan.FromMinutes(5), Ct)).ShouldNotBeNull();
+        (await LeaseRowsAsync(database, workspace)).ShouldBe(1);
         await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
         var job = (await store.WorkQueue.TryAcquireAsync("w",
             new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Deletion] = WorkBatchPolicy.Immediate },
