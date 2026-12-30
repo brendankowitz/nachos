@@ -5,7 +5,7 @@ using static Nachos.DataLayer.SqlServer.Tests.SchemaTestSql;
 
 namespace Nachos.DataLayer.SqlServer.Tests;
 
-/// <summary>The M5 dream index (plan D1) deploys additively over a database stamped current without it.</summary>
+/// <summary>The dream schema additions each deploy additively over a database stamped current without them.</summary>
 [Collection(SqlServerDockerGroup.Name)]
 public sealed class DreamSchemaDeployTests(SqlServerFixture fixture)
 {
@@ -58,6 +58,38 @@ public sealed class DreamSchemaDeployTests(SqlServerFixture fixture)
         applied.Applied.ShouldBeTrue();
         (await ScalarAsync<int>(connectionString, ColumnCount)).ShouldBe(1);
         (await ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM dbo.PeerCards WHERE EntrySources IS NULL")).ShouldBe(1);
+        (await deployer.ReportAsync(default)).HasPendingChanges.ShouldBeFalse();
+    }
+
+    /// <summary>The run table, the conclusion columns and their indexes, over a database that already holds a conclusion.</summary>
+    [Fact]
+    public async Task TheDreamRunSchemaIsAutoSafeOverTheSchemaWithoutIt()
+    {
+        const string Columns = "[DreamCreatedRunId], [DreamDeletedRunId], [DreamReplacedById], [DreamDeleteCause], [RestorableUntil], [PinnedAt]";
+        var database = await SqlTestDatabase.CreateAsync(fixture);
+        var connectionString = database.ConnectionString;
+        var store = database.CreateStore(TimeProvider.System);
+        await store.Workspaces.GetOrCreateAsync("w", null, null, default);
+        await store.Peers.GetOrCreateAsync("w", "p", null, null, default);
+        await store.Conclusions.InsertAsync("w", [new NewConclusion("p", "p", null, ConclusionLevel.Explicit, "kept", null, [], null)], default);
+        // The previous schema: the columns are the table's last, so dropping them restores that shape.
+        await ExecuteAsync(connectionString, $"""
+            DROP INDEX [IX_Conclusions_DreamCreatedRunId] ON [dbo].[Conclusions];
+            DROP INDEX [IX_Conclusions_DreamDeletedRunId] ON [dbo].[Conclusions];
+            ALTER TABLE [dbo].[Conclusions] DROP COLUMN {Columns};
+            DROP TABLE [dbo].[DreamRuns];
+            """);
+        var deployer = Deployer(connectionString);
+
+        var report = await deployer.ReportAsync(default);
+        report.HasPendingChanges.ShouldBeTrue();
+        report.Classification.ShouldBe(DeployClassification.AutoSafe, string.Join(' ', report.Reasons));
+
+        var applied = await deployer.DeployAsync(DeployApproval.AutoSafeOnly, allowDataLoss: false, adoptUnstamped: false, default);
+
+        applied.Applied.ShouldBeTrue();
+        (await ScalarAsync<int>(connectionString, $"SELECT COUNT(*) FROM (SELECT {Columns} FROM dbo.Conclusions WHERE Content = N'kept') AS c WHERE COALESCE([DreamCreatedRunId], [DreamDeletedRunId], [DreamReplacedById], [DreamDeleteCause]) IS NULL AND COALESCE([RestorableUntil], [PinnedAt]) IS NULL")).ShouldBe(1);
+        (await ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM dbo.DreamRuns")).ShouldBe(0);
         (await deployer.ReportAsync(default)).HasPendingChanges.ShouldBeFalse();
     }
 

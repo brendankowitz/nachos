@@ -21,6 +21,14 @@ CREATE TABLE [dbo].[Conclusions]
     [InternalMetadata] NVARCHAR (MAX) NOT NULL CONSTRAINT [DF_Conclusions_InternalMetadata] DEFAULT N'{}',
     [CreatedAt]        DATETIMEOFFSET (7) NOT NULL, -- application clock; no DB default
     [DeletedAt]        DATETIMEOFFSET (7) NULL,     -- tombstone; the reconciler hard-deletes later
+    -- What dreams did to the row. Nullable and last, so adding them is a metadata-only, auto-safe change. No FK and no CHECK:
+    -- a constraint added to an existing table makes the upgrade need review.
+    [DreamCreatedRunId]   BIGINT  NULL, -- the dbo.DreamRuns row whose commit inserted it
+    [DreamDeletedRunId]   BIGINT  NULL, -- the run that tombstoned it, directly or by its support cascade; NULL for any other deletion
+    [DreamReplacedById]   BIGINT  NULL, -- the conclusion the run named as its replacement; NULL for a cascaded one
+    [DreamDeleteCause]    TINYINT NULL, -- 0 = outdated, 1 = superseded, 2 = unsupported (cascade)
+    [RestorableUntil]     DATETIMEOFFSET (7) NULL, -- reserved; nothing writes it yet
+    [PinnedAt]            DATETIMEOFFSET (7) NULL, -- reserved; nothing writes it yet
 
     CONSTRAINT [PK_Conclusions] PRIMARY KEY CLUSTERED ([Id]),
     -- JSON columns hold a JSON object; each CHECK is written in the form SQL Server stores
@@ -65,3 +73,12 @@ GO
 -- Serves the reconciler's tombstone purge (DeletedAt <= cutoff).
 CREATE NONCLUSTERED INDEX [IX_Conclusions_DeletedAt]
     ON [dbo].[Conclusions] ([DeletedAt]);
+GO
+
+-- Serve reading what one dream run created and deleted.
+CREATE NONCLUSTERED INDEX [IX_Conclusions_DreamCreatedRunId]
+    ON [dbo].[Conclusions] ([DreamCreatedRunId]);
+GO
+
+CREATE NONCLUSTERED INDEX [IX_Conclusions_DreamDeletedRunId]
+    ON [dbo].[Conclusions] ([DreamDeletedRunId]);

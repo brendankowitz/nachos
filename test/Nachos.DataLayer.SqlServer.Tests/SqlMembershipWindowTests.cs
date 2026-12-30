@@ -915,14 +915,24 @@ public sealed partial class SqlMembershipWindowTests(SqlServerFixture fixture)
                     .ToList());
         operations.Keys.ShouldBe(["Alter", "Create"], ignoreOrder: true);
         operations["Alter"].ShouldBe(
-            [("[dbo].[PeerCards]", "SqlTable"), ("[dbo].[SessionPeers]", "SqlTable"), ("[dbo].[Sessions]", "SqlTable")],
+            [("[dbo].[Conclusions]", "SqlTable"), ("[dbo].[PeerCards]", "SqlTable"), ("[dbo].[SessionPeers]", "SqlTable"), ("[dbo].[Sessions]", "SqlTable")],
             ignoreOrder: true);
         operations["Create"].ShouldBe(
             [
+                ("[dbo].[CK_DreamRuns_CardAfter_IsJsonObject]", "SqlCheckConstraint"),
+                ("[dbo].[CK_DreamRuns_CardBefore_IsJsonObject]", "SqlCheckConstraint"),
+                ("[dbo].[CK_DreamRuns_Outcome]", "SqlCheckConstraint"),
+                ("[dbo].[CK_DreamRuns_Trigger]", "SqlCheckConstraint"),
+                ("[dbo].[CK_DreamRuns_Type]", "SqlCheckConstraint"),
                 ("[dbo].[CK_SessionPeerWindows_FromSeq]", "SqlCheckConstraint"),
                 ("[dbo].[CK_SessionPeerWindows_Range]", "SqlCheckConstraint"),
                 ("[dbo].[Collections].[IX_Collections_DreamDue]", "SqlIndex"),
+                ("[dbo].[Conclusions].[IX_Conclusions_DreamCreatedRunId]", "SqlIndex"),
+                ("[dbo].[Conclusions].[IX_Conclusions_DreamDeletedRunId]", "SqlIndex"),
+                ("[dbo].[DreamRuns].[IX_DreamRuns_Workspace_Collection_StartedAt]", "SqlIndex"),
+                ("[dbo].[DreamRuns]", "SqlTable"),
                 ("[dbo].[FencingTokens]", "SqlTable"),
+                ("[dbo].[FK_DreamRuns_Collections]", "SqlForeignKeyConstraint"),
                 ("[dbo].[FK_SessionPeerWindows_SessionPeers]", "SqlForeignKeyConstraint"),
                 ("[dbo].[SessionPeerWindows].[UX_SessionPeerWindows_Open]", "SqlIndex"),
                 ("[dbo].[SessionPeerWindows]", "SqlTable"),
