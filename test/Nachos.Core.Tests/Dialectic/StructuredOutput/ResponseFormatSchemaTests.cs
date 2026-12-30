@@ -485,6 +485,17 @@ public sealed class ResponseFormatSchemaTests
     /// A definition with a nested-array payload under <paramref name="keyword"/>, used at p.q.r: the payload sits 7 JSON
     /// levels down in the expanded schema but only 3 in the definition.
     /// </summary>
+    [Theory]
+    [InlineData("""{"a":"tea \ud83d"}""")]
+    [InlineData("""{"\udc00":"x"}""")]
+    [InlineData("""{"a":"x","extra":["\ud83d"]}""")]
+    public void Validate_HalfASurrogatePair_IsNoDocument(string answer)
+    {
+        var schema = ResponseFormatSchema.Parse(JsonNode.Parse("""{"type":"object","properties":{"a":{"type":"string"}}}""")!.AsObject());
+
+        schema.Validate(answer).ShouldBeOfType<StructuredOutputResult.Invalid>();
+    }
+
     private static string DeepPayloadSchema(string keyword, int levels) =>
         "{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"object\",\"properties\":{\"r\":{\"$ref\":\"#/$defs/D\"}}}}}},"
         + "\"$defs\":{\"D\":{\"type\":\"array\",\"" + keyword + "\":" + Nested(levels) + "}}}";

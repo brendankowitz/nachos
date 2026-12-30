@@ -1,6 +1,7 @@
 using System.ClientModel;
 using System.ClientModel.Primitives;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Nachos.Core.Dialectic.Tools;
@@ -109,6 +110,33 @@ public sealed class DialecticToolLoopTests
         results.Take(limit).ShouldAllBe(r => (string)r.Result! == BoundDialecticTool.EmptyResult);
         results.Skip(limit).ShouldAllBe(r => (string)r.Result! == BoundDialecticTool.ErrorResult(
             $"at most {limit} tool calls run in one round; this call was not run"));
+    }
+
+    /// <summary>JSON can escape half a surrogate pair, which is no string; the model is told its arguments are invalid.</summary>
+    [Theory]
+    [InlineData("""{"q":"tea \ud83d"}""")]
+    [InlineData("""{"q":["\udc00"]}""")]
+    [InlineData("""{"q":{"\ud83d":1}}""")]
+    [InlineData("""{"q":[{"a":"\ud83d"}]}""")]
+    public async Task ArgumentsThatAreNoText_AreAnsweredAsInvalid(string arguments)
+    {
+        using var f = await new DialecticFixture().SeedAsync();
+        await f.Memory.AddAsync("likes tea");
+        var search = new StubTool(DialecticToolNames.SearchMessages);
+        f.Tools.Add(search);
+        var call = new FunctionCallContent("call-1", DialecticToolNames.SearchMessages,
+            JsonSerializer.Deserialize<Dictionary<string, object?>>(arguments));
+        f.Chat.EnqueueResponse(new ChatResponse(new ChatMessage(ChatRole.Assistant, [call]))).EnqueueText("done");
+
+        var answer = await f.AnswerAsync(DialecticFixture.Ask(level: "medium"));
+
+        answer.Content.ShouldBe("done");
+        search.Received.ShouldBeEmpty();
+        var next = f.Chat.Requests[1].Messages;
+        next[^1].Contents.ShouldHaveSingleItem().ShouldBeOfType<FunctionResultContent>().Result
+            .ShouldBe(BoundDialecticTool.ErrorResult("the arguments are not valid JSON"));
+        // The call goes back to the provider without what could not be written.
+        next[^2].Contents.OfType<FunctionCallContent>().ShouldHaveSingleItem().Arguments.ShouldBeNull();
     }
 
     [Fact]

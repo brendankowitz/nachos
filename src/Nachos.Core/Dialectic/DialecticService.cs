@@ -788,7 +788,29 @@ public sealed partial class DialecticService
     {
         var last = response.Messages.LastOrDefault(message => message.Role == ChatRole.Assistant);
         return new ChatMessage(ChatRole.Assistant,
-            [.. last?.Contents.Where(content => content is TextContent or FunctionCallContent) ?? []]);
+            [.. last?.Contents.Where(content => content is TextContent or FunctionCallContent).Select(Writable) ?? []]);
+    }
+
+    /// <summary>
+    /// A call whose arguments are no JSON text (an escape can name half a surrogate pair) cannot be measured, run or sent
+    /// back; it is kept as one whose arguments did not parse.
+    /// </summary>
+    private static AIContent Writable(AIContent content)
+    {
+        if (content is not FunctionCallContent { Arguments: { } arguments } call)
+        {
+            return content;
+        }
+
+        try
+        {
+            _ = JsonSerializer.Serialize(arguments, AIJsonUtilities.DefaultOptions);
+            return content;
+        }
+        catch (JsonException error)
+        {
+            return new FunctionCallContent(call.CallId, call.Name) { Exception = error };
+        }
     }
 
     private static bool IsError(string result) => JsonNode.Parse(result) is JsonObject json && json.ContainsKey("error");
