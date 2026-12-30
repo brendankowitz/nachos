@@ -5,6 +5,7 @@ using Microsoft.Extensions.AI;
 using Nachos.Core.Deriver;
 using Nachos.Core.Dialectic;
 using Nachos.Core.Dialectic.StructuredOutput;
+using Nachos.Core.Dreaming;
 using Nachos.Core.Summarizer;
 
 namespace Nachos.Core.Llm;
@@ -14,8 +15,10 @@ namespace Nachos.Core.Llm;
 /// <c>target</c> message of its transcript, the message's content verbatim, sourced from that message, and a
 /// <see cref="SummarizerService"/> request with the first characters of the newest messages (<see cref="ShortSummaryLength"/>
 /// or <see cref="LongSummaryLength"/>), and a dialectic request from the conclusions in its input document (never a tool
-/// call; a structured synthesis gets a minimal instance of its schema). Every answer carries <see cref="ModelId"/> and
-/// deterministic usage. Not a memory-quality mode; it only lets the pipelines run without a model.
+/// call; a structured synthesis gets a minimal instance of its schema), and each dream agent
+/// (<see cref="DreamAgentLoop.Agents"/>) with <see cref="DreamAnswer"/> and no tool call, so a dream changes nothing (D13).
+/// Every answer carries <see cref="ModelId"/> and deterministic usage. Any other agent is a <see cref="NotSupportedException"/>.
+/// Not a memory-quality mode; it only lets the pipelines run without a model.
 /// </summary>
 internal sealed class FakeChatClient : IChatClient
 {
@@ -25,16 +28,21 @@ internal sealed class FakeChatClient : IChatClient
     internal const int LongSummaryLength = 600;
     internal const int MaxQuotedConclusions = 5;
 
+    /// <summary>The final answer of every dream agent.</summary>
+    internal const string DreamAnswer = "no changes";
+
     public Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(messages);
         cancellationToken.ThrowIfCancellationRequested();
         var agent = options?.AdditionalProperties?.TryGetValue(AgentCallTags.AgentTag, out var tagged) == true ? tagged as string : null;
-        if (agent is not (DeriverService.AgentName or SummarizerService.AgentName or DialecticService.AgentName))
+        if (agent is not (DeriverService.AgentName or SummarizerService.AgentName or DialecticService.AgentName
+            or DreamAgentLoop.DeductionAgent or DreamAgentLoop.InductionAgent or DreamAgentLoop.CardRefreshAgent))
         {
             throw new NotSupportedException(
-                $"UseFakeAI only answers the '{DeriverService.AgentName}', '{SummarizerService.AgentName}' and '{DialecticService.AgentName}' agents; configure a real chat client for other agents.");
+                $"UseFakeAI only answers the '{DeriverService.AgentName}', '{SummarizerService.AgentName}', '{DialecticService.AgentName}', "
+                + $"'{DreamAgentLoop.DeductionAgent}', '{DreamAgentLoop.InductionAgent}' and '{DreamAgentLoop.CardRefreshAgent}' agents; configure a real chat client for other agents.");
         }
 
         var conversation = messages.ToList();
@@ -42,7 +50,9 @@ internal sealed class FakeChatClient : IChatClient
         {
             DeriverService.AgentName => Derive(UserDocument(conversation.LastOrDefault(IsUser))),
             SummarizerService.AgentName => Summarize(UserDocument(conversation.LastOrDefault(IsUser))),
-            _ => Dialectic(UserDocument(conversation.FirstOrDefault(IsUser)), options!),
+            DialecticService.AgentName => Dialectic(UserDocument(conversation.FirstOrDefault(IsUser)), options!),
+            // A dream agent changes nothing: it finishes at once, never calling a tool (D13).
+            _ => DreamAnswer,
         };
         var inputCharacters = conversation.Sum(message => message.Text.Length);
         return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, answer))

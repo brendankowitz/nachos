@@ -56,7 +56,7 @@ public sealed class RepresentationBuilder(
         var sources = new List<IReadOnlyList<ConclusionRecord>>(3);
         if (query.SearchQuery is not null)
         {
-            var vector = await QueryEmbedding.EmbedAsync(embeddings, query.SearchQuery, ct).ConfigureAwait(false);
+            var vector = query.SearchVector ?? await QueryEmbedding.EmbedAsync(embeddings, query.SearchQuery, ct).ConfigureAwait(false);
             var matches = await store.Conclusions.QueryAsync(
                 workspaceName, vector, query.SearchTopK, query.SearchMaxDistance, filter, ct).ConfigureAwait(false);
             sources.Add([.. matches.Select(m => m.Conclusion)]);

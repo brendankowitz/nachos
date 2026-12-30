@@ -19,4 +19,11 @@ public sealed record RepresentationQuery(
     public const int DefaultMaxConclusions = 25;
 
     public const int DefaultSearchTopK = 10;
+
+    /// <summary>
+    /// The embedding of <see cref="SearchQuery"/>, when the caller has already computed it: the builder then does not
+    /// embed the query again. Ignored without a <see cref="SearchQuery"/>. It must be <see cref="Nachos.Abstractions.Domain.VectorSpace.Dimensions"/>
+    /// long; the caller has validated it, as with the other bounds.
+    /// </summary>
+    internal ReadOnlyMemory<float>? SearchVector { get; init; }
 }

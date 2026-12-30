@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Net;
+using System.Text;
 using System.Text.Json.Nodes;
 using Shouldly;
 
@@ -89,6 +91,54 @@ public sealed class ResultsFileTests : IDisposable
             markdown.ShouldContain(string.Create(CultureInfo.InvariantCulture,
                 $"| {row.Corpus} | {row.Question} | {Kind(row.Kind)} | {row.Level} | {row.Verdict.ToString().ToLowerInvariant()} | {row.Evidence.Conclusions} | {row.Evidence.Messages} | {row.Evidence.ToolCalls} | {row.InputTokens:N0} | {row.OutputTokens:N0} |"));
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReportsRenderRunTextAsLiteralMarkdown(bool fromSavedResults)
+    {
+        const string text = "[Example](https://example.test) ![Diagram](diagram.png) *notes* `code` | <b>text</b> &amp;\r\nNext line";
+        const string literal = "&#91;Example&#93;(https&#58;//example&#46;test) !&#91;Diagram&#93;(diagram&#46;png) "
+            + "&#42;notes&#42; &#96;code&#96; &#124; &#60;b&#62;text&#60;/b&#62; &#38;amp;&#13;&#10;Next line";
+
+        var sample = Sample(EvalMode.Offline);
+        var row = new ConclusionView(text, text, [text]);
+        var arm = new DreamArm(text, [row, new ConclusionView("x", "ordinary label", [])], [row], AnswerVerdict.Correct);
+        var results = sample with
+        {
+            Questions = [sample.Questions[0] with { Question = text, Content = "Answer only in JSON: " + text }],
+            Usage = [sample.Usage[0] with { Model = text }],
+            DreamComparisons = [new DreamComparison(text, text, [text], arm, arm)],
+        };
+        var expectedJson = Encoding.UTF8.GetBytes(results.ToJson());
+        (string JsonPath, string MarkdownPath) output;
+        if (fromSavedResults)
+        {
+            var saved = Path.Combine(_directory, "saved.json");
+            var pricing = Path.Combine(_directory, "pricing.json");
+            await File.WriteAllBytesAsync(saved, expectedJson);
+            await File.WriteAllTextAsync(pricing, "{}");
+            output = await EvalResults.ReportAsync(saved, pricing, CancellationToken.None);
+            (await File.ReadAllBytesAsync(saved)).ShouldBe(expectedJson);
+        }
+        else
+        {
+            output = await results.WriteAsync(_directory, CancellationToken.None);
+        }
+
+        (await File.ReadAllBytesAsync(output.JsonPath)).ShouldBe(expectedJson);
+        var markdown = await File.ReadAllTextAsync(output.MarkdownPath);
+        markdown.ShouldContain($"### Dream comparison: {literal} / {literal}\n");
+        markdown.ShouldContain($"#### {literal}\n");
+        markdown.ShouldContain($"\n- {literal}\n");
+        markdown.ShouldContain($"- &#91;{literal}&#93; {literal} (from: {literal})\n");
+        markdown.ShouldContain("- &#91;x&#93; ordinary label\n");
+        markdown.ShouldContain($"| chat | deriver@1 | {literal} |");
+        markdown.ShouldContain($"| household-preferences | {literal} | fact |");
+        markdown.ShouldNotContain("\nNext line");
+        markdown.ShouldNotContain("Answer only in JSON");
+        WebUtility.HtmlDecode(literal).ShouldBe(text);
     }
 
     [Fact]

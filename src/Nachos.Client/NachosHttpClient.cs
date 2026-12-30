@@ -86,6 +86,7 @@ public sealed class NachosHttpClient : INachosClient
     private const string SessionContextRoute = S + "/context";
     private const string SessionSummariesRoute = S + "/summaries";
     private const string Jobs = W + "/jobs";
+    private const string ScheduleDream = W + "/schedule_dream";
     private const string ChatRoute = P + "/chat";
     private const string Keys = "/v3/keys";
     private const string Grants = "/v3/admin/grants";
@@ -525,6 +526,22 @@ public sealed class NachosHttpClient : INachosClient
 
     public async Task DeleteWorkspaceAsync(string workspaceId, CancellationToken ct = default) =>
         await SendAsync(HttpMethod.Delete, W, [workspaceId], null, null, null, ct).ConfigureAwait(false);
+
+    public async Task ScheduleDreamAsync(string workspaceId, DreamType dreamType, string observer, string? observed = null,
+        bool rebuild = false, string? sessionId = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(observer);
+        var wireType = dreamType switch
+        {
+            DreamType.Omni => "omni",
+            DreamType.CardRefresh => "card_refresh",
+            _ => throw new ArgumentOutOfRangeException(nameof(dreamType), dreamType, "Unknown dream type."),
+        };
+
+        // Never retried (spec §16): a repeat after a lost response is harmless to the queue but is not this client's to assume.
+        await SendAsync(HttpMethod.Post, ScheduleDream, [workspaceId], null,
+            new ScheduleDreamRequest(wireType, observer, observed, rebuild, sessionId), null, ct).ConfigureAwait(false);
+    }
 
     public async Task<Page<Job>> ListJobsAsync(string workspaceId, PageRequest page, CancellationToken ct = default)
     {

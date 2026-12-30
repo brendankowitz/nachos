@@ -20,4 +20,13 @@ public interface IWorkHandler
     /// The lease was lost and nothing was written; the caller stops without failing it, since the unit has a new owner.
     /// </exception>
     Task HandleAsync(WorkLease lease, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Called once the store has dead-lettered items of <paramref name="lease"/> (they failed their last allowed attempt),
+    /// after that transition is persisted and in a DI scope of its own. It reports only: the persisted state is final, and an
+    /// exception it throws is logged and ignored. The default does nothing.
+    /// </summary>
+    void OnDeadLettered(WorkLease lease)
+    {
+    }
 }

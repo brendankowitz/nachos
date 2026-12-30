@@ -10,8 +10,8 @@ namespace Nachos.Abstractions.Stores;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Tombstones.</b> <see cref="TombstoneAsync"/> hides a conclusion from every read and every dedup lookup at once;
-/// <see cref="PurgeTombstonesAsync"/> removes it later.
+/// <b>Tombstones.</b> <see cref="TombstoneAsync"/> hides a conclusion from every read and every dedup lookup at once,
+/// together with every conclusion it leaves without a live source; <see cref="PurgeTombstonesAsync"/> removes them later.
 /// </para>
 /// <para>
 /// <b>Vectors</b> are exactly <see cref="VectorSpace.Dimensions"/> long (any other length throws
@@ -90,14 +90,17 @@ public interface IConclusionStore
     /// changed), marks the lease's items succeeded and releases the unit.
     /// </summary>
     /// <remarks>
-    /// A corroboration or replacement naming a conclusion that is missing or tombstoned is skipped, so a concurrent
-    /// delete wins. Any exception leaves everything unchanged, including the lease and its items.
+    /// A corroboration naming a conclusion that is missing or tombstoned is skipped, so a concurrent delete wins: it adds
+    /// no text. A replacement of one fails the whole commit instead, because it carries new text that skipping it would
+    /// lose; the queue's retry derives the batch again over what is live. Any exception leaves everything unchanged,
+    /// including the lease and its items.
     /// </remarks>
     /// <exception cref="ArgumentException">An item of the lease belongs to another workspace than the changes.</exception>
     /// <exception cref="LeaseLostException">
     /// The lease is no longer held, or an item it claimed has been cancelled since.
     /// </exception>
     /// <exception cref="NotFoundException">An insert names a peer or session that does not exist.</exception>
+    /// <exception cref="ConflictException">A replaced conclusion is missing or tombstoned.</exception>
     Task CommitDerivationAsync(WorkLease lease, DerivationChanges changes, CancellationToken ct);
 
     /// <summary>
@@ -109,8 +112,30 @@ public interface IConclusionStore
     Task<IReadOnlyList<ConclusionRecord>> InsertAsync(
         string workspaceName, IReadOnlyList<NewConclusion> conclusions, CancellationToken ct);
 
-    /// <summary>Tombstones the conclusion. A missing or already tombstoned conclusion is a no-op.</summary>
+    /// <summary>Tombstones the conclusion. A missing or already tombstoned conclusion is a no-op that enqueues nothing.</summary>
+    /// <remarks>
+    /// One transaction, admitted as a write to the workspace: the conclusion is tombstoned, then every live conclusion left
+    /// without a live source is tombstoned too, transitively (the support cascade), and one delayed
+    /// (<see cref="DreamDefaults.DeletionRefreshDelay"/>) <c>card_refresh</c> with <see cref="DreamTrigger.Deletion"/> is
+    /// enqueued for the conclusion's collection and each collection the cascade reached, deduplicated against pending
+    /// dreams of the same unit.
+    /// </remarks>
+    /// <exception cref="ConflictException">The workspace is being deleted.</exception>
     Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct);
+
+    /// <summary>
+    /// The reverse of <see cref="ConclusionRecord.SourceIds"/>: the live conclusions of the collection that cite any of
+    /// <paramref name="sourcePublicIds"/>, ordered by insertion, at most <paramref name="limit"/>. Empty when no id is
+    /// given or the collection was never written. Like every store read it applies no visibility; callers filter.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="limit"/> is less than 1.</exception>
+    Task<IReadOnlyList<ConclusionRecord>> ListDerivedFromAsync(
+        string workspaceName,
+        string observerName,
+        string observedName,
+        IReadOnlyList<string> sourcePublicIds,
+        int limit,
+        CancellationToken ct);
 
     /// <summary>Deletes conclusions tombstoned at least <paramref name="retention"/> ago, in every workspace.</summary>
     /// <returns>How many conclusions were deleted.</returns>

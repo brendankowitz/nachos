@@ -33,6 +33,7 @@ public sealed partial class NachosService(
     SessionContextService sessionContext,
     JobService jobs,
     DialecticService dialectic,
+    TimeProvider clock,
     MessageChunker? chunker = null) : INachosClient
 {
     public async Task<Workspace> GetOrCreateWorkspaceAsync(string id, JsonObject? metadata = null,
