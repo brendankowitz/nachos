@@ -42,11 +42,11 @@ public sealed class FullTextIndexMaintenanceTests(SqlServerFixture fixture)
         (await ScalarAsync<int>(database, "SELECT COUNT(*) FROM sys.fulltext_indexes WHERE object_id = OBJECT_ID(N'dbo.Messages') AND stoplist_id IS NULL")).ShouldBe(1);
         loggers.ShouldAllBe(logger => logger.Warnings.Count == 0 && logger.Errors.Count == 0);
 
-        // The DDL ran under the lease, which was released (a released lease expires at the minimum time).
-        (await ScalarAsync<DateTimeOffset>(
+        // The DDL ran under the lease, which was released: an ended lease leaves no row.
+        (await ScalarAsync<int>(
                 database,
-                $"SELECT ExpiresAt FROM dbo.WorkUnitLeases WHERE WorkUnitKey = N'{WorkUnitKeys.FullTextMaintenance}'"))
-            .ShouldBe(DateTimeOffset.MinValue);
+                $"SELECT COUNT(*) FROM dbo.WorkUnitLeases WHERE WorkUnitKey = N'{WorkUnitKeys.FullTextMaintenance}'"))
+            .ShouldBe(0);
 
         // A later check, with the index in place, changes nothing and keeps it ready.
         await replicas[0].CheckAsync(Ct);

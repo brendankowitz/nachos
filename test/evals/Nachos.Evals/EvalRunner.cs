@@ -157,7 +157,7 @@ internal static class EvalRunner
                 ? await judge.GradeAnswerAsync(workspace, question, content, ct).ConfigureAwait(false)
                 : AnswerScorer.Score(question, response.Content);
         }
-        catch (NachosValidationException) when (question.ResponseFormat is not null)
+        catch (NachosValidationException ex) when (question.ResponseFormat is not null && EvalFailure.Category(ex, ct) is null)
         {
             // The answer did not match response_format even after the retry (the API's 422): the question was answered wrongly.
             verdict = AnswerVerdict.Incorrect;
