@@ -86,7 +86,7 @@ internal sealed class ConclusionTools(ToolClient client)
     [RestRoute("DELETE", Routes.Workspace + "/conclusions/{conclusion_id}")]
     [OffByDefault(ToolSwitch.Deletes)]
     [IfUnanswered("conclusion_get finds no conclusion that is deleted. Repeating the call changes nothing more.")]
-    [Description("Deletes a conclusion for good, and with it every conclusion that was reasoned only from it. A conclusion that does not exist is no error: the result is the same.")]
+    [Description("Deletes a conclusion for good, and with it every conclusion that was reasoned only from it. Unless dreams are turned off in the workspace, a model then updates the peer cards concerned, in the background, which costs tokens. A conclusion that does not exist is no error: the result is the same.")]
     public async Task<CallToolResult> ConclusionDeleteAsync(
         [Description("The workspace id.")] string workspace_id,
         [Description("The conclusion id, as conclusion_list and conclusion_query give it.")] string conclusion_id,

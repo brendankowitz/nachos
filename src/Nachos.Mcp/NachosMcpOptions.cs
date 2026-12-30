@@ -6,10 +6,16 @@ namespace Nachos.Mcp;
 /// </summary>
 public sealed class NachosMcpOptions
 {
-    /// <summary>Offers session_delete and conclusion_delete, which remove stored data for good.</summary>
+    /// <summary>
+    /// Offers session_delete and conclusion_delete, which remove stored data for good. A deletion queues a dream that updates
+    /// the peer cards concerned, and so a model run, also when <see cref="EnableDreams"/> is false.
+    /// </summary>
     public bool EnableDeletes { get; set; }
 
-    /// <summary>Offers workspace_schedule_dream, which runs a model, and can delete conclusions and rewrite a card.</summary>
+    /// <summary>
+    /// Offers workspace_schedule_dream, with which a caller asks for a dream: a model run that can delete conclusions and
+    /// rewrite a card. It does not turn dreams on or off; the server also starts them by itself.
+    /// </summary>
     public bool EnableDreams { get; set; }
 
     internal bool Offers(ToolSwitch needed) => needed switch

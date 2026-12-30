@@ -47,6 +47,16 @@ internal static class McpHost
     internal static Action<IConfigurationBuilder> Switches(string? deletes, string? dreams) => configuration => configuration.AddInMemoryCollection(
         new Dictionary<string, string?> { ["Nachos:Mcp:EnableDeletes"] = deletes, ["Nachos:Mcp:EnableDreams"] = dreams }.Where(entry => entry.Value is not null));
 
+    internal static void UseClock(this AuthHost host, TimeProvider clock)
+    {
+        var services = host.ServicesOverride!;
+        host.ServicesOverride = collection =>
+        {
+            services(collection);
+            collection.AddSingleton(clock);
+        };
+    }
+
     /// <summary>Gives the tools a client whose every call has this outcome, whatever the store holds.</summary>
     internal static void AnswerToolsWith(this AuthHost host, Func<Task> outcome) => host.AnswerToolsWith(_ => outcome());
 

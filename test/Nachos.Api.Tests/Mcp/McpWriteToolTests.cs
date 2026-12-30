@@ -189,23 +189,6 @@ public sealed class McpWriteToolTests
         };
     }
 
-    [Fact]
-    public async Task ASessionBeingDeleted_IsShownAsNotActive_AndTakesNothing()
-    {
-        using var host = McpHost.Create();
-        await host.SeedAll();
-        for (var i = 0; i < 2; i++)
-        {
-            (await Call(host, "session_delete", """{"workspace_id":"A","session_id":"s1"}""")).GetProperty("structuredContent").GetRawText()
-                .ShouldBe("""{"workspace_id":"A","session_id":"s1","accepted":true}""");
-        }
-
-        (await Call(host, "session_list", """{"workspace_id":"A"}""")).GetProperty("structuredContent").GetProperty("sessions").EnumerateArray()
-            .Single(session => session.GetProperty("id").GetString() == "s1").GetProperty("is_active").GetBoolean().ShouldBeFalse();
-        Code(await Call(host, "message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}]}"""))
-            .ShouldStartWith("conflict: ");
-    }
-
     [Theory]
     [InlineData("peer_create", "A peer that exists already is returned unchanged")]
     [InlineData("session_create", "A session that exists already is returned unchanged")]
@@ -215,8 +198,6 @@ public sealed class McpWriteToolTests
     [InlineData("peer_set_card", "Entries you leave out are gone")]
     [InlineData("message_add", "Repeating the call stores the messages twice, unless both calls have the same idempotency_key")]
     [InlineData("conclusion_create", "Repeating the call stores them again")]
-    [InlineData("session_delete", "it finishes later, in the background")]
-    [InlineData("conclusion_delete", "every conclusion that was reasoned only from it")]
     public void TheDescriptions_SayWhatACallDoes(string tool, string text)
     {
         using var host = McpHost.Create();

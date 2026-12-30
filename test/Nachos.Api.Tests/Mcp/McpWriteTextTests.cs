@@ -1,8 +1,12 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Work;
 using Nachos.Api.Tests.Auth;
+using Nachos.Core.Deletion;
+using Nachos.Mcp;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
@@ -144,4 +148,113 @@ public sealed class McpWriteTextTests
             Text(host, "workspace_schedule_dream", "rebuild").Contains($"Only for {type}.", StringComparison.Ordinal).ShouldBe(!refused, type);
         }
     }
+
+    /// <summary>Stores what a dream would: a conclusion that p1 reasoned from these.</summary>
+    private static async Task<string> Reasoned(AuthHost host, params string[] sources) =>
+        (await host.Store.Conclusions.InsertAsync("A",
+            [new("p1", "p1", null, ConclusionLevel.Deductive, "reasoned from " + string.Join(' ', sources), null, sources, null)], default))[0].PublicId;
+
+    private static async Task<bool> Exists(AuthHost host, string conclusion)
+    {
+        var result = await Call(host, "conclusion_get", $$"""{"workspace_id":"A","conclusion_id":"{{conclusion}}"}""");
+        if (!IsError(result)) return true;
+        result.GetProperty("structuredContent").GetProperty("code").GetString().ShouldBe("not_found");
+        return false;
+    }
+
+    /// <summary>The card refreshes in the queue, by the peers of the card. They wait a while, so the clock is moved.</summary>
+    private static async Task<string[]> CardRefreshes(AuthHost host, FakeTimeProvider clock)
+    {
+        clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        var found = new List<string>();
+        while (await Next(host, WorkTaskType.Dream) is { } lease)
+        {
+            found.AddRange(lease.Items.Select(item => $"{item.Payload["dream_type"]} {item.Payload["observer"]} {item.Payload["observed"]}"));
+            await host.Store.WorkQueue.CompleteAsync(lease, default);
+        }
+
+        return [.. found.Order(StringComparer.Ordinal)];
+    }
+
+    /// <summary>A host with the tools that delete but not the one that schedules dreams, on a clock of its own.</summary>
+    private static AuthHost Deleting(FakeTimeProvider clock)
+    {
+        var host = McpHost.Create();
+        host.ConfigurationOverride = McpHost.Switches("true", null);
+        host.UseClock(clock);
+        return host;
+    }
+
+    private const string Refresh = "Unless dreams are turned off in the workspace, a model then updates the peer cards concerned, in the background, which costs tokens.";
+
+    [Fact]
+    public async Task DeletingAConclusion_DeletesWhatWasReasonedOnlyFromIt_AndQueuesACardRefresh()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        using var host = Deleting(clock);
+        var seeded = await host.SeedAll();
+        var only = await Reasoned(host, seeded.Conclusion1);
+        var andThat = await Reasoned(host, only);
+        var alsoAnother = await Reasoned(host, seeded.Conclusion1, seeded.Conclusion2);
+        (await CardRefreshes(host, clock)).ShouldBeEmpty();
+        var arguments = $$"""{"workspace_id":"A","conclusion_id":"{{seeded.Conclusion1}}"}""";
+
+        var first = await Ok(host, "conclusion_delete", arguments);
+
+        (await Exists(host, seeded.Conclusion1)).ShouldBeFalse();
+        (await Exists(host, only)).ShouldBeFalse();
+        (await Exists(host, andThat)).ShouldBeFalse();
+        (await Exists(host, alsoAnother)).ShouldBeTrue();
+        (await CardRefreshes(host, clock)).ShouldBe(["card_refresh p1 p1"]);
+        // It does not exist any more now, and that is no error.
+        (await Ok(host, "conclusion_delete", arguments)).GetRawText().ShouldBe(first.GetRawText());
+        (await CardRefreshes(host, clock)).ShouldBeEmpty();
+
+        var text = Text(host, "conclusion_delete");
+        text.ShouldContain("with it every conclusion that was reasoned only from it. " + Refresh);
+        text.ShouldContain("A conclusion that does not exist is no error: the result is the same.");
+    }
+
+    [Fact]
+    public async Task DeletingASession_ShowsItAsNotActiveAtFirst_AndRemovesWhatItsTextSays()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        using var host = Deleting(clock);
+        var seeded = await host.SeedAll();
+        var only = await Reasoned(host, seeded.Conclusion1);
+        (await CardRefreshes(host, clock)).ShouldBeEmpty();
+        const string Arguments = """{"workspace_id":"A","session_id":"s1"}""";
+
+        for (var i = 0; i < 2; i++)
+        {
+            (await Ok(host, "session_delete", Arguments)).GetRawText().ShouldBe("""{"workspace_id":"A","session_id":"s1","accepted":true}""");
+        }
+
+        (await Listed()).ShouldBe(false);
+        (await Exists(host, seeded.Conclusion1)).ShouldBeTrue();
+        (await Call(host, "message_add", """{"workspace_id":"A","session_id":"s1","messages":[{"peer_id":"p1","content":"x"}]}"""))
+            .GetProperty("structuredContent").GetProperty("code").GetString().ShouldBe("conflict");
+
+        // What the worker does in the background.
+        var work = (await Next(host, WorkTaskType.Deletion)).ShouldNotBeNull();
+        await ActivatorUtilities.CreateInstance<DeletionService>(host.Services).HandleAsync(work, default);
+
+        (await Listed()).ShouldBeNull();
+        (await Exists(host, seeded.Conclusion1)).ShouldBeFalse();
+        (await Exists(host, only)).ShouldBeFalse();
+        (await Exists(host, seeded.Conclusion2)).ShouldBeTrue("it belongs to no session");
+        (await CardRefreshes(host, clock)).ShouldBe(["card_refresh p1 p1"]);
+
+        var text = Text(host, "session_delete");
+        text.ShouldContain("with its messages, its summaries, the conclusions that belong to it and every conclusion that was reasoned only from those.");
+        text.ShouldContain("The result says that the deletion was accepted; it finishes later, in the background.");
+        text.ShouldContain("From then on nothing can be written to the session, and until it is finished session_list still shows it, as not active. " + Refresh);
+        Advice(host, "session_delete").ShouldContain("session_list shows the session as not active once its deletion is accepted, and no longer when it is finished.");
+
+        async Task<bool?> Listed() => (await Ok(host, "session_list", """{"workspace_id":"A"}""")).GetProperty("sessions").EnumerateArray()
+            .Where(session => session.GetProperty("id").GetString() == "s1").Select(session => (bool?)session.GetProperty("is_active").GetBoolean()).SingleOrDefault();
+    }
+
+    private static string Advice(AuthHost host, string tool) =>
+        host.Tools().Single(t => t.ProtocolTool.Name == tool).Metadata.OfType<IfUnansweredAttribute>().Single().Advice;
 }
