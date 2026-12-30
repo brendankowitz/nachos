@@ -153,7 +153,7 @@ public sealed partial class QueueConsumerService : BackgroundService
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                LogProcessFailed(ex, lease.WorkUnitKey);
+                LogProcessFailed(lease.WorkUnitKey, FailureTypes.Describe(ex));
                 if (!await DelayAsync(Backoff.Delay(_options.IdleDelay, _options.MaxIdleDelay, 1), ct).ConfigureAwait(false))
                 {
                     return;
@@ -199,18 +199,20 @@ public sealed partial class QueueConsumerService : BackgroundService
                 _transientFailures.TryRemove(lease.WorkUnitKey, out _);
                 if (ex is OperationCanceledException)
                 {
-                    LogStoppedAfterLeaseLost(ex, lease.WorkUnitKey);
+                    var described = FailureTypes.Describe(ex);
+                    LogStoppedAfterLeaseLost(lease.WorkUnitKey, described);
                 }
                 else
                 {
-                    LogFailedAfterLeaseLost(ex, lease.WorkUnitKey);
+                    LogFailedAfterLeaseLost(lease.WorkUnitKey, FailureTypes.Describe(ex));
                 }
 
                 return;
             }
             catch (Exception ex) when (ct.IsCancellationRequested)
             {
-                LogInterrupted(ex, lease.WorkUnitKey);
+                var described = FailureTypes.Describe(ex);
+                LogInterrupted(lease.WorkUnitKey, described);
             }
             catch (Exception ex)
             {
@@ -231,11 +233,11 @@ public sealed partial class QueueConsumerService : BackgroundService
             var retryDelay = Backoff.Delay(_options.RetryDelay, _options.MaxRetryDelay, streak);
             if (streak >= _options.TransientFailuresBeforeError)
             {
-                LogTransientFailurePersists(failure, lease.WorkUnitKey, streak, retryDelay);
+                LogTransientFailurePersists(lease.WorkUnitKey, streak, retryDelay, FailureTypes.Describe(failure));
             }
             else
             {
-                LogTransientFailure(failure, lease.WorkUnitKey, streak, retryDelay);
+                LogTransientFailure(lease.WorkUnitKey, streak, retryDelay, FailureTypes.Describe(failure));
             }
 
             await ReleaseAsync(lease, retryDelay).ConfigureAwait(false);
@@ -247,11 +249,11 @@ public sealed partial class QueueConsumerService : BackgroundService
         var delay = Backoff.Delay(_options.RetryDelay, _options.MaxRetryDelay, attempts);
         if (deadLettered > 0)
         {
-            LogHandlerFailedFinal(failure, lease.WorkUnitKey, ItemIds(lease), attempts, deadLettered);
+            LogHandlerFailedFinal(lease.WorkUnitKey, ItemIds(lease), attempts, deadLettered, FailureTypes.Describe(failure));
         }
         else
         {
-            LogHandlerFailed(failure, lease.WorkUnitKey, ItemIds(lease), attempts, delay);
+            LogHandlerFailed(lease.WorkUnitKey, ItemIds(lease), attempts, delay, FailureTypes.Describe(failure));
         }
 
         await FailAsync(lease, Describe(failure), delay, _deriver.MaxAttempts).ConfigureAwait(false);
@@ -371,7 +373,7 @@ public sealed partial class QueueConsumerService : BackgroundService
     private readonly record struct TransientStreak(int Count, DateTimeOffset LastFailedAt);
 
     // The recorded error is listed by GET W/jobs, so it names only the failure's type: an exception message can carry a
-    // server name, a connection string or user content. The full exception is logged where the failure is handled.
+    // server name, a connection string or user content. The log entry adds the provider status, SQL error number and stack.
     private static string Describe(Exception exception) => $"handler_failed: {exception.GetType().FullName}";
 
     /// <returns>False when <paramref name="ct"/> was cancelled.</returns>
@@ -401,11 +403,11 @@ public sealed partial class QueueConsumerService : BackgroundService
     private static string ItemIds(WorkLease lease) =>
         string.Join(',', lease.Items.Select(item => item.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)));
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Work unit {WorkUnitKey} (items {WorkItemIds}) failed on attempt {Attempt}; retrying in {RetryDelay}.")]
-    private partial void LogHandlerFailed(Exception exception, string workUnitKey, string workItemIds, int attempt, TimeSpan retryDelay);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Work unit {WorkUnitKey} (items {WorkItemIds}) failed on attempt {Attempt}; retrying in {RetryDelay}. Failure: {Failure}")]
+    private partial void LogHandlerFailed(string workUnitKey, string workItemIds, int attempt, TimeSpan retryDelay, string failure);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Work unit {WorkUnitKey} (items {WorkItemIds}) failed on attempt {Attempt}, the last for {DeadLettered} of its items; dead-lettering them.")]
-    private partial void LogHandlerFailedFinal(Exception exception, string workUnitKey, string workItemIds, int attempt, int deadLettered);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Work unit {WorkUnitKey} (items {WorkItemIds}) failed on attempt {Attempt}, the last for {DeadLettered} of its items; dead-lettering them. Failure: {Failure}")]
+    private partial void LogHandlerFailedFinal(string workUnitKey, string workItemIds, int attempt, int deadLettered, string failure);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The lease on work unit {WorkUnitKey} was lost; it has a new owner, so it is not failed.")]
     private partial void LogLeaseLost(string workUnitKey);
@@ -416,26 +418,26 @@ public sealed partial class QueueConsumerService : BackgroundService
     [LoggerMessage(Level = LogLevel.Error, Message = "The dead-letter hook of work unit {WorkUnitKey} failed; the unit stays dead-lettered.")]
     private partial void LogDeadLetterHookFailed(Exception exception, string workUnitKey);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Work unit {WorkUnitKey} stopped after its lease was lost.")]
-    private partial void LogStoppedAfterLeaseLost(Exception exception, string workUnitKey);
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Work unit {WorkUnitKey} stopped after its lease was lost. Failure: {Failure}")]
+    private partial void LogStoppedAfterLeaseLost(string workUnitKey, string failure);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Work unit {WorkUnitKey} failed after its lease was lost; it has a new owner, so it is not failed.")]
-    private partial void LogFailedAfterLeaseLost(Exception exception, string workUnitKey);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Work unit {WorkUnitKey} failed after its lease was lost; it has a new owner, so it is not failed. Failure: {Failure}")]
+    private partial void LogFailedAfterLeaseLost(string workUnitKey, string failure);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Work unit {WorkUnitKey} was interrupted by shutdown; releasing it for another worker.")]
-    private partial void LogInterrupted(Exception exception, string workUnitKey);
+    [LoggerMessage(Level = LogLevel.Information, Message = "Work unit {WorkUnitKey} was interrupted by shutdown; releasing it for another worker. Failure: {Failure}")]
+    private partial void LogInterrupted(string workUnitKey, string failure);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Work unit {WorkUnitKey} hit a transient failure ({Streak} in a row); released without using an attempt, retrying in {RetryDelay}.")]
-    private partial void LogTransientFailure(Exception exception, string workUnitKey, int streak, TimeSpan retryDelay);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Work unit {WorkUnitKey} hit a transient failure ({Streak} in a row); released without using an attempt, retrying in {RetryDelay}. Failure: {Failure}")]
+    private partial void LogTransientFailure(string workUnitKey, int streak, TimeSpan retryDelay, string failure);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Work unit {WorkUnitKey} hit transient failure number {Streak} in a row; released without using an attempt, retrying in {RetryDelay}. Check the model endpoint, deployments, quota and role assignments, and the database.")]
-    private partial void LogTransientFailurePersists(Exception exception, string workUnitKey, int streak, TimeSpan retryDelay);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Work unit {WorkUnitKey} hit transient failure number {Streak} in a row; released without using an attempt, retrying in {RetryDelay}. Check the model endpoint, deployments, quota and role assignments, and the database. Failure: {Failure}")]
+    private partial void LogTransientFailurePersists(string workUnitKey, int streak, TimeSpan retryDelay, string failure);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Releasing work unit {WorkUnitKey} failed; it is retried when its lease expires.")]
     private partial void LogReleaseFailed(Exception exception, string workUnitKey);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Processing work unit {WorkUnitKey} failed unexpectedly; the loop continues.")]
-    private partial void LogProcessFailed(Exception exception, string workUnitKey);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Processing work unit {WorkUnitKey} failed unexpectedly; the loop continues. Failure: {Failure}")]
+    private partial void LogProcessFailed(string workUnitKey, string failure);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Work unit {WorkUnitKey} was leased for attempt {Attempt}, past the maximum: attempts exhausted (the last attempts ended without a result). Dead-lettering it.")]
     private partial void LogAbandoned(string workUnitKey, int attempt);

@@ -481,7 +481,7 @@ public sealed class EmbeddingSpaceCheckTests
 
         var error = await Should.ThrowAsync<InvalidOperationException>(() => check.StartAsync(CancellationToken.None));
 
-        error.InnerException.ShouldBeSameAs(refusal);
+        error.InnerException.ShouldBeNull();
         error.Message.ShouldContain("Embeddings settings");
     }
 

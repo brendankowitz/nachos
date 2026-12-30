@@ -1,4 +1,6 @@
+using System.Data.Common;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 
 namespace Nachos.Core.Llm;
@@ -7,6 +9,9 @@ namespace Nachos.Core.Llm;
 /// What a log says about a failed model call: never a message or the exception itself, which can echo what the model was
 /// sent.
 /// </summary>
+/// <remarks>
+/// A log entry that a model provider's exception can reach uses this. One that only ever sees a store's exception logs that.
+/// </remarks>
 internal static class FailureTypes
 {
     /// <summary>The exception's type and those of its inner exceptions, outermost first.</summary>
@@ -38,5 +43,26 @@ internal static class FailureTypes
 
     /// <summary>The model provider's HTTP status, or "none".</summary>
     public static string StatusOf(Exception exception) =>
-        ProviderFailure.StatusOf(exception)?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none";
+        ProviderFailure.StatusOf(exception)?.ToString(CultureInfo.InvariantCulture) ?? "none";
+
+    /// <summary>
+    /// Everything above, and the database's error number, for an entry that sees the failures of a model or a store.
+    /// </summary>
+    public static string Describe(Exception exception) =>
+        $"{Of(exception)}; provider status: {StatusOf(exception)}; SQL error: {SqlErrorOf(exception)}.\n{FramesOf(exception)}";
+
+    /// <summary>The number of the first database error in the chain that has one, or "none".</summary>
+    private static string SqlErrorOf(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            // DbException has no number, only SqlException does. Read by name, so Core takes no SqlClient dependency.
+            if (current is DbException && current.GetType().GetProperty("Number")?.GetValue(current) is int number)
+            {
+                return number.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        return "none";
+    }
 }

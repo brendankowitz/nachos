@@ -218,7 +218,7 @@ public sealed partial class ReconcilerService : BackgroundService
         {
             // The gauges would otherwise keep reporting the last good tick's values while the store is failing.
             _metrics.ClearBacklog();
-            LogTickFailed(ex);
+            LogTickFailed(FailureTypes.Describe(ex));
             return false;
         }
     }
@@ -248,7 +248,7 @@ public sealed partial class ReconcilerService : BackgroundService
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             // Last, and isolated, so one message the chunker or the store rejects cannot stop the purges and gauges.
-            LogBackfillFailed(ex);
+            LogBackfillFailed(FailureTypes.Describe(ex));
             return 0;
         }
     }
@@ -378,11 +378,11 @@ public sealed partial class ReconcilerService : BackgroundService
         var last = failures[^1].Error;
         if (failures.Any(f => ProviderFailure.IsTransient(f.Error, ct)))
         {
-            LogEmbeddingUnavailablePersists(last, _failedEmbeddingTicks);
+            LogEmbeddingUnavailablePersists(_failedEmbeddingTicks, FailureTypes.Describe(last));
         }
         else
         {
-            LogEmbeddingMisconfigured(last, _failedEmbeddingTicks);
+            LogEmbeddingMisconfigured(_failedEmbeddingTicks, FailureTypes.Describe(last));
         }
     }
 
@@ -416,19 +416,19 @@ public sealed partial class ReconcilerService : BackgroundService
         {
             if (pending.Count == 1)
             {
-                LogEmbeddingFailed(ex, pending[0].Kind, pending[0].SourceId);
+                LogEmbeddingFailed(pending[0].Kind, pending[0].SourceId, FailureTypes.Describe(ex));
                 failures.Add((pending[0], ex));
                 return 0;
             }
 
             if (IsBatchWide(ex, ct))
             {
-                LogBatchFailedForAll(ex, pending.Count);
+                LogBatchFailedForAll(pending.Count, FailureTypes.Describe(ex));
                 failures.AddRange(pending.Select(item => (item, ex)));
                 return 0;
             }
 
-            LogBatchFailed(ex, pending.Count);
+            LogBatchFailed(pending.Count, FailureTypes.Describe(ex));
             return await EmbedOneByOneAsync(generator, pending, failures, ct).ConfigureAwait(false);
         }
 
@@ -456,7 +456,7 @@ public sealed partial class ReconcilerService : BackgroundService
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                LogEmbeddingFailed(ex, item.Kind, item.SourceId);
+                LogEmbeddingFailed(item.Kind, item.SourceId, FailureTypes.Describe(ex));
                 failures.Add((item, ex));
                 continue;
             }
@@ -521,32 +521,32 @@ public sealed partial class ReconcilerService : BackgroundService
     [LoggerMessage(Level = LogLevel.Warning, Message = "Releasing the reconciler lease failed; another replica takes over when it expires.")]
     private partial void LogReleaseFailed(Exception exception);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "A reconciler tick failed; the next one is delayed.")]
-    private partial void LogTickFailed(Exception exception);
+    [LoggerMessage(Level = LogLevel.Error, Message = "A reconciler tick failed; the next one is delayed. Failure: {Failure}")]
+    private partial void LogTickFailed(string failure);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "{Failures} embedding failures this tick are not counted towards marking items failed: they would fail any input (the service is down or the generator misconfigured), or nothing was embedded.")]
     private partial void LogServiceUnavailable(int failures);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Embedding has failed with nothing embedded for {Ticks} reconciler ticks in a row, with transient failures; the embedding service has been unavailable or throttling. Check its health and quota; persistent throttling (429) can also mean Reconciler:EmbeddingBatchSize is too large for the deployment's rate limit.")]
-    private partial void LogEmbeddingUnavailablePersists(Exception exception, int ticks);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Embedding has failed with nothing embedded for {Ticks} reconciler ticks in a row, with transient failures; the embedding service has been unavailable or throttling. Check its health and quota; persistent throttling (429) can also mean Reconciler:EmbeddingBatchSize is too large for the deployment's rate limit. Failure: {Failure}")]
+    private partial void LogEmbeddingUnavailablePersists(int ticks, string failure);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Embedding has failed with nothing embedded for {Ticks} reconciler ticks in a row, and not transiently: likely a misconfiguration. Check the Embeddings endpoint, deployment, dimensions and role assignment.")]
-    private partial void LogEmbeddingMisconfigured(Exception exception, int ticks);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Embedding has failed with nothing embedded for {Ticks} reconciler ticks in a row, and not transiently: likely a misconfiguration. Check the Embeddings endpoint, deployment, dimensions and role assignment. Failure: {Failure}")]
+    private partial void LogEmbeddingMisconfigured(int ticks, string failure);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding a batch of {Count} items failed; embedding them one by one.")]
-    private partial void LogBatchFailed(Exception exception, int count);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding a batch of {Count} items failed; embedding them one by one. Failure: {Failure}")]
+    private partial void LogBatchFailed(int count, string failure);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding a batch of {Count} items failed in a way that would fail any input (the service is throttled or unavailable, or the generator is misconfigured); retrying them next tick, not one by one.")]
-    private partial void LogBatchFailedForAll(Exception exception, int count);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding a batch of {Count} items failed in a way that would fail any input (the service is throttled or unavailable, or the generator is misconfigured); retrying them next tick, not one by one. Failure: {Failure}")]
+    private partial void LogBatchFailedForAll(int count, string failure);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding {Kind} {SourceId} failed.")]
-    private partial void LogEmbeddingFailed(Exception exception, PendingEmbeddingKind kind, string sourceId);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding {Kind} {SourceId} failed. Failure: {Failure}")]
+    private partial void LogEmbeddingFailed(PendingEmbeddingKind kind, string sourceId, string failure);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "{Kind} {SourceId} in workspace {WorkspaceName} failed to embed {Failures} times; marked failed, it is invisible to semantic reads until its content changes.")]
     private partial void LogMarkedFailed(PendingEmbeddingKind kind, string sourceId, string workspaceName, int failures);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Chunking unchunked messages failed; the other reconciler steps ran, and the backfill is retried next tick.")]
-    private partial void LogBackfillFailed(Exception exception);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Chunking unchunked messages failed; the other reconciler steps ran, and the backfill is retried next tick. Failure: {Failure}")]
+    private partial void LogBackfillFailed(string failure);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Reconciler tick: embedded {Embedded}, {Failed} embedding failures ({MarkedFailed} marked failed), chunked {Backfilled} unchunked messages, purged {Tombstones} tombstones, pruned {Items} work items and {Idempotency} idempotency records.")]
     private partial void LogTick(int embedded, int failed, int markedFailed, int backfilled, int tombstones, int items, int idempotency);

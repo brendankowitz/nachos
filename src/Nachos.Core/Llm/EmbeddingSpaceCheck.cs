@@ -228,13 +228,14 @@ public sealed partial class EmbeddingSpaceCheck(
         {
             if (!ProviderFailure.IsTransient(exception, cancellationToken) && !ProviderFailure.IsAuthorizationFailure(exception))
             {
+                // Without the provider's exception: the host logs what a hosted service fails to start with.
                 throw new InvalidOperationException(
                     "The embedding dimension probe was refused, so the embedding configuration cannot work. Check the " +
-                    "Embeddings settings (deployment or model name, RequestDimensions) and the embedding endpoint.",
-                    exception);
+                    "Embeddings settings (deployment or model name, RequestDimensions) and the embedding endpoint. " +
+                    $"Failure: {FailureTypes.Of(exception)}; provider status: {FailureTypes.StatusOf(exception)}.");
             }
 
-            LogProbeFailed(logger, exception);
+            LogProbeFailed(logger, FailureTypes.Of(exception), FailureTypes.StatusOf(exception), FailureTypes.FramesOf(exception));
             return;
         }
 
@@ -258,8 +259,8 @@ public sealed partial class EmbeddingSpaceCheck(
     [LoggerMessage(
         Level = LogLevel.Warning,
         Message = "The embedding dimension probe could not complete, so the vector size was not verified. Startup continues; " +
-                  "check the embedding endpoint, deployment name and role assignment.")]
-    private static partial void LogProbeFailed(ILogger logger, Exception exception);
+                  "check the embedding endpoint, deployment name and role assignment. Failure: {Failure}; provider status: {Status}.\n{Frames}")]
+    private static partial void LogProbeFailed(ILogger logger, string failure, string status, string frames);
 
     [LoggerMessage(
         Level = LogLevel.Warning,

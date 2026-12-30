@@ -72,9 +72,8 @@ public abstract class DeriverStorageContractTests : M3ContractTestBase
 
         await ShouldHoldAsync(store, workspace, times: 1);
         (await PendingAsync(store, workspace)).Select(p => p.Content).ShouldBe([Fact, Fact]);
-        var logs = host.Logs.Where(entry => entry.Category == typeof(DeriverService).FullName).Select(entry => entry.Text).ToList();
-        logs.ShouldContain(entry => entry.Contains("refused 1 of 2 facts"));
-        logs.ShouldAllBe(entry => !entry.Contains(Fact));
+        host.Logs.ShouldContain(entry => entry.Category == typeof(DeriverService).FullName && entry.Text.Contains("refused 1 of 2 facts"));
+        host.Logs.ShouldAllBe(entry => !entry.Text.Contains(Fact));
         using var embeddings = new DeterministicEmbeddingGenerator();
         foreach (var observer in Observers)
         {

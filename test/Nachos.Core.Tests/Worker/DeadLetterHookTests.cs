@@ -129,8 +129,9 @@ public sealed class DeadLetterHookTests
 
         var lease = fixture.Handler.Calls.First().Lease;
         var item = lease.Items.Single().Id;
-        fixture.Logs.At(LogLevel.Error).ShouldContain(
-            $"Work unit {lease.WorkUnitKey} (items {item}) failed on attempt 3, the last for 1 of its items; dead-lettering them.");
+        fixture.Logs.At(LogLevel.Error).ShouldContain(m => m.StartsWith(
+            $"Work unit {lease.WorkUnitKey} (items {item}) failed on attempt 3, the last for 1 of its items; dead-lettering them.",
+            StringComparison.Ordinal));
         fixture.Logs.At(LogLevel.Warning).Count(m => m.Contains($"(items {item}) failed on attempt", StringComparison.Ordinal))
             .ShouldBe(2, "the earlier attempts are warnings");
     }
