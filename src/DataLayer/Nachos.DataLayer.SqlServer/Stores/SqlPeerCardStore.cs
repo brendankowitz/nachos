@@ -53,8 +53,8 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
     internal static SqlParameter SourcesParameter(IReadOnlyDictionary<string, IReadOnlyList<string>> sources) =>
         new("@sources", SqlDbType.NVarChar, -1) { Value = sources.Count == 0 ? DBNull.Value : JsonSerializer.Serialize(sources) };
 
-    // The column's CHECK admits any JSON object. A value of another shape means no sources are known, so it neither fails
-    // the card read nor marks an entry as having lost its evidence.
+    // The column has no CHECK, so it can hold any text. A value of another shape means no sources are known, so it neither
+    // fails the card read nor marks an entry as having lost its evidence.
     private static IReadOnlyDictionary<string, IReadOnlyList<string>> ReadSources(string? stored)
     {
         if (stored is null)
