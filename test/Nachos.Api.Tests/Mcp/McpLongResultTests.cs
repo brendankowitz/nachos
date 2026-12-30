@@ -124,6 +124,46 @@ public sealed class McpLongResultTests
         }
     }
 
+    private static readonly string[] LongList = [.. Enumerable.Range(0, 35).Select(i => $"{i} {new string('x', 1_000)}")];
+    private static readonly string LongText = new('x', 35_000);
+
+    /// <summary>Two long parts of which one has to be shortened, the more expendable one first.</summary>
+    private static readonly Dictionary<string, (string Tool, Task Answer)> Pairs = new()
+    {
+        ["source_message_ids before source_ids"] = ("conclusion_get", Task.FromResult(Conclusion("short", LongList, LongList))),
+        ["source_message_ids before content"] = ("conclusion_get", Task.FromResult(Conclusion(LongText, messages: LongList))),
+        ["source_ids before content"] = ("conclusion_get", Task.FromResult(Conclusion(LongText, sources: LongList))),
+        ["metadata before content"] = ("message_get", Task.FromResult(Message(LongText,
+            new(LongList.Select((text, i) => KeyValuePair.Create($"key{i}", (JsonNode?)text)))))),
+        ["representation before peer_card"] = ("peer_get_context", Task.FromResult(new PeerContext("p1", "p1", LongText, LongList))),
+        ["messages before peer_representation"] = ("session_get_context", Context([.. LongList.Select(text => Message(text))], representation: LongText)),
+        ["peer_representation before summary"] = ("session_get_context", Context([], LongText, LongText)),
+        ["summary before peer_card"] = ("session_get_context", Context([], summary: LongText, card: LongList)),
+    };
+
+    private static Task<SessionContext> Context(Message[] messages, string? representation = null, string? summary = null, string[]? card = null) =>
+        Task.FromResult(new SessionContext("s1", messages, summary is null ? null : new Summary(summary, "m1", "short", Now, 1), representation, card));
+
+    public static TheoryData<string> PairNames() => [.. Pairs.Keys];
+
+    [Theory]
+    [MemberData(nameof(PairNames))]
+    public async Task OfTwoLongParts_TheMoreExpendableOneGivesWay(string pair)
+    {
+        var (name, answer) = Pairs[pair];
+        var parts = pair.Split(" before ");
+        using var host = McpHost.Create();
+        host.AnswerToolsWith(() => answer);
+        var tool = host.Tools().Single(tool => tool.ProtocolTool.Name == name);
+        await using var mcp = await host.Connect(AuthHost.Key("admin"));
+
+        var result = await mcp.CallToolAsync(name, McpHost.Required(tool, Ids).ToDictionary(a => a.Key, a => (object?)a.Value));
+
+        var json = result.StructuredContent!.Value;
+        json.GetProperty("cut").GetRawText().ShouldBe($$"""{"{{parts[0]}}":"chars"}""");
+        json.GetProperty(parts[1]).GetRawText().Length.ShouldBeGreaterThan(LongText.Length);
+    }
+
     [Theory]
     [InlineData(61, false)]
     [InlineData(62, true)]
