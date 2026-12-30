@@ -142,7 +142,7 @@ public sealed class WorkerIntegrationTests(SqlServerFixture fixture)
         }
 
         var (text, exception) = logs.Entries.First(entry => entry.Text.Contains("failed on attempt", StringComparison.Ordinal));
-        text.ShouldContain($"{typeof(SqlException).FullName}; provider status: none; SQL error: 208.");
+        text.ShouldContain($"{typeof(SqlException).FullName}; provider status: none; SQL error: 208; reason: none.");
         text.ShouldNotContain("Invalid object name");
         exception.ShouldBeNull();
     }
