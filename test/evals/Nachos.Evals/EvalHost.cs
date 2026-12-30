@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core;
 using Nachos.Core.Configuration;
@@ -56,7 +57,7 @@ internal sealed class EvalHost : IAsyncDisposable
     private readonly string _runId;
     private readonly TimeSpan _shutdownTimeout;
     private readonly List<IHostedService> _started = [];
-    private bool _ingested;
+    private bool _workerRan;
 
     /// <summary>
     /// The token the hosted services were started with, which a <see cref="BackgroundService"/> links into its stopping
@@ -168,18 +169,13 @@ internal sealed class EvalHost : IAsyncDisposable
     /// limit expired.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// The host already ingested, a work item was dead-lettered, the reconciler gave up on an embedding, work was still
+    /// The host already ran its worker, a work item was dead-lettered, the reconciler gave up on an embedding, work was still
     /// outstanding once the worker stopped, or a hosted service's work or stop failed (<see cref="ShutdownFailure"/>); that
     /// is reported, by service, once every started service has been stopped.
     /// </exception>
     public async Task IngestAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
     {
-        if (_ingested)
-        {
-            throw new InvalidOperationException("This host has already ingested its corpora.");
-        }
-
-        _ingested = true;
+        BeginWorkerRun();
 
         await using (var scope = _services.CreateAsyncScope())
         {
@@ -214,6 +210,44 @@ internal sealed class EvalHost : IAsyncDisposable
             }
         }
 
+        await RunWorkerAsync(corpora, timeout, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Queues a manual omni dream of (<paramref name="observer"/>, <paramref name="observed"/>) in <paramref name="corpus"/>'s
+    /// workspace, which is due at once, then runs the worker as <see cref="IngestAsync"/> does until the workspace has no
+    /// outstanding work and nothing is left to embed. A dream that failed and waits in retry backoff is not outstanding, so this
+    /// can return before the dream completed: the caller checks the queue's status. For a host over the memory of an earlier
+    /// host, whose model is the dream's.
+    /// </summary>
+    /// <exception cref="TimeoutException">See <see cref="IngestAsync"/>.</exception>
+    /// <exception cref="InvalidOperationException">See <see cref="IngestAsync"/>; or dreaming is disabled.</exception>
+    public async Task DreamAsync(EvalCorpus corpus, string observer, string observed, TimeSpan timeout, CancellationToken ct)
+    {
+        BeginWorkerRun();
+
+        await using (var scope = _services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<NachosService>()
+                .ScheduleDreamAsync(Workspace(corpus), DreamType.Omni, observer, observed, ct: ct).ConfigureAwait(false);
+        }
+
+        await RunWorkerAsync([corpus], timeout, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>A host's worker runs once: its hosted services cannot be started again once stopped.</summary>
+    private void BeginWorkerRun()
+    {
+        if (_workerRan)
+        {
+            throw new InvalidOperationException("This host has already run its worker.");
+        }
+
+        _workerRan = true;
+    }
+
+    private async Task RunWorkerAsync(IReadOnlyList<EvalCorpus> corpora, TimeSpan timeout, CancellationToken ct)
+    {
         _startedWith = ct;
         foreach (var service in _services.GetServices<IHostedService>())
         {
@@ -447,7 +481,8 @@ internal sealed class EvalHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// Waits until <c>W/queue/status</c> shows no pending or in-progress work for any corpus and the store has nothing left
+    /// Waits until no corpus has outstanding work (<see cref="IWorkQueue.CountOutstandingAsync"/>: only a dream delayed to a
+    /// later time and not under a lease is not outstanding) and the store has nothing left
     /// to embed: the reconciler embeds the messages' chunks and any conclusion stored without a vector, and the dialectic
     /// reads rank by them. A fault (<see cref="ThrowIfFaultedAsync"/>) fails the wait as soon as it is seen; a service whose
     /// work failed (<see cref="WorkFailure"/>) ends it as soon as it is seen, since the memory may never be complete, and
@@ -482,19 +517,14 @@ internal sealed class EvalHost : IAsyncDisposable
 
     private async Task<Backlog> BacklogAsync(IReadOnlyList<EvalCorpus> corpora, CancellationToken ct)
     {
-        var (pending, inProgress) = (0L, 0L);
-        await using (var scope = _services.CreateAsyncScope())
+        var outstanding = 0L;
+        foreach (var corpus in corpora)
         {
-            var nachos = scope.ServiceProvider.GetRequiredService<NachosService>();
-            foreach (var corpus in corpora)
-            {
-                var status = await nachos.GetQueueStatusAsync(Workspace(corpus), ct: ct).ConfigureAwait(false);
-                pending += status.PendingWorkUnits;
-                inProgress += status.InProgressWorkUnits;
-            }
+            // Not the queue's status: that counts a dream delayed to a later time as pending, which no wait would outlast.
+            outstanding += await Store.WorkQueue.CountOutstandingAsync(Workspace(corpus), ct).ConfigureAwait(false);
         }
 
-        return new Backlog(pending, inProgress, await Store.Embeddings.CountPendingAsync(ct).ConfigureAwait(false));
+        return new Backlog(outstanding, await Store.Embeddings.CountPendingAsync(ct).ConfigureAwait(false));
     }
 
     /// <summary>Fails on work that ended without building its memory; a drained queue counts both as done.</summary>
@@ -523,12 +553,12 @@ internal sealed class EvalHost : IAsyncDisposable
         }
     }
 
-    private readonly record struct Backlog(long PendingWorkUnits, long InProgressWorkUnits, long Unembedded)
+    private readonly record struct Backlog(long Outstanding, long Unembedded)
     {
-        public bool IsEmpty => PendingWorkUnits == 0 && InProgressWorkUnits == 0 && Unembedded == 0;
+        public bool IsEmpty => Outstanding == 0 && Unembedded == 0;
 
         public override string ToString() =>
-            $"{PendingWorkUnits} work units pending, {InProgressWorkUnits} in progress and {Unembedded} items not yet embedded";
+            $"{Outstanding} work items outstanding and {Unembedded} items not yet embedded";
     }
 
     /// <summary>

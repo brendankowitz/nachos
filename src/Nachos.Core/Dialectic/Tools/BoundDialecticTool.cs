@@ -42,6 +42,10 @@ public sealed class BoundDialecticTool : AIFunction
     /// </summary>
     public const string NotRunResult = """{"error":"this call was not run: the input budget is used up"}""";
 
+    /// <summary>The answer to a call that was not run because its round already ran <paramref name="limit"/> calls.</summary>
+    internal static string OverLimitResult(int limit) =>
+        ErrorResult($"at most {limit} tool calls run in one round; this call was not run");
+
     /// <summary>
     /// The longest answer a call can get without sending a row, which the tool loop reserves for each call before it runs:
     /// <see cref="NotRunResult"/>, or the note that every row was left out.

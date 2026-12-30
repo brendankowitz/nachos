@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using Nachos.Abstractions;
 using Nachos.Core.Configuration;
 using Nachos.Core.Dialectic;
@@ -21,6 +22,42 @@ internal sealed record EvalCorpus(
     IReadOnlyList<EvalFact> Facts,
     IReadOnlyList<EvalQuestion> Questions)
 {
+    /// <summary>
+    /// The questions ordinary scoring asks: every one that scripts no dream. A question whose <c>offline.dream</c> is set is
+    /// compared before and after its dream instead (<see cref="DreamComparison"/>), which only an offline run does.
+    /// </summary>
+    [JsonIgnore]
+    public IReadOnlyList<EvalQuestion> OrdinaryQuestions => [.. Questions.Where(question => question.Offline.Dream is null)];
+
+    /// <summary>
+    /// Whether every question is a dream comparison, so the corpus has nothing to ask live: a live run neither ingests it nor
+    /// accepts it by name (<see cref="ForMode"/>).
+    /// </summary>
+    [JsonIgnore]
+    public bool ComparisonOnly => Questions.Count > 0 && OrdinaryQuestions.Count == 0;
+
+    /// <summary>
+    /// The corpora a run of <paramref name="mode"/> takes up: every one offline, and live all but the comparison-only ones,
+    /// which have no live question. Pure, so it applies before any host is built or model called.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// A live run is left with nothing to ask because every corpus given is comparison-only: refused here, before any provider
+    /// is created, rather than run as an empty live run.
+    /// </exception>
+    public static IReadOnlyList<EvalCorpus> ForMode(IReadOnlyList<EvalCorpus> corpora, EvalMode mode)
+    {
+        if (mode != EvalMode.Live)
+        {
+            return corpora;
+        }
+
+        var live = corpora.Where(corpus => !corpus.ComparisonOnly).ToList();
+        return live.Count == 0 && corpora.Count > 0
+            ? throw new InvalidOperationException(
+                "A live run needs at least one corpus with an ordinary question; every selected corpus is offline-only "
+                + $"({string.Join(", ", corpora.Select(corpus => corpus.Id))} hold only dream-comparison questions).")
+            : live;
+    }
     /// <exception cref="InvalidDataException">The JSON is malformed, or the corpus breaks a rule; the message lists every problem.</exception>
     public static EvalCorpus Parse(string json)
     {
@@ -211,6 +248,10 @@ internal sealed record EvalCorpus(
             }
 
             RequireElements(problems, $"{offline}.expected.tool_calls", question.Offline.Expected.ToolCalls);
+            if (question.Offline.Dream is { } dream)
+            {
+                RequireElements(problems, $"{offline}.dream.premises", dream.Premises);
+            }
         }
 
         return problems;
@@ -329,6 +370,10 @@ internal sealed record EvalQuestion(
         problems.AddRange(schemaProblems);
         var scriptProblems = Offline.Problems(Kind, schema, SessionId is not null).ToList();
         problems.AddRange(scriptProblems);
+        if (Offline.Dream is { } dream)
+        {
+            problems.AddRange(dream.Problems(this, sessions));
+        }
 
         // The outcome is defined only for a script the loop would play and a gold answer it can be scored against.
         if (scriptProblems.Count == 0 && schemaProblems.Count == 0)
@@ -493,7 +538,11 @@ internal enum QuestionKind
 /// without reading any telemetry. A loop step either asks for tools or answers early (ending the loop); a synthesis step
 /// and its retry answer with no tools.
 /// </summary>
-internal sealed record OfflineScript(IReadOnlyList<ScriptStep> Steps, ExpectedOutcome Expected)
+/// <param name="Dream">
+/// The omni dream that runs before the question in the dream comparison's with-dream arm (<see cref="DreamComparison"/>);
+/// absent for a question every other run plays as it is.
+/// </param>
+internal sealed record OfflineScript(IReadOnlyList<ScriptStep> Steps, ExpectedOutcome Expected, DreamScript? Dream = null)
 {
     /// <summary>The reasoning level every script is written for: its round cap and the tools it offers decide the roles.</summary>
     public const string Level = "low";
@@ -608,6 +657,54 @@ internal enum StepRole
     Loop,
     Synthesis,
     Retry,
+}
+
+/// <summary>
+/// What the scripted omni dream concludes: one inductive <see cref="Pattern"/> about the question's observed peer, citing the
+/// explicit conclusions the Deriver made from the <see cref="Premises"/>, each the text of one message (the offline Deriver
+/// keeps a message's text as its conclusion). The pattern is stated in no single message.
+/// </summary>
+internal sealed record DreamScript(string Pattern, IReadOnlyList<string> Premises)
+{
+    internal IEnumerable<string> Problems(EvalQuestion question, Dictionary<string, EvalSession> sessions)
+    {
+        if (question.Kind != QuestionKind.CrossSession)
+        {
+            yield return "a dream belongs to a cross-session question.";
+        }
+
+        if (string.IsNullOrWhiteSpace(Pattern))
+        {
+            yield return "the dream's pattern must not be empty.";
+        }
+
+        if (Premises.Distinct(StringComparer.Ordinal).Count() < 2)
+        {
+            yield return "the dream must cite at least two different premises.";
+        }
+
+        // The observer holds what the observed peer says in every session both speak in.
+        var visible = sessions.Values
+            .Where(session => session.Messages.Any(m => m.Peer == question.Observer))
+            .Select(session => (session.Id, Texts: session.Messages.Where(m => m.Peer == question.Observed).Select(m => m.Content).ToHashSet()))
+            .ToList();
+        var premiseSessions = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var premise in Premises)
+        {
+            var found = visible.Where(v => v.Texts.Contains(premise)).ToList();
+            if (found.Count == 0)
+            {
+                yield return $"premise '{premise}' is not a message of '{question.Observed}' that '{question.Observer}' holds.";
+            }
+
+            premiseSessions.UnionWith(found.Select(v => v.Id));
+        }
+
+        if (premiseSessions.Count < 2)
+        {
+            yield return "the dream's premises must come from at least two sessions.";
+        }
+    }
 }
 
 /// <summary>One model call: tool calls (a loop round) or an answer.</summary>

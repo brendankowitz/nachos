@@ -14,6 +14,7 @@ namespace Nachos.AppHost.Tests;
 /// Starts the whole AppHost (SQL Server 2025 container, the API and the worker) and exercises the API through the endpoint
 /// Aspire assigns it. Needs Docker, like the SQL Server suite.
 /// </summary>
+[Collection("AppHost containers")]
 public sealed class AppHostSmokeTests
 {
     private static readonly TimeSpan DatabaseTimeout = TimeSpan.FromMinutes(3);

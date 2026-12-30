@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using Nachos.Core.Configuration;
 using Nachos.Core.Deriver;
 using Nachos.Core.Dialectic;
+using Nachos.Core.Dreaming;
 using Nachos.Core.Llm;
 using Nachos.Core.Summarizer;
 
@@ -11,7 +12,7 @@ namespace Nachos.Hosting;
 
 /// <summary>
 /// Stops startup when a <c>Nachos:Dialectic:Levels:{Level}:Profile</c> or an <c>Llm:Agents:{agent}</c> entry of the
-/// dialectic, deriver or summarizer, or a profile it falls back to, is not configured, which would otherwise fail every
+/// dialectic, deriver, summarizer or a dream specialist, or a profile it falls back to, is not configured, which would otherwise fail every
 /// call that uses it. A host without a chat model uses no profile and is not checked.
 /// </summary>
 internal sealed class DialecticProfileCheck(IServiceProvider services, IOptions<NachosOptions> options) : IHostedService
@@ -24,7 +25,8 @@ internal sealed class DialecticProfileCheck(IServiceProvider services, IOptions<
         }
 
         var errors = new List<string>();
-        foreach (var agent in (string[])[DialecticService.AgentName, DeriverService.AgentName, SummarizerService.AgentName])
+        foreach (var agent in (string[])
+            [DialecticService.AgentName, DeriverService.AgentName, SummarizerService.AgentName, .. DreamAgentLoop.Agents])
         {
             Check($"Llm:Agents:{agent}", () => clients.CheckAgent(agent));
         }

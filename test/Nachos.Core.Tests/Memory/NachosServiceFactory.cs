@@ -20,8 +20,10 @@ internal static class NachosServiceFactory
     /// <param name="dialectic">
     /// The chat service; by default one with no tools and no chat client, so a chat through it is a 503.
     /// </param>
+    /// <param name="clock">The service clock; by default the system clock.</param>
     public static NachosService Create(
-        IMemoryStore store, ITokenCounter counter, RequestValidator validator, IKeyIssuer issuer, DialecticService? dialectic = null)
+        IMemoryStore store, ITokenCounter counter, RequestValidator validator, IKeyIssuer issuer, DialecticService? dialectic = null,
+        TimeProvider? clock = null)
     {
         var representations = new RepresentationBuilder(store);
         var peerContext = new PeerContextService(store, representations);
@@ -39,6 +41,7 @@ internal static class NachosServiceFactory
             search,
             new SessionContextService(store, peerContext, representations, counter),
             new JobService(store),
-            dialectic);
+            dialectic,
+            clock ?? TimeProvider.System);
     }
 }

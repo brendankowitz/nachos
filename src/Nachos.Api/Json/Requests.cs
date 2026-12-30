@@ -32,3 +32,7 @@ public sealed record ConclusionBatchCreate(
     [property: MinLength(1), MaxLength(100)] IReadOnlyList<ConclusionCreate> Conclusions);
 public sealed record ConclusionGet(JsonObject? Filters = null);
 public sealed record PeerCardSet(IReadOnlyList<string> PeerCard);
+
+/// <summary>A manual dream (<c>POST W/schedule_dream</c>); <c>observed</c> defaults to <c>observer</c>.</summary>
+public sealed record ScheduleDreamRequest(
+    string DreamType, string Observer, string? Observed = null, bool Rebuild = false, string? SessionId = null);

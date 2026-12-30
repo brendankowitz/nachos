@@ -52,16 +52,18 @@ as executable source. When upgrading an already-built checkout, remove only the
 ignored old `eng/DocsGen/bin` and `eng/DocsGen/obj` directories before rebuilding.
 There is no old-layout fallback.
 
-The producer's `CaptureOptionsXml` build target builds the actual Abstractions,
-Core, Hosting and SQL projects with XML documentation enabled, then snapshots those
-compiler outputs in `artifacts/docsgen/obj/options-xml/<Configuration>`. A later normal
+The producer's `CaptureOptionsXml` build target compiles the actual Abstractions,
+Core, Hosting and SQL projects with XML documentation enabled, into intermediate
+folders of its own under `artifacts/docsgen/obj/options-xml-compile`, then snapshots
+the XML in `artifacts/docsgen/obj/options-xml/<Configuration>`. A later normal
 library build may remove XML from its own `bin`; it cannot remove this snapshot.
 No XML summaries are invented or checked in. XML-only builds leave existing
 CS1573 (partial parameter comments) and CS0419 (ambiguous cref) visible as
 warnings; CS1591 (undocumented members) is disabled for that export only.
 Normal product builds retain the repository's warnings-as-errors policy.
 These existing documentation gaps require owner follow-up, not silent text.
-The nested XML builds still write ordinary product `bin`/`obj` directories.
+The XML compile writes nothing in the product projects' `bin` or `obj`, which
+other projects of a solution build read while it runs.
 The integrated solution Release build also completes with warnings-as-errors;
 31 pre-existing XML-export CS1573/CS0419 warnings remain visible under that
 target's narrow exception. Independent concurrent builds and incremental
@@ -131,8 +133,8 @@ Route status is one of `declared-implemented` (2xx without 501),
 `declared-other`, or `missing`. Scope is independently `wire`, `extension`, or
 `unmatched`. Counts cover all actual operations; extension counts overlap status
 counts. Missing means absent from OpenAPI, not proof of an unmapped endpoint.
-For current source: 55 wire operations, 56 actual operations, 21
-declared-implemented, 1 partial, 34 staged, 1 missing (`GET /health`), 2 extensions.
+For current source: 58 wire operations, 59 actual operations, 41
+declared-implemented, 1 partial, 17 staged, 1 missing (`GET /health`), 2 extensions.
 Session create is partial because a supported success response coexists with a
 staged variant; do not label the entire operation implemented or entirely 501.
 Key issuance and admin grants now have implemented declarations. The API implements

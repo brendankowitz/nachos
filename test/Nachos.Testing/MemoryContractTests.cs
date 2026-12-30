@@ -625,12 +625,55 @@ public abstract class MemoryContractTests : IAsyncLifetime
         var lease = await LeaseAsync(store, workspace, session);
 
         await store.Conclusions.CommitDerivationAsync(
-            lease,
-            new DerivationChanges(
-                workspace, [], [deleted.PublicId, Unique("missing")], [new ConclusionReplacement(deleted.PublicId, "x", null)]),
-            Ct);
+            lease, new DerivationChanges(workspace, [], [deleted.PublicId, Unique("missing")], []), Ct);
 
         (await store.Conclusions.GetAsync(workspace, deleted.PublicId, Ct)).ShouldBeNull();
+        (await QueueAsync(store, workspace)).Completed.ShouldBe(1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommitDerivation_ReplacingAGoneTarget_WritesNothingAndTheRetryStatesTheFactAsNew(bool missing)
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var deleted = await InsertAsync(store, workspace, Fact("Bob likes tea.", session));
+        var corroborated = await InsertAsync(store, workspace, Fact("Bob has a cat.", session));
+        var lease = await LeaseAsync(store, workspace, session);
+        await store.Conclusions.TombstoneAsync(workspace, deleted.PublicId, Ct);
+        var target = missing ? Unique("missing") : deleted.PublicId;
+        var before = await store.Conclusions.GetCollectionAsync(workspace, "alice", "bob", Ct);
+
+        var conflict = await Should.ThrowAsync<ConflictException>(() => store.Conclusions.CommitDerivationAsync(
+            lease,
+            new DerivationChanges(
+                workspace,
+                [Fact("Bob owns a kettle.", session)],
+                [corroborated.PublicId],
+                [new ConclusionReplacement(target, "Bob likes green tea.", null)]),
+            Ct));
+
+        conflict.Message.ShouldContain(target);
+        conflict.Message.ShouldNotContain("green tea");
+        (await store.Conclusions.GetAsync(workspace, corroborated.PublicId, Ct)).ShouldNotBeNull().TimesDerived.ShouldBe(1);
+        (await store.Conclusions.GetCollectionAsync(workspace, "alice", "bob", Ct)).ShouldBe(before);
+        (await QueueAsync(store, workspace)).Completed.ShouldBe(0);
+
+        // The queue's normal retry derives the batch again, over what is live now.
+        await store.WorkQueue.FailAsync(lease, conflict.Message, TimeSpan.Zero, 5, Ct);
+        var policy = new Dictionary<WorkTaskType, WorkBatchPolicy> { [WorkTaskType.Representation] = WorkBatchPolicy.Immediate };
+        var retry = (await store.WorkQueue.TryAcquireAsync("worker", policy, Lease, Ct)).ShouldNotBeNull();
+        await store.Conclusions.CommitDerivationAsync(
+            retry,
+            new DerivationChanges(workspace, [Fact("Bob likes green tea.", session)], [corroborated.PublicId], []),
+            Ct);
+
+        var live = (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: 50), Ct)).Items;
+        live.Select(c => c.Content).ShouldBe(["Bob has a cat.", "Bob likes green tea."], ignoreOrder: true);
+        live.Single(c => c.PublicId == corroborated.PublicId).TimesDerived.ShouldBe(2);
+        (await store.Conclusions.GetCollectionAsync(workspace, "alice", "bob", Ct)).ShouldNotBeNull()
+            .NewExplicitCount.ShouldBe((before?.NewExplicitCount ?? 0) + 1);
         (await QueueAsync(store, workspace)).Completed.ShouldBe(1);
     }
 

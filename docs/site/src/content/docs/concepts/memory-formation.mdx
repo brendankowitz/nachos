@@ -121,23 +121,25 @@ transient SQL failure (such as a deadlock or failover) and a model authorization
 do not use up attempts: the unit is released and retries for as long as the outage lasts. [Run the
 worker](/nachos/guides/run-the-worker/) shows how to redrive dead-lettered work.
 
-## Planned: dreaming
+## Dreaming
 
-The commit already keeps two counters on each (observer, observed) collection: how many new
-explicit conclusions it has and when it last changed. They are the hook for **dreaming**, a later
-pass that reads a collection's conclusions and writes deductions, inductions and peer-card updates
-back. Nothing reads the counters yet.
+The commit keeps two counters on each (observer, observed) collection: how many new explicit
+conclusions it has and when it last changed. They feed **dreaming**, a later pass that reads a
+collection's conclusions and writes deductions, inductions and peer-card updates back. A
+scheduler in the worker enqueues a dream when the pair has enough new conclusions, has been idle
+for long enough and has not dreamed recently, and `schedule_dream` queues one on demand. It is
+experimental; see [Dreaming](/nachos/concepts/dreaming/) for the gates, the specialists and what
+deletion does to them.
 
 ```mermaid
 flowchart LR
-  classDef planned stroke-dasharray: 5 5,color:#6b7280
   commit["Deriver commit"] -->|"new explicit count, last activity"| coll[("Collection")]
   coll -->|"holds"| concl[("Conclusions")]
-  coll -.-> sched["Dream scheduler (planned, M5)"]:::planned
-  sched -.-> spec["Deduction and induction (planned, M5)"]:::planned
-  concl -.-> spec
-  spec -.->|"higher-level conclusions"| concl
-  spec -.->|"card updates"| card[("Peer cards")]
+  coll --> sched["Dream scheduler"]
+  sched --> spec["Deduction and induction"]
+  concl --> spec
+  spec -->|"higher-level conclusions"| concl
+  spec -->|"card updates"| card[("Peer cards")]
 ```
 
 ## What you can read back
@@ -148,14 +150,15 @@ flowchart LR
 | `POST /v3/workspaces/{id}/conclusions/query` | The nearest conclusions to a text query, by embedding distance. |
 | `POST /v3/workspaces/{id}/peers/{id}/representation` | A peer's conclusions rendered as text, optionally searched. |
 | `GET /v3/workspaces/{id}/peers/{id}/context` | The representation together with the peer card. |
-| `GET` and `PUT /v3/workspaces/{id}/peers/{id}/card` | The peer card: a short list of stable facts that you maintain (dreaming, which will also update it, is not built yet). |
+| `GET` and `PUT /v3/workspaces/{id}/peers/{id}/card` | The peer card: a short list of stable facts that you maintain and that [dreaming](/nachos/concepts/dreaming/) may also update. |
 | `GET /v3/workspaces/{id}/queue/status` | Counts of pending, in-progress and completed work. |
 | `POST /v3/workspaces/{id}/peers/{id}/chat` | A model's answer to a question about a peer, written from its conclusions and messages. See [Dialectic chat](/nachos/concepts/dialectic-chat/). |
 
 You can also create conclusions directly with `POST /v3/workspaces/{id}/conclusions` and
 delete them by id. Messages are read back through [search](/nachos/concepts/search/) and
 [session context](/nachos/concepts/session-context/). [Dialectic chat](/nachos/concepts/dialectic-chat/)
-reads the same conclusions to answer a question about a peer. Dreaming is not built yet.
+reads the same conclusions to answer a question about a peer. [Dreaming](/nachos/concepts/dreaming/)
+adds deductions and inductions to them in the background.
 
 ## Fake AI is not memory quality
 

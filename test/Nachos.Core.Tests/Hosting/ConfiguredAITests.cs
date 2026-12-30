@@ -60,6 +60,9 @@ public sealed class ConfiguredAITests
     [InlineData("dialectic")]
     [InlineData("deriver")]
     [InlineData("summarizer")]
+    [InlineData("dream-deduction")]
+    [InlineData("dream-induction")]
+    [InlineData("dream-card-refresh")]
     public async Task AnAgentMappedToAProfileThatDoesNotExist_StopsStartup(string agent)
     {
         using var provider = Build([], configure: services =>

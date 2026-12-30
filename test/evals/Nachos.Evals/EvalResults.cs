@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using static Nachos.Evals.MarkdownText;
 
 namespace Nachos.Evals;
 
@@ -20,6 +22,11 @@ internal enum EvalMode
 /// The live run's approved deployments by role (<c>chat</c>, <c>embedding</c>); null offline. <c>chat</c> is the default a
 /// profile without its own model uses, not every deployment the run called (<see cref="UsageRow.Model"/> shows those).
 /// </param>
+/// <param name="DreamComparisons">
+/// The offline dream comparisons (<see cref="DreamComparison"/>): wiring evidence from scripted models, not quality. Null,
+/// and then omitted from the JSON and the Markdown, when the run compared none: every live run, and an offline run of corpora
+/// without a dream question, which is also what a results file written before comparisons existed reads as.
+/// </param>
 internal sealed record EvalResults(
     string RunId,
     EvalMode Mode,
@@ -31,7 +38,9 @@ internal sealed record EvalResults(
     IReadOnlyDictionary<string, string>? ModelDeployments,
     EvalMetrics Metrics,
     IReadOnlyList<UsageRow> Usage,
-    IReadOnlyList<QuestionResult> Questions)
+    IReadOnlyList<QuestionResult> Questions,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<DreamComparison>? DreamComparisons = null)
 {
     /// <summary>The prompt ids and versions the run's chat calls carried, from <see cref="Usage"/>.</summary>
     public IReadOnlyList<string> Prompts => [.. Usage.Select(row => row.Prompt).OfType<string>().Distinct().Order(StringComparer.Ordinal)];
@@ -78,18 +87,18 @@ internal sealed record EvalResults(
     public string ToMarkdown()
     {
         var md = new MarkdownBuilder();
-        md.Line($"# Nachos eval run {Cell(RunId)}").Line();
+        md.Line($"# Nachos eval run {Literal(RunId)}").Line();
         md.Header("Field", "Value");
         md.Row("Mode", EvalJson.Name(Mode));
-        md.Row("Git SHA", Cell(GitSha));
+        md.Row("Git SHA", Literal(GitSha));
         md.Row("Started", StartedAt.ToString("O", CultureInfo.InvariantCulture));
         md.Row("Completed", CompletedAt.ToString("O", CultureInfo.InvariantCulture));
-        md.Row("Corpora", string.Join(", ", Corpora.Select(corpus => $"{Cell(corpus.Id)} v{Number(corpus.Version)}")));
-        md.Row("Levels", string.Join(", ", Levels.Select(Cell)));
-        md.Row("Prompts", string.Join(", ", Prompts.Select(Cell)));
+        md.Row("Corpora", string.Join(", ", Corpora.Select(corpus => $"{Literal(corpus.Id)} v{Number(corpus.Version)}")));
+        md.Row("Levels", string.Join(", ", Levels.Select(Literal)));
+        md.Row("Prompts", string.Join(", ", Prompts.Select(Literal)));
         md.Row("Model deployments", ModelDeployments is null
             ? "none (offline)"
-            : string.Join(", ", ModelDeployments.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => $"{Cell(pair.Key)}: {Cell(pair.Value)}")));
+            : string.Join(", ", ModelDeployments.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => $"{Literal(pair.Key)}: {Literal(pair.Value)}")));
 
         md.Line().Line("## Metrics").Line();
         md.Header("Metric", "Value");
@@ -108,7 +117,7 @@ internal sealed record EvalResults(
         md.Header("Operation", "Prompt", "Model", "Calls", "Input tokens", "Output tokens", "Cost");
         foreach (var row in Usage)
         {
-            md.Row(EvalJson.Name(row.Operation), row.Prompt is { } prompt ? Cell(prompt) : "none", Cell(row.Model), Number(row.Calls),
+            md.Row(EvalJson.Name(row.Operation), row.Prompt is { } prompt ? Literal(prompt) : "none", Literal(row.Model), Number(row.Calls),
                 Number(row.InputTokens), Number(row.OutputTokens), RowCost(row));
         }
 
@@ -119,10 +128,21 @@ internal sealed record EvalResults(
         md.Header("Corpus", "Question", "Kind", "Level", "Verdict", "Conclusions", "Messages", "Tool calls", "Input tokens", "Output tokens");
         foreach (var row in Questions)
         {
-            var verdict = row.Failure is { } failure ? $"{EvalJson.Name(row.Verdict)} ({Cell(failure)})" : EvalJson.Name(row.Verdict);
-            md.Row(Cell(row.Corpus), Cell(row.Question), EvalJson.Name(row.Kind), Cell(row.Level), verdict,
+            var verdict = row.Failure is { } failure ? $"{EvalJson.Name(row.Verdict)} ({Literal(failure)})" : EvalJson.Name(row.Verdict);
+            md.Row(Literal(row.Corpus), Literal(row.Question), EvalJson.Name(row.Kind), Literal(row.Level), verdict,
                 Number(row.Evidence.Conclusions), Number(row.Evidence.Messages), Number(row.Evidence.ToolCalls),
                 Tokens(row.InputTokens), Tokens(row.OutputTokens));
+        }
+
+        if (DreamComparisons is { } comparisons)
+        {
+            md.Line().Line("## Dream comparisons (offline wiring evidence)").Line();
+            md.Line("Scripted models, so these show what the dialectic received and cited before and after a dream, not model "
+                + "quality. They are not part of the ordinary metrics above.");
+            foreach (var comparison in comparisons)
+            {
+                md.Line().Line(comparison.ToMarkdown(headingLevel: 3).TrimEnd('\n'));
+            }
         }
 
         return md.ToString();
@@ -292,7 +312,7 @@ internal sealed record EvalResults(
         md.Header(keyHeader, "Correct", "Total", "Accuracy", "Failed");
         foreach (var row in rows)
         {
-            md.Row(Cell(row.Key), Number(row.Correct), Number(row.Total), row.Accuracy is { } share ? Percent(share) : "none scored",
+            md.Row(Literal(row.Key), Number(row.Correct), Number(row.Total), row.Accuracy is { } share ? Percent(share) : "none scored",
                 Number(row.Failed));
         }
     }
@@ -314,9 +334,6 @@ internal sealed record EvalResults(
     private static string Percent(double share) => (share * 100).ToString("0.0", CultureInfo.InvariantCulture) + "%";
 
     private static string Number(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
-
-    /// <summary>Text from the run (ids, model names) made safe for one table cell.</summary>
-    private static string Cell(string text) => text.Replace("|", "\\|", StringComparison.Ordinal).ReplaceLineEndings(" ");
 
     /// <summary>Builds Markdown with <c>\n</c> line endings, so a summary is byte-identical on every platform.</summary>
     private sealed class MarkdownBuilder

@@ -1,0 +1,40 @@
+namespace Nachos.Abstractions.Domain;
+
+/// <summary>
+/// One fenced commit of a dream run. <paramref name="CardEntries"/> null leaves the card alone; otherwise it replaces the
+/// card only when <paramref name="ExpectedCardUpdatedAt"/> equals the stored card's <c>UpdatedAt</c> (null: no card).
+/// <paramref name="Complete"/> false is an intermediate commit: the item stays leased. Evidence is rechecked in the commit:
+/// a tombstone whose replacement is gone is skipped, and a card one of whose <see cref="CardSourceIds"/> is gone is not
+/// written; either adds <c>invalid_reference</c>.
+/// </summary>
+public sealed record DreamCommit(
+    IReadOnlyList<NewConclusion> Created,
+    IReadOnlyList<DreamTombstone> Tombstones,
+    IReadOnlyList<string>? CardEntries,
+    DateTimeOffset? ExpectedCardUpdatedAt,
+    DreamPhase? Phase,
+    IReadOnlyList<DreamPartialReason> PartialReasons,
+    bool Complete)
+{
+    /// <summary>
+    /// How often a card refresh that covers a deletion is enqueued again after its card write is refused (<c>card_conflict</c>, or a source gone), so that the
+    /// deleted evidence still leaves the card. A later deletion starts a fresh count.
+    /// </summary>
+    public const int MaxCardConflictRequeues = 3;
+
+    /// <summary>The conclusions that <see cref="CardEntries"/> rests on.</summary>
+    public IReadOnlyList<string> CardSourceIds { get; init; } = [];
+
+    /// <summary>
+    /// The sources of the entries of <see cref="CardEntries"/> that take new ones: the new and changed entries, and in a
+    /// card refresh that covers a deletion the ones that lost evidence (<see cref="CardProvenance.Merge"/>).
+    /// </summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> CardEntrySources { get; init; } = CardProvenance.None;
+}
+
+/// <summary>
+/// One deletion of a dream: the conclusion to tombstone and the newer conclusion that replaces it, which must still be
+/// live when the commit applies it. <paramref name="ExpectedContent"/> is the target's content when the deletion was staged:
+/// a target whose content has changed since (a derivation enriched it) is kept.
+/// </summary>
+public sealed record DreamTombstone(string ConclusionId, string ReplacedById, string ExpectedContent);

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Images;
 using Microsoft.Data.SqlClient;
@@ -69,11 +70,16 @@ public sealed class SqlServerNoFtsFixture : IAsyncLifetime
     }
 }
 
-internal static class SqlTestContainers
+internal static partial class SqlTestContainers
 {
+    /// <summary>
+    /// Creates an empty database named <c>&lt;prefix&gt;_&lt;guid&gt;</c>. The prefix is <c>nachos</c> unless the run sets
+    /// <c>NACHOS_TEST_DATABASE_PREFIX</c>, which tells concurrent runs on one server apart; it is validated before it reaches
+    /// SQL, which cannot parameterize a database name.
+    /// </summary>
     public static async Task<string> CreateDatabaseAsync(MsSqlContainer container)
     {
-        var name = $"nachos_{Guid.NewGuid():N}";
+        var name = $"{DatabasePrefix()}_{Guid.NewGuid():N}";
 
         await using (var connection = new SqlConnection(container.GetConnectionString()))
         {
@@ -99,6 +105,23 @@ internal static class SqlTestContainers
 
         throw new DirectoryNotFoundException($"No '{Path.Combine(segments)}' directory above {AppContext.BaseDirectory}.");
     }
+
+    private static string DatabasePrefix()
+    {
+        var prefix = Environment.GetEnvironmentVariable("NACHOS_TEST_DATABASE_PREFIX");
+        if (string.IsNullOrEmpty(prefix))
+        {
+            return "nachos";
+        }
+
+        return DatabasePrefixPattern().IsMatch(prefix)
+            ? prefix
+            : throw new InvalidOperationException(
+                $"NACHOS_TEST_DATABASE_PREFIX '{prefix}' must be a lowercase letter followed by up to 15 lowercase letters, digits or underscores.");
+    }
+
+    [GeneratedRegex(@"^[a-z][a-z0-9_]{0,15}\z", RegexOptions.CultureInvariant)]
+    private static partial Regex DatabasePrefixPattern();
 }
 
 [CollectionDefinition(Name)]

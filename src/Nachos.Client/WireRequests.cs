@@ -71,3 +71,11 @@ internal sealed record ConclusionBatchCreate(
 /// <summary><c>PeerCardSet</c>.</summary>
 internal sealed record PeerCardSet(
     [property: JsonPropertyName("peer_card")] IReadOnlyList<string> PeerCard);
+
+/// <summary>Body of <c>POST W/schedule_dream</c>; a null <c>observed</c> or <c>session_id</c> is left out.</summary>
+internal sealed record ScheduleDreamRequest(
+    [property: JsonPropertyName("dream_type")] string DreamType,
+    [property: JsonPropertyName("observer")] string Observer,
+    [property: JsonPropertyName("observed")] string? Observed,
+    [property: JsonPropertyName("rebuild")] bool Rebuild,
+    [property: JsonPropertyName("session_id")] string? SessionId);

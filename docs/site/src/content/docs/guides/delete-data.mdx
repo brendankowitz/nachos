@@ -39,7 +39,31 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo/sessions/s1 -w "%{htt
 - Deleting it again while the job runs is another `202` for the same job.
 - The job removes the session's message chunks, summaries, its conclusions, its pending work,
   its memberships and its messages. A conclusion from elsewhere whose every source conclusion is
-  removed is tombstoned (hidden from reads), not deleted.
+  removed is tombstoned (hidden from reads), not deleted, and so is whatever was built on it,
+  round after round with no limit. A set of conclusions that support only one another, with no
+  removed root, stays live; that is a known limit.
+- The pairs whose conclusions were removed or tombstoned get a
+  [card refresh](/nachos/concepts/dreaming/#deleting-data), queued five minutes later so that a
+  burst of deletions makes one. That includes a pair whose own conclusions the purge removed, even
+  when nothing depended on them. Deletion never erases peer card entries by itself: only a refresh
+  that may write the card changes them. When the workspace's `peer_card.create` is `false`, the
+  refresh ends as `cancelled_disabled` and leaves the card unchanged, so an entry learned from
+  deleted content stays until you edit the card with `PUT .../card`, or card creation is enabled
+  again and a later dream updates it.
+- The refresh removes or re-supports only the entries that rested on a deleted conclusion. An
+  entry your application wrote with `PUT .../card`, including one it read, reworded and sent back,
+  **stays** after the related memory is deleted: your application must remove that text itself.
+  Cards written before entry sources were recorded count as written by the application.
+- **Text can also stay in two other cases.** A dream replaced conclusion A with B before A's session
+  was purged, so the entry rests on B and text learned only from A may stay; or the card refresh
+  finished without its model writing the card. Read the card after deleting and remove such text with
+  `PUT .../card`.
+- A session-scoped [dream](/nachos/concepts/dreaming/) that has started cannot commit once the
+  purge has fenced it out, and a pending dream scoped to the session is removed with the
+  session's other work. Only dreams scoped to the session are fenced: an unscoped dream of one of
+  the workspace's pairs is not, so it can still commit while the purge runs. Its commit checks
+  that every source a new conclusion cites is still live, and drops the conclusion if any is not
+  (the run is then reported as partial, with the reason `invalid_reference`).
 - The session's job stays in the workspace's job list after the session is gone.
 
 ## Delete a workspace
@@ -58,7 +82,12 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo -w "%{http_code}\n"
   the workspace and its jobs.
 
 `DELETE /v3/workspaces/{id}/conclusions/{id}` is different: it tombstones one conclusion at once
-and answers `204`.
+and answers `204`, then queues a delayed card refresh for its pair like the session job does. It
+answers `404` for an unknown workspace and `409` while the workspace is being deleted. A
+conclusion that does not exist, or that is already tombstoned, is not an error: the answer is
+`204` and nothing changes, so no refresh is queued. A delayed refresh counts as `Pending` in the
+worker's queue status from the moment it is queued until a worker leases its unit, even after its due
+time has passed.
 
 ## What the job does
 
@@ -89,7 +118,8 @@ result for it. Its own deletion unit is left alone.
 ## Watch the job
 
 `GET /v3/workspaces/{id}/jobs` is a Nachos extension, so Honcho's SDKs have no method for it. It
-takes the usual `page`, `size` and `reverse` parameters (oldest first by default; `cursor` is a
+lists **deletion jobs only**: a dream, including a card refresh a deletion queued, never appears
+in it. It takes the usual `page`, `size` and `reverse` parameters (oldest first by default; `cursor` is a
 `422`) and needs a workspace key. Each job is:
 
 ```json

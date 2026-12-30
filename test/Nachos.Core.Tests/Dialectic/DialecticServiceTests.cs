@@ -663,7 +663,7 @@ internal sealed class DialecticFixture : IDisposable
             new ConclusionService(store, null, embeddings), new DialecticToolset(Tools, Counter, embeddings),
             new ConfigurationResolver(options, Counter), options,
             new SessionHistoryReader(store, new HybridSearchService(store, options, embeddings), options, Counter),
-            new RecordingLogger<DialecticService>(Memory.Logs), _chatClients, embeddings);
+            new RecordingLogger<DialecticService>(Memory.Logs), _chatClients, embeddings, Chunker);
     }
 
     public NachosService CreateNachosService() => NachosServiceFactory.Create(Memory.Store, Counter,
