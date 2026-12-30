@@ -5,8 +5,8 @@ says where no test does.
 
 The [design spec](superpowers/specs/2026-10-07-nachos-design.md) describes the whole system, and the
 [decision records](adr/README.md) explain choices that are easy to undo by accident. This file lists only rules that the
-code upholds today. The review rules in `REVIEW.md` and `.github/instructions/nachos-security.instructions.md`
-live on the `main` branch.
+code upholds today. For reviews, see also [REVIEW.md](../REVIEW.md) and the
+[security review instructions](../.github/instructions/nachos-security.instructions.md).
 
 ## How to use this file
 

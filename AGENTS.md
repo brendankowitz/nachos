@@ -105,7 +105,7 @@ Before you change code, read the matching invariant and ADR.
 - [Invariants](docs/invariants.md): rules a change must keep.
 - [Architecture decision records](docs/adr/README.md).
 - [Documentation site](https://brendankowitz.github.io/nachos/), built from `docs/site`.
-- Review rules: `REVIEW.md` and `.github/instructions/nachos-security.instructions.md`, on the `main` branch.
+- Review rules: [REVIEW.md](REVIEW.md) and the [security review instructions](.github/instructions/nachos-security.instructions.md).
 
 ## Hard limits
 
