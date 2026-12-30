@@ -581,6 +581,62 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task AManualRefreshThatCoversNoDeletionHasNoLostEvidenceExemption()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var card = await CardAsync(f, "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
+        var context = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh), card, VisibilityPolicy.Unrestricted)
+        {
+            CardEntriesLostEvidence = card.Entries,
+        };
+        var staged = new DreamStagedChanges();
+
+        Error(await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged), DreamArgs.Card(DreamArgs.Unsourced("IDENTITY: Al"))))
+            .ShouldContain("Entry 2 of the current card");
+        ShouldStageNothing(staged, "no covered deletion");
+    }
+
+    [Fact]
+    public async Task ARemovalsEvidenceGoesToTheCommitToBeCheckedAgain()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var moved = await f.AddAsync("alice moved");
+        var card = await CardAsync(f, "ATTRIBUTE: Lives in Porto");
+        var staged = new DreamStagedChanges();
+        var arguments = DreamArgs.Card();
+        arguments["entries"]!.AsArray().Add((JsonNode)DreamArgs.Entry("ATTRIBUTE: Lives in Lisbon", moved.PublicId));
+        var removal = await f.AddAsync("alice left Porto");
+        arguments["removed"] = new JsonArray(DreamArgs.Entry("ATTRIBUTE: Lives in Porto", removal.PublicId));
+
+        (await CallAsync(new UpdatePeerCardTool(f.Conclusions, DreamToolKit.Context(card: card), staged), arguments))
+            .ContainsKey("error").ShouldBeFalse();
+
+        staged.ToCommit(null, null, [], complete: true).CardSourceIds.ShouldBe([moved.PublicId, removal.PublicId], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task EntriesThatLostTheirEvidenceDoNotCountAsTheRunsRemovals()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var moved = await f.AddAsync("alice moved");
+        string[] lost = [.. Enumerable.Range(0, 11).Select(i => $"ATTRIBUTE: lost {i}")];
+        var card = await CardAsync(f, ["ATTRIBUTE: Lives in Porto", .. lost]);
+        var context = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh), card, VisibilityPolicy.Unrestricted)
+        {
+            CoversDeletion = true,
+            CardEntriesLostEvidence = lost,
+        };
+        var tool = new UpdatePeerCardTool(f.Conclusions, context, new DreamStagedChanges());
+
+        (await CallAsync(tool, DreamArgs.Card(DreamArgs.Unsourced("ATTRIBUTE: Lives in Porto")))).ContainsKey("error").ShouldBeFalse();
+        var arguments = DreamArgs.Card();
+        arguments["removed"] = new JsonArray(DreamArgs.Entry("ATTRIBUTE: Lives in Porto", moved.PublicId));
+
+        // One removal by the run, not twelve: the eleven that lost their evidence are not removals.
+        (await CallAsync(tool, arguments)).ContainsKey("error").ShouldBeFalse();
+    }
+
+    [Fact]
     public async Task AnOmniRunHasNoLostEvidenceExemption()
     {
         using var f = await new MemoryFixture().SeedAsync();

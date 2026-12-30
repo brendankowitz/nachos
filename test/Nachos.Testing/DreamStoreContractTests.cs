@@ -1777,6 +1777,8 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var (workspace, session) = await ArrangeAsync(store);
         var ids = await SeedAsync(store, workspace, session, "old", "new", "unrelated");
         await DreamWritesCardAsync(store, workspace, ("A", ids["old"]));
+        // Another observer's card of the same peer, with no sources: a replacement in this pair's collection is not its own.
+        await store.PeerCards.SetAsync(workspace, Bob, Bob, ["B"], PeerCardAuthor.Api, Ct);
         var read = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().UpdatedAt;
         var omni = await BegunOmniAsync(store, workspace);
         var supersede = Step(DreamPhase.Induction, tombstoned: [new DreamTombstone(ids["old"], ids["new"], "old")], complete: true);
@@ -1790,8 +1792,30 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         result.Tombstoned.ShouldBe(1);
         result.CardConflict.ShouldBeFalse();
         (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["new"]}"]);
+        (await store.PeerCards.GetAsync(workspace, Bob, Bob, Ct)).ShouldNotBeNull().EntrySources.ShouldBeEmpty();
         await store.Conclusions.TombstoneAsync(workspace, ids["unrelated"], Ct);
         (await LostAtBeginAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task OnlyARefreshThatCoversADeletionReSupportsAnEntry()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "old", "new");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["old"]));
+        await store.Conclusions.TombstoneAsync(workspace, ids["old"], Ct);
+        // The refresh the deletion queued runs and writes no card; the runs after it cover no deletion.
+        (await LostAtBeginAsync(store, workspace)).ShouldBe(["A"]);
+        await DreamWritesCardAsync(store, workspace, ("A", ids["new"]));
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["old"]}"]);
+
+        var card = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull();
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+        var begin = await store.Dreams.BeginAsync(lease, Gates, Ct);
+        await store.Dreams.CommitAsync(lease, begin.Request, SourcedWrite(card.UpdatedAt, ("A", ids["new"])) with { Complete = true }, Ct);
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["old"]}"]);
     }
 
     [Fact]
