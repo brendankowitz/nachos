@@ -18,6 +18,15 @@ internal static class ToolResult
     /// <summary>The reason in <c>cut</c> for a part shortened to keep to <see cref="MaxCharacters"/>.</summary>
     private const string Characters = "chars";
 
+    /// <summary>
+    /// The most objects and arrays inside each other in one member. JSON readers commonly stop at 64 levels, the SDK's client
+    /// among them, and the message around the member takes three: itself, its result and the structured content.
+    /// </summary>
+    internal const int MaxDepth = 61;
+
+    /// <summary>The reason in <c>cut</c> for a part that is null because it nests deeper than <see cref="MaxDepth"/>.</summary>
+    private const string Depth = "depth";
+
     // The result is JSON for a model, never markup, so text outside ASCII is not worth escaping (it would cost six times its length).
     private static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -40,14 +49,24 @@ internal static class ToolResult
 
     private static CallToolResult Create(JsonObject data, Part[] trimmable, bool isError)
     {
+        JsonObject cut = [], omitted = [];
+        // First, because a part nested too deeply cannot be written at all.
+        foreach (var (name, _) in trimmable)
+        {
+            if (NestsDeeper(data[name], MaxDepth))
+            {
+                data[name] = null;
+                cut[name] = Depth;
+            }
+        }
+
         var text = data.ToJsonString(Json);
-        if (text.Length > MaxCharacters)
+        if (cut.Count > 0 || text.Length > MaxCharacters)
         {
             data["truncated"] = true;
             // At their longest for now, so that shortening leaves room for them.
             data["cut"] = new JsonObject(trimmable.Select(part => KeyValuePair.Create(part.Name, (JsonNode?)Characters)));
             data["omitted"] = new JsonObject(trimmable.Select(part => KeyValuePair.Create(part.Name, (JsonNode?)int.MaxValue)));
-            JsonObject cut = [], omitted = [];
             // One share more than there are members, for everything else.
             var share = MaxCharacters / (trimmable.Length + 1);
             foreach (var (name, keepsEnd) in trimmable)
@@ -89,6 +108,13 @@ internal static class ToolResult
             }
         }
     }
+
+    private static bool NestsDeeper(JsonNode? node, int levels) => node switch
+    {
+        JsonObject map => levels == 0 || map.Any(entry => NestsDeeper(entry.Value, levels - 1)),
+        JsonArray list => levels == 0 || list.Any(entry => NestsDeeper(entry, levels - 1)),
+        _ => false,
+    };
 
     /// <summary>Shortens one member by at least <paramref name="excess"/> characters of JSON, or as far as it goes.</summary>
     /// <returns>How many entries were dropped from the member.</returns>

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
@@ -121,6 +122,50 @@ public sealed class McpLongResultTests
         {
             json.GetProperty("omitted").GetRawText().ShouldBe($$"""{"{{part}}":{{count - left}}}""");
         }
+    }
+
+    [Theory]
+    [InlineData(61, false)]
+    [InlineData(62, true)]
+    [InlineData(63, true)]
+    [InlineData(64, true)]
+    public async Task DeepMetadata_IsReadWhole_OrLeftOutAndNamed(int levels, bool leftOut)
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        await host.SeedAll();
+        JsonNode nested = "deepest";
+        for (var level = 0; level < levels; level++)
+        {
+            nested = level % 2 == 1 || level == levels - 1 ? new JsonObject { ["a"] = nested } : new JsonArray(nested);
+        }
+
+        var stored = await host.Rest(AuthHost.Key("admin")).CreateMessagesAsync("A", "s1", [new MessageCreate("kept", "p1", nested.AsObject())]);
+        logs.Entries.Clear();
+        await using var mcp = await host.Connect(AuthHost.Key("admin"));
+
+        var result = await mcp.CallToolAsync("message_get",
+            new Dictionary<string, object?> { ["workspace_id"] = "A", ["session_id"] = "s1", ["message_id"] = stored[0].Id });
+
+        result.IsError.ShouldNotBe(true);
+        var json = result.StructuredContent!.Value;
+        JsonElement.DeepEquals(json, JsonElement.Parse(result.Content.OfType<TextContentBlock>().Single().Text)).ShouldBeTrue();
+        json.GetProperty("content").GetString().ShouldBe("kept");
+        if (leftOut)
+        {
+            json.GetProperty("metadata").ValueKind.ShouldBe(JsonValueKind.Null);
+            json.GetProperty("truncated").GetBoolean().ShouldBeTrue();
+            json.GetProperty("cut").GetRawText().ShouldBe("""{"metadata":"depth"}""");
+        }
+        else
+        {
+            json.GetProperty("metadata").GetRawText().ShouldBe(nested.ToJsonString());
+            json.TryGetProperty("truncated", out _).ShouldBeFalse();
+        }
+
+        json.TryGetProperty("omitted", out _).ShouldBeFalse();
+        logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Warning);
+        mcp.ServerInstructions.ShouldNotBeNull().ShouldContain("\"depth\"");
     }
 
     [Fact]

@@ -128,6 +128,24 @@ public sealed class ToolResultTests
         Lost(json).ShouldBe(lost);
     }
 
+    // Any part, also one that would be too long, next to parts that are only too long.
+    [Fact]
+    public void APartNestedTooDeeply_IsNull_WhateverItsKind()
+    {
+        JsonNode Nested(int levels) => levels == 1 ? new JsonArray(new string('x', 70_000)) : new JsonArray(Nested(levels - 1));
+        var json = Read(ToolResult.Success(new JsonObject
+        {
+            ["list"] = Nested(ToolResult.MaxDepth + 1),
+            ["map"] = new JsonObject { ["a"] = 1, ["b"] = Nested(ToolResult.MaxDepth) },
+            ["text"] = new string('y', 70_000),
+        }, "list", "map", "text"));
+
+        Lost(json).ShouldBe("list:depth map:depth text:chars");
+        json.GetProperty("list").ValueKind.ShouldBe(JsonValueKind.Null);
+        json.GetProperty("map").ValueKind.ShouldBe(JsonValueKind.Null);
+        json.GetProperty("text").GetString()!.Length.ShouldBeGreaterThan(9_000);
+    }
+
     [Fact]
     public void WhenEverythingIsLong_TheResultStillFits()
     {

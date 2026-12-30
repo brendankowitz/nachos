@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -41,7 +40,7 @@ internal sealed class MessageTools(ToolClient client)
             .ConfigureAwait(false);
         var data = Listing.MessageOfAnySession(message);
         data.Insert(0, "workspace_id", workspace_id);
-        data["metadata"] = JsonSerializer.SerializeToNode(message.Metadata);
+        data["metadata"] = message.Metadata.DeepClone();
         return ToolResult.Success(data, "metadata", "content");
     }
 }
