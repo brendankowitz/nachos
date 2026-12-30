@@ -63,6 +63,18 @@ public sealed class DreamAgentContext
     /// <summary>The run's <see cref="DreamSnapshot.CoversDeletion"/>: its card entries may be dropped without evidence.</summary>
     public bool CoversDeletion { get; init; }
 
+    /// <summary>The run's <see cref="DreamSnapshot.CardEntriesLostEvidence"/>.</summary>
+    public IReadOnlyList<string> CardEntriesLostEvidence { get; init; } = [];
+
+    /// <summary>
+    /// The entries of <see cref="CardEntries"/> that a card refresh covering a deletion must cite again or leave out; empty
+    /// for any other run, whose entries all follow the ordinary rules.
+    /// </summary>
+    internal IReadOnlyList<string> EntriesToReSupport =>
+        CoversDeletion && Request.Type == DreamType.CardRefresh && CardEntries is not null
+            ? [.. CardEntries.Intersect(CardEntriesLostEvidence, StringComparer.Ordinal)]
+            : [];
+
     /// <summary>
     /// The card entries the agent starts from, or null when it starts from no card: there is none, the request rebuilds it,
     /// or the policy hides cards.
@@ -79,13 +91,21 @@ public sealed class DreamAgentContext
     /// The first user message of the run: one JSON document of the peers, the session scope, the rebuild flag and the card.
     /// It holds nothing else, so it holds nothing the observer could not read.
     /// </summary>
-    public string ToUserMessage() =>
-        new JsonObject
+    public string ToUserMessage()
+    {
+        var message = new JsonObject
         {
             ["observer"] = ObserverName,
             ["observed"] = ObservedName,
             ["session_id"] = SessionName,
             ["rebuild"] = Request.Rebuild,
             ["peer_card"] = CardEntries is null ? null : new JsonArray([.. CardEntries.Select(entry => JsonValue.Create(entry))]),
-        }.ToJsonString(ModelText);
+        };
+        if (EntriesToReSupport is { Count: > 0 } lost)
+        {
+            message["entries_that_lost_evidence"] = new JsonArray([.. lost.Select(entry => JsonValue.Create(entry))]);
+        }
+
+        return message.ToJsonString(ModelText);
+    }
 }

@@ -7,6 +7,9 @@ CREATE TABLE [dbo].[PeerCards]
     [Entries]        NVARCHAR (MAX) NOT NULL,
     [UpdatedAt]      DATETIMEOFFSET (7) NOT NULL, -- application clock; no DB default
     [UpdatedBy]      TINYINT        NOT NULL,     -- 0 = api, 1 = dream
+    -- A JSON object, entry text to source conclusion ids; NULL or an unknown text is an entry written through the API.
+    -- Nullable and last, so adding it is a metadata-only, auto-safe change.
+    [EntrySources]   NVARCHAR (MAX) NULL,
 
     CONSTRAINT [PK_PeerCards] PRIMARY KEY CLUSTERED ([Id]),
     -- Entries is a JSON array; written in the form SQL Server stores (sys.check_constraints.definition), so DacFx sees no drift.

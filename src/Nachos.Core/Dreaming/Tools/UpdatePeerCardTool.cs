@@ -74,8 +74,6 @@ public sealed class UpdatePeerCardTool : AIFunction
         _staged = staged;
     }
 
-    private bool CoversDeletionRefresh => _context.CoversDeletion && _context.Request.Type == DreamType.CardRefresh;
-
     public override string Name => DreamToolNames.UpdatePeerCard;
 
     public override string Description =>
@@ -84,14 +82,15 @@ public sealed class UpdatePeerCardTool : AIFunction
         + "may stay as it is). Each entry has its text; a new or changed one starts with IDENTITY:, "
         + $"ATTRIBUTE:, RELATIONSHIP: or INSTRUCTION: and at most {PeerCardPolicy.MaxEntryCharacters} characters long, and its source_ids: 1 to 10 ids of explicit conclusions with no "
         + "source conclusions of their own that support it and are not deleted in this task. "
-        + (CoversDeletionRefresh
-            ? "Every entry needs source_ids, including one kept unchanged from the current card. "
-            : "An entry whose text is unchanged from the card you started from may have empty source_ids. ")
-        + (CoversDeletionRefresh
-            ? "Leave out any entry no current conclusion supports. "
-            : "Each entry of the current card that you leave out or change must be listed in removed, with its text and the "
-                + "source_ids of the conclusions that contradict or supersede it; one conclusion may justify at most "
-                + $"{_maxRemovalsPerConclusion} removals in this task, and one task may remove or change at most {_maxRemovalsPerRun} entries. ")
+        + "An entry whose text is unchanged from the card you started from may have empty source_ids; it keeps the sources it has. "
+        + "Each entry of the current card that you leave out or change must be listed in removed, with its text and the "
+        + "source_ids of the conclusions that contradict or supersede it; one conclusion may justify at most "
+        + $"{_maxRemovalsPerConclusion} removals in this task, and one task may remove or change at most {_maxRemovalsPerRun} entries. "
+        + (_context.EntriesToReSupport.Count > 0
+            ? "These rules differ for the entries named in entries_that_lost_evidence, because a conclusion they rested on was "
+                + "deleted: keep one only with source_ids of current conclusions that support it, otherwise leave it out, with "
+                + "nothing in removed. "
+            : "")
         + (_context.Request.Type == DreamType.Omni
             ? "A card that has entries cannot be emptied. "
             : "An empty list clears the card. ")
@@ -114,11 +113,11 @@ public sealed class UpdatePeerCardTool : AIFunction
             return BoundDialecticTool.ErrorResult(ex.Message);
         }
 
-        // A covering refresh checks no removals, so it records none.
-        if (CoversDeletionRefresh)
-        {
-            removed = [];
-        }
+        // An entry that lost its evidence may be left out or changed freely, so a removal listed for it is not read.
+        var lost = _context.EntriesToReSupport.ToHashSet(StringComparer.Ordinal);
+        List<(Entry Entry, int Index)> listedRemovals =
+            [.. removed.Select((entry, index) => (entry, index)).Where(pair => !lost.Contains(pair.entry.Text))];
+        removed = [.. listedRemovals.Select(pair => pair.Entry)];
 
         List<string> texts = [.. entries.Select(entry => entry.Text)];
         if (PeerCardPolicy.Validate(texts, _context.CardEntries) is { } reason)
@@ -134,19 +133,25 @@ public sealed class UpdatePeerCardTool : AIFunction
         HashSet<string> sources;
         try
         {
-            sources = await RequireEvidenceAsync(entries, removed, cancellationToken).ConfigureAwait(false);
+            sources = await RequireEvidenceAsync(entries, listedRemovals, lost, cancellationToken).ConfigureAwait(false);
         }
         catch (ToolArgumentException ex)
         {
             return BoundDialecticTool.ErrorResult(ex.Message);
         }
 
-        _staged.SetCard(texts, sources, _context.CardEntries);
+        // Only what the card takes from this run: a new or changed entry's sources, those that re-support an entry, and the
+        // removals' evidence. The store keeps the ids of every other entry.
+        var current = _context.CardEntries ?? [];
+        var newlySupported = entries
+            .Where(entry => entry.Sources.Length > 0 && (lost.Contains(entry.Text) || !current.Contains(entry.Text, StringComparer.Ordinal)))
+            .ToDictionary(entry => entry.Text, entry => (IReadOnlyList<string>)entry.Sources, StringComparer.Ordinal);
+        var cited = newlySupported.Values.SelectMany(ids => ids).Concat(removed.SelectMany(entry => entry.Sources))
+            .Distinct(StringComparer.Ordinal).ToList();
+        _staged.SetCard(texts, cited, _context.CardEntries, newlySupported);
         _staged.CardRemovalSourceIds = [.. removed.SelectMany(entry => entry.Sources).Distinct(StringComparer.Ordinal)];
-        if (!CoversDeletionRefresh)
-        {
-            _context.CardRemovals.Entries.UnionWith(LeftOut(texts));
-        }
+        _staged.CardEntriesRemovedForLostEvidence = lost.Except(texts, StringComparer.Ordinal).Count();
+        _context.CardRemovals.Entries.UnionWith(LeftOut(texts).Where(text => !lost.Contains(text)));
 
         foreach (var (text, ids) in removed.Select(entry => (entry.Text, entry.Sources)))
         {
@@ -207,16 +212,17 @@ public sealed class UpdatePeerCardTool : AIFunction
 
     /// <returns>The distinct conclusions the entries and the removals cite.</returns>
     /// <exception cref="ToolArgumentException">An entry or removal breaks a rule; the message names it and the id.</exception>
-    private async Task<HashSet<string>> RequireEvidenceAsync(List<Entry> entries, List<Entry> removed, CancellationToken ct)
+    private async Task<HashSet<string>> RequireEvidenceAsync(
+        List<Entry> entries, List<(Entry Entry, int Index)> removed, HashSet<string> lost, CancellationToken ct)
     {
-        var mayKeep = CoversDeletionRefresh ? null : _context.CardEntries;
+        var mayKeep = (_context.CardEntries ?? []).Where(text => !lost.Contains(text)).ToList();
         var cited = new HashSet<string>(StringComparer.Ordinal);
         // One read per distinct id: entries often share a source.
         var read = new Dictionary<string, ConclusionRecord?>(StringComparer.Ordinal);
         for (var index = 0; index < entries.Count; index++)
         {
             var (text, sources) = entries[index];
-            if (sources.Length == 0 && mayKeep?.Contains(text, StringComparer.Ordinal) != true)
+            if (sources.Length == 0 && !mayKeep.Contains(text, StringComparer.Ordinal))
             {
                 throw new ToolArgumentException(
                     $"entries[{index}].source_ids: cite at least one explicit conclusion with no sources that supports this entry.");
@@ -225,17 +231,11 @@ public sealed class UpdatePeerCardTool : AIFunction
             await RequireSourcesAsync($"entries[{index}]", sources, read, cited, ct).ConfigureAwait(false);
         }
 
-        // A refresh that covers a deletion drops what the deleted evidence supported, and nothing is left to cite for it.
-        if (CoversDeletionRefresh)
-        {
-            return cited;
-        }
-
         var current = _context.CardEntries ?? [];
         var kept = entries.Select(entry => entry.Text).ToHashSet(StringComparer.Ordinal);
-        for (var index = 0; index < removed.Count; index++)
+        foreach (var (entry, index) in removed)
         {
-            var (text, sources) = removed[index];
+            var (text, sources) = entry;
             if (!current.Contains(text, StringComparer.Ordinal) || kept.Contains(text))
             {
                 throw new ToolArgumentException($"removed[{index}].text is not an entry of the current card that entries leaves out.");
@@ -250,8 +250,9 @@ public sealed class UpdatePeerCardTool : AIFunction
             await RequireSourcesAsync($"removed[{index}]", sources, read, cited, ct).ConfigureAwait(false);
         }
 
-        RequireWithinRemovalCap(removed);
-        var total = LeftOut(kept).Union(_context.CardRemovals.Entries, StringComparer.Ordinal).Count();
+        RequireWithinRemovalCap([.. removed.Select(pair => pair.Entry)]);
+        var total = LeftOut(kept).Where(text => !lost.Contains(text))
+            .Union(_context.CardRemovals.Entries, StringComparer.Ordinal).Count();
         if (total > _maxRemovalsPerRun)
         {
             throw new ToolArgumentException(
@@ -259,10 +260,10 @@ public sealed class UpdatePeerCardTool : AIFunction
                 + $"{_maxRemovalsPerRun} (Dream:MaxCardRemovalsPerRun).");
         }
 
-        var listed = removed.Select(entry => entry.Text).ToHashSet(StringComparer.Ordinal);
+        var listed = removed.Select(pair => pair.Entry.Text).ToHashSet(StringComparer.Ordinal);
         for (var index = 0; index < current.Count; index++)
         {
-            if (!kept.Contains(current[index]) && !listed.Contains(current[index]))
+            if (!kept.Contains(current[index]) && !listed.Contains(current[index]) && !lost.Contains(current[index]))
             {
                 throw new ToolArgumentException(
                     $"Entry {index + 1} of the current card is left out or changed: list it in removed, with the conclusions that "

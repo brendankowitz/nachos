@@ -287,7 +287,7 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
-    public async Task CardRefreshEntryAlwaysNeedsSources()
+    public async Task ARebuiltOrLostEntryNeedsSources()
     {
         using var f = await new MemoryFixture().SeedAsync();
         var m = await SeedAsync(f);
@@ -297,6 +297,7 @@ public sealed class DreamEvidenceToolTests
             start, VisibilityPolicy.Unrestricted)
         {
             CoversDeletion = true,
+            CardEntriesLostEvidence = ["IDENTITY: Al"],
         };
         var rebuild = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh, rebuild: true), start, VisibilityPolicy.Unrestricted);
 
@@ -476,7 +477,8 @@ public sealed class DreamEvidenceToolTests
 
         (await CallAsync(tool, Replace(DreamArgs.Entry("ATTRIBUTE: Lives in Porto", moved.PublicId)))).ContainsKey("error").ShouldBeFalse();
         staged.CardEntries.ShouldBe(["IDENTITY: Al", "ATTRIBUTE: Lives in Lisbon"]);
-        staged.CitedConclusionIds.ShouldBe([keeps.PublicId, moved.PublicId], ignoreOrder: true);
+        // The unchanged entry keeps the sources it has, so what was sent for it is not taken.
+        staged.CitedConclusionIds.ShouldBe([moved.PublicId]);
     }
 
     [Fact]
@@ -488,6 +490,7 @@ public sealed class DreamEvidenceToolTests
         var context = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh), card, VisibilityPolicy.Unrestricted)
         {
             CoversDeletion = true,
+            CardEntriesLostEvidence = card.Entries,
         };
 
         (await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged), DreamArgs.Card())).ContainsKey("error").ShouldBeFalse();
@@ -569,11 +572,29 @@ public sealed class DreamEvidenceToolTests
         var context = new DreamAgentContext(DreamToolKit.Request(type: DreamType.CardRefresh), card, VisibilityPolicy.Unrestricted)
         {
             CoversDeletion = true,
+            CardEntriesLostEvidence = card.Entries,
         };
 
         (await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged), DreamArgs.Card())).ContainsKey("error").ShouldBeFalse();
 
         staged.CardEntries.ShouldNotBeNull().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task AnOmniRunHasNoLostEvidenceExemption()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var card = await CardAsync(f, "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
+        var context = new DreamAgentContext(DreamToolKit.Request(type: DreamType.Omni), card, VisibilityPolicy.Unrestricted)
+        {
+            CoversDeletion = true,
+            CardEntriesLostEvidence = card.Entries,
+        };
+        var staged = new DreamStagedChanges();
+
+        Error(await CallAsync(new UpdatePeerCardTool(f.Conclusions, context, staged), DreamArgs.Card(DreamArgs.Unsourced("IDENTITY: Al"))))
+            .ShouldContain("Entry 2 of the current card");
+        ShouldStageNothing(staged, "omni");
     }
 
     [Fact]

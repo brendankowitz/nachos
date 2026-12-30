@@ -9,26 +9,20 @@ namespace Nachos.Core.Tests.Dreaming;
 
 public sealed class DreamCommitLogTests
 {
-    [Theory]
-    [InlineData(true, false, "the card was cleared")]
-    [InlineData(false, true, "Check that it does not repeat a deleted fact")]
-    public void ADeletionRefreshThatGaveUpIsAnErrorNamingThePairOnly(bool cleared, bool kept, string said)
+    [Fact]
+    public void ADeletionRefreshThatGaveUpIsAnErrorNamingThePairOnly()
     {
         var logs = new RecordingLogs();
-        var card = new PeerCardRecord("w", "bob", "alice", ["IDENTITY: secret"], DateTimeOffset.UnixEpoch, PeerCardAuthor.Api);
+        var card = new PeerCardRecord("w", "bob", "alice", ["IDENTITY: secret"], DateTimeOffset.UnixEpoch, PeerCardAuthor.Dream);
         var request = new DreamRequest("w", DreamType.CardRefresh, "bob", "alice", Rebuild: false, SessionName: null, DreamTrigger.Deletion);
 
         DreamCommitLog.Write(
             new RecordingLogger<DreamCommitLogTests>(logs),
             request,
-            new DreamCommitResult(false, 0, 0, 0, Discarded: false, card, DreamOutcome.PartiallySucceeded)
-            {
-                CardCleared = cleared,
-                CardKept = kept,
-            });
+            new DreamCommitResult(false, 0, 0, 0, Discarded: false, card, DreamOutcome.PartiallySucceeded) { CardCleared = true });
 
         var error = logs.At(LogLevel.Error).ShouldHaveSingleItem();
-        error.ShouldContain(said);
+        error.ShouldContain("lost evidence were dropped");
         error.ShouldContain("(bob, alice)");
         logs.Entries.ShouldNotContain(e => e.Message.Contains("secret", StringComparison.Ordinal));
     }

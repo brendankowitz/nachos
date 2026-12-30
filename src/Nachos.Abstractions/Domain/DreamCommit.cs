@@ -24,6 +24,12 @@ public sealed record DreamCommit(
 
     /// <summary>The conclusions that <see cref="CardEntries"/> rests on.</summary>
     public IReadOnlyList<string> CardSourceIds { get; init; } = [];
+
+    /// <summary>
+    /// The sources of the entries of <see cref="CardEntries"/> that take new ones: the new and changed entries, and in a
+    /// card refresh that covers a deletion the ones that lost evidence (<see cref="CardProvenance.Merge"/>).
+    /// </summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> CardEntrySources { get; init; } = CardProvenance.None;
 }
 
 /// <summary>

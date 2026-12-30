@@ -7,4 +7,8 @@ public sealed record PeerCardRecord(
     string ObservedName,
     IReadOnlyList<string> Entries,
     DateTimeOffset UpdatedAt,
-    PeerCardAuthor UpdatedBy);
+    PeerCardAuthor UpdatedBy)
+{
+    /// <summary>The conclusions each entry rests on (<see cref="CardProvenance"/>). Stored, and no part of the wire card.</summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> EntrySources { get; init; } = CardProvenance.None;
+}

@@ -94,8 +94,8 @@ public sealed class CardRefreshHandlerTests
         await using var host = new DreamHost();
         var (_, name, _) = await ArrangeAsync(host, DreamHost.Refresh(DreamTrigger.Deletion), "IDENTITY: Al", "ATTRIBUTE: Likes coffee");
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Al"))
-            .EnqueueText("removed an entry no conclusion supports");
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Al").Removing(name.PublicId, "ATTRIBUTE: Likes coffee"))
+            .EnqueueText("removed an entry the evidence contradicts");
 
         await host.HandleAsync(await host.LeaseAsync());
 
@@ -353,7 +353,7 @@ public sealed class CardRefreshHandlerTests
             }
         };
         host.Chat
-            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice").Removing(name.PublicId, "IDENTITY: Al"))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, DreamArgs.CardCiting(name.PublicId, "IDENTITY: Alice"))
             .EnqueueText("rebuilt the card from one conclusion");
         using var probe = TelemetryProbe.Start();
 

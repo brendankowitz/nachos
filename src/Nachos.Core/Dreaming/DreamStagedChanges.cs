@@ -18,6 +18,7 @@ public sealed class DreamStagedChanges
     private readonly List<DreamTombstone> _tombstones = [];
     // What the staged card rests on; a later card replaces both.
     private string[] _cardSourceIds = [];
+    private IReadOnlyDictionary<string, IReadOnlyList<string>> _cardEntrySources = CardProvenance.None;
     // Every conclusion cited in this run, including by a card a later call replaced: what it supported may still be staged.
     private readonly HashSet<string> _cited = new(StringComparer.Ordinal);
 
@@ -42,6 +43,9 @@ public sealed class DreamStagedChanges
 
     /// <summary>How many entries of the card the run started from the staged card leaves out or changes.</summary>
     public int CardEntriesRemoved { get; private set; }
+
+    /// <summary>How many of <see cref="CardEntriesRemoved"/> had lost their evidence.</summary>
+    public int CardEntriesRemovedForLostEvidence { get; internal set; }
 
     /// <summary>The conclusions the run listed as justifying those removals; none for a removal that needs no list.</summary>
     public IReadOnlyList<string> CardRemovalSourceIds { get; internal set; } = [];
@@ -121,18 +125,23 @@ public sealed class DreamStagedChanges
             [.. _created], [.. _tombstones], CardEntries, expectedCardUpdatedAt, phase, [.. partialReasons], complete)
         {
             CardSourceIds = [.. _cardSourceIds],
+            CardEntrySources = _cardEntrySources,
         };
     }
 
     /// <summary>
     /// Replaces the staged card with <paramref name="entries"/>, and cites <paramref name="sourceIds"/>, the conclusions its
-    /// entries rest on; a later call replaces the card again.
+    /// entries newly rest on; <paramref name="entrySources"/> says which entry rests on which. A later call replaces the card
+    /// again.
     /// </summary>
     /// <exception cref="ArgumentException">
     /// <paramref name="entries"/> breaks <see cref="PeerCardPolicy"/>, or a source is staged for deletion. Nothing is staged.
     /// </exception>
     public void SetCard(
-        IReadOnlyList<string> entries, IReadOnlyCollection<string> sourceIds, IReadOnlyList<string>? existing = null)
+        IReadOnlyList<string> entries,
+        IReadOnlyCollection<string> sourceIds,
+        IReadOnlyList<string>? existing = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? entrySources = null)
     {
         ArgumentNullException.ThrowIfNull(entries);
         ArgumentNullException.ThrowIfNull(sourceIds);
@@ -145,6 +154,8 @@ public sealed class DreamStagedChanges
         CardEntries = [.. entries];
         CardEntriesRemoved = existing?.Distinct(StringComparer.Ordinal).Count(entry => !entries.Contains(entry, StringComparer.Ordinal)) ?? 0;
         CardRemovalSourceIds = [];
+        CardEntriesRemovedForLostEvidence = 0;
+        _cardEntrySources = entrySources ?? CardProvenance.None;
         _cardSourceIds = [.. sourceIds.Distinct(StringComparer.Ordinal)];
         _cited.UnionWith(sourceIds);
     }

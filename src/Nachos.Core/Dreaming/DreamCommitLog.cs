@@ -29,17 +29,12 @@ internal static partial class DreamCommitLog
         {
             LogCardWritten(
                 logger, request.Type, request.WorkspaceName, request.ObserverName, request.ObservedName, entries.Count,
-                staged.CardEntriesRemoved, staged.CardRemovalSourceIds);
+                staged.CardEntriesRemoved, staged.CardEntriesRemovedForLostEvidence, staged.CardRemovalSourceIds);
         }
 
         if (result.CardCleared)
         {
             LogCardCleared(logger, request.WorkspaceName, request.ObserverName, request.ObservedName);
-        }
-
-        if (result.CardKept)
-        {
-            LogCardKept(logger, request.WorkspaceName, request.ObserverName, request.ObservedName);
         }
 
         foreach (var (id, replacedBy) in result.Applied)
@@ -52,9 +47,9 @@ internal static partial class DreamCommitLog
     private static partial void LogCounts(
         ILogger logger, DreamType type, string workspace, string observer, string observed, int created, int tombstoned, int dropped);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Dream {Type} of {Workspace} ({Observer}, {Observed}) wrote the card: {Entries} entries, {Removed} removed, justified by {ConclusionIds}.")]
+    [LoggerMessage(Level = LogLevel.Information, Message = "Dream {Type} of {Workspace} ({Observer}, {Observed}) wrote the card: {Entries} entries, {Removed} removed ({LostEvidence} for lost evidence), justified by {ConclusionIds}.")]
     private static partial void LogCardWritten(
-        ILogger logger, DreamType type, string workspace, string observer, string observed, int entries, int removed, IReadOnlyList<string> conclusionIds);
+        ILogger logger, DreamType type, string workspace, string observer, string observed, int entries, int removed, int lostEvidence, IReadOnlyList<string> conclusionIds);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Dream {Type} of {Workspace} ({Observer}, {Observed}) was discarded: the resource is being deleted.")]
     private static partial void LogDiscarded(ILogger logger, DreamType type, string workspace, string observer, string observed);
@@ -62,9 +57,6 @@ internal static partial class DreamCommitLog
     [LoggerMessage(Level = LogLevel.Information, Message = "Dream {Type} of {Workspace} tombstoned conclusion {ConclusionId}, replaced by {ReplacementId}.")]
     private static partial void LogTombstone(ILogger logger, DreamType type, string workspace, string conclusionId, string replacementId);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "The card refresh after a deletion in {Workspace} ({Observer}, {Observed}) gave up: the card was cleared and one fresh refresh queued.")]
+    [LoggerMessage(Level = LogLevel.Error, Message = "The card refresh after a deletion in {Workspace} ({Observer}, {Observed}) gave up: the entries that lost evidence were dropped and one fresh refresh queued.")]
     private static partial void LogCardCleared(ILogger logger, string workspace, string observer, string observed);
-
-    [LoggerMessage(Level = LogLevel.Error, Message = "The card refresh after a deletion in {Workspace} ({Observer}, {Observed}) gave up: the card written through the API meanwhile was kept. Check that it does not repeat a deleted fact.")]
-    private static partial void LogCardKept(ILogger logger, string workspace, string observer, string observed);
 }

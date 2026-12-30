@@ -62,7 +62,6 @@ public static class DreamOutcomes
         DreamPartialReason.InvalidReference => "invalid_reference",
         DreamPartialReason.InputBudget => "input_budget",
         DreamPartialReason.CardCleared => "card_cleared",
-        DreamPartialReason.CardKept => "card_kept",
         _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, "Unknown partial reason."),
     };
 

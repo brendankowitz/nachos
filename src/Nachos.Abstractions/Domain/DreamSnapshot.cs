@@ -17,4 +17,7 @@ public sealed record DreamSnapshot(
     /// A later manual request changes the item's trigger and not this.
     /// </summary>
     public bool CoversDeletion { get; init; }
+
+    /// <summary>The entries of <see cref="Card"/> with a source that is no longer live, as of this begin.</summary>
+    public IReadOnlyList<string> CardEntriesLostEvidence { get; init; } = [];
 }

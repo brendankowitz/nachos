@@ -222,18 +222,23 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   `RELATIONSHIP:` or `INSTRUCTION:`. The tool takes the whole proposed list as `{text, source_ids}`
   entries, with 1 to 10 conclusion IDs per entry. An `omni` specialist can send `source_ids: []`
   for text unchanged from its starting card; induction starts from the card returned by
-  deduction's commit, and so can a manual card refresh. A card refresh caused by a deletion needs
-  sources for every entry it includes, even unchanged ones. An entry that stays unchanged may keep
+  deduction's commit, and so can a manual card refresh. An entry that stays unchanged may keep
   any form (a card written through the API may have no category, or more than 40 entries; it can
   keep its size or shrink, not grow). One conclusion justifies removing at most
   `Dream:MaxTargetsPerReplacement` (3) entries in a run, and a run removes or changes at most
-  `Dream:MaxCardRemovalsPerRun` (10) entries in total. A card refresh caused by a deletion, and a
-  rebuild, are not held to these limits. An entry that a dream leaves out or changes must also be listed in the tool's `removed`
-  field, with the conclusions that contradict or supersede it; only a card refresh caused by a
-  deletion may drop entries without that, and an `omni` specialist cannot empty a card that has
-  entries. The stored card is still a list of strings, and `PUT .../card` is unchanged. A dream
+  `Dream:MaxCardRemovalsPerRun` (10) entries in total. The totals are counted per run: a run that
+  loses its lease and starts again starts them again, so one dream can remove at most 20. An entry
+  that a dream leaves out or changes must also be listed in the tool's `removed` field, with the
+  conclusions that contradict or supersede it, and an `omni` specialist cannot empty a card that
+  has entries. A rebuild starts from no card, so none of these limits hold it. The stored card is
+  still a list of strings, and `PUT .../card` is unchanged. A dream
   writes the card only if its last-update time still matches, so a concurrent write is normally
   detected (a write in the very same clock tick cannot be told apart).
+- **What each entry rests on** is stored beside the card: the conclusions a dream cited for the
+  entry, matched by its exact text. An entry whose text does not change keeps them exactly,
+  whatever a later run sends; `PUT .../card` keeps them for unchanged text and records none for
+  other entries. When a dream supersedes a conclusion, the entries that rested on it rest on the
+  replacement.
 - **Sources for new conclusions** are checked when the tool runs: each source must belong to
   the dream's own collection and be live and visible to the observer. The commit checks again
   that every cited source is still live.
@@ -258,7 +263,7 @@ canonical text and in telemetry.
 | Outcome | Meaning |
 | --- | --- |
 | `succeeded` | The dream finished without a partial reason (two specialists for `omni`, one for `card_refresh`). |
-| `partially_succeeded` | One specialist failed, a commit dropped a row, or a specialist ran out of `Dream:MaxInputTokens` (logged as a warning). The reasons are `card_conflict`, `card_cleared`, `card_kept`, `deduction_failed`, `induction_failed`, `input_budget`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
+| `partially_succeeded` | One specialist failed, a commit dropped a row, or a specialist ran out of `Dream:MaxInputTokens` (logged as a warning). The reasons are `card_conflict`, `card_cleared`, `deduction_failed`, `induction_failed`, `input_budget`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
 | `deleted` | The resource was deleted first (`resource_deleted`, `superseded_by_workspace_deletion`). |
 | `failed` | Dead-lettered after repeated failures. |
 
@@ -300,13 +305,22 @@ Deletion keeps dreamed conclusions honest.
 - The affected pairs include the pair that owned a conclusion that was removed. A **session
   purge** refreshes the pairs whose own conclusions it removed, even when nothing depended on
   them. A direct `DELETE .../conclusions/{id}` refreshes its own pair too.
+- A card entry **lost its evidence** when any conclusion it rests on has been deleted, directly,
+  by a session purge or by the cascade above. A card refresh caused by a deletion is told which
+  entries those are: each must be cited again with live conclusions or left out, without `removed`
+  and outside both removal limits. Every other entry follows the ordinary rules, so it may stay
+  as it is, and removing or changing it needs evidence.
+- **Entries your application wrote stay.** An entry written with `PUT .../card`, including one the
+  application read, reworded and sent back, has no recorded source, so a deletion does not remove
+  it. Your application must remove such text itself. Cards written before sources were recorded
+  count as written by the application. Supersession is followed, but only so far: if a dream
+  replaced conclusion A with B and B is later deleted, the entries that rested on A have lost
+  their evidence.
 - Deletion does not erase peer card entries by itself; only a refresh that may write the card can
-  change them. The exception is a refresh whose card write is refused four times in a row: the card
-  is then emptied and one fresh refresh queued (`card_cleared`), unless it was written with
-  `PUT .../card` after that last run read it, which is kept (`card_kept`; check that it does not
-  repeat a deleted fact). Both are logged as errors. In the rare case that `PUT .../card`
-  and then an `omni` dream both write the card during that last run, it is cleared. A refresh that is dead-lettered leaves the card
-  as it was. When the workspace's `peer_card.create` is `false`, the queued refresh ends as
+  change them. The exception is a refresh whose card write is refused four times in a row: the
+  entries that lost evidence are then removed, the others kept, and one fresh refresh queued
+  (`card_cleared`, logged as an error). A refresh that is dead-lettered leaves the card as it was.
+  When the workspace's `peer_card.create` is `false`, the queued refresh ends as
   `cancelled_disabled`, so an entry learned from deleted content stays until you edit the card with
   `PUT .../card`, or card creation is enabled again and a later dream updates it.
 - A purge never fails because its workspace is being deleted: it skips the refresh.

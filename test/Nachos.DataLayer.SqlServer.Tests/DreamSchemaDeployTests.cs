@@ -1,3 +1,4 @@
+using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Schema;
 using Shouldly;
 using static Nachos.DataLayer.SqlServer.Tests.SchemaTestSql;
@@ -29,6 +30,34 @@ public sealed class DreamSchemaDeployTests(SqlServerFixture fixture)
 
         applied.Applied.ShouldBeTrue();
         (await ScalarAsync<int>(connectionString, IndexCount)).ShouldBe(1);
+        (await deployer.ReportAsync(default)).HasPendingChanges.ShouldBeFalse();
+    }
+
+    private const string ColumnCount =
+        "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.PeerCards') AND name = N'EntrySources'";
+
+    [Fact]
+    public async Task TheCardSourcesColumnIsAutoSafeOverTheSchemaWithoutIt()
+    {
+        var database = await SqlTestDatabase.CreateAsync(fixture);
+        var connectionString = database.ConnectionString;
+        var store = database.CreateStore(TimeProvider.System);
+        await store.Workspaces.GetOrCreateAsync("w", null, null, default);
+        await store.Peers.GetOrCreateAsync("w", "p", null, null, default);
+        await store.PeerCards.SetAsync("w", "p", "p", ["IDENTITY: Al"], PeerCardAuthor.Api, default);
+        // The previous schema: the column is the table's last, so dropping it restores that shape, with a card in it.
+        await ExecuteAsync(connectionString, "ALTER TABLE [dbo].[PeerCards] DROP COLUMN [EntrySources];");
+        var deployer = Deployer(connectionString);
+
+        var report = await deployer.ReportAsync(default);
+        report.HasPendingChanges.ShouldBeTrue();
+        report.Classification.ShouldBe(DeployClassification.AutoSafe, string.Join(' ', report.Reasons));
+
+        var applied = await deployer.DeployAsync(DeployApproval.OperatorReviewed, allowDataLoss: false, adoptUnstamped: false, default);
+
+        applied.Applied.ShouldBeTrue();
+        (await ScalarAsync<int>(connectionString, ColumnCount)).ShouldBe(1);
+        (await ScalarAsync<int>(connectionString, "SELECT COUNT(*) FROM dbo.PeerCards WHERE EntrySources IS NULL")).ShouldBe(1);
         (await deployer.ReportAsync(default)).HasPendingChanges.ShouldBeFalse();
     }
 }

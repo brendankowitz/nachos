@@ -47,7 +47,11 @@ public sealed partial class CardRefreshDream : IDreamRun
         var (lease, request, snapshot) = context;
         var card = snapshot.Card;
         // The agent reads as the observer (M4 D8): the observer's own memory, unrestricted by any caller's policy.
-        var staged = await _specialist.RunAsync(new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted) { CoversDeletion = snapshot.CoversDeletion }, ct)
+        var staged = await _specialist.RunAsync(new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted) 
+            {
+                CoversDeletion = snapshot.CoversDeletion,
+                CardEntriesLostEvidence = snapshot.CardEntriesLostEvidence,
+            }, ct)
             .ConfigureAwait(false);
         if (staged.InputExhausted)
         {
