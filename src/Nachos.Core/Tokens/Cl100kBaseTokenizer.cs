@@ -149,22 +149,27 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
     {
         work.ThrowIfCancelled();
         var merger = new BytePairMerger(_ranks, work);
+        var count = 0;
         if (!considerPreTokenization)
         {
-            return text.IsEmpty ? 0 : EncodePiece(text, 0, merger, tokens);
+            count = text.IsEmpty ? 0 : EncodePiece(text, 0, merger, tokens, work);
         }
-
-        var count = 0;
-        foreach (var piece in _pieces.EnumerateMatches(text))
+        else
         {
-            work.Step();
-            count += EncodePiece(text.Slice(piece.Index, piece.Length), piece.Index, merger, tokens);
+            foreach (var piece in _pieces.EnumerateMatches(text))
+            {
+                work.Step();
+                count += EncodePiece(text.Slice(piece.Index, piece.Length), piece.Index, merger, tokens, work);
+            }
         }
 
+        // Cancelled during the last stretch is cancelled too.
+        work.ThrowIfCancelled();
         return count;
     }
 
-    private int EncodePiece(ReadOnlySpan<char> piece, int start, BytePairMerger merger, List<EncodedToken>? tokens)
+    private int EncodePiece(
+        ReadOnlySpan<char> piece, int start, BytePairMerger merger, List<EncodedToken>? tokens, TokenizerWork work)
     {
         var bytes = ArrayPool<byte>.Shared.Rent(piece.Length * 3);
         // For each byte, the first and the last-but-one index of the character it belongs to.
@@ -175,6 +180,7 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
             var length = 0;
             for (var i = 0; i < piece.Length;)
             {
+                work.Step();
                 int written;
                 if (Rune.DecodeFromUtf16(piece[i..], out var rune, out var chars) == OperationStatus.Done)
                 {
@@ -211,6 +217,7 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
             var at = 0;
             foreach (var id in ids)
             {
+                work.Step();
                 var end = at + _ranks.Length(id);
                 var range = new Range(from![at], to![end - 1]);
                 tokens.Add(new EncodedToken(id, piece[(range.Start.Value - start)..(range.End.Value - start)].ToString(), range));

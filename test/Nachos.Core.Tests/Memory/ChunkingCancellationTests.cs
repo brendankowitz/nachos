@@ -81,6 +81,60 @@ public sealed class ChunkingCancellationTests
     }
 
     [Fact]
+    public void Chunk_CancelledWhileAHostsTokenizerCounts_ReturnsNothing()
+    {
+        using var cancel = new CancellationTokenSource();
+        var tokenizer = new LetterTokenizer { WhenCounting = () => { }, WhenMeasuring = cancel.Cancel };
+        var chunker = new MessageChunker(new EmbeddingChunking(tokenizer, 512), 512);
+
+        // The content fits one chunk, so nothing after the count would look.
+        Should.Throw<OperationCanceledException>(() => chunker.Chunk("tea", cancel.Token));
+    }
+
+    // The third piece of work is the first chunk's own count, after the whole text's count and tokens.
+    [Fact]
+    public void Chunk_CancelledWhileAChunkIsCounted_CutsNothing()
+    {
+        using var cancel = new CancellationTokenSource();
+        var works = 0;
+        var chunker = new MessageChunker(new EmbeddingChunking(Cl100kBaseTokenizer.Instance, 512), 512)
+        {
+            NewWork = ct => ++works == 3
+                ? new TokenizerWork(ct) { Checkpoint = cancel.Cancel }
+                : new TokenizerWork(ct),
+        };
+        string? first = null;
+
+        Should.Throw<OperationCanceledException>(
+            () => first = chunker.FirstChunk(string.Concat(Enumerable.Repeat("tea ", 1_000)), cancel.Token));
+
+        first.ShouldBeNull();
+        works.ShouldBe(3);
+    }
+
+    // "hello" is one token, which the merger finds without a step: the steps are the piece, its five characters and,
+    // when tokens are built, that token. The last check is after all of it.
+    [Fact]
+    public void APiece_LooksForCancellationWhileItIsConvertedAndBuilt_AndAfterwards()
+    {
+        var counted = new TokenizerWork();
+        var built = new TokenizerWork();
+        using var cancel = new CancellationTokenSource();
+        var checks = 0;
+        var last = new TokenizerWork(cancel.Token)
+        {
+            Checkpoint = () => { if (++checks == 2) cancel.Cancel(); },
+        };
+
+        Cl100kBaseTokenizer.Instance.Count("hello", counted).ShouldBe(1);
+        Cl100kBaseTokenizer.Instance.Tokens("hello", built);
+
+        counted.Steps.ShouldBe(6);
+        built.Steps.ShouldBe(7);
+        Should.Throw<OperationCanceledException>(() => Cl100kBaseTokenizer.Instance.Count("hello", last));
+    }
+
+    [Fact]
     public void Chunk_WithACancelledToken_DoesNotTokenize()
     {
         var tokenizer = new SpyTokenizer();
@@ -128,6 +182,9 @@ public sealed class ChunkingCancellationTests
 
         public int Counts { get; private set; }
 
+        // Runs when the whole text is counted.
+        public Action? WhenMeasuring { get; init; }
+
         protected override EncodeResults<EncodedToken> EncodeToTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings)
         {
             var source = text ?? textSpan.ToString();
@@ -150,6 +207,7 @@ public sealed class ChunkingCancellationTests
             string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings, bool fromEnd, out string? normalizedText,
             out int tokenCount)
         {
+            WhenMeasuring?.Invoke();
             normalizedText = null;
             tokenCount = text?.Length ?? textSpan.Length;
             return tokenCount;
