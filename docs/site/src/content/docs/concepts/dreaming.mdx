@@ -172,7 +172,7 @@ Honcho's public page lists only `204` and `422` for this route. The `404` and `4
 Nachos's conventions for every other workspace route, so they are deliberate additions.
 
 :::note
-There is no dream history. `POST /v3/workspaces/{id}/dreams/list` and
+No route reads dream history. `POST /v3/workspaces/{id}/dreams/list` and
 `GET /v3/workspaces/{id}/dreams/{run_id}` answer `501`, and
 `GET /v3/workspaces/{id}/jobs` lists **deletion jobs only**: a dream never appears there.
 The outcome of a dream is visible in telemetry and in the worker's logs, and a delayed or running
@@ -274,6 +274,24 @@ If both specialists of an `omni` dream fail, the item is retried like any other 
 eventually dead-lettered. A phase that already committed is not run again after a retry.
 Contention in the store releases the item without using an attempt.
 
+### What a dream records
+
+A dream that changes something leaves one **run** in the database: its pair, type and trigger, when
+it began, and, once it finishes, when and with which of the first two outcomes above. Both phases
+of an `omni` dream, and a retry after a lost lease, belong to the same run. A dream that is
+cancelled or dead-lettered after its first commit keeps its run, without an end. A dream that
+changes nothing leaves none.
+
+Each conclusion a run created or deleted points at it. A deleted one also says what replaced it and
+why: `outdated` or `superseded` as the specialist gave it, or unsupported when it lost its last
+source to the run's deletions, whichever pair it belongs to. The tombstone is purged like any other.
+
+A run that changed the peer card keeps a copy of its entries and their sources from before its first
+change and after its latest. It keeps **no copy** when it covers a deletion, when an entry it
+found had lost its evidence, or when someone else wrote the card between two of its changes.
+
+Runs are internal: no API route returns them. They are removed with their workspace.
+
 ## What chat sees
 
 The dialectic's [prefetch](/nachos/concepts/dialectic-chat/) reads the peer's explicit conclusions
@@ -324,6 +342,9 @@ Deletion keeps dreamed conclusions honest.
   refresh the deletion caused can finish without its model writing the card at all, which leaves
   every entry as it was. In both cases, read the card after deleting and remove such text with
   `PUT .../card`.
+- **A run's copy of the card stays too.** Deleting a conclusion or a session does not change the card
+  copies that earlier [dream runs](#what-a-dream-records) keep in the database. Deleting the
+  workspace removes them.
 - Deletion does not erase peer card entries by itself; only a refresh that may write the card can
   change them. The exception is a refresh whose card write is refused four times in a row: the
   entries that lost evidence are then removed, the others kept, and one fresh refresh queued

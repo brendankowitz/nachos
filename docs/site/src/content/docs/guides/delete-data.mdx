@@ -78,8 +78,8 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo -w "%{http_code}\n"
   same job.
 - The job supersedes the workspace's pending session jobs (they complete with
   `superseded_by_workspace_deletion`), then removes every session's data, the conclusions,
-  collections, peer cards, idempotency records, the workspace's grants and its peers, and finally
-  the workspace and its jobs.
+  the [dream runs](/nachos/concepts/dreaming/#what-a-dream-records), collections, peer cards,
+  idempotency records, the workspace's grants and its peers, and finally the workspace and its jobs.
 
 `DELETE /v3/workspaces/{id}/conclusions/{id}` is different: it tombstones one conclusion at once
 and answers `204`, then queues a delayed card refresh for its pair like the session job does. It
