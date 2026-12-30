@@ -76,7 +76,7 @@ observer could have seen (INV-2). When a dream is limited to one session, its `s
 `get_recent_conclusions` tools show only that session.
 
 Tombstones follow support, not pairs (INV-11). When a dream deletes a conclusion of its pair, a conclusion of another pair
-that rested only on it is tombstoned too.
+that rested only on it would be tombstoned too.
 
 - **Enforced by**
   - `src/Nachos.Core/Memory/ConclusionCollection.cs`: `Filter`
@@ -185,6 +185,17 @@ either.
   - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitWithLostLeaseWritesNothing`, `CommitOfItemPurgedUnderHeldLeaseThrowsLeaseLost`
 - **Providers:** Both.
 
+### INV-25: An omni dream commits its two phases separately: a committed phase is not run again after a retry, and one failing specialist does not undo the other.
+
+The phases are deduction and induction. A phase whose specialist fails commits nothing. When only one fails, the dream
+completes and reports which one. When both fail, the queue retries the dream.
+
+- **Enforced by**
+  - `src/Nachos.Core/Dreaming/OmniDream.cs`: `RunAsync`
+- **Proved by**
+  - `test/Nachos.Core.Tests/Dreaming/OmniHandlerTests.cs`: `OneSpecialistFailingIsPartiallySucceeded`, `BothSpecialistsFailingFailsTheItem`, `RetryAfterLeaseLossSkipsCommittedDeduction`, `TransientFailureInInductionDoesNotRerunDeduction`
+- **Providers:** In-memory.
+
 ## Deletion
 
 ### INV-10: Once a session or workspace is marked for deletion, new API writes to it are refused, and late derivation, summary and session-scoped dream results are discarded.
@@ -242,7 +253,8 @@ The card write of that refresh is refused when the card changed meanwhile, or wh
 refresh is then queued again, at most three times (`DreamCommit.MaxCardConflictRequeues`). When the write of the last one is
 refused too, the store removes, without the model, only the entries whose recorded sources include a deleted conclusion. It
 keeps the others, queues one new refresh and reports the reason `card_cleared`. If no entry lost a source, the card stays as
-it is and nothing is queued. An entry written through the API has no recorded source, so this never removes it.
+it is and nothing is queued. An entry that the API added or changed has no recorded source, so this never removes it. An API
+write keeps the sources of the entries it leaves unchanged.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDeletionStore.cs`: `PurgeBatchAsync`, whose only step on `PeerCards` is in the workspace purge
@@ -251,11 +263,13 @@ it is and nothing is queued. An entry written through the API has no recorded so
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryConclusionStore.cs`: `TombstoneAsync`, `CascadeAndRefresh`
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `RefusedDeletionRefreshAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `RefusedDeletionRefresh`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlPeerCardStore.cs`: `SetAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryPeerCardStore.cs`: `SetAsync`
   - `src/Nachos.Abstractions/Domain/CardProvenance.cs`: `Lost`, `Merge`, `Supersede`, `Retain`
 - **Proved by**
   - `test/Nachos.Testing/DeletionContractTests.cs`: `PurgeEnqueuesOneDelayedCardRefreshPerPair`, `DirectTombstoneCascadesAndEnqueuesRefresh`
   - `test/Nachos.Core.Tests/Dreaming/PeerCardCreateTests.cs`: `CardRefreshWithoutCreateIsCancelledDisabled`
-  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `DeletionRefreshWithCardConflictIsRequeuedUpToTheLimit`, `ExhaustedDeletionRefreshDropsOnlyTheEntriesThatLostEvidence`, `ExhaustedDeletionRefreshKeepsACardTheApiWrote`, `ASupersededSourceMovesToItsReplacement`
+  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `DeletionRefreshWithCardConflictIsRequeuedUpToTheLimit`, `ExhaustedDeletionRefreshDropsOnlyTheEntriesThatLostEvidence`, `ExhaustedDeletionRefreshKeepsACardTheApiWrote`, `PutKeepsTheSourcesOfTheEntriesItLeavesUnchanged`, `ASupersededSourceMovesToItsReplacement`
 - **Providers:** Both for the queued refresh and the refused card write. In-memory for the cancelled refresh.
 - **Limit:** the tests do not check the card right after a session purge or a conclusion delete. No test covers this
   directly.
@@ -296,22 +310,27 @@ that the schema does not define in place.
   - `test/Nachos.DataLayer.SqlServer.Tests/DeployReportClassifierTests.cs`: `DropOrRebuildWithoutAlerts_IsUnsafe`, `DataIssueAlert_IsUnsafe`, `UnknownOperationWithoutAlerts_IsUnclassifiable`
 - **Proved by, with a database**
   - `test/Nachos.DataLayer.SqlServer.Tests/SchemaDeployerTests.cs`: `UnsafeDiff_Refused`, `AddNullableColumn_IsAutoSafe_AndApplied`, `OperatorReviewed_UnsafeDiff_StillBlocksDataLoss_UnlessAllowed`, `AheadDatabase_NeverDowngraded`
+  - `test/Nachos.DataLayer.SqlServer.Tests/SchemaDeployerFullTextTests.cs`: `OperatorReviewedDeploy_KeepsTheFullTextIndex`, `AdditiveUpgrade_WithTheFullTextIndex_IsAutoSafeAndKeepsIt`, `ReviewedDeploy_RepairsDrift_AndLeavesIndexesTheSchemaDoesNotDefine`
 - **Providers:** SQL Server.
 
 ## Budgets and limits
 
-### INV-16: A session context never holds more content tokens than requested, a chat request that cannot fit its input budget fails before any model call, and a dream charges what it sends to its own input budget.
+### INV-16: A session context never holds more content tokens than requested, a chat request that cannot fit its input budget fails before any model call, and each specialist of a dream charges what it sends to an input budget of its own.
 
 - **Enforced by**
   - `src/Nachos.Core/Context/SessionContextService.cs`: `GetContextAsync`, `Enforce`
   - `src/Nachos.Core/Context/ContextBudget.cs`: `TryReserve`
   - `src/Nachos.Core/Dialectic/InputBudget.cs`: `TryCharge`
   - `src/Nachos.Core/Dreaming/DreamAgentLoop.cs`: `RunAsync`, `RunRoundAsync`
+  - `src/Nachos.Core/Dreaming/DeductionSpecialist.cs`: `RunAsync`
+  - `src/Nachos.Core/Dreaming/InductionSpecialist.cs`: `RunAsync`
+  - `src/Nachos.Core/Dreaming/CardRefreshSpecialist.cs`: `RunAsync`
 - **Proved by**
   - `test/Nachos.Core.Tests/Context/SessionContextBudgetTests.cs`: `NeverExceedsBudget`, `NeverExceedsBudget_RegisteredCounter`, `FinalGuard_CounterThatDisagreesWithItself_StillWithinBudget_AndLogs`
   - `test/Nachos.Core.Tests/Dialectic/DialecticBudgetTests.cs`: `FixedPartTooLarge_422_NoModelCall`, `BudgetExhaustion_EndsLoop`
   - `test/Nachos.Core.Tests/Dreaming/DreamAgentLoopTests.cs`: `ChargesInputBudget`
 - **Providers:** In-memory.
+- **Limit:** the tests do not check that the specialists of one dream have separate budgets. No test covers this directly.
 
 ### INV-17: The size limits on messages, queries, peer cards, custom instructions and chat allowlists are checked before the costly work that follows them.
 
@@ -326,11 +345,11 @@ that the schema does not define in place.
 | One custom instruction | 8 characters for each token of `Deriver:MaxCustomInstructionsTokens` | Counting its tokens |
 | Distinct custom instructions of one request | 100,000 characters in all | Counting their tokens |
 
-A session context also takes only the leading entries of a stored card that fit the card limits, because a card stored before
-the limits, or by another writer, can be larger.
+A session context and chat also take only the leading entries of a stored card that fit the card limits, because a card stored
+before the limits, or by another writer, can be larger.
 
 - **Enforced by**
-  - `src/Nachos.Core/Validation/InputLimits.cs`: `InputLimits`, the values for queries, cards and instructions
+  - `src/Nachos.Core/Validation/InputLimits.cs`: `InputLimits`, the values for queries, cards and instructions, and `LeadingCardEntries`
   - `src/Nachos.Core/Validation/RequestValidator.cs`: `ValidateMessages`, `ValidateInstructions`
   - `src/Nachos.Core/NachosService.Memory.cs`: `CheckQueryLength`, `ValidateCardSize`
   - `src/Nachos.Core/Dialectic/DialecticRequestReader.cs`: `CheckQuery`
@@ -338,10 +357,11 @@ the limits, or by another writer, can be larger.
 - **Proved by**
   - `test/Nachos.Core.Tests/MessageServiceTests.cs`: `BatchAndContentAndInstructionBudgets_AreCheckedBeforeAppend`, `InvalidEnvelopeShape_HasNoAppend`
   - `test/Nachos.Core.Tests/InputLimitTests.cs`: `QueryOverTheLimit_IsRefusedUntokenized`, `CardOverALimit_IsRefused`, `SessionContext_UsesOnlyTheLeadingEntriesThatFit_AndCountsNoOther`, `Instructions_AreRefusedOverTheCharacterLimit_Uncounted`, `DistinctInstructions_OfARequest_HaveATotalLimit`
+  - `test/Nachos.Core.Tests/Dialectic/DialecticBudgetTests.cs`: `StoredCardOverTheLimits_OnlyItsLeadingEntriesAreSentOrCounted`
   - `test/Nachos.Core.Tests/Dialectic/DialecticRequestReaderTests.cs`: `QueryBounds_422`
   - `test/Nachos.Api.Tests/Auth/ScopeMatrixTests.cs`: `Chat_PeerKey_Over100DuplicateEntries_422BeforeMembership`
-- **Providers:** In-memory for the allowlist test and `InputLimitTests`. None for the others, which use test doubles or no
-  store.
+- **Providers:** In-memory for the allowlist test, `DialecticBudgetTests` and `InputLimitTests`. None for the others, which
+  use test doubles or no store.
 - **Limit:** the tests do not check that the message count and content limits run before token counting, or the chat query
   limit before the model request. No test covers this directly.
 
@@ -376,13 +396,19 @@ conclusions of its own pair that its visibility policy shows, and can call only 
 
 A dream can delete a conclusion only when all of this holds:
 
-- A read tool of the same run showed the whole conclusion to the model, and its text has not changed since.
+- A read tool of the same specialist showed the whole conclusion to the model in an earlier round, and its text has not
+  changed since. A read in the same reply as the deletion does not count.
 - Another conclusion replaces it. That one is live, explicit, has no sources of its own, is newer, and is not itself being
   deleted in the run.
 - The run does not cite the conclusion in any other role.
 
-A new or changed card entry, and the removal of an entry, also need such an explicit conclusion as evidence. An omni dream
-cannot empty a card that has entries. These caps limit what one run can undo:
+A new or changed card entry also needs a live, explicit conclusion without sources of its own as evidence, and so does the
+removal of an entry. Two removals need none: a card refresh that follows a deletion may drop the entries that lost their
+evidence, and a rebuild starts from an empty card. An omni dream cannot empty a card that has entries. An omni dream gets
+no card tool when `peer_card.create` is `false`.
+
+These caps limit what one run can undo. A retry of the dream is a new run and starts counting again, so one dream can remove
+at most twice the card total:
 
 | Option | Default | Limits |
 |---|---|---|
@@ -390,37 +416,44 @@ cannot empty a card that has entries. These caps limit what one run can undo:
 | `Dream:MaxTargetsPerReplacement` | 3 | Conclusions one replacement may replace, and card entries one conclusion may justify removing |
 | `Dream:MaxCardRemovalsPerRun` | 10 | Card entries one run may remove or change; the two specialists of an omni dream share it |
 
-A card refresh that follows a deletion may drop the entries that lost their evidence outside the card caps. A rebuild
-starts from an empty card, so the card caps do not apply to it. The commit checks again, in its own transaction, that
+The card caps do not count the two removals that need no evidence. The commit checks again, in its own transaction, that
 each replacement and each cited card source is still live and that each target's text is unchanged. It skips a deletion
 that fails this check, and it writes the card whole or not at all.
+
+A dream never overwrites a card that changed after the dream read it. The commit writes the card only when the stored
+`UpdatedAt` is the one the dream read, and otherwise reports the reason `card_conflict`. Every card write moves `UpdatedAt`
+forward, even when the clock has not advanced.
 
 - **Enforced by**
   - `src/Nachos.Core/Deriver/DeriverService.cs`: `Validate`, `BuildChangesAsync`
   - `src/Nachos.Core/Dreaming/DreamToolset.cs`: `For`
   - `src/Nachos.Core/Dreaming/DreamAgentLoop.cs`: `RunRoundAsync`
+  - `src/Nachos.Core/Dreaming/OmniDream.cs`: `RunAsync`
   - `src/Nachos.Core/Dreaming/Tools/CreateDeductiveConclusionsTool.cs`: `CreateDeductiveConclusionsTool`
   - `src/Nachos.Core/Dreaming/Tools/CreateInductiveConclusionsTool.cs`: `CreateInductiveConclusionsTool`
   - `src/Nachos.Core/Dreaming/Tools/DeleteConclusionsTool.cs`: `DeleteConclusionsTool`
   - `src/Nachos.Core/Dreaming/Tools/UpdatePeerCardTool.cs`: `UpdatePeerCardTool`
   - `src/Nachos.Core/Dreaming/DreamStagedChanges.cs`: `Tombstone`, `SetCard`
-  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `TombstoneAsync`, `AreLiveAsync`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `TombstoneAsync`, `AreLiveAsync`, `TrySetCardAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `Apply`
+  - `src/Nachos.Abstractions/Domain/PeerCardRecord.cs`: `NextUpdatedAt`
 - **Proved by**
   - `test/Nachos.Core.Tests/Deriver/DeriverTests.cs`: `InvalidSourceIds_FactDropped`, `FactReachesOnlyObserversOfEverySourceMessage`
   - `test/Nachos.Core.Tests/Dreaming/DreamMutationToolTests.cs`: `DeductiveRequiresExistingSource`, `SourcesFromAnotherCollectionAreRejected`, `TombstonedSourcesAreRejected`, `EachAgentIsOfferedExactlyItsTools`, `DeleteOverCapIsRejected`
-  - `test/Nachos.Core.Tests/Dreaming/DreamEvidenceToolTests.cs`: `DeletingAConclusionTheRunNeverReadIsRejected`, `AConclusionReadOnlyInPartCannotBeDeleted`, `DeletionWithoutValidReplacementIsRejected`, `OneReplacementSupersedesAtMostTheConfiguredTargetsAcrossTheRun`, `RemovingACardEntryNeedsTheConclusionThatReplacesIt`, `OneConclusionJustifiesAtMostTheConfiguredCardRemovals`, `OneRunRemovesAtMostTheConfiguredNumberOfCardEntries`, `OmniDreamCannotEmptyACardThatHasEntries`
+  - `test/Nachos.Core.Tests/Dreaming/DreamEvidenceToolTests.cs`: `DeletingAConclusionTheRunNeverReadIsRejected`, `AConclusionReadOnlyInPartCannotBeDeleted`, `DeletionWithoutValidReplacementIsRejected`, `OneReplacementSupersedesAtMostTheConfiguredTargetsAcrossTheRun`, `RemovingACardEntryNeedsTheConclusionThatReplacesIt`, `OneConclusionJustifiesAtMostTheConfiguredCardRemovals`, `OneRunRemovesAtMostTheConfiguredNumberOfCardEntries`, `OmniDreamCannotEmptyACardThatHasEntries`, `SourceOfAStagedConclusionCannotBeDeletedNorADeletedOneCited`
+  - `test/Nachos.Core.Tests/Dreaming/DreamAgentLoopTests.cs`: `AReadAndADeleteInOneReplyDoNotCountAsRead`
+  - `test/Nachos.Core.Tests/Dreaming/OmniHandlerTests.cs`: `CardConflictIsPartiallySucceeded`
   - `test/Nachos.Core.Tests/Dreaming/DreamEvidenceHandlerTests.cs`: `TheRemovalCapCoversBothOmniSpecialists`, `TheTotalRemovalCapCoversBothOmniSpecialists`, `ACoveringRefreshDropsAnyNumberOfEntriesThatLostEvidence`
   - `test/Nachos.Core.Tests/Dreaming/CardRefreshHandlerTests.cs`: `AConclusionChangedSinceTheModelReadItCannotBeDeleted`
-  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitKeepsATargetEnrichedSinceItsDeletionWasStaged`, `CommitSkipsATombstoneWhoseReplacementIsGone`, `CommitLeavesTheCardWhenASourceIsGone`
+  - `test/Nachos.Testing/DreamStoreContractTests.cs`: `CommitKeepsATargetEnrichedSinceItsDeletionWasStaged`, `CommitSkipsATombstoneWhoseReplacementIsGone`, `CommitLeavesTheCardWhenASourceIsGone`, `CardWriteWithStaleExpectedTimestampIsDropped`, `EveryCardWriteMovesUpdatedAtForward`, `CardWrittenWithoutTheClockAdvancingIsNotOverwrittenByADream`, `ClearingLostEntriesMovesUpdatedAtForward`
   - `test/Nachos.Core.Tests/Dreaming/PeerCardCreateTests.cs`: `OmniWithoutCreateOffersNoCardToolAndSucceeds`
 - **Providers:** Both for the commit checks. In-memory for the others.
 
 ### INV-23: One model reply runs at most the configured number of tool calls, none after a tool result was cut for the input budget, and none when the provider's content filter stopped the reply.
 
-A call that does not run gets a fixed error, so a dream stages nothing for it. A filtered reply that asks for tools ends the
-chat request or the dream specialist. The limits are `Dialectic:MaxToolCallsPerRound` and `Dream:MaxToolCallsPerRound`, both
-16 by default. See [ADR-0005](adr/adr-0005-nachos-owns-the-tool-loops.md).
+A call over the limit or after a cut result gets a fixed error, so a dream stages nothing for it. A filtered reply that asks
+for tools ends the chat request or the dream specialist. The limits are `Dialectic:MaxToolCallsPerRound` and
+`Dream:MaxToolCallsPerRound`, both 16 by default. See [ADR-0005](adr/adr-0005-nachos-owns-the-tool-loops.md).
 
 - **Enforced by**
   - `src/Nachos.Core/Dialectic/DialecticService.cs`: `RunToolLoopAsync`, `RunRoundAsync`
@@ -435,14 +468,18 @@ chat request or the dream specialist. The limits are `Dialectic:MaxToolCallsPerR
 ### INV-24: The evidence of a chat answer lists only conclusions and messages that were sent to the model.
 
 A row that a budget cut left out is not evidence. A round of tool calls that did not fit is dropped whole: its rows are left
-out, but the calls that ran are still listed.
+out, but the calls that ran are still listed. A chat that sent the model no conclusion, message or card answers with `null`
+content and makes no synthesis call.
 
 - **Enforced by**
-  - `src/Nachos.Core/Dialectic/EvidenceCollector.cs`: `CommitRound`, `DiscardRound`
+  - `src/Nachos.Core/Dialectic/DialecticService.cs`: `CountWhole`, `AnswerAsync`, `StreamAsync`
+  - `src/Nachos.Core/Dialectic/EvidenceCollector.cs`: `CommitRound`, `DiscardRound`, `ReadNothing`
   - `src/Nachos.Core/Dialectic/Tools/BoundDialecticTool.cs`: `BoundDialecticTool`
 - **Proved by**
   - `test/Nachos.Core.Tests/Dialectic/EvidenceCollectorTests.cs`: `DiscardedRound_KeepsExecutedCalls_DropsRows`
   - `test/Nachos.Core.Tests/Dialectic/DialecticBudgetTests.cs`: `Evidence_ExcludesUnsuppliedRows`, `RoundNotFitting_DroppedWhole`
+  - `test/Nachos.Core.Tests/Dialectic/SessionHistoryTests.cs`: `History_TrimmedWhole_OldestRemovedFirst`
+  - `test/Nachos.Core.Tests/Dialectic/DialecticVisibilityNegativeTests.cs`: `NothingRead_ContentNull_NoSynthesis`
 - **Providers:** In-memory.
 
 ## Errors and secrets
