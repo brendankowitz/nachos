@@ -20,8 +20,9 @@ using Shouldly;
 namespace Nachos.Api.Tests.Mcp;
 
 /// <summary>
-/// A model knows a tool only by its texts. So each promise in the texts of a tool that changes something is looked up here
-/// beside the calls that show it to be true. A sentence that promises nothing is not looked up.
+/// A model knows a tool only by its texts. So the limits, the defaults and the lasting effects that the texts of a tool that
+/// changes something promise are looked up here beside the calls that show them. Not every sentence is: what a model does later,
+/// in the background, is only followed to the queue and to the tools that model has.
 /// </summary>
 public sealed class McpWriteTextTests
 {
@@ -159,7 +160,9 @@ public sealed class McpWriteTextTests
     {
         using var host = McpHost.Create();
         await host.SeedAll();
-        foreach (var type in Schema(host, "workspace_schedule_dream", "dream_type").GetProperty("enum").EnumerateArray().Select(type => type.GetString()!))
+        string[] types = [.. Schema(host, "workspace_schedule_dream", "dream_type").GetProperty("enum").EnumerateArray().Select(type => type.GetString()!)];
+        types.ShouldBe(["omni", "card_refresh"]);
+        foreach (var type in types)
         {
             var refused = IsError(await Call(host, "workspace_schedule_dream",
                 $$"""{"workspace_id":"A","dream_type":"{{type}}","observer":"p1","rebuild":true}"""));
@@ -624,6 +627,11 @@ public sealed class McpWriteTextTests
         Text(host, "peer_set_card").ShouldContain("Entries you leave out are gone");
         Advice(host, "peer_set_card").ShouldStartWith("peer_get_card shows the card as it is.");
 
+        await Ok(host, "peer_set_card", """{"workspace_id":"A","peer_id":"p1","peer_card":[]}""");
+
+        (await Card()).ShouldBe("[]");
+        Text(host, "peer_set_card", "peer_card").ShouldEndWith("An empty list empties the card.");
+
         async Task<string> Card() => (await Ok(host, "peer_get_card", """{"workspace_id":"A","peer_id":"p1"}""")).GetProperty("peer_card").GetRawText();
     }
 
@@ -680,5 +688,62 @@ public sealed class McpWriteTextTests
         refresh.Intersect(changes).ShouldBe([DreamToolNames.UpdatePeerCard]);
         Text(host, "workspace_schedule_dream").ShouldContain("costs tokens. It can add conclusions, delete conclusions and rewrite the peer card.");
         Text(host, "workspace_schedule_dream", "dream_type").ShouldEndWith("card_refresh only updates the peer card.");
+    }
+
+    [Theory]
+    [InlineData("peer_create", "peer_id")]
+    [InlineData("session_create", "session_id")]
+    public async Task ANewId_MayBeAsLongAsItsTextSays(string tool, string argument)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var longest = Number(Text(host, tool, argument), @"id: 1 to (\d+) letters, digits, underscores or hyphens\.");
+
+        await Ok(host, tool, New("aZ0_-".PadRight(longest, 'x')));
+
+        foreach (var id in new[] { "", new string('x', longest + 1), "a.b" })
+        {
+            (await Call(host, tool, New(id))).GetProperty("structuredContent").GetProperty("code").GetString().ShouldBe("invalid", id);
+        }
+
+        string New(string id) => new JsonObject { ["workspace_id"] = "A", [argument] = id }.ToJsonString();
+    }
+
+    [Fact]
+    public async Task TheObserver_IsWhoHoldsAConclusion_AndTheObservedWhoItIsAbout()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+
+        await Ok(host, "conclusion_create", """{"workspace_id":"A","conclusions":[{"observer_id":"p2","observed_id":"p1","content":"p1 sings"}]}""");
+        await Ok(host, "conclusion_create", """{"workspace_id":"A","conclusions":[{"observer_id":"p2","observed_id":"p2","content":"p2 rides"}]}""");
+
+        (await View("p2", "p1")).ShouldContain("p1 sings");
+        (await View("p1", "p2")).ShouldNotContain("p1 sings");
+        (await View("p2", "p2")).ShouldContain("p2 rides");
+        Text(host, "conclusion_create", "conclusions.observer_id").ShouldBe("The peer who holds it.");
+        Text(host, "conclusion_create", "conclusions.observed_id")
+            .ShouldBe("The peer it is about; the same as observer_id for what a peer holds about itself.");
+
+        async Task<string> View(string of, string about) => (await Ok(host, "peer_get_representation",
+            $$"""{"workspace_id":"A","peer_id":"{{of}}","target":"{{about}}"}""")).GetProperty("representation").GetString()!;
+    }
+
+    [Theory]
+    [InlineData("p2", "p2")]
+    [InlineData(null, "p1")]
+    public async Task ADream_IsAboutTheObserved_OrTheObserverItself(string? observed, string about)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var arguments = new JsonObject { ["workspace_id"] = "A", ["dream_type"] = "omni", ["observer"] = "p1" };
+        if (observed is not null) arguments["observed"] = observed;
+
+        await Ok(host, "workspace_schedule_dream", arguments.ToJsonString());
+
+        var dream = (await Next(host, WorkTaskType.Dream)).ShouldNotBeNull().Items.ShouldHaveSingleItem().Payload;
+        ((string?)dream["observer"], (string?)dream["observed"]).ShouldBe(("p1", about));
+        Text(host, "workspace_schedule_dream", "observer").ShouldBe("The peer whose knowledge it is.");
+        Text(host, "workspace_schedule_dream", "observed").ShouldBe("The peer that the knowledge is about. Leave it out for what the observer knows about itself.");
     }
 }
