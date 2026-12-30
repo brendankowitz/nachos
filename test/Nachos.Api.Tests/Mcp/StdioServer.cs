@@ -17,6 +17,7 @@ internal sealed class StdioServer : IAsyncDisposable
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _calls = new();
     private readonly StringBuilder _output = new(), _error = new();
     private readonly Task _reading;
+    private readonly CancellationTokenSource _outputUnread = new();
     private int _lastId;
 
     private StdioServer(Process process, bool readError)
@@ -117,6 +118,20 @@ internal sealed class StdioServer : IAsyncDisposable
         await _process.StandardInput.FlushAsync();
     }
 
+    /// <summary>From here on standard output is not read. The process that writes it is not told.</summary>
+    internal async Task StopReadingOutput()
+    {
+        await _outputUnread.CancelAsync();
+        await _reading;
+    }
+
+    /// <summary>Closes this end of standard output.</summary>
+    internal async Task CloseOutput()
+    {
+        await StopReadingOutput();
+        _process.StandardOutput.Close();
+    }
+
     internal void CloseInput() => _process.StandardInput.Close();
 
     /// <summary>Sends a signal to the process (Unix only).</summary>
@@ -144,7 +159,7 @@ internal sealed class StdioServer : IAsyncDisposable
 
     private async Task ReadOutput()
     {
-        while (await _process.StandardOutput.ReadLineAsync() is { } line)
+        while (await NextLine() is { } line)
         {
             lock (_output) _output.AppendLine(line);
             JsonElement message;
@@ -162,6 +177,18 @@ internal sealed class StdioServer : IAsyncDisposable
             {
                 call.SetResult(message);
             }
+        }
+    }
+
+    private async Task<string?> NextLine()
+    {
+        try
+        {
+            return await _process.StandardOutput.ReadLineAsync(_outputUnread.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
         }
     }
 

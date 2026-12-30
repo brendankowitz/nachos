@@ -289,6 +289,42 @@ public sealed class McpStdioTests
         ShouldBeProtocolOnly(server.Output);
     }
 
+    // The answers fill the pipe, so one of them can never be written to the end.
+    [Theory]
+    [InlineData("input")]
+    [InlineData("TERM")]
+    public async Task ItEnds_AlsoWhenItsAnswersAreNotRead(string how)
+    {
+        if (how == "TERM" && OperatingSystem.IsWindows()) return;
+        await using var server = StdioServer.StartIn("http://127.0.0.1:9", "a-good-key", new Dictionary<string, string?>(), readError: false);
+        await server.Initialize();
+        await server.StopReadingOutput();
+        for (var id = 900; id < 920; id++)
+        {
+            await server.Line($$"""{"jsonrpc":"2.0","id":{{id}},"method":"tools/list"}""");
+        }
+
+        // Until the pipe is full.
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        if (how == "input") server.CloseInput();
+        else await server.Signal(how);
+
+        (await server.Exit(TimeSpan.FromSeconds(25))).ShouldBe(0);
+    }
+
+    // Not on Windows, which does not tell a process that waits.
+    [Fact]
+    public async Task ItEnds_WhenItsOutputIsClosed_ThoughItsInputIsOpen()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        await using var server = StdioServer.StartIn("http://127.0.0.1:9", "a-good-key", new Dictionary<string, string?>(), readError: false);
+        await server.Initialize();
+
+        await server.CloseOutput();
+
+        (await server.Exit(TimeSpan.FromSeconds(25))).ShouldBe(0);
+    }
+
     [Theory]
     [InlineData("a key with spaces", "http://127.0.0.1:9", null, "error: The key in NACHOS_API_KEY cannot be used. ApiKey must be non-empty printable ASCII without whitespace.")]
     [InlineData("caf\u00e9-key", "http://127.0.0.1:9", null, "error: The key in NACHOS_API_KEY cannot be used. ApiKey must be non-empty printable ASCII without whitespace.")]

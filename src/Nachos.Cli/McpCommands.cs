@@ -37,6 +37,9 @@ internal static class McpCommands
     /// <summary>How long the calls that run when the input closes have to end, so that an answer being written is not cut off.</summary>
     private static readonly TimeSpan ClosingTime = TimeSpan.FromSeconds(2);
 
+    /// <summary>How long cancelled calls and the server have to end. Shorter than what a signal leaves the process, two seconds.</summary>
+    private static readonly TimeSpan StoppingTime = TimeSpan.FromSeconds(1);
+
     public static Command Create()
     {
         var server = new Option<string>("--server") { Description = "The URL of the Nachos server.", HelpName = "url", Required = true };
@@ -103,7 +106,8 @@ internal static class McpCommands
             .UseSocketsHttpHandler((handler, _) => handler.UseProxy = !address.IsLoopback)
             .AddHttpMessageHandler(provider => new BoundedAnswerHandler(provider.GetRequiredService<IOptions<McpServerOptions>>()));
         services.AddScoped(provider => new ToolClient(provider.GetRequiredService<NachosHttpClient>()));
-        await using var provider = services.BuildServiceProvider();
+        // Disposed by ServeAsync, which does not wait for it without limit.
+        var provider = services.BuildServiceProvider();
         try
         {
             _ = provider.GetRequiredService<NachosHttpClient>();
@@ -125,35 +129,49 @@ internal static class McpCommands
             await error.WriteLineAsync("warning: --server is an http URL of another machine, so the key and all data travel unencrypted. Use https.");
         }
 
-        return await ServeAsync(provider, error, ct);
-    }
-
-    /// <summary>Serves until standard input closes or the process is told to stop.</summary>
-    private static async Task<int> ServeAsync(ServiceProvider provider, TextWriter error, CancellationToken ct)
-    {
         // Standard output is the protocol's, and the transport opens it by itself: whatever else is written there goes to stderr.
         Console.SetOut(error);
+        return await ServeAsync(provider, logs, ct);
+    }
+
+    /// <summary>
+    /// Serves until a standard stream closes or the process is told to stop. Then it ends within a few seconds, whatever still
+    /// runs: an answer that the client does not read can never be written to its end. That is success too, because the client
+    /// has ended the session.
+    /// </summary>
+    private static async Task<int> ServeAsync(ServiceProvider provider, StderrLoggerProvider logs, CancellationToken ct)
+    {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        try
+        var transport = provider.GetRequiredService<ITransport>();
+        var serving = provider.GetRequiredService<McpServer>().RunAsync(stop.Token);
+        var outputClosed = OutputPipe.Closed();
+        var told = Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        // When the input ends, the server would wait for all calls that still run, although no new answer can be sent.
+        await Task.WhenAny(serving, transport.MessageReader.Completion, outputClosed, told);
+        await Task.WhenAny(serving, outputClosed, told, Task.Delay(ClosingTime, CancellationToken.None));
+        await stop.CancelAsync();
+        var ended = EndAsync();
+        await Task.WhenAny(ended, Task.Delay(StoppingTime, CancellationToken.None));
+        return ended.IsCompleted ? await ended : ExitCodes.Success;
+
+        async Task<int> EndAsync()
         {
-            var transport = provider.GetRequiredService<ITransport>();
-            var serving = provider.GetRequiredService<McpServer>().RunAsync(stop.Token);
-            // When the input ends, the server would wait for all calls that still run, although no new answer can be sent.
-            await Task.WhenAny(serving, transport.MessageReader.Completion);
-            await Task.WhenAny(serving, Task.Delay(ClosingTime, ct));
-            await stop.CancelAsync();
-            await serving;
-            return ExitCodes.Success;
-        }
-        catch (OperationCanceledException)
-        {
-            return ExitCodes.Success;
-        }
-        catch (Exception failure)
-        {
-            // Not its message, which can quote what the client sent.
-            await error.WriteLineAsync($"error: The connection to the MCP client failed ({failure.GetType().Name}).");
-            return ExitCodes.Error;
+            try
+            {
+                await serving;
+                await provider.DisposeAsync();
+                return ExitCodes.Success;
+            }
+            catch (OperationCanceledException)
+            {
+                return ExitCodes.Success;
+            }
+            catch (Exception failure)
+            {
+                // Not its message, which can quote what the client sent.
+                logs.Write($"error: The connection to the MCP client failed ({failure.GetType().Name}).");
+                return ExitCodes.Error;
+            }
         }
     }
 }
