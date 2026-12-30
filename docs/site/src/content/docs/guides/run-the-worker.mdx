@@ -135,9 +135,11 @@ which is written but commented out until a run proves it works with the managed 
   only as those errors.
 - When embedding fails with nothing embedded for `Reconciler:FailedEmbeddingTicksBeforeError`
   (20) reconciler ticks in a row, each further such tick is logged as an error.
-- The log entries for these failures name the exception types, the model provider's HTTP status, the
-  SQL error number and the stack. They never hold the exception's message, which can repeat the text
-  sent to the model.
+- The log entries for a failed work unit and for failed embedding name the exception types, the model
+  provider's HTTP status, the SQL error number, the reason when a check of Nachos failed
+  ([table below](#why-a-check-failed)) and the stack. They never hold the exception's message, which
+  can repeat the text sent to the model. Entries for failures that only the database can cause, such
+  as leasing or releasing work, hold the whole exception.
 - An item the embedding model rejects (HTTP 400, 413 or 422) does not hold back the items behind
   it. It is marked failed after `Reconciler:EmbeddingMaxAttempts` ticks in which the model worked: it
   embedded another item, or a short probe text. If the probe fails too, the cause is taken to be
@@ -151,6 +153,25 @@ which is written but commented out until a run proves it works with the managed 
   `nachos.conclusions.embedding_pending` and `nachos.messages.embedding_pending` (message chunks
   waiting for a vector) are refreshed once per reconciler tick and reported
   only by the replica that holds the reconciler lease.
+
+## Why a check failed
+
+When Nachos itself rejects an answer, a vector or a work item, the failure's log entry holds
+`reason:` and one of the codes below. With `reason: none`, look at the exception types, the provider
+status, the SQL error number and the stack instead.
+
+| Reason | Cause | What to change |
+| --- | --- | --- |
+| `cut_at_profile_max_output_tokens` | The deriver's answer was cut at the output limit. | Raise `Llm:Profiles:{name}:MaxOutputTokens` of the profile that `Llm:Agents:deriver` names (`default` when unset). When the profile sets no limit, the model's own applies: use a model with a higher one. |
+| `cut_at_summary_max_tokens_short` | A short summary was cut at the output limit. | Raise `Nachos:Summary:MaxTokensShort`. |
+| `cut_at_summary_max_tokens_long` | A long summary was cut at the output limit. | Raise `Nachos:Summary:MaxTokensLong`. |
+| `final_answer_incomplete` | A dream specialist's answer was cut at the output limit, or the provider's content filter stopped it. | Raise `Llm:Profiles:{name}:MaxOutputTokens` of the profile that `Llm:Agents:dream-deduction`, `dream-induction` or `dream-card-refresh` names. If that does not help, see `stopped_by_content_filter`. |
+| `ToolRoundCap` | A dream specialist still called tools after its last round. | Raise `Dream:MaxToolRounds`. |
+| `stopped_by_content_filter` | The provider's content filter stopped the deriver's or the summarizer's answer. | No Nachos setting: adjust the content filter of the model deployment, or point `Llm:Agents:deriver` or `Llm:Agents:summarizer` at another profile. |
+| `answer_is_not_valid_json` | The deriver's answer was not the JSON it was asked for. | Point `Llm:Agents:deriver` at a profile whose model supports structured output. |
+| `summary_is_empty` | The model answered a summary request with no text. | Point `Llm:Agents:summarizer` at another profile if it repeats. |
+| `wrong_embedding_count_or_dimensions` | The embedding model returned the wrong number of vectors, or vectors that are not 1536 long. | Set `Embeddings:RequestDimensions` to 1536 if the model supports it; otherwise use a model with 1536 dimensions (`AzureOpenAI:EmbeddingDeployment`). |
+| `malformed_work_item` | A queued item of the deriver lacks a field, has an unreadable payload or does not belong to its unit. | No setting: the item was not written by this version of Nachos. Look at its row in `dbo.WorkItems`. |
 
 ## Redrive dead-lettered work
 
