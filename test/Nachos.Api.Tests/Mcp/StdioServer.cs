@@ -17,6 +17,8 @@ internal sealed class StdioServer : IAsyncDisposable
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _calls = new();
     private readonly StringBuilder _output = new(), _error = new();
     private readonly Task _reading;
+    /// <summary>The process has ended and all it wrote was read.</summary>
+    private readonly Task _ended;
     private readonly CancellationTokenSource _outputUnread = new();
     private int _lastId;
 
@@ -24,6 +26,7 @@ internal sealed class StdioServer : IAsyncDisposable
     {
         _process = process;
         _reading = Task.WhenAll(ReadOutput(), readError ? ReadError() : Task.CompletedTask);
+        _ended = Task.WhenAll(process.WaitForExitAsync(), _reading);
     }
 
     /// <summary>All that was written to standard output so far.</summary>
@@ -96,15 +99,24 @@ internal sealed class StdioServer : IAsyncDisposable
     {
         var id = Interlocked.Increment(ref _lastId);
         var call = _calls[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        await Line(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters?.DeepClone() ?? new JsonObject() }.ToJsonString());
         try
         {
-            return await call.Task.WaitAsync(Limit);
+            await Line(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters?.DeepClone() ?? new JsonObject() }.ToJsonString());
+            await Task.WhenAny(call.Task, _ended).WaitAsync(Limit);
         }
         catch (TimeoutException)
         {
             throw new TimeoutException($"No answer to {method}. Standard error: {Error}");
         }
+        catch (IOException)
+        {
+            // The process does not read any more, so it has ended or is about to.
+            await _ended.WaitAsync(Limit);
+        }
+
+        return call.Task.IsCompleted
+            ? await call.Task
+            : throw new InvalidOperationException($"No answer to {method}: the process ended with exit code {_process.ExitCode}. Standard error: {Error}");
     }
 
     /// <summary>The result of a tool call.</summary>
@@ -147,7 +159,7 @@ internal sealed class StdioServer : IAsyncDisposable
     {
         try
         {
-            await Task.WhenAll(_process.WaitForExitAsync(), _reading).WaitAsync(limit ?? Limit);
+            await _ended.WaitAsync(limit ?? Limit);
         }
         catch (TimeoutException)
         {

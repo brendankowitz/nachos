@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Shouldly;
 
 namespace Nachos.Cli.Tests;
@@ -50,6 +51,27 @@ public sealed class McpCommandTests
         run.ExitCode.ShouldBe(1);
         run.Out.ShouldBeEmpty();
         run.Error.ShouldNotContain("secret-text");
+    }
+
+    // A directory can be opened as standard input, but not read. The text of the failure is the system's, not this command's.
+    [Fact]
+    public async Task AnInputThatCannotBeRead_EndsItWithAnError_ThatNamesTheKindOfFailureOnly()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var process = Process.Start(new ProcessStartInfo("/bin/sh",
+            ["-c", "exec dotnet \"$0\" mcp --server http://127.0.0.1:9 < /", Path.Combine(AppContext.BaseDirectory, "Nachos.Cli.dll")])
+        {
+            RedirectStandardOutput = true, RedirectStandardError = true, Environment = { ["NACHOS_API_KEY"] = "a-good-key" },
+        })!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(1));
+
+        process.ExitCode.ShouldBe(1);
+        (await output).ShouldBeEmpty();
+        (await error).TrimEnd().Split('\n')[^1].ShouldBe("error: The connection to the MCP client failed (IOException).");
+        (await error).ShouldNotContain("directory");
     }
 
     [Fact]
