@@ -150,7 +150,7 @@ public sealed class McpStdioTests
             loaded.ShouldNotContain("Microsoft.Data.SqlClient.dll");
         }
 
-        server.CloseInput();
+        await server.CloseInput();
         (await server.Exit()).ShouldBe(0, server.Error);
         ShouldBeProtocolOnly(server.Output);
         server.Error.ShouldContain("Debug: ModelContextProtocol");
@@ -247,7 +247,7 @@ public sealed class McpStdioTests
         var result = await server.Call("peer_list", new() { ["workspace_id"] = "A" });
 
         result.GetProperty("structuredContent").GetProperty("code").GetString().ShouldBe("unauthorized");
-        server.CloseInput();
+        await server.CloseInput();
         (await server.Exit()).ShouldBe(0);
         server.Error.Trim().ShouldBe("warning: NACHOS_API_KEY is not set, so requests carry no key. Only a server without authentication accepts them.");
     }
@@ -273,7 +273,7 @@ public sealed class McpStdioTests
         write.GetProperty("code").GetString().ShouldBe("unavailable");
         write.GetProperty("detail").GetString()!.ShouldContain("The change may have been made all the same. peer_list shows whether the peer exists.");
         (await server.Request("ping")).TryGetProperty("result", out _).ShouldBeTrue();
-        server.CloseInput();
+        await server.CloseInput();
         (await server.Exit()).ShouldBe(0);
         // The user learns the kind of failure, and nothing else is logged at the default level.
         server.Error.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ShouldBe(
@@ -298,13 +298,31 @@ public sealed class McpStdioTests
         await server.Line("""{"jsonrpc":"2.0","id":900,"method":"tools/call","params":{"name":"peer_chat","arguments":{"workspace_id":"A","peer_id":"p1","query":"tea?"}}}""");
         using var running = await silent.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromMinutes(1));
 
-        if (how == "input") server.CloseInput();
+        if (how == "input") await server.CloseInput();
         else await server.Signal(how);
 
         // Well below the time that any call is given.
         (await server.Exit(TimeSpan.FromSeconds(25))).ShouldBe(0, server.Error);
         server.Error.ShouldNotContain("error:");
         ShouldBeProtocolOnly(server.Output);
+    }
+
+    // Each line is many times what a pipe holds, so no write ends at once.
+    [Fact]
+    public async Task RequestsMadeTogether_AreEachWrittenWhole()
+    {
+        await using var server = StdioServer.Start("http://127.0.0.1:9", "a-good-key");
+        await server.Initialize();
+        JsonObject Large() => new() { ["_meta"] = new JsonObject { ["text"] = new string('x', 500_000) } };
+
+        var answers = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => server.Request("ping", Large())));
+
+        foreach (var answer in answers) answer.TryGetProperty("result", out var _).ShouldBeTrue(answer.ToString());
+
+        var last = server.Line(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "notifications/other", ["params"] = Large() }.ToJsonString());
+        await server.CloseInput();
+        await last;
+        (await server.Exit()).ShouldBe(0, server.Error);
     }
 
     // The answers fill the pipe, so one of them can never be written to the end.
@@ -324,7 +342,7 @@ public sealed class McpStdioTests
 
         // Until the pipe is full.
         await Task.Delay(TimeSpan.FromSeconds(1));
-        if (how == "input") server.CloseInput();
+        if (how == "input") await server.CloseInput();
         else await server.Signal(how);
 
         (await server.Exit(TimeSpan.FromSeconds(25))).ShouldBe(0);
@@ -378,7 +396,7 @@ public sealed class McpStdioTests
     {
         await using var server = StdioServer.Start(url, "a-good-key");
         await server.Initialize();
-        server.CloseInput();
+        await server.CloseInput();
 
         (await server.Exit()).ShouldBe(0);
 

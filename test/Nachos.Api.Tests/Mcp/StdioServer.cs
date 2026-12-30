@@ -20,6 +20,8 @@ internal sealed class StdioServer : IAsyncDisposable
     /// <summary>The process has ended and all it wrote was read.</summary>
     private readonly Task _ended;
     private readonly CancellationTokenSource _outputUnread = new();
+    /// <summary>Held while standard input is written or closed. Its writer takes one operation at a time.</summary>
+    private readonly SemaphoreSlim _input = new(1);
     private int _lastId;
 
     private StdioServer(Process process, bool readError)
@@ -123,12 +125,12 @@ internal sealed class StdioServer : IAsyncDisposable
     internal async Task<JsonElement> Call(string tool, JsonObject arguments) =>
         (await Request("tools/call", new() { ["name"] = tool, ["arguments"] = arguments.DeepClone() })).GetProperty("result");
 
-    /// <summary>Writes one line as it is.</summary>
-    internal async Task Line(string line)
+    /// <summary>Writes one line as it is, after those that are being written.</summary>
+    internal Task Line(string line) => UseInput(async input =>
     {
-        await _process.StandardInput.WriteAsync(line + "\n");
-        await _process.StandardInput.FlushAsync();
-    }
+        await input.WriteAsync(line + "\n");
+        await input.FlushAsync();
+    });
 
     /// <summary>From here on standard output is not read. The process that writes it is not told.</summary>
     internal async Task StopReadingOutput()
@@ -144,7 +146,25 @@ internal sealed class StdioServer : IAsyncDisposable
         _process.StandardOutput.Close();
     }
 
-    internal void CloseInput() => _process.StandardInput.Close();
+    /// <summary>Closes standard input, after the lines that are being written.</summary>
+    internal Task CloseInput() => UseInput(input =>
+    {
+        input.Close();
+        return Task.CompletedTask;
+    });
+
+    private async Task UseInput(Func<StreamWriter, Task> use)
+    {
+        if (!await _input.WaitAsync(Limit)) throw new TimeoutException($"A line could not be written. Standard error: {Error}");
+        try
+        {
+            await use(_process.StandardInput);
+        }
+        finally
+        {
+            _input.Release();
+        }
+    }
 
     /// <summary>Sends a signal to the process (Unix only).</summary>
     internal async Task Signal(string name)

@@ -98,7 +98,7 @@ public sealed class McpStdioAnswerTests
         await server.Initialize();
 
         var error = (await server.Call("workspace_queue_status", new() { ["workspace_id"] = "A" })).GetProperty("structuredContent");
-        server.CloseInput();
+        await server.CloseInput();
         (await server.Exit()).ShouldBe(0);
 
         error.GetProperty("code").GetString().ShouldBe("internal");
@@ -124,7 +124,7 @@ public sealed class McpStdioAnswerTests
             }
         }
 
-        server.CloseInput();
+        await server.CloseInput();
         (await server.Exit()).ShouldBe(0);
     }
 
@@ -173,7 +173,7 @@ public sealed class McpStdioAnswerTests
         await server.Line("""{"jsonrpc":"2.0","id":900,"method":"tools/call","params":{"name":"peer_create","arguments":{"workspace_id":"A","peer_id":"p1"}}}""");
         await arrived.Task.WaitAsync(TimeSpan.FromMinutes(1));
 
-        server.CloseInput();
+        await server.CloseInput();
         closed.SetResult();
 
         (await finished.Task.WaitAsync(TimeSpan.FromMinutes(1))).ShouldBeTrue();
