@@ -78,6 +78,37 @@ public sealed class McpLongResultTests
         return data;
     }
 
+    // An id is never shortened, because that would make another id of it.
+    [Theory]
+    [InlineData("message_get", false)]
+    [InlineData("conclusion_get", false)]
+    [InlineData("session_create", true)]
+    [InlineData("peer_create", true)]
+    public async Task AnIdThatIsTooLong_GivesAnErrorInsteadOfTheResult(string name, bool changes)
+    {
+        var id = new string('x', 3_000_000);
+        using var host = McpHost.Create();
+        host.AnswerToolsWith(() => name switch
+        {
+            "message_get" => Task.FromResult(Message("short") with { Id = id }),
+            "conclusion_get" => Task.FromResult(Conclusion("short") with { Id = id }),
+            "session_create" => Task.FromResult(new Session(id, true, "A", [], [], Now, "uid")),
+            _ => Task.FromResult(new Peer(id, "A", Now, [], [], "uid")),
+        });
+        var tool = host.Tools().Single(tool => tool.ProtocolTool.Name == name);
+        await using var mcp = await host.Connect(AuthHost.Key("admin"));
+
+        var result = await mcp.CallToolAsync(name, McpHost.Required(tool, Ids).ToDictionary(a => a.Key, a => (object?)a.Value));
+
+        result.IsError.ShouldBe(true);
+        result.Content.ShouldHaveSingleItem().ShouldBeOfType<TextContentBlock>().Text.Length.ShouldBeLessThan(2_000);
+        var error = result.StructuredContent!.Value;
+        error.GetProperty("code").GetString().ShouldBe("too_large");
+        var detail = error.GetProperty("detail").GetString()!;
+        detail.ShouldStartWith("The answer is too large.");
+        detail.Contains("The change may have been made", StringComparison.Ordinal).ShouldBe(changes, detail);
+    }
+
     [Theory]
     [MemberData(nameof(Shapes))]
     public async Task ALongPart_IsShortened_AndTheResultSaysSo(string name, string part, int count, int length)
