@@ -1,0 +1,134 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Api.Tests.Auth;
+using Nachos.Mcp;
+using Shouldly;
+
+namespace Nachos.Api.Tests.Mcp;
+
+/// <summary>INV-11 through every tool: whatever is long in its answer, the result fits and says what is missing.</summary>
+public sealed class McpLongResultTests
+{
+    private static readonly DateTimeOffset Now = DateTimeOffset.UnixEpoch;
+    private static readonly McpHost.Seeded Ids = new("m1", "m2", "c1", "c2");
+
+    /// <param name="Tool">The tool.</param>
+    /// <param name="Part">The member of its result that is long.</param>
+    /// <param name="Answer">The answer of the client, made from the long texts.</param>
+    /// <param name="Dropped">Whether an entry has no text that can be cut, so that a single one that is too long is left out.</param>
+    private sealed record Long(string Tool, string Part, Func<string[], Task> Answer, bool Dropped = false);
+
+    private static readonly Long[] Cases =
+    [
+        new("workspace_queue_status", "sessions", texts => Task.FromResult(new QueueStatus(1, 0, 0, 1,
+            texts.ToDictionary(text => text, text => new SessionQueueStatus(text, 1, 0, 0, 1)))), Dropped: true),
+        new("workspace_search", "messages", Messages),
+        new("peer_get_card", "peer_card", texts => Task.FromResult(new PeerCardResponse(texts))),
+        new("peer_list", "peers", Peers, Dropped: true),
+        new("peer_chat", "content", texts => Task.FromResult(new DialecticResponse(string.Concat(texts)))),
+        new("peer_get_context", "representation", texts => Task.FromResult(new PeerContext("p1", "p1", string.Concat(texts), ["short"]))),
+        new("peer_get_context", "peer_card", texts => Task.FromResult(new PeerContext("p1", "p1", "short", texts))),
+        new("peer_get_representation", "representation", texts => Task.FromResult(new RepresentationResponse(string.Concat(texts)))),
+        new("peer_search", "messages", Messages),
+        new("session_list", "sessions", texts => Page(texts, text => new Session(text, true, "A", [], [], Now, "uid")), Dropped: true),
+        new("session_list_peers", "peers", Peers, Dropped: true),
+        new("session_search", "messages", Messages),
+        new("message_list", "messages", texts => Page(texts, text => Message(text))),
+        new("message_get", "content", texts => Task.FromResult(Message(string.Concat(texts)))),
+        new("message_get", "metadata", texts => Task.FromResult(Message("short",
+            new(texts.Select((text, i) => KeyValuePair.Create($"key{i}", (JsonNode?)text))))), Dropped: true),
+        new("conclusion_list", "conclusions", texts => Page(texts, text => Conclusion(text))),
+        new("conclusion_query", "conclusions", texts => Task.FromResult<IReadOnlyList<Conclusion>>([.. texts.Select(text => Conclusion(text))])),
+        new("conclusion_get", "content", texts => Task.FromResult(Conclusion(string.Concat(texts)))),
+        new("conclusion_get", "source_ids", texts => Task.FromResult(Conclusion("short", sources: texts))),
+        new("conclusion_get", "source_message_ids", texts => Task.FromResult(Conclusion("short", messages: texts))),
+    ];
+
+    private static Task<Page<T>> Page<T>(string[] texts, Func<string, T> entry) =>
+        Task.FromResult(new Page<T>([.. texts.Select(entry)], texts.Length, 1, 20, 1));
+
+    private static Task<Page<Peer>> Peers(string[] texts) => Page(texts, text => new Peer(text, "A", Now, [], [], "uid"));
+
+    private static Task<IReadOnlyList<Message>> Messages(string[] texts) => Task.FromResult<IReadOnlyList<Message>>([.. texts.Select(text => Message(text))]);
+
+    private static Message Message(string content, JsonObject? metadata = null) => new("m1", content, "p1", "s1", metadata ?? [], Now, "A", 1);
+
+    private static Conclusion Conclusion(string content, string[]? sources = null, string[]? messages = null) =>
+        new("c1", content, "p1", "p1", "s1", "explicit", 1, sources ?? [], Now, messages);
+
+    public static TheoryData<string, string, int, int> Shapes()
+    {
+        var data = new TheoryData<string, string, int, int>();
+        foreach (var entry in Cases)
+        {
+            data.Add(entry.Tool, entry.Part, 40, 3_000);
+            data.Add(entry.Tool, entry.Part, 1, 100_000);
+            data.Add(entry.Tool, entry.Part, 3, 100_000);
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public async Task ALongPart_IsShortened_AndTheResultSaysSo(string name, string part, int count, int length)
+    {
+        var entry = Cases.Single(entry => entry.Tool == name && entry.Part == part);
+        string[] texts = [.. Enumerable.Range(0, count).Select(i => $"{i} {new string('x', length)}")];
+        using var host = McpHost.Create();
+        host.AnswerToolsWith(() => entry.Answer(texts));
+        var tool = host.Tools().Single(tool => tool.ProtocolTool.Name == name);
+        await using var mcp = await host.Connect(AuthHost.Key("admin"));
+
+        var result = await mcp.CallToolAsync(name, McpHost.Required(tool, Ids).ToDictionary(a => a.Key, a => (object?)a.Value));
+
+        result.IsError.ShouldNotBe(true);
+        result.Content.ShouldHaveSingleItem().ShouldBeOfType<TextContentBlock>().Text.Length.ShouldBeLessThanOrEqualTo(ToolResult.MaxCharacters);
+        var json = result.StructuredContent!.Value;
+        json.GetProperty("truncated").GetBoolean().ShouldBeTrue();
+        json.GetProperty("cut").GetRawText().ShouldBe($$"""{"{{part}}":"chars"}""");
+        var kept = json.GetProperty(part);
+        var left = kept.ValueKind switch
+        {
+            JsonValueKind.Array => kept.GetArrayLength(),
+            JsonValueKind.Object => kept.EnumerateObject().Count(),
+            _ => count,
+        };
+        if (kept.ValueKind == JsonValueKind.String)
+        {
+            kept.GetString()!.ShouldStartWith("0 x");
+            kept.GetString()!.Length.ShouldBeGreaterThan(50_000);
+        }
+        else if (length == 100_000)
+        {
+            left.ShouldBe(entry.Dropped ? 0 : 1);
+        }
+        else
+        {
+            // Two copies of a session's id are in its entry of the queue.
+            left.ShouldBeInRange(name == "workspace_queue_status" ? 5 : 15, count - 1);
+        }
+
+        if (left > 0) kept.GetRawText().ShouldContain("0 x");
+        if (left == count)
+        {
+            json.TryGetProperty("omitted", out _).ShouldBeFalse();
+        }
+        else
+        {
+            json.GetProperty("omitted").GetRawText().ShouldBe($$"""{"{{part}}":{{count - left}}}""");
+        }
+    }
+
+    [Fact]
+    public void EveryTool_HasALongCase()
+    {
+        using var host = McpHost.Create();
+        // An overview is a few numbers; ToolResultTests has the long parts of a session's context.
+        Cases.Select(entry => entry.Tool).Distinct().Concat(["workspace_inspect", "session_get_context"])
+            .ShouldBe(host.Tools().Select(tool => tool.ProtocolTool.Name), ignoreOrder: true);
+    }
+}
