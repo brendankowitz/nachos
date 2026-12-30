@@ -57,12 +57,7 @@ internal sealed class SessionTools(ToolClient client)
         var request = Listing.Page(page, size, reverse);
         var sessions = await client.CallAsync(c => c.ListSessionsAsync(workspace_id, filters, request, cancellationToken))
             .ConfigureAwait(false);
-        return Listing.Paged(new() { ["workspace_id"] = workspace_id }, "sessions", sessions, session => new()
-        {
-            ["id"] = session.Id,
-            ["is_active"] = session.IsActive,
-            ["created_at"] = session.CreatedAt,
-        });
+        return Listing.Paged(new() { ["workspace_id"] = workspace_id }, "sessions", sessions, Listing.Session);
     }
 
     [McpServerTool(Name = "session_list_peers", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]

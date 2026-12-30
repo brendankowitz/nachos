@@ -123,7 +123,7 @@ public sealed class McpReadToolTests
     private static ResourceKind FilterKind(string tool) => tool switch
     {
         "peer_list" => ResourceKind.Peer,
-        "session_list" => ResourceKind.Session,
+        "session_list" or "peer_list_sessions" => ResourceKind.Session,
         "workspace_search" or "peer_search" or "session_search" or "message_list" => ResourceKind.Message,
         "conclusion_list" or "conclusion_query" or "peer_get_representation" => ResourceKind.Conclusion,
         _ => throw new InvalidOperationException($"{tool}: say what its filters select."),

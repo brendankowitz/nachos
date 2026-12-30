@@ -29,12 +29,13 @@ public sealed class McpLongResultTests
         new("workspace_search", "messages", Messages),
         new("peer_get_card", "peer_card", texts => Task.FromResult(new PeerCardResponse(texts))),
         new("peer_list", "peers", Peers, Dropped: true),
+        new("peer_list_sessions", "sessions", Sessions, Dropped: true),
         new("peer_chat", "content", texts => Task.FromResult(new DialecticResponse(string.Concat(texts)))),
         new("peer_get_context", "representation", texts => Task.FromResult(new PeerContext("p1", "p1", string.Concat(texts), ["short"]))),
         new("peer_get_context", "peer_card", texts => Task.FromResult(new PeerContext("p1", "p1", "short", texts))),
         new("peer_get_representation", "representation", texts => Task.FromResult(new RepresentationResponse(string.Concat(texts)))),
         new("peer_search", "messages", Messages),
-        new("session_list", "sessions", texts => Page(texts, text => new Session(text, true, "A", [], [], Now, "uid")), Dropped: true),
+        new("session_list", "sessions", Sessions, Dropped: true),
         new("session_list_peers", "peers", Peers, Dropped: true),
         new("session_search", "messages", Messages),
         new("message_list", "messages", texts => Page(texts, text => Message(text))),
@@ -52,6 +53,8 @@ public sealed class McpLongResultTests
         Task.FromResult(new Page<T>([.. texts.Select(entry)], texts.Length, 1, 20, 1));
 
     private static Task<Page<Peer>> Peers(string[] texts) => Page(texts, text => new Peer(text, "A", Now, [], [], "uid"));
+
+    private static Task<Page<Session>> Sessions(string[] texts) => Page(texts, text => new Session(text, true, "A", [], [], Now, "uid"));
 
     private static Task<IReadOnlyList<Message>> Messages(string[] texts) => Task.FromResult<IReadOnlyList<Message>>([.. texts.Select(text => Message(text))]);
 

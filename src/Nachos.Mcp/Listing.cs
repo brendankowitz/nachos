@@ -57,6 +57,13 @@ internal static class Listing
 
     public static JsonObject Peer(Peer peer) => new() { ["id"] = peer.Id, ["created_at"] = peer.CreatedAt };
 
+    public static JsonObject Session(Session session) => new()
+    {
+        ["id"] = session.Id,
+        ["is_active"] = session.IsActive,
+        ["created_at"] = session.CreatedAt,
+    };
+
     /// <summary>A message where the result already names its session.</summary>
     public static JsonObject Message(Message message) => new()
     {

@@ -52,6 +52,24 @@ internal sealed class PeerTools(ToolClient client)
         return Listing.Paged(new() { ["workspace_id"] = workspace_id }, "peers", peers, Listing.Peer);
     }
 
+    [McpServerTool(Name = "peer_list_sessions", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [RestRoute("POST", Routes.Peer + "/sessions")]
+    [Description("Lists the sessions a peer is a member of now, one page at a time, in the order they were created. is_active is false once a session is being deleted. Metadata and configuration are not included." + Listing.LongPage)]
+    public async Task<CallToolResult> PeerListSessionsAsync(
+        [Description("The workspace id.")] string workspace_id,
+        [Description("The peer whose sessions are listed.")] string peer_id,
+        [Description(Listing.PageText)] int page = 1,
+        [Description(Listing.SizeText), Range(1, Listing.MaxSize)] int size = Listing.DefaultSize,
+        [Description(Listing.ReverseText)] bool reverse = false,
+        [Description(Listing.SessionFilters)] JsonObject? filters = null,
+        CancellationToken cancellationToken = default)
+    {
+        var request = Listing.Page(page, size, reverse);
+        var sessions = await client.CallAsync(c => c.ListPeerSessionsAsync(workspace_id, peer_id, filters, request, cancellationToken))
+            .ConfigureAwait(false);
+        return Listing.Paged(new() { ["workspace_id"] = workspace_id, ["peer_id"] = peer_id }, "sessions", sessions, Listing.Session);
+    }
+
     [McpServerTool(Name = "peer_chat", ReadOnly = true, Destructive = false, Idempotent = false, OpenWorld = false)]
     [RestRoute("POST", Routes.Peer + "/chat")]
     [Description("Asks a question and answers it from what a peer knows. This runs a language model on the server: it costs tokens, takes longer than the other tools and may word the answer differently each time. To only read what is stored, use peer_get_context or peer_search. content is null when nothing was found to answer from.")]

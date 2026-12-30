@@ -321,7 +321,7 @@ public sealed partial class McpMatrixTests
     }
 
     // The POST routes that only read.
-    private static readonly string[] Reads = ["list", "search", "query", "representation", "chat"];
+    private static readonly string[] Reads = ["list", "search", "query", "representation", "chat", "sessions"];
 
     [Fact]
     public void EveryTool_DeclaresAMappedRoute_AndIsAReadOnlyTool()
