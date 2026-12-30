@@ -219,6 +219,23 @@ public sealed class InputLimitTests
         counter.Inputs.Count.ShouldBe(1);
     }
 
+    [Fact]
+    public void TheTotalOfARequest_CountsCharacters_NotCodeUnits()
+    {
+        var counter = new SpyCounter();
+        const int Length = 2_000;
+        // Exactly the limit in characters, and twice it in UTF-16 code units.
+        MessageCreate[] messages =
+        [
+            .. Enumerable.Range(0, InputLimits.MaxInstructionCharactersPerRequest / Length).Select(i => Instructed(
+                ((char)('a' + i)).ToString() + string.Concat(Enumerable.Repeat("\U0001F600", Length - 1)))),
+        ];
+
+        Validator(counter).ValidateMessages(messages);
+
+        counter.Inputs.Count.ShouldBe(messages.Length);
+    }
+
     [Theory]
     [InlineData(0, false)]
     [InlineData(1, true)]
