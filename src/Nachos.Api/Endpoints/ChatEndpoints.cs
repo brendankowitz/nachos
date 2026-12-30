@@ -62,7 +62,8 @@ internal static partial class ChatEndpoints
                 "and an active member of session_id and of every session in the filters allowlist; otherwise the answer is " +
                 "401. A session-scoped key is 401. Unlike Honcho, a body member this operation does not define is a 422. " +
                 "A model that is throttled, unreachable or too slow is a 503 with Retry-After; a reply that is no answer " +
-                "(filtered, blank, or a structured answer cut short) is a 502. " +
+                "(filtered, blank, or a structured answer cut short) is a 502. A prompt the model provider's content filter " +
+                "refuses is a 422. " +
                 "Not retried by the Nachos client.");
     }
 

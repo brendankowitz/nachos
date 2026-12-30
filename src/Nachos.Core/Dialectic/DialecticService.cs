@@ -330,7 +330,7 @@ public sealed partial class DialecticService
         options.AdditionalProperties![FallbackPin.PropertyKey] = new FallbackPin();
         options.MaxOutputTokens = level.MaxOutputTokens;
         IChatClient pipeline = new UnavailableModelChatClient(
-            level.Profile is { } profile ? chatClients.ForProfile(profile) : chatClients.ForAgent(AgentName));
+            level.Profile is { } profile ? chatClients.ForProfile(profile) : chatClients.ForAgent(AgentName), _logger);
         ChatResponse? earlyAnswer = null;
         if (tools.Count > 0)
         {

@@ -235,6 +235,11 @@ Nachos reads the provider's finish reason on every answering call.
   document.
 - A reply with no finish reason is accepted.
 
+A **prompt** the provider's content filter blocks never gets a reply: the provider answers
+HTTP 400 with the error code `content_filter`
+([Azure OpenAI errors](https://learn.microsoft.com/azure/foundry/openai/how-to/troubleshoot-errors)).
+Nachos answers `422` with a fixed detail, none of the provider's text, and logs a warning.
+
 ## Evidence
 
 With `"include_evidence": true` the response is
@@ -258,7 +263,7 @@ policy hid.
 | `401` | The key is not allowed to chat as this peer or to read these sessions. Under a peer key, this includes a named session that does not exist. |
 | `404` | The workspace does not exist or, under a workspace or admin key, `session_id` names a missing session. |
 | `413` | The HTTP request body exceeds 2 MiB. |
-| `422` | The body is invalid, a field is unsupported, the schema is rejected, the fixed input cannot fit the budget, or a structured answer is invalid and the retry fails validation or cannot fit. |
+| `422` | The body is invalid, a field is unsupported, the schema is rejected, the fixed input cannot fit the budget, or a structured answer is invalid and the retry fails validation or cannot fit. Also a prompt the provider's content filter refused. |
 | `500` | An unexpected failure (including a permanent error from the model provider, or an unexpected tool exception), or stored custom instructions over their limit. |
 | `502` | The model replied without a usable answer: filtered, blank, or a structured answer cut at the output limit. |
 | `503` | The service is running without a chat model, or the chat model or an embedding call failed transiently (throttled, unavailable, unreachable or timed out). The transient failures send `Retry-After: 30`. |
