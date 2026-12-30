@@ -13,8 +13,10 @@ namespace Nachos.Abstractions.Stores;
 /// <para>
 /// <b>Units and leases.</b> Items with the same <see cref="WorkItemRecord.WorkUnitKey"/> form a unit, processed
 /// serially in <see cref="WorkItemRecord.Id"/> order. At most one lease exists per unit. A lease stays held until it is
-/// completed, failed or released, or until it has expired (the store's clock is strictly past its expiry) <i>and</i> another
-/// owner has taken the unit; an expired lease nobody has taken is still held. Each new lease on a unit gets a fencing token greater than every earlier one on it.
+/// completed, failed or released, or a deletion job fences it, or until it has expired (the store's clock is strictly past
+/// its expiry) <i>and</i> another owner has taken the unit. An expired lease nobody has taken is still held, unless the store
+/// dropped it as abandoned long after its expiry (<see cref="PruneSucceededAsync"/>). Each new lease on a unit gets a fencing
+/// token greater than every earlier one on it.
 /// </para>
 /// <para>
 /// <b>Item states.</b> An item is open (pending, or failed and waiting for <c>retryDelay</c>), succeeded, or
