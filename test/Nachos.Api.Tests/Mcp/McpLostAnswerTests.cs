@@ -209,6 +209,26 @@ public sealed class McpLostAnswerTests
         }
     }
 
+    // A refusal that came whole is the caller's to read; one whose reason was lost is a fault that someone has to find.
+    [Theory]
+    [InlineData("no connection", "ConnectionError, status (null)")]
+    [InlineData("broken after a status", "ResponseEnded, status 200")]
+    [InlineData("refusal without its reason", "ResponseEnded, status 404")]
+    [InlineData("429", null)]
+    public async Task AnAnswerThatWasLost_IsLogged_WithItsKindAndStatusOnly(string kind, string? logged)
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        host.AnswerToolsWith(() => throw Failure(kind));
+        _ = host.Http;
+        logs.Entries.Clear();
+
+        await Call(host, "peer_list", new() { ["workspace_id"] = "A" });
+
+        logs.Entries.Where(entry => entry.Level >= LogLevel.Warning).Select(entry => entry.Text.Split('|')[0])
+            .ShouldBe(logged is null ? [] : [$"The MCP tool peer_list got no answer from Nachos: {logged}."]);
+    }
+
     [Fact]
     public async Task TheInstructions_NameTheCodesThatLeaveTheOutcomeOpen()
     {

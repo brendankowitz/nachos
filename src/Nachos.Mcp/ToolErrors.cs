@@ -23,7 +23,9 @@ internal static partial class ToolErrors
         {
             // The caller is gone or withdrew the call: there is no one to give a result to.
             cancellationToken.ThrowIfCancellationRequested();
-            if (error is HttpRequestException { HttpRequestError: not HttpRequestError.ConfigurationLimitExceeded, StatusCode: null or < HttpStatusCode.BadRequest } lost)
+            // With a status of a refusal and no HttpRequestError the answer came whole.
+            if (error is HttpRequestException { HttpRequestError: not HttpRequestError.ConfigurationLimitExceeded } lost &&
+                (lost.StatusCode is null or < HttpStatusCode.BadRequest || lost.HttpRequestError != HttpRequestError.Unknown))
             {
                 Lost(Logger(request.Services!), request.Params.Name, lost.HttpRequestError, (int?)lost.StatusCode);
             }
