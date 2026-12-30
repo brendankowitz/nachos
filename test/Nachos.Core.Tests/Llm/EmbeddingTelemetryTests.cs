@@ -43,6 +43,23 @@ public sealed class EmbeddingTelemetryTests
     }
 
     [Fact]
+    public async Task ACancellationsMessage_ReachesNoSpan()
+    {
+        var spans = new ConcurrentQueue<Activity>();
+        using var listener = Listen(spans.Enqueue, ActivitySamplingResult.AllDataAndRecorded);
+        using var parent = new Activity("test-request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var failure = new TaskCanceledException("canary-cancellation");
+        using var generator = new EmbeddingGeneratorBuilder<string, Embedding<float>>(new Failing(failure)).UseTracing().Build();
+
+        var error = await Should.ThrowAsync<OperationCanceledException>(() => generator.GenerateAsync(["text"]));
+
+        error.ShouldBeSameAs(failure);
+        var span = spans.Where(s => s.TraceId == parent.TraceId).ShouldHaveSingleItem();
+        $"{span.StatusDescription}".ShouldNotContain("canary");
+        span.TagObjects.ShouldAllBe(tag => !$"{tag.Value}".Contains("canary", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task AFailureWithItsSpanSampledOut_TagsNoEnclosingSpan()
     {
         using var listener = Listen(_ => { }, ActivitySamplingResult.None);

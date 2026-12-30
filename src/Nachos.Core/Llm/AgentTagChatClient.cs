@@ -30,7 +30,7 @@ internal sealed class AgentTagChatClient(IChatClient inner, string? profileName 
         {
             return await call().ConfigureAwait(false);
         }
-        catch (Exception error) when (HiddenModelError.Hides(error))
+        catch (Exception error)
         {
             throw Hidden(error);
         }
@@ -44,7 +44,7 @@ internal sealed class AgentTagChatClient(IChatClient inner, string? profileName 
         {
             updates = call().GetAsyncEnumerator(cancellationToken);
         }
-        catch (Exception error) when (HiddenModelError.Hides(error))
+        catch (Exception error)
         {
             throw Hidden(error);
         }
@@ -60,7 +60,7 @@ internal sealed class AgentTagChatClient(IChatClient inner, string? profileName 
                         yield break;
                     }
                 }
-                catch (Exception error) when (HiddenModelError.Hides(error))
+                catch (Exception error)
                 {
                     throw Hidden(error);
                 }

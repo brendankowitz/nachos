@@ -23,7 +23,7 @@ internal static class EmbeddingTelemetry
             {
                 return await base.GenerateAsync(values, options, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception error) when (HiddenModelError.Hides(error))
+            catch (Exception error)
             {
                 AgentCallTags.InvocationSpan()?.SetTag(HiddenModelError.TypeTag, error.GetType().FullName);
                 throw new HiddenModelError(error);

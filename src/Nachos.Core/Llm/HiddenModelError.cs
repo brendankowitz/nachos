@@ -13,9 +13,6 @@ internal sealed class HiddenModelError(Exception error)
     /// <summary>The span tag that keeps the original exception's type.</summary>
     public const string TypeTag = "nachos.llm.error_type";
 
-    /// <summary>Whether <paramref name="exception"/> has a message to hide; a cancellation's says only that.</summary>
-    public static bool Hides(Exception exception) => exception is not OperationCanceledException;
-
     /// <summary>Throws the original exception, as it was.</summary>
     public void Rethrow() => ExceptionDispatchInfo.Capture(InnerException!).Throw();
 }

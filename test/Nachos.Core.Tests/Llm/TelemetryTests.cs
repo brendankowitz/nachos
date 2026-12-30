@@ -75,6 +75,26 @@ public sealed class TelemetryTests
             .ShouldAllBe(text => !text.Contains("canary", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancelledModelCall_PutsNoCancellationTextOnItsSpan(bool streaming)
+    {
+        var workspaceName = $"ws-{Guid.NewGuid():N}";
+        using var spans = Listen();
+        var failure = new TaskCanceledException("canary-cancellation");
+        var options = new LlmOptions { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } };
+        using var clients = new NachosChatClients(options, _ => new ScriptedChatClient().EnqueueFailure(failure), NullLogger.Instance);
+
+        var thrown = await Should.ThrowAsync<OperationCanceledException>(
+            () => Call(clients.ForAgent("deriver"), streaming, AgentCallTags.CreateOptions("deriver", workspaceName)));
+
+        thrown.ShouldBeSameAs(failure);
+        var span = SpanOf(spans, workspaceName);
+        span.TagObjects.Select(tag => $"{tag.Value}").Append(span.StatusDescription ?? "")
+            .ShouldAllBe(text => !text.Contains("canary", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task SingleProfile_TaggedOnSpan()
     {
