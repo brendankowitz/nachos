@@ -1,4 +1,5 @@
 using System.Net;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Options;
 using Nachos.Mcp;
@@ -68,7 +69,9 @@ internal sealed class InProcessHandler(
             }
 
             inner.ContentLength = content.Headers.ContentLength;
-            inner.Body = await content.ReadAsStreamAsync(cancellationToken);
+            var limited = new LimitedRequestBody(await content.ReadAsStreamAsync(cancellationToken), _limits.MaxRequestBodySize);
+            inner.Body = limited;
+            context.Features.Set<IHttpMaxRequestBodySizeFeature>(limited);
         }
 
         if (HeadersLength(inner.Headers) > _limits.MaxRequestHeadersTotalSize)
