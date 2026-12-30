@@ -183,7 +183,7 @@ public sealed class McpCallTests
         for (var i = 0; i < 20; i++)
         {
             await session.ListPeers("A");
-            (await server.ClosedByClient.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeTrue($"connection {i}");
+            (await server.ClosedByClient.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeTrue(server.ToString());
         }
 
         server.Connections.ShouldBe(20);
@@ -201,29 +201,85 @@ public sealed class McpCallTests
                 connecting.Release();
                 await ready.WaitAsync(ct);
                 var client = new TcpClient();
-                await client.ConnectAsync(IPAddress.Loopback, context.DnsEndPoint.Port, ct);
-                return client.GetStream();
+                try
+                {
+                    await client.ConnectAsync(IPAddress.Loopback, context.DnsEndPoint.Port, ct);
+                    return client.GetStream();
+                }
+                catch
+                {
+                    client.Dispose();
+                    throw;
+                }
             }), Limit);
         using var withdrawn = new CancellationTokenSource();
         var call = session.ListPeers("A", withdrawn.Token);
         (await connecting.WaitAsync(Limit)).ShouldBeTrue();
         await withdrawn.CancelAsync();
         await Should.ThrowAsync<OperationCanceledException>(() => call);
+        // Only then is its request gone, which else could still take the connection.
+        await session.Withdrawn(1);
         ready.Release(2);
         (await server.Accepted.WaitAsync(Limit)).ShouldBeTrue();
 
         await session.ListPeers("A");
 
         // At the latest when the pool is tidied, which it is every 15 seconds.
-        for (var i = 0; i < server.Connections; i++) (await server.ClosedByClient.WaitAsync(Limit)).ShouldBeTrue($"connection {i}");
+        for (var i = 0; i < server.Connections; i++) (await server.ClosedByClient.WaitAsync(Limit)).ShouldBeTrue(server.ToString());
     }
 
-    /// <summary>Answers the first request on each connection, then waits, with the connection open, until the client closes it.</summary>
+    // A client may end a connection either way, which depends on the system and on what is still under way.
+    [Theory]
+    [InlineData(false, false, "connection 1: no request, closed")]
+    [InlineData(false, true, "connection 1: no request, reset")]
+    [InlineData(true, false, "connection 1: a request, closed")]
+    [InlineData(true, true, "connection 1: a request, reset")]
+    public async Task TheServerOfTheseTests_CountsAConnectionThatTheClientEnds(bool used, bool reset, string expected)
+    {
+        await using var server = new OneAnswerServer("200 OK", NoPeers);
+        using var client = await Connected(server, used);
+
+        if (reset) client.LingerState = new(true, 0);
+        client.Close();
+
+        (await server.ClosedByClient.WaitAsync(Limit)).ShouldBeTrue(server.ToString());
+        server.ToString().ShouldBe(expected);
+    }
+
+    [Theory]
+    [InlineData(false, "connection 1: no request, open")]
+    [InlineData(true, "connection 1: a request, open")]
+    public async Task TheServerOfTheseTests_DoesNotCountAnOpenConnection_AlsoWhenItStops(bool used, string expected)
+    {
+        await using var server = new OneAnswerServer("200 OK", NoPeers);
+        using var client = await Connected(server, used);
+
+        (await server.ClosedByClient.WaitAsync(TimeSpan.FromSeconds(0.5))).ShouldBeFalse();
+        await server.DisposeAsync();
+
+        server.ClosedByClient.CurrentCount.ShouldBe(0);
+        server.ToString().ShouldBe(expected);
+    }
+
+    private static async Task<Socket> Connected(OneAnswerServer server, bool used)
+    {
+        var client = new Socket(SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(new Uri(server.Url).Host, new Uri(server.Url).Port);
+        (await server.Accepted.WaitAsync(Limit)).ShouldBeTrue();
+        if (!used) return client;
+
+        await client.SendAsync("GET / HTTP/1.1\r\n\r\n"u8.ToArray());
+        (await client.ReceiveAsync(new byte[4096])).ShouldBeGreaterThan(0);
+        return client;
+    }
+
+    /// <summary>Answers the first request on each connection, then waits, with the connection open, until the client closes or resets it.</summary>
     private sealed class OneAnswerServer : IAsyncDisposable
     {
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stop = new();
         private readonly ConcurrentQueue<Task> _open = new();
+        private readonly ConcurrentDictionary<int, string> _states = new();
         private readonly Task _accepting;
 
         internal OneAnswerServer(string status, string body)
@@ -234,6 +290,10 @@ public sealed class McpCallTests
 
         internal string Url => $"http://{_listener.LocalEndpoint}";
         internal int Connections => _open.Count;
+
+        /// <summary>What became of each connection so far.</summary>
+        public override string ToString() => string.Join("; ", _states.OrderBy(state => state.Key).Select(state => $"connection {state.Key}: {state.Value}"));
+
         internal SemaphoreSlim Accepted { get; } = new(0);
         internal SemaphoreSlim ClosedByClient { get; } = new(0);
 
@@ -241,22 +301,39 @@ public sealed class McpCallTests
         {
             while (true)
             {
-                _open.Enqueue(ServeAsync(await _listener.AcceptTcpClientAsync(_stop.Token), answer));
+                _open.Enqueue(ServeAsync(_open.Count + 1, await _listener.AcceptTcpClientAsync(_stop.Token), answer));
                 Accepted.Release();
             }
         }
 
-        private async Task ServeAsync(TcpClient connection, byte[] answer)
+        private async Task ServeAsync(int number, TcpClient connection, byte[] answer)
         {
             using var _ = connection;
             var (stream, buffer) = (connection.GetStream(), new byte[4096]);
-            if (await stream.ReadAsync(buffer, _stop.Token) > 0) await stream.WriteAsync(answer, _stop.Token);
-            while (await stream.ReadAsync(buffer, _stop.Token) > 0) { }
+            var (request, end) = ("no request", "closed");
+            _states[number] = $"{request}, open";
+            try
+            {
+                if (await stream.ReadAsync(buffer, _stop.Token) > 0)
+                {
+                    _states[number] = $"{request = "a request"}, open";
+                    await stream.WriteAsync(answer, _stop.Token);
+                    while (await stream.ReadAsync(buffer, _stop.Token) > 0) { }
+                }
+            }
+            // The last is what a write to a connection that was reset gives on Linux.
+            catch (IOException exception) when (exception.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.Shutdown })
+            {
+                end = "reset";
+            }
+
+            _states[number] = $"{request}, {end}";
             ClosedByClient.Release();
         }
 
         public async ValueTask DisposeAsync()
         {
+            if (_stop.IsCancellationRequested) return;
             await _stop.CancelAsync();
             await Task.WhenAll([_accepting, .. _open]).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             _listener.Dispose();
