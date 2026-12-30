@@ -311,6 +311,30 @@ public sealed class DeriverVisibilityTests
     }
 
     /// <summary>
+    /// More than four views still get a call each, with all targets in every one, while there are at least as many targets.
+    /// One view more, and each target gets its own call.
+    /// </summary>
+    [Theory]
+    [InlineData(5, 6, 5, 6)]
+    [InlineData(5, 5, 5, 5)]
+    [InlineData(6, 5, 5, 1)]
+    public async Task MoreThanFourViews_GetACallEach_UpToTheNumberOfTargets(int views, int targets, int expectedCalls, int targetsPerCall)
+    {
+        using var model = LisbonModel();
+        using var fixture = new DeriverFixture(chat: model);
+        await fixture.SeedAsync();
+        await JoinOneByOneAsync(fixture, views - 1);
+        for (var i = 0; i < targets; i++)
+        {
+            await fixture.SayAsync("alice", $"target {i}");
+        }
+
+        await DeriveAsync(fixture);
+
+        model.Transcripts.Select(t => t.TargetIds.Count).ShouldBe(Enumerable.Repeat(targetsPerCall, expectedCalls));
+    }
+
+    /// <summary>
     /// Eight observers join one by one, each after a message of bob's, so with alice and bob there are up to nine distinct
     /// views. Every stored fact lists the transcript it came from, which is checked against who was a member when.
     /// </summary>
