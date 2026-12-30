@@ -237,10 +237,17 @@ public sealed class McpLostAnswerTests
 
         await Should.ThrowAsync<OperationCanceledException>(() => call);
         await generator.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        // A caller who withdraws a call is no fault of the server's.
+        for (var i = 0; i < 300 && !logs.Entries.Any(Ended); i++) await Task.Delay(100);
+        logs.Entries.Any(Ended).ShouldBeTrue();
+        logs.Entries.ShouldNotContain(entry => entry.Level >= LogLevel.Error);
         (await host.Rest(AuthHost.Key("admin")).ListConclusionsAsync("A", null, new(Reverse: true))).Items
             .Count(conclusion => conclusion.Content == "made").ShouldBe(1);
         await using var mcp = await host.Connect(AuthHost.Key("admin"));
         mcp.ServerInstructions.ShouldNotBeNull().ShouldContain("A call that you cancel gives no result, and what it changes may have been changed all the same");
+
+        static bool Ended(LogCapture.Entry entry) =>
+            entry.Text.StartsWith("Request finished", StringComparison.Ordinal) && entry.Text.Contains(McpHost.Url, StringComparison.Ordinal);
     }
 
     private sealed class BlockingGenerator : IEmbeddingGenerator<string, Embedding<float>>
