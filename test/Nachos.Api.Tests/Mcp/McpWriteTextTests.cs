@@ -100,24 +100,25 @@ public sealed class McpWriteTextTests
     }
 
     [Theory]
-    [InlineData("card_refresh", null)]
-    [InlineData("omni", "s1")]
-    public async Task ADeletion_JoinsTheCardRefreshThatWaits_ForAllSessions(string type, string? waiting)
+    [InlineData("card_refresh", true, null)]
+    [InlineData("card_refresh", false, "s1")]
+    [InlineData("omni", true, "s1")]
+    public async Task ADeletion_JoinsTheCardRefreshThatWaits_ForAllSessions(string type, bool samePair, string? waiting)
     {
         using var host = McpHost.Create();
         var seeded = await host.SeedAll();
         await Ok(host, "workspace_schedule_dream", $$"""{"workspace_id":"A","dream_type":"{{type}}","observer":"p1","session_id":"s1"}""");
         var before = await Pending(host);
 
-        await Ok(host, "conclusion_delete", $$"""{"workspace_id":"A","conclusion_id":"{{seeded.Conclusion1}}"}""");
+        await Ok(host, "conclusion_delete", $$"""{"workspace_id":"A","conclusion_id":"{{(samePair ? seeded.Conclusion1 : seeded.Conclusion2)}}"}""");
 
-        // Beside an omni dream the deletion has a refresh of its own.
-        (await Pending(host)).ShouldBe(type == "omni" ? before + 1 : before);
+        // Beside an omni dream, or one of another observer and observed, the deletion has a refresh of its own.
+        (await Pending(host)).ShouldBe(type == "card_refresh" && samePair ? before : before + 1);
         var dream = (await Next(host, WorkTaskType.Dream)).ShouldNotBeNull().Items.ShouldHaveSingleItem();
         ((string?)dream.Payload["dream_type"]).ShouldBe(type);
         ((string?)dream.Payload["session_id"]).ShouldBe(waiting);
         dream.SessionName.ShouldBe(waiting);
-        Text(host, "workspace_schedule_dream").ShouldContain("A deletion that concerns the peer card makes a waiting card_refresh one for all sessions too.");
+        Text(host, "workspace_schedule_dream").ShouldContain("Deleting a conclusion with the same observer and observed makes a waiting card_refresh one for all sessions too.");
     }
 
     // What the last part of the sentence means for an argument other than the session.
