@@ -33,6 +33,9 @@ internal static class McpCommands
     /// </summary>
     private static readonly TimeSpan CallTimeout = TimeSpan.FromMinutes(10);
 
+    /// <summary>How long the calls that run when the input closes have to end, so that an answer being written is not cut off.</summary>
+    private static readonly TimeSpan ClosingTime = TimeSpan.FromSeconds(2);
+
     public static Command Create()
     {
         var server = new Option<string>("--server") { Description = "The URL of the Nachos server.", HelpName = "url", Required = true };
@@ -131,8 +134,9 @@ internal static class McpCommands
         {
             var transport = provider.GetRequiredService<ITransport>();
             var serving = provider.GetRequiredService<McpServer>().RunAsync(stop.Token);
-            // When the input ends, the server would wait for the calls that still run, although no answer can be sent any more.
+            // When the input ends, the server would wait for all calls that still run, although no new answer can be sent.
             await Task.WhenAny(serving, transport.MessageReader.Completion);
+            await Task.WhenAny(serving, Task.Delay(ClosingTime, ct));
             await stop.CancelAsync();
             await serving;
             return ExitCodes.Success;
