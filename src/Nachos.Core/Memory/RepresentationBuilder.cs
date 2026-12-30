@@ -56,9 +56,10 @@ public sealed class RepresentationBuilder(
         ArgumentNullException.ThrowIfNull(query);
         var filter = policy.Restrict(ConclusionCollection.Filter(observerName, observedName, query.Filter));
         var sources = new List<IReadOnlyList<ConclusionRecord>>(3);
-        if (query.SearchQuery is not null)
+        // A query the chunker finds blank has nothing to search for: the read goes on as if none had been given.
+        var text = query.SearchQuery is null || chunker is null ? query.SearchQuery : chunker.FirstChunk(query.SearchQuery, ct);
+        if (text is not null)
         {
-            var text = chunker?.FirstChunk(query.SearchQuery, ct) ?? query.SearchQuery;
             var vector = await QueryEmbedding.EmbedAsync(embeddings, text, ct).ConfigureAwait(false);
             var matches = await store.Conclusions.QueryAsync(
                 workspaceName, vector, query.SearchTopK, query.SearchMaxDistance, filter, ct).ConfigureAwait(false);

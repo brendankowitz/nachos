@@ -58,7 +58,8 @@ public sealed partial class ConclusionService(
 
     /// <summary>
     /// The <paramref name="topK"/> visible conclusions nearest to <paramref name="query"/>, nearest first, none farther
-    /// than <paramref name="maxDistance"/> when it is set. A long query is embedded as its first chunk alone.
+    /// than <paramref name="maxDistance"/> when it is set. A long query is embedded as its first chunk alone, and a blank
+    /// one finds nothing and embeds nothing.
     /// </summary>
     public async Task<IReadOnlyList<ConclusionRecord>> QueryAsync(
         string workspaceName,
@@ -70,7 +71,12 @@ public sealed partial class ConclusionService(
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(policy);
-        var text = chunker?.FirstChunk(query, ct) ?? query;
+        var text = chunker is null ? query : chunker.FirstChunk(query, ct);
+        if (text is null)
+        {
+            return [];
+        }
+
         var vector = await QueryEmbedding.EmbedAsync(embeddings, text, ct).ConfigureAwait(false);
         var matches = await store.Conclusions.QueryAsync(workspaceName, vector, topK, maxDistance, policy.Restrict(filter), ct)
             .ConfigureAwait(false);
