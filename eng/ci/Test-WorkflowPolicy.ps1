@@ -440,7 +440,12 @@ function Assert-Policy {
 }
 # The split slices' required checks are their final jobs, so those, not the parts, must be unable to pass by accident.
 function Assert-SplitSliceGates {
-    param($Jobs)
+    param($Root)
+    # The gate steps name no shell, so the workflow's default is what runs them.
+    $defaults = Child $Root 'defaults'
+    Assert-KeySet $defaults @('run') 'ci.yml defaults'
+    Assert-ScalarMap (Child $defaults 'run') @{ shell = 'pwsh' } 'ci.yml defaults.run'
+    $Jobs = Child $Root 'jobs'
     foreach ($split in @(
         @{ Gate='sql-integration'; Parts='sql-parts'; Slice='Sql' },
         @{ Gate='schema'; Parts='schema-parts'; Slice='Schema' }
@@ -505,7 +510,7 @@ foreach ($workflowFile in $workflowFiles) {
     Assert-TopPermissions $root $file
     Assert-JobCredentials $root $file
     Assert-LiveApprovalReserved $root $file
-    if ($file -eq 'ci.yml') { Assert-SplitSliceGates (Child $root 'jobs') }
+    if ($file -eq 'ci.yml') { Assert-SplitSliceGates $root }
     if ($file -eq 'docs-site.yml') {
         $jobs = Child $root 'jobs'
         foreach ($entry in $jobs.Children.GetEnumerator()) {
@@ -762,8 +767,10 @@ foreach ($workflowFile in $workflowFiles) {
             $mutations += @{ Name = "$parts hides failures"; Target = (Child $jobs $parts); Apply = $setKey; Key = 'continue-on-error'
                 Value = (New-Scalar 'true'); Expect = "Job $parts cannot hide failures" }
         }
+        $mutations += @{ Name = 'gates run by another shell'; Target = (Child (Child $root 'defaults') 'run'); Apply = $setKey
+            Key = 'shell'; Value = (New-Scalar 'true {0}'); Expect = 'ci.yml defaults.run shell must be pwsh' }
         foreach ($mutation in $mutations) {
-            Test-Mutation $mutation { Assert-SplitSliceGates $jobs }
+            Test-Mutation $mutation { Assert-SplitSliceGates $root }
             $mutants++
         }
     }
