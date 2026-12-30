@@ -99,6 +99,27 @@ public sealed class McpWriteTextTests
             + "requests for different sessions become one for all sessions, and a request for one session changes nothing if the waiting dream is for all.");
     }
 
+    [Theory]
+    [InlineData("card_refresh", null)]
+    [InlineData("omni", "s1")]
+    public async Task ADeletion_JoinsTheCardRefreshThatWaits_ForAllSessions(string type, string? waiting)
+    {
+        using var host = McpHost.Create();
+        var seeded = await host.SeedAll();
+        await Ok(host, "workspace_schedule_dream", $$"""{"workspace_id":"A","dream_type":"{{type}}","observer":"p1","session_id":"s1"}""");
+        var before = await Pending(host);
+
+        await Ok(host, "conclusion_delete", $$"""{"workspace_id":"A","conclusion_id":"{{seeded.Conclusion1}}"}""");
+
+        // Beside an omni dream the deletion has a refresh of its own.
+        (await Pending(host)).ShouldBe(type == "omni" ? before + 1 : before);
+        var dream = (await Next(host, WorkTaskType.Dream)).ShouldNotBeNull().Items.ShouldHaveSingleItem();
+        ((string?)dream.Payload["dream_type"]).ShouldBe(type);
+        ((string?)dream.Payload["session_id"]).ShouldBe(waiting);
+        dream.SessionName.ShouldBe(waiting);
+        Text(host, "workspace_schedule_dream").ShouldContain("A deletion that concerns the peer card makes a waiting card_refresh one for all sessions too.");
+    }
+
     // What the last part of the sentence means for an argument other than the session.
     [Theory]
     [InlineData("""{"workspace_id":"A","dream_type":"card_refresh","observer":"p1","rebuild":true}""", true)]
