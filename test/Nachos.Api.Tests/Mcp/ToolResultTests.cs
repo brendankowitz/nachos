@@ -80,6 +80,39 @@ public sealed class ToolResultTests
         }
     }
 
+    // Counted in allocations, which are the same on every machine. Only what the result keeps is written, however much was left out.
+    [Theory]
+    [InlineData("tea ")]
+    [InlineData("\"")]
+    [InlineData("\u0001")]
+    [InlineData("a\n")]
+    [InlineData("é")]
+    [InlineData("😀")]
+    public void ALongResult_IsMeasuredWithoutWritingIt(string unit)
+    {
+        var text = string.Concat(Enumerable.Repeat(unit, 25_000 / unit.Length));
+        // The first call also pays for what is loaded once.
+        Allocated(1);
+        var few = Allocated(3);
+        var many = Allocated(100);
+
+        few.ShouldBeLessThan(3_000_000);
+        // What the nodes of 97 more messages take to walk, not their 2.4 million characters.
+        (many - few).ShouldBeLessThan(200_000);
+
+        long Allocated(int count)
+        {
+            var data = new JsonObject { ["messages"] = new JsonArray([.. Enumerable.Range(0, count).Select(i => Message(i, text))]) };
+            // An entry of its own, so that every count is over the limit and cut in the same place.
+            data["summary"] = Message(0, new string('s', 100_000));
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var result = ToolResult.Success(data, "messages", "summary");
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Read(result).GetProperty("truncated").GetBoolean().ShouldBeTrue();
+            return allocated;
+        }
+    }
+
     [Fact]
     public void Messages_LoseTheOldestFirst_BeforeAnythingElseIsCut()
     {
@@ -178,9 +211,20 @@ public sealed class ToolResultTests
     }
 
     // Around the limit, where the members that report the loss could themselves pass it.
-    [Fact]
-    public void AResultOfAnySizeNearTheLimit_Fits_AndIsCompleteExactlyWhenItSaysSo()
+    // The texts are those whose length as JSON is not their own: escapes of both lengths, pairs, halves of pairs, and texts that
+    // look like escapes.
+    [Theory]
+    [InlineData("")]
+    [InlineData("\"\\\n\t")]
+    [InlineData("\u0001\u2028\uFFFF")]
+    [InlineData("😀é😀")]
+    [InlineData("\\uD83D\\uDE00")]
+    [InlineData("halves")]
+    public void AResultOfAnySizeNearTheLimit_Fits_AndIsCompleteExactlyWhenItSaysSo(string special)
     {
+        // Not an attribute's argument, because it is no text that UTF-8 can hold.
+        if (special == "halves") special = "\uD83D\uD83D\uDE00\uDE00\uD83D";
+        var relaxed = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
         for (var size = ToolResult.MaxCharacters - 300; size < ToolResult.MaxCharacters + 300; size++)
         {
             ToolResult.Part[] parts = [new("messages", KeepsEnd: true), "peer_representation", "summary", "peer_card"];
@@ -190,9 +234,11 @@ public sealed class ToolResultTests
                 ["peer_representation"] = new string('r', 14_000),
                 ["summary"] = Message(0, new string('s', 14_000)),
                 ["peer_card"] = new JsonArray([.. Enumerable.Range(0, 12).Select(i => (JsonNode?)new string('c', 1_000))]),
+                ["empty"] = new JsonArray(new JsonObject(), new JsonArray(), null, true, 1.5, DateTimeOffset.UnixEpoch),
+                [special + "name"] = special,
                 ["rest"] = "",
             };
-            data["rest"] = new string('z', size - data.ToJsonString().Length);
+            data["rest"] = new string('z', size - ToolResult.WholePairs(data.ToJsonString(relaxed)).Length);
 
             var json = Read(ToolResult.Success(data, parts));
 

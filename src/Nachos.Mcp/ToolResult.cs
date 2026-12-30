@@ -1,8 +1,8 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using ModelContextProtocol.Protocol;
 
 namespace Nachos.Mcp;
@@ -12,7 +12,7 @@ namespace Nachos.Mcp;
 /// had to be shortened says so in <c>truncated</c>, names each shortened part and the reason in <c>cut</c>, and gives in
 /// <c>omitted</c> how many entries each list or map lost.
 /// </summary>
-internal static partial class ToolResult
+internal static class ToolResult
 {
     /// <summary>The most characters of JSON one result holds.</summary>
     internal const int MaxCharacters = 60_000;
@@ -62,8 +62,7 @@ internal static partial class ToolResult
             }
         }
 
-        var text = Write(data);
-        if (cut.Count > 0 || text.Length > MaxCharacters)
+        if (cut.Count > 0 || Length(data) > MaxCharacters)
         {
             data["truncated"] = true;
             // At their longest for now, so that shortening leaves room for them.
@@ -71,9 +70,11 @@ internal static partial class ToolResult
             data["omitted"] = new JsonObject(trimmable.Select(part => KeyValuePair.Create(part.Name, (JsonNode?)int.MaxValue)));
             // One share more than there are members, for everything else.
             var share = MaxCharacters / (trimmable.Length + 1);
+            var length = Length(data);
             foreach (var (name, keepsEnd) in trimmable)
             {
-                var excess = Math.Min(Length(data) - MaxCharacters, Length(data[name]) - share);
+                var before = Length(data[name]);
+                var excess = Math.Min(length - MaxCharacters, before - share);
                 if (excess <= 0)
                 {
                     continue;
@@ -84,13 +85,16 @@ internal static partial class ToolResult
                 {
                     omitted[name] = dropped;
                 }
+
+                length += Length(data[name]) - before;
             }
 
             Report("cut", cut);
             Report("omitted", omitted);
-            text = Write(data);
         }
 
+        // Only now, so that what was left out is never written.
+        var text = WholePairs(data.ToJsonString(Json));
         return new CallToolResult
         {
             IsError = isError,
@@ -188,7 +192,7 @@ internal static partial class ToolResult
         // A rune at a time, so a surrogate pair is kept or dropped whole.
         foreach (var rune in text.EnumerateRunes())
         {
-            // As Write has it: a whole pair is written as it is.
+            // As WholePairs has it: a pair is written as it is.
             var written = rune.Utf16SequenceLength;
             if (rune.IsBmp)
             {
@@ -207,22 +211,102 @@ internal static partial class ToolResult
         return text[..kept];
     }
 
-    private static int Length(JsonNode? node) => node is null ? "null".Length : Write(node).Length;
+    /// <summary>
+    /// The number of characters <see cref="Create"/> writes for a node. It is counted and not taken from the text, because a part
+    /// can be many times longer than the result it is shortened for.
+    /// </summary>
+    private static int Length(JsonNode? node)
+    {
+        switch (node)
+        {
+            case null:
+                return "null".Length;
+            case JsonObject map:
+                // The braces, and a colon and a comma for each member but the last comma.
+                var members = map.Count == 0 ? 2 : 1;
+                foreach (var (name, value) in map)
+                {
+                    members += Length(name) + Length(value) + 2;
+                }
 
-    /// <summary>The JSON of a result, on whose length every limit here is counted.</summary>
-    private static string Write(JsonNode node) => WholePairs(node.ToJsonString(Json));
+                return members;
+            case JsonArray list:
+                var entries = list.Count == 0 ? 2 : 1;
+                foreach (var entry in list)
+                {
+                    entries += Length(entry) + 1;
+                }
+
+                return entries;
+            case JsonValue value when value.TryGetValue<string>(out var text):
+                return Length(text);
+            default:
+                return node.ToJsonString(Json).Length;
+        }
+    }
+
+    /// <summary>The same for a text, with its quotation marks.</summary>
+    private static int Length(string text)
+    {
+        Span<char> encoded = stackalloc char[512];
+        var length = 2;
+        for (var rest = text.AsSpan(); !rest.IsEmpty;)
+        {
+            Json.Encoder!.Encode(rest, encoded, out var read, out var written);
+            length += written;
+            rest = rest[read..];
+        }
+
+        // WholePairs makes two characters of the twelve of an escaped pair.
+        for (var at = 0; at < text.Length - 1; at++)
+        {
+            var next = text.AsSpan(at, text.Length - 1 - at).IndexOfAnyInRange('\uD800', '\uDBFF');
+            if (next < 0)
+            {
+                break;
+            }
+
+            at += next;
+            if (char.IsLowSurrogate(text[at + 1]))
+            {
+                length -= 10;
+                at++;
+            }
+        }
+
+        return length;
+    }
 
     /// <summary>
     /// Writes each escaped surrogate pair as the character it is. The framework escapes every character outside the BMP, such
     /// as an emoji, which makes it six times as long, and JSON does not need that.
     /// </summary>
-    internal static string WholePairs(string json) => Escape().Replace(json, escape => escape.Groups["high"] is { Success: true } high
-        ? new string([Half(high), Half(escape.Groups["low"])])
-        : escape.Value);
+    internal static string WholePairs(string json)
+    {
+        var text = new StringBuilder(json.Length);
+        var rest = json.AsSpan();
+        while (rest.IndexOf('\\') is >= 0 and var escape)
+        {
+            text.Append(rest[..escape]);
+            rest = rest[escape..];
+            if (Half(rest) is { } high && char.IsHighSurrogate(high) && Half(rest[6..]) is { } low && char.IsLowSurrogate(low))
+            {
+                text.Append(high).Append(low);
+                rest = rest[12..];
+            }
+            else
+            {
+                // With the character after it, so that the second backslash of an escaped one is not taken for the start of the next.
+                text.Append(rest[..2]);
+                rest = rest[2..];
+            }
+        }
 
-    private static char Half(Group digits) => (char)ushort.Parse(digits.ValueSpan, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+        return text.Append(rest).ToString();
 
-    // Any other escape is matched too, so that the second backslash of an escaped one is not taken for the start of the next.
-    [GeneratedRegex(@"\\(u(?<high>D[89AB][0-9A-F]{2})\\u(?<low>D[C-F][0-9A-F]{2})|.)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex Escape();
+        static char? Half(ReadOnlySpan<char> escape) =>
+            escape.Length >= 6 && escape is ['\\', 'u', ..] && ushort.TryParse(escape[2..6], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var half)
+                ? (char)half
+                : null;
+    }
 }

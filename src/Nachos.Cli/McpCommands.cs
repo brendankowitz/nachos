@@ -23,7 +23,8 @@ internal static class McpCommands
 
     /// <summary>
     /// The most tool calls that run at the same time; the others wait. With <see cref="ToolClient.MaxResponseBytes"/> it bounds
-    /// the answers this process holds together to 64 MiB as they come from the server.
+    /// what these calls receive to 64 MiB together. That is no bound on the memory of the process, which holds an answer as
+    /// bytes, as text and as objects.
     /// </summary>
     private const int MaxCalls = 4;
 
