@@ -14,8 +14,8 @@ internal sealed class InProcessHandler(
     : HttpMessageHandler
 {
     /// <summary>
-    /// The most bytes one inner response may have, so that a tool call holds a bounded amount of memory. It must hold the
-    /// largest ordinary session context, about 12.6 MB; the rest is margin.
+    /// The most bytes the body of one inner response may have. It must hold the largest ordinary session context, about
+    /// 12.6 MB; the rest is margin.
     /// </summary>
     internal const int MaxResponseBytes = 16 * 1024 * 1024;
 
