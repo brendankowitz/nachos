@@ -117,6 +117,9 @@ $evalsRefCheckRun = @(
     '  exit 1',
     'fi'
 ) -join "`n"
+# The one condition with a status function: the upload keeps what a failed, cancelled or timed-out run had already
+# written. It uploads nothing when the run wrote nothing, so a refused ref or a failed login still ends the job there.
+$evalsUploadCondition = '${{ always() && hashFiles(''artifacts/evals/**'') != '''' }}'
 $evalsRunCommand = @(
     'corpus=()',
     'if [ "$CORPORA" != ''all'' ]; then corpus=(--corpus "$CORPORA"); fi',
@@ -292,7 +295,11 @@ function Assert-EvalsLivePolicy {
         if (HasKey $step 'if') {
             if ($index -eq 0) { throw 'The first evals-live step (the ref check) cannot have an if: condition.' }
             $condition = Child $step 'if'
-            if ($condition -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or (Test-StatusFunction $condition.Value)) {
+            # By action, not position, so a reordered job still reports what is wrong with its order.
+            $reviewedUpload = (HasKey $step 'uses') -and (Scalar $step 'uses') -clike 'actions/upload-artifact@*' -and $condition -is [YamlDotNet.RepresentationModel.YamlScalarNode] -and
+                $condition.Value -ceq $evalsUploadCondition
+            if (-not $reviewedUpload -and
+                ($condition -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or (Test-StatusFunction $condition.Value))) {
                 throw "evals-live step $($index + 1) cannot run after a failure: no status function in its if: condition."
             }
         }
@@ -328,11 +335,12 @@ function Assert-EvalsLivePolicy {
     $command = BlockText $run 'run'
     if (-not $command.Contains('--levels "$LEVELS"')) { throw 'The evals-live run step must pass --levels "$LEVELS".' }
     if ($command -cne $evalsRunCommand) { throw 'The evals-live run step must run exactly the reviewed command.' }
-    Assert-PinnedStep $steps[5] 'actions/upload-artifact' @('name', 'uses', 'with') @{
+    Assert-PinnedStep $steps[5] 'actions/upload-artifact' @('name', 'if', 'uses', 'with') @{
         'name' = 'evals-live-results'
         'path' = 'artifacts/evals'
         'if-no-files-found' = 'error'
     } 'evals-live step 6'
+    if ((Scalar $steps[5] 'if') -cne $evalsUploadCondition) { throw "evals-live step 6 must upload under exactly if: $evalsUploadCondition" }
 }
 function Assert-JobCredentials {
     param($Document, [string] $File)
@@ -430,6 +438,39 @@ function Assert-Policy {
     }
     return $cases.Count
 }
+# The split slices' required checks are their final jobs, so those, not the parts, must be unable to pass by accident.
+function Assert-SplitSliceGates {
+    param($Jobs)
+    foreach ($split in @(
+        @{ Gate='sql-integration'; Parts='sql-parts'; Slice='Sql' },
+        @{ Gate='schema'; Parts='schema-parts'; Slice='Schema' }
+    )) {
+        $context = "Job $($split.Gate)"
+        $gate = Child $Jobs $split.Gate
+        Assert-KeySet $gate @('name', 'needs', 'if', 'runs-on', 'timeout-minutes', 'steps') $context
+        if ((Scalar $gate 'needs') -cne $split.Parts) { throw "$context must need $($split.Parts)." }
+        if ((Scalar $gate 'if') -cne '${{ always() }}') { throw "$context must run whatever happened to its parts." }
+        $steps = (Child $gate 'steps').Children
+        if ($steps.Count -ne 2 -or -not (Scalar $steps[0] 'uses').StartsWith('actions/checkout@')) {
+            throw "$context must be exactly a checkout and the parts check."
+        }
+        Assert-KeySet $steps[1] @('name', 'env', 'run') "$context check step"
+        Assert-KeySet (Child $steps[1] 'env') @('NEEDS_JSON') "$context check step environment"
+        if ((Scalar (Child $steps[1] 'env') 'NEEDS_JSON') -cne '${{ toJSON(needs) }}' -or
+            (Scalar $steps[1] 'run') -cne "./eng/ci/Assert-CiTestParts.ps1 -Slice $($split.Slice)") {
+            throw "$context must run the parts check over its needs."
+        }
+        $parts = Child $Jobs $split.Parts
+        foreach ($node in @(,$parts) + @((Child $parts 'steps').Children)) {
+            if (HasKey $node 'continue-on-error') { throw "Job $($split.Parts) cannot hide failures." }
+        }
+    }
+    $fts = @((Child (Child $Jobs 'schema-parts') 'steps').Children |
+        Where-Object { (HasKey $_ 'run') -and (Scalar $_ 'run').Contains('test-fts-image.sh') })
+    if ($fts.Count -ne 1 -or (Scalar $fts[0] 'if') -cne '${{ !cancelled() && matrix.part == ''rest'' }}') {
+        throw 'Exactly one schema part must run the FTS image check.'
+    }
+}
 $total = 0
 $mutants = 0
 $variants = 0
@@ -450,6 +491,7 @@ foreach ($workflowFile in $workflowFiles) {
     Assert-TopPermissions $root $file
     Assert-JobCredentials $root $file
     Assert-LiveApprovalReserved $root $file
+    if ($file -eq 'ci.yml') { Assert-SplitSliceGates (Child $root 'jobs') }
     if ($file -eq 'docs-site.yml') {
         $jobs = Child $root 'jobs'
         foreach ($entry in $jobs.Children.GetEnumerator()) {
@@ -596,6 +638,11 @@ foreach ($workflowFile in $workflowFiles) {
                 @{ Name = "if: $($status.If) on step $($status.Index + 1)"; Target = $steps.Children[$status.Index]; Apply = $setKey; Key = 'if'
                     Value = (New-Scalar $status.If); Expect = "step $($status.Index + 1) cannot run after a failure" }
             }
+            @{ Name = 'the upload condition on the run step'; Target = $runStep; Apply = $setKey; Key = 'if'
+                Value = (New-Scalar $evalsUploadCondition); Expect = 'step 5 cannot run after a failure' }
+            @{ Name = 'a bare always() on the upload'; Target = $steps.Children[5]; Apply = $setKey; Key = 'if'
+                Value = (New-Scalar '${{ always() }}'); Expect = 'step 6 cannot run after a failure' }
+            @{ Name = 'an upload that skips a failed run'; Target = $steps.Children[5]; Apply = $removeKey; Key = 'if'; Expect = 'evals-live step 6' }
             @{ Name = 'a run step without --levels "$LEVELS"'; Target = $runStep; Apply = $setKey; Key = 'run'
                 Value = (New-Scalar ((Scalar $runStep 'run').Replace('--levels "$LEVELS"', '--levels low'))); Expect = 'must pass --levels "$LEVELS"' }
             @{ Name = 'an input expanded inside run:'; Target = $runStep; Apply = $setKey; Key = 'run'
@@ -677,6 +724,40 @@ foreach ($workflowFile in $workflowFiles) {
         }
     }
     finally { [void] $jobs.Children.Remove((New-Scalar $approvalProbeId)) }
+    if ($file -eq 'ci.yml') {
+        $allJobs = Child $root 'jobs'
+        $key = { param($name) [YamlDotNet.RepresentationModel.YamlScalarNode]::new($name) }
+        $value = { param($text) [YamlDotNet.RepresentationModel.YamlScalarNode]::new($text) }
+        $ftsStep = @((Child (Child $allJobs 'schema-parts') 'steps').Children |
+            Where-Object { (HasKey $_ 'run') -and (Scalar $_ 'run').Contains('test-fts-image.sh') })[0]
+        $changes = @(@{ Node=$ftsStep; Key='if'; Value='${{ !cancelled() && matrix.part == ''none'' }}'; Name='FTS check in no part' })
+        foreach ($gate in 'sql-integration', 'schema') {
+            $job = Child $allJobs $gate
+            $changes += @{ Node=$job; Key='if'; Value=$null; Name="$gate skipped after a failed part" }
+            $changes += @{ Node=(Child $job 'steps').Children[1]; Key='run'; Value='Write-Host ok'; Name="$gate checks nothing" }
+        }
+        foreach ($parts in 'sql-parts', 'schema-parts') {
+            $changes += @{ Node=(Child $allJobs $parts); Key='continue-on-error'; Value='true'; Name="$parts hides failures" }
+        }
+        foreach ($change in $changes) {
+            $node = $change.Node
+            $name = & $key $change.Key
+            $saved = if ($node.Children.ContainsKey($name)) { $node.Children[$name] } else { $null }
+            $rejected = $false
+            try {
+                if ($null -eq $change.Value) { [void] $node.Children.Remove($name) }
+                else { $node.Children[$name] = & $value $change.Value }
+                try { Assert-SplitSliceGates $allJobs } catch { $rejected = $true }
+            }
+            finally {
+                if ($null -eq $saved) { [void] $node.Children.Remove($name) }
+                else { $node.Children[$name] = $saved }
+            }
+            if (-not $rejected) { throw "Policy guard missed: $($change.Name)." }
+            $mutants++
+        }
+        Assert-SplitSliceGates $allJobs
+    }
 }
 Write-Host "Parsed workflow policy scenarios: $total passed (local model, not hosted event execution)."
 Write-Host "Parsed-policy mutations rejected and restored: $mutants."

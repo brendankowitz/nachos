@@ -1,8 +1,10 @@
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Nachos.Core.Configuration;
 using Nachos.Core.Deriver;
@@ -15,7 +17,8 @@ namespace Nachos.Core.Tests.Hosting;
 public sealed class ConfiguredAITests
 {
     private static ServiceProvider Build(
-        Dictionary<string, string?> settings, ILoggerProvider? logs = null, string environment = "Development")
+        Dictionary<string, string?> settings, ILoggerProvider? logs = null, string environment = "Development",
+        Action<IServiceCollection>? configure = null)
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
         var services = new ServiceCollection();
@@ -24,6 +27,7 @@ public sealed class ConfiguredAITests
         services.AddSingleton<IHostEnvironment>(new TestEnvironment(environment));
         services.AddNachos(builder => builder.UseInMemory().UseConfiguredAI(configuration).AddNachosWorker());
         services.Configure<NachosOptions>(configuration.GetSection("Nachos"));
+        configure?.Invoke(services);
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
     }
 
@@ -37,6 +41,46 @@ public sealed class ConfiguredAITests
             await hosted.StartAsync(CancellationToken.None);
             await hosted.StopAsync(CancellationToken.None);
         }
+    }
+
+    // These check what stops a host's startup. They start the hosted services directly: a test server whose startup
+    // fails can dispose its services while the factory still reads them, and report that instead of the failure.
+    [Fact]
+    public async Task ALevelNamingAProfileThatDoesNotExist_StopsStartup()
+    {
+        using var provider = Build(new() { ["Nachos:Dialectic:Levels:High:Profile"] = "no-such-profile" });
+
+        var error = await Should.ThrowAsync<OptionsValidationException>(() => StartAsync(provider));
+
+        error.Message.ShouldContain("Nachos:Dialectic:Levels:High:Profile");
+        error.Message.ShouldContain("no-such-profile");
+    }
+
+    [Theory]
+    [InlineData("dialectic")]
+    [InlineData("deriver")]
+    [InlineData("summarizer")]
+    [InlineData("dream-deduction")]
+    [InlineData("dream-induction")]
+    [InlineData("dream-card-refresh")]
+    public async Task AnAgentMappedToAProfileThatDoesNotExist_StopsStartup(string agent)
+    {
+        using var provider = Build([], configure: services =>
+        {
+            services.RemoveAll<NachosChatClients>();
+            services.AddSingleton(new NachosChatClients(
+                new LlmOptions
+                {
+                    Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() },
+                    Agents = { [agent] = "no-such-profile" },
+                },
+                _ => throw new NotSupportedException("Startup creates no chat client."), NullLogger.Instance));
+        });
+
+        var error = await Should.ThrowAsync<OptionsValidationException>(() => StartAsync(provider));
+
+        error.Message.ShouldContain($"Llm:Agents:{agent}");
+        error.Message.ShouldContain("no-such-profile");
     }
 
     [Fact]

@@ -32,6 +32,7 @@ public sealed class RequestValidator
                 messages.Count < 1 ? "too_short" : "too_long");
         }
 
+        var instructions = new List<string?>(messages.Count);
         for (var index = 0; index < messages.Count; index++)
         {
             var message = messages[index];
@@ -57,8 +58,11 @@ public sealed class RequestValidator
             }
 
             IdValidator.Validate(message.PeerId, "peer_id");
-            ValidateMessageConfiguration(message.Configuration);
+            instructions.Add(message.Configuration?.Reasoning?.CustomInstructions);
         }
+
+        // Together, so a text the batch repeats is counted once.
+        ValidateInstructions(instructions);
     }
 
     public void ValidateWorkspaceConfiguration(WorkspaceConfiguration? configuration)
@@ -77,10 +81,7 @@ public sealed class RequestValidator
             throw new RequestValidationException(schemaErrors);
         }
 
-        if (GetInstructionBudgetErrors(configuration).Any())
-        {
-            throw new NachosValidationException("Custom instructions exceed the configured token limit.");
-        }
+        ValidateInstructions(Instructions(configuration).Select(instruction => instruction.Value));
     }
 
     public void ValidateSessionConfiguration(SessionConfiguration? configuration) =>
@@ -89,7 +90,7 @@ public sealed class RequestValidator
                 configuration.Dream, configuration.Dialectic, configuration.CustomInstructions));
 
     public void ValidateMessageConfiguration(MessageConfiguration? configuration) =>
-        ValidateInstructions(configuration?.Reasoning?.CustomInstructions);
+        ValidateInstructions([configuration?.Reasoning?.CustomInstructions]);
 
     internal static IEnumerable<(string Field, int Minimum)> GetSummaryMinimumViolations(SummaryConfiguration? summary)
     {
@@ -104,42 +105,69 @@ public sealed class RequestValidator
         }
     }
 
+    /// <summary>The errors of deployment instructions, which are no request and so have no per-request limit.</summary>
     internal IEnumerable<string> GetInstructionBudgetErrors(WorkspaceConfiguration configuration)
     {
-        (string Property, string? Value)[] instructions =
-        [
-            (nameof(configuration.CustomInstructions), configuration.CustomInstructions),
-            ($"{nameof(configuration.Reasoning)}.{nameof(ReasoningConfiguration.CustomInstructions)}",
-                configuration.Reasoning?.CustomInstructions),
-            ($"{nameof(configuration.PeerCard)}.{nameof(PeerCardConfiguration.CustomInstructions)}",
-                configuration.PeerCard?.CustomInstructions),
-            ($"{nameof(configuration.Summary)}.{nameof(SummaryConfiguration.CustomInstructions)}",
-                configuration.Summary?.CustomInstructions),
-            ($"{nameof(configuration.Dream)}.{nameof(DreamConfiguration.CustomInstructions)}",
-                configuration.Dream?.CustomInstructions),
-            ($"{nameof(configuration.Dialectic)}.{nameof(DialecticConfiguration.CustomInstructions)}",
-                configuration.Dialectic?.CustomInstructions),
-        ];
-
-        foreach (var (property, value) in instructions)
+        foreach (var (property, value) in Instructions(configuration))
         {
-            if (ExceedsInstructionBudget(value))
+            if (value is null)
+            {
+                continue;
+            }
+
+            if (ExceedsCharacterLimit(value))
+            {
+                yield return $"{property} exceeds the limit of {MaxInstructionCharacters} characters.";
+            }
+            else if (_tokenCounter.Count(value) > _maxCustomInstructionsTokens)
             {
                 yield return $"{property} exceeds the configured limit of {_maxCustomInstructionsTokens} tokens.";
             }
         }
     }
 
-    private void ValidateInstructions(string? instructions)
+    private static (string Property, string? Value)[] Instructions(WorkspaceConfiguration configuration) =>
+    [
+        (nameof(configuration.CustomInstructions), configuration.CustomInstructions),
+        ($"{nameof(configuration.Reasoning)}.{nameof(ReasoningConfiguration.CustomInstructions)}",
+            configuration.Reasoning?.CustomInstructions),
+        ($"{nameof(configuration.PeerCard)}.{nameof(PeerCardConfiguration.CustomInstructions)}",
+            configuration.PeerCard?.CustomInstructions),
+        ($"{nameof(configuration.Summary)}.{nameof(SummaryConfiguration.CustomInstructions)}",
+            configuration.Summary?.CustomInstructions),
+        ($"{nameof(configuration.Dream)}.{nameof(DreamConfiguration.CustomInstructions)}",
+            configuration.Dream?.CustomInstructions),
+        ($"{nameof(configuration.Dialectic)}.{nameof(DialecticConfiguration.CustomInstructions)}",
+            configuration.Dialectic?.CustomInstructions),
+    ];
+
+    private long MaxInstructionCharacters =>
+        (long)_maxCustomInstructionsTokens * InputLimits.MaxInstructionCharactersPerToken;
+
+    private bool ExceedsCharacterLimit(string instructions) =>
+        InputLimits.Exceeds(instructions, (int)Math.Min(MaxInstructionCharacters, int.MaxValue));
+
+    /// <summary>Checks one request's instructions: every character limit first, then each distinct text's tokens.</summary>
+    private void ValidateInstructions(IEnumerable<string?> instructions)
     {
-        if (ExceedsInstructionBudget(instructions))
+        var distinct = instructions.OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+        if (distinct.Any(ExceedsCharacterLimit))
+        {
+            throw new NachosValidationException(
+                $"Custom instructions exceed the limit of {MaxInstructionCharacters} characters.");
+        }
+
+        if (distinct.Sum(text => (long)InputLimits.Length(text)) > InputLimits.MaxInstructionCharactersPerRequest)
+        {
+            throw new NachosValidationException("Custom instructions in one request exceed the limit of " +
+                $"{InputLimits.MaxInstructionCharactersPerRequest} characters.");
+        }
+
+        if (distinct.Any(text => _tokenCounter.Count(text) > _maxCustomInstructionsTokens))
         {
             throw new NachosValidationException("Custom instructions exceed the configured token limit.");
         }
     }
-
-    private bool ExceedsInstructionBudget(string? instructions) =>
-        instructions is not null && _tokenCounter.Count(instructions) > _maxCustomInstructionsTokens;
 
     private static RequestValidationException Invalid(IReadOnlyList<object> location, string message, string type) =>
         new([new ValidationError(location, message, type)]);

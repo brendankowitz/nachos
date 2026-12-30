@@ -27,6 +27,11 @@ public sealed class DialecticSettings
     /// </summary>
     public int MaxInputTokens { get; set; } = 32_000;
 
+    /// <summary>
+    /// The most tool calls of one model reply that run, 1 to 128. Further calls of that reply are answered with an error.
+    /// </summary>
+    public int MaxToolCallsPerRound { get; set; } = 16;
+
     /// <summary>The options of each reasoning level.</summary>
     public DialecticLevels Levels { get; set; } = new();
 }

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
@@ -306,6 +307,27 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         items[0].Rebuild.ShouldBeFalse();
         items[0].AvailableAt.ShouldBe(Start);
         items[1].ShouldBe(Pending(DreamType.CardRefresh, workspace, DreamTrigger.Manual, now, rebuild: true));
+    }
+
+    [Fact]
+    public async Task BeginStillReportsADeletionAfterAManualPromotion()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        var (plain, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+        await store.Dreams.ScheduleAsync(Refresh(workspace), clock.GetUtcNow(), Ct);
+        await store.Dreams.ScheduleAsync(Refresh(plain), Start, Ct);
+
+        var begun = new[]
+        {
+            await store.Dreams.BeginAsync(await LeaseDreamAsync(store), Gates, Ct),
+            await store.Dreams.BeginAsync(await LeaseDreamAsync(store), Gates, Ct),
+        };
+
+        begun.Single(b => b.Request.WorkspaceName == workspace).Request.Trigger.ShouldBe(DreamTrigger.Manual);
+        begun.Single(b => b.Request.WorkspaceName == workspace).Snapshot.ShouldNotBeNull().CoversDeletion.ShouldBeTrue();
+        begun.Single(b => b.Request.WorkspaceName == plain).Snapshot.ShouldNotBeNull().CoversDeletion.ShouldBeFalse();
     }
 
     [Fact]
@@ -734,6 +756,24 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task CancelWithLostLeaseWritesNothing()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        var lost = await BegunOmniAsync(store, workspace);
+        clock.Advance(Lease + TimeSpan.FromSeconds(1));
+        var held = await LeaseDreamAsync(store, "worker-2");
+        (await store.Dreams.BeginAsync(held, Gates, Ct)).Ended.ShouldBeNull();
+
+        await Should.ThrowAsync<LeaseLostException>(() => store.Dreams.CancelAsync(lost, DreamCancelReason.Disabled, Ct));
+
+        (await ItemsAsync(store, workspace)).ShouldHaveSingleItem()
+            .ShouldSatisfyAllConditions(item => item.State.ShouldBe(DreamItemState.Open), item => item.Error.ShouldBeNull());
+        // The new holder's lease is untouched: its own cancel still goes through.
+        (await store.Dreams.CancelAsync(held, DreamCancelReason.Disabled, Ct)).ShouldBe(DreamOutcome.Cancelled);
+    }
+
+    [Fact]
     public async Task BeginRejectsALeaseWithoutExactlyOneDreamItem()
     {
         var (store, _) = await NewStoreAsync();
@@ -758,9 +798,12 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     public async Task CommitOfItemPurgedUnderHeldLeaseThrowsLeaseLost()
     {
         var (store, workspace, session, lease) = await PurgedUnderHeldLeaseAsync();
+        var commit = new DreamCommit([], [], ["IDENTITY: card"], null, DreamPhase.Induction, [], Complete: true);
 
         await Should.ThrowAsync<LeaseLostException>(
-            () => store.Dreams.CommitAsync(lease, Omni(workspace, session: session), Finish(DreamPhase.Induction), Ct));
+            () => store.Dreams.CommitAsync(lease, Omni(workspace, session: session), commit, Ct));
+
+        (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldBeNull();
     }
 
     [Fact]
@@ -1002,9 +1045,10 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
             Inferred("a and b", ConclusionLevel.Inductive, ids["a"], ids["b"]),
         ]), Ct);
 
-        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Step(DreamPhase.Induction, tombstoned: [ids["a"]]), Ct);
+        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Step(DreamPhase.Induction, tombstoned: [new(ids["a"], ids["b"], "a")]), Ct);
 
         result.Tombstoned.ShouldBe(2);
+        result.Applied.ShouldBe([new DreamAppliedTombstone(ids["a"], ids["b"])], "the cascade has no replacement to report");
         (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["b", "a and b"], ignoreOrder: true);
     }
 
@@ -1150,7 +1194,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
 
         await store.Dreams.CommitAsync(lease, Omni(workspace), Step(DreamPhase.Deduction,
             [Inferred("d", ConclusionLevel.Deductive, ids["a"]), Inferred("i", ConclusionLevel.Inductive, ids["a"], ids["b"])],
-            [ids["b"]]), Ct);
+            [new(ids["b"], ids["a"], "b")]), Ct);
 
         var collection = await CollectionAsync(store, workspace);
         collection.LastActivityAt.ShouldBe(derivedAt);
@@ -1184,7 +1228,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         clock.Advance(Lease + TimeSpan.FromSeconds(1));
         await LeaseDreamAsync(store, "worker-2");
         var everything = new DreamCommit(
-            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [ids["b"]], ["card"], null, DreamPhase.Deduction,
+            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [new(ids["b"], ids["a"], "b")], ["card"], null, DreamPhase.Deduction,
             [DreamPartialReason.ToolRoundCap], Complete: true);
 
         await Should.ThrowAsync<LeaseLostException>(() => store.Dreams.CommitAsync(lost, Omni(workspace), everything, Ct));
@@ -1210,7 +1254,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
 
         var result = await store.Dreams.CommitAsync(lease, Omni(workspace, session: session), new DreamCommit(
-            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [ids["a"]], ["card"], null, DreamPhase.Deduction, [], Complete: false), Ct);
+            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [new(ids["a"], "replacement", "a")], ["card"], null, DreamPhase.Deduction, [], Complete: false), Ct);
 
         result.Discarded.ShouldBeTrue();
         result.Terminal.ShouldBe(DreamOutcome.Deleted);
@@ -1332,7 +1376,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var lease = await BegunOmniAsync(store, workspace);
 
         var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Step(
-            DreamPhase.Deduction, [Inferred("d", ConclusionLevel.Deductive, ids["a"], ids["b"])], [ids["a"]]), Ct);
+            DreamPhase.Deduction, [Inferred("d", ConclusionLevel.Deductive, ids["a"], ids["b"])], [new(ids["a"], ids["b"], "a")]), Ct);
 
         result.Tombstoned.ShouldBe(1);
         result.Created.ShouldBe(0);
@@ -1397,7 +1441,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var collection = await CollectionAsync(store, workspace);
 
         await Should.ThrowAsync<ArgumentOutOfRangeException>(store.Dreams.CommitAsync(lease, Omni(workspace), new DreamCommit(
-            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [ids["b"]], null, null, DreamPhase.Induction,
+            [Inferred("d", ConclusionLevel.Deductive, ids["a"])], [new(ids["b"], ids["a"], "b")], null, null, DreamPhase.Induction,
             [DreamPartialReason.ToolRoundCap, (DreamPartialReason)99], Complete: true), Ct));
 
         (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["a", "b"], ignoreOrder: true);
@@ -1416,7 +1460,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         var foreign = (await LiveAsync(store, workspace)).Single(c => c.Content == "self").PublicId;
         var lease = await BegunOmniAsync(store, workspace);
 
-        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Finish(DreamPhase.Induction) with { TombstonedConclusionIds = [foreign, "unknown-id"] }, Ct);
+        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(foreign, "replacement", "self"), new("unknown-id", "replacement", "x")] }, Ct);
 
         result.Tombstoned.ShouldBe(0);
         result.Dropped.ShouldBe(2);
@@ -1513,7 +1557,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         await store.Dreams.CommitAsync(
             lease, Omni(workspace), Step(DreamPhase.Deduction, [Inferred("d", ConclusionLevel.Deductive, ids["a"])]), Ct);
 
-        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Finish(DreamPhase.Induction) with { TombstonedConclusionIds = [ids["a"]] }, Ct);
+        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(ids["a"], ids["b"], "a")] }, Ct);
 
         result.Tombstoned.ShouldBe(2);
         var item = (await ItemsAsync(store, workspace)).ShouldHaveSingleItem();
@@ -1558,13 +1602,523 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
 
         var result = await store.Dreams.CommitAsync(lease, Omni(workspace), new DreamCommit(
             [Inferred("from b", ConclusionLevel.Deductive, ids["b"]), Inferred("late", ConclusionLevel.Deductive, ids["a"])],
-            [ids["a"]], null, null, DreamPhase.Induction, [], Complete: true), Ct);
+            [new(ids["a"], ids["b"], "a")], null, null, DreamPhase.Induction, [], Complete: true), Ct);
 
         (result.Tombstoned, result.Created, result.Dropped).ShouldBe((2, 1, 1));
         (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["b", "from b"], ignoreOrder: true);
         var collection = await CollectionAsync(store, workspace);
         collection.NewExplicitCount.ShouldBe(0);
         collection.LastDreamAt.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task DeletionOntoUnstartedScopedItemClearsItsScope()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, first, second) = await ArrangeTwoSessionsAsync(store);
+        var ids = await SeedAsync(store, workspace, second, "from second");
+        await store.Dreams.ScheduleAsync(Refresh(workspace, session: first), Start, Ct);
+
+        await store.Conclusions.TombstoneAsync(workspace, ids["from second"], Ct);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, first, Ct);
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, first);
+        while (await store.Deletion.PurgeBatchAsync(job, target, 500, Ct))
+        {
+        }
+
+        var item = (await ItemsAsync(store, workspace)).ShouldHaveSingleItem();
+        item.SessionName.ShouldBeNull();
+        item.State.ShouldBe(DreamItemState.Open);
+    }
+
+    [Fact]
+    public async Task DeletionRefreshWithCardConflictIsRequeuedUpToTheLimit()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+
+        for (var run = 0; run <= DreamCommit.MaxCardConflictRequeues; run++)
+        {
+            await ConflictingRefreshAsync(store, workspace);
+
+            var open = (await ItemsAsync(store, workspace)).Where(item => item.State == DreamItemState.Open).ToList();
+            if (run == DreamCommit.MaxCardConflictRequeues)
+            {
+                // The conflicting write is the API's and is newer than the run's read, so it stays.
+                open.ShouldBeEmpty();
+                (await CardEntriesAsync(store, workspace)).ShouldBe(["IDENTITY: written meanwhile"]);
+                return;
+            }
+
+            var successor = open.ShouldHaveSingleItem();
+            successor.ShouldBe(Pending(
+                DreamType.CardRefresh, workspace, DreamTrigger.Deletion, clock.GetUtcNow() + DreamDefaults.DeletionRefreshDelay));
+            clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        }
+    }
+
+    /// <summary>A card written through the API has no sources, so the last refusal drops nothing of it.</summary>
+    [Fact]
+    public async Task ExhaustedDeletionRefreshKeepsACardTheApiWrote()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await UpToLastAttemptAsync(store, clock, workspace);
+        var (lease, request) = await BegunRefreshAsync(store);
+        var read = (await SetCardAsync(store, workspace, "IDENTITY: the user's")).UpdatedAt;
+
+        var result = await store.Dreams.CommitAsync(
+            lease, request, CardWrite(["IDENTITY: stale"], read.AddTicks(-1), complete: true), Ct);
+
+        result.CardCleared.ShouldBeFalse();
+        (await CardEntriesAsync(store, workspace)).ShouldBe(["IDENTITY: the user's"]);
+        (await OpenDreamsAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task ExhaustedDeletionRefreshDropsOnlyTheEntriesThatLostEvidence()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a", "b");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["a"]), ("B", ids["b"]));
+        await SetCardAsync(store, workspace, "A", "B", "IDENTITY: the user's");
+        await store.Conclusions.TombstoneAsync(workspace, ids["a"], Ct);
+        clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        await UpToLastAttemptAsync(store, clock, workspace);
+        var (lease, request) = await BegunRefreshAsync(store);
+        var read = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().UpdatedAt;
+
+        var result = await store.Dreams.CommitAsync(lease, request, SourceGone(read), Ct);
+
+        result.CardCleared.ShouldBeTrue();
+        result.Card.ShouldNotBeNull().Entries.ShouldBe(["B", "IDENTITY: the user's"]);
+        (await CardEntriesAsync(store, workspace)).ShouldBe(["B", "IDENTITY: the user's"]);
+        (await SourcesAsync(store, workspace)).ShouldBe([$"B={ids["b"]}"]);
+        (await OpenDreamsAsync(store, workspace)).ShouldHaveSingleItem().ShouldBe(Pending(
+            DreamType.CardRefresh, workspace, DreamTrigger.Deletion, clock.GetUtcNow() + DreamDefaults.DeletionRefreshDelay));
+        (await RefreshErrorAsync(store, workspace)).ShouldBe(
+            DreamOutcomes.PartialError([DreamPartialReason.InvalidReference, DreamPartialReason.CardCleared]));
+
+        // The fresh refresh gives up too: nothing is left to drop, so nothing more is queued.
+        var runs = 0;
+        while ((await OpenDreamsAsync(store, workspace)).Count > 0)
+        {
+            (++runs).ShouldBeLessThanOrEqualTo(DreamCommit.MaxCardConflictRequeues + 1);
+            clock.Advance(DreamDefaults.DeletionRefreshDelay);
+            var (next, nextRequest) = await BegunRefreshAsync(store);
+            var card = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull();
+            (await store.Dreams.CommitAsync(next, nextRequest, SourceGone(card.UpdatedAt), Ct)).CardCleared.ShouldBeFalse();
+        }
+
+        runs.ShouldBe(DreamCommit.MaxCardConflictRequeues + 1);
+        (await CardEntriesAsync(store, workspace)).ShouldBe(["B", "IDENTITY: the user's"]);
+    }
+
+    [Fact]
+    public async Task PutKeepsTheSourcesOfTheEntriesItLeavesUnchanged()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a", "b");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["a"]), ("B", ids["b"]));
+
+        await SetCardAsync(store, workspace, "A", "B reworded", "C");
+
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["a"]}"]);
+    }
+
+    /// <summary>An entry keeps its sources exactly, so nothing a later dream says can make a deletion free it.</summary>
+    [Fact]
+    public async Task ADreamCannotChangeTheSourcesOfAnUnchangedEntry()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a", "hostile");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["a"]));
+        await SetCardAsync(store, workspace, "A", "the user's");
+
+        await DreamWritesCardAsync(store, workspace, ("A", ids["hostile"]), ("the user's", ids["hostile"]), ("new", ids["hostile"]));
+        await DreamWritesCardAsync(store, workspace, ("A", null), ("the user's", null), ("new", null));
+
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["a"]}", $"new={ids["hostile"]}"]);
+        await store.Conclusions.TombstoneAsync(workspace, ids["hostile"], Ct);
+        (await LostAtBeginAsync(store, workspace)).ShouldBe(["new"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BeginNamesTheEntriesWithADeletedSource(bool purged)
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var other = Unique("sess");
+        await store.Sessions.GetOrCreateAsync(workspace, other, null, null, Members(Alice, Bob), Ct);
+        var kept = (await SeedAsync(store, workspace, session, "kept"))["kept"];
+        var gone = (await SeedAsync(store, workspace, other, "gone"))["gone"];
+        await DreamWritesCardAsync(store, workspace, ("kept", kept), ("gone", gone), ("both", kept));
+        await SetCardAsync(store, workspace, "kept", "gone", "both", "the user's");
+        await DreamWritesCardAsync(store, workspace, ("kept", null), ("gone", null), ("both", null), ("the user's", null), ("two", $"{kept} {gone}"));
+
+        await RemoveAsync(store, workspace, other, gone, purged);
+
+        (await LostAtBeginAsync(store, workspace)).ShouldBe(["gone", "two"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASupersededSourceMovesToItsReplacement(bool alsoWritesTheCard)
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "old", "new", "unrelated");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["old"]));
+        // Another observer's card of the same peer, with no sources: a replacement in this pair's collection is not its own.
+        await store.PeerCards.SetAsync(workspace, Bob, Bob, ["B"], PeerCardAuthor.Api, Ct);
+        var read = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().UpdatedAt;
+        var omni = await BegunOmniAsync(store, workspace);
+        var supersede = Step(DreamPhase.Induction, tombstoned: [new DreamTombstone(ids["old"], ids["new"], "old")], complete: true);
+
+        var result = await store.Dreams.CommitAsync(
+            omni,
+            Omni(workspace),
+            alsoWritesTheCard ? supersede with { CardEntries = ["A"], ExpectedCardUpdatedAt = read } : supersede,
+            Ct);
+
+        result.Tombstoned.ShouldBe(1);
+        result.CardConflict.ShouldBeFalse();
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["new"]}"]);
+        (await store.PeerCards.GetAsync(workspace, Bob, Bob, Ct)).ShouldNotBeNull().EntrySources.ShouldBeEmpty();
+        await store.Conclusions.TombstoneAsync(workspace, ids["unrelated"], Ct);
+        (await LostAtBeginAsync(store, workspace)).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task OnlyARefreshThatCoversADeletionReSupportsAnEntry()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "old", "new");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["old"]));
+        await store.Conclusions.TombstoneAsync(workspace, ids["old"], Ct);
+        // The refresh the deletion queued runs and writes no card; the runs after it cover no deletion.
+        (await LostAtBeginAsync(store, workspace)).ShouldBe(["A"]);
+        await DreamWritesCardAsync(store, workspace, ("A", ids["new"]));
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["old"]}"]);
+
+        var card = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull();
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+        var begin = await store.Dreams.BeginAsync(lease, Gates, Ct);
+        await store.Dreams.CommitAsync(lease, begin.Request, SourcedWrite(card.UpdatedAt, ("A", ids["new"])) with { Complete = true }, Ct);
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["old"]}"]);
+    }
+
+    [Fact]
+    public async Task AnOmniWritesTheCardWhileACarriedSourceIsDeleted()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a", "b");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["a"]));
+        await store.Conclusions.TombstoneAsync(workspace, ids["a"], Ct);
+
+        await DreamWritesCardAsync(store, workspace, ("A", null), ("B", ids["b"]));
+
+        (await CardEntriesAsync(store, workspace)).ShouldBe(["A", "B"]);
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["a"]}", $"B={ids["b"]}"]);
+    }
+
+    /// <summary>
+    /// A carried-over source is not rechecked at commit, or one deleted conclusion would refuse every card write. The
+    /// deletion queued its own refresh behind the started one, and that refresh finds the entry.
+    /// </summary>
+    [Fact]
+    public async Task ASourceDeletedDuringADeletionRefreshIsHandledByTheRefreshItQueued()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["a"]));
+        var read = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().UpdatedAt;
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+        var (lease, request) = await BegunRefreshAsync(store);
+        await store.Conclusions.TombstoneAsync(workspace, ids["a"], Ct);
+        clock.Advance(TimeSpan.FromSeconds(1));
+
+        var result = await store.Dreams.CommitAsync(lease, request, CardWrite(["A"], read, complete: true), Ct);
+
+        result.CardConflict.ShouldBeFalse();
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["a"]}"]);
+        (await OpenDreamsAsync(store, workspace)).ShouldHaveSingleItem();
+        clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        var next = await LeaseDreamAsync(store);
+        var begin = await store.Dreams.BeginAsync(next, Gates, Ct);
+        begin.Snapshot.ShouldNotBeNull().CoversDeletion.ShouldBeTrue();
+        begin.Snapshot.CardEntriesLostEvidence.ShouldBe(["A"]);
+    }
+
+    /// <summary>A source cited in this run that is gone by the commit refuses the write, as for any card.</summary>
+    [Fact]
+    public async Task ANewlyCitedSourceDeletedDuringADeletionRefreshEnqueuesItAgain()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a", "b");
+        await DreamWritesCardAsync(store, workspace, ("A", ids["a"]));
+        await store.Conclusions.TombstoneAsync(workspace, ids["a"], Ct);
+        var read = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().UpdatedAt;
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        var (lease, request) = await BegunRefreshAsync(store);
+        await store.Conclusions.TombstoneAsync(workspace, ids["b"], Ct);
+        clock.Advance(TimeSpan.FromSeconds(1));
+
+        var result = await store.Dreams.CommitAsync(lease, request, SourcedWrite(read, ("A", ids["b"])), Ct);
+
+        result.Card.ShouldNotBeNull().UpdatedAt.ShouldBe(read, "the card was not written");
+        (await OpenDreamsAsync(store, workspace)).ShouldNotBeEmpty();
+    }
+
+    [Fact]
+    public async Task ADeletionRefreshGivesAnEntryThatLostEvidenceItsNewSources()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a", "b", "c");
+        await DreamWritesCardAsync(store, workspace, ("lost", ids["a"]), ("live", ids["b"]));
+        await store.Conclusions.TombstoneAsync(workspace, ids["a"], Ct);
+        var read = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().UpdatedAt;
+        // The deletion enqueued a delayed refresh; a manual request makes it due now.
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        var (lease, request) = await BegunRefreshAsync(store);
+
+        await store.Dreams.CommitAsync(
+            lease, request, SourcedWrite(read, ("lost", ids["c"]), ("live", ids["c"])), Ct);
+
+        (await SourcesAsync(store, workspace)).ShouldBe([$"live={ids["b"]}", $"lost={ids["c"]}"]);
+    }
+
+    /// <summary>A card write whose entries cite the given ids (space separated; null cites none).</summary>
+    private static DreamCommit SourcedWrite(DateTimeOffset? expected, params (string Text, string? Ids)[] entries)
+    {
+        var sources = entries.Where(entry => entry.Ids is not null)
+            .ToDictionary(entry => entry.Text, entry => (IReadOnlyList<string>)entry.Ids!.Split(' '), StringComparer.Ordinal);
+        return CardWrite([.. entries.Select(entry => entry.Text)], expected, complete: true) with
+        {
+            CardEntrySources = sources,
+            CardSourceIds = [.. sources.Values.SelectMany(ids => ids).Distinct(StringComparer.Ordinal)],
+        };
+    }
+
+    private static async Task DreamWritesCardAsync(IMemoryStore store, string workspace, params (string Text, string? Ids)[] entries)
+    {
+        var read = (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct))?.UpdatedAt;
+        var lease = await BegunOmniAsync(store, workspace);
+        var result = await store.Dreams.CommitAsync(lease, Omni(workspace), SourcedWrite(read, entries), Ct);
+        (result.CardConflict, result.Dropped).ShouldBe((false, 0));
+    }
+
+    /// <summary>The stored sources, as <c>entry=id id</c>, in ordinal order.</summary>
+    private static async Task<IReadOnlyList<string>> SourcesAsync(IMemoryStore store, string workspace) =>
+        [.. (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().EntrySources
+            .Select(pair => $"{pair.Key}={string.Join(' ', pair.Value)}").Order(StringComparer.Ordinal)];
+
+    private static async Task<IReadOnlyList<string>> LostAtBeginAsync(IMemoryStore store, string workspace)
+    {
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        var lease = await LeaseDreamAsync(store);
+        var begin = await store.Dreams.BeginAsync(lease, Gates, Ct);
+        await store.Dreams.CommitAsync(lease, begin.Request, Finish(), Ct);
+        return begin.Snapshot.ShouldNotBeNull().CardEntriesLostEvidence;
+    }
+
+    [Fact]
+    public async Task DeletionRefreshWhoseCardSourceWasSupersededMeanwhileIsRequeued()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "source", "replacement");
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+        var refresh = await LeaseDreamAsync(store);
+        var request = (await store.Dreams.BeginAsync(refresh, Gates, Ct)).Request;
+
+        // An omni dream of the pair supersedes the card's source while the refresh runs; its commit queues no refresh.
+        var omni = await BegunOmniAsync(store, workspace);
+        await store.Dreams.CommitAsync(
+            omni, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(ids["source"], ids["replacement"], "source")] }, Ct);
+        await store.Dreams.CommitAsync(
+            refresh, request, CardWrite(["IDENTITY: new"], null, complete: true) with { CardSourceIds = [ids["source"]] }, Ct);
+
+        (await ItemsAsync(store, workspace)).Where(item => item.State == DreamItemState.Open)
+            .ShouldHaveSingleItem()
+            .ShouldBe(Pending(
+                DreamType.CardRefresh, workspace, DreamTrigger.Deletion, clock.GetUtcNow() + DreamDefaults.DeletionRefreshDelay));
+    }
+
+    [Fact]
+    public async Task ADeletionJoiningARequeuedRefreshStartsAFreshRequeueCount()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+        for (var run = 0; run < DreamCommit.MaxCardConflictRequeues; run++)
+        {
+            await ConflictingRefreshAsync(store, workspace);
+            clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        }
+
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), clock.GetUtcNow(), Ct);
+        await ConflictingRefreshAsync(store, workspace);
+
+        (await ItemsAsync(store, workspace)).Where(item => item.State == DreamItemState.Open).ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task ManualRefreshThatAbsorbedADeletionIsRequeuedOnCardConflict()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+
+        await ConflictingRefreshAsync(store, workspace);
+
+        (await ItemsAsync(store, workspace)).Where(item => item.State == DreamItemState.Open)
+            .ShouldHaveSingleItem().Trigger.ShouldBe(DreamTrigger.Deletion);
+    }
+
+    [Fact]
+    public async Task ManualRefreshWithoutADeletionIsNotRequeuedOnCardConflict()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, _) = await ArrangeAsync(store);
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+
+        await ConflictingRefreshAsync(store, workspace);
+
+        (await ItemsAsync(store, workspace)).ShouldHaveSingleItem().State.ShouldNotBe(DreamItemState.Open);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommitSkipsATombstoneWhoseReplacementIsGone(bool purged)
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, first, second) = await ArrangeTwoSessionsAsync(store);
+        var target = (await SeedAsync(store, workspace, first, "old"))["old"];
+        var replacement = (await SeedAsync(store, workspace, second, "new"))["new"];
+        var lease = await BegunOmniAsync(store, workspace);
+        await RemoveAsync(store, workspace, second, replacement, purged);
+
+        var result = await store.Dreams.CommitAsync(
+            lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(target, replacement, "old")] }, Ct);
+
+        (result.Tombstoned, result.Dropped).ShouldBe((0, 1));
+        (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["old"]);
+        (await OmniErrorAsync(store, workspace)).ShouldBe(DreamOutcomes.PartialError([DreamPartialReason.InvalidReference]));
+    }
+
+    [Fact]
+    public async Task CommitAppliesTheValidTombstonesBesideAnInvalidOne()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "old 1", "old 2", "new 1", "new 2");
+        var lease = await BegunOmniAsync(store, workspace);
+        await store.Conclusions.TombstoneAsync(workspace, ids["new 1"], Ct);
+
+        var result = await store.Dreams.CommitAsync(
+            lease,
+            Omni(workspace),
+            CardWrite(["IDENTITY: kept"], null, complete: true) with
+            {
+                Tombstones = [new(ids["old 1"], ids["new 1"], "old 1"), new(ids["old 2"], ids["new 2"], "old 2")],
+                CardSourceIds = [ids["new 2"]],
+            },
+            Ct);
+
+        (result.Tombstoned, result.Dropped).ShouldBe((1, 1));
+        result.Card.ShouldNotBeNull().Entries.ShouldBe(["IDENTITY: kept"]);
+        (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["old 1", "new 2"], ignoreOrder: true);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommitLeavesTheCardWhenASourceIsGone(bool purged)
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, first, second) = await ArrangeTwoSessionsAsync(store);
+        var kept = (await SeedAsync(store, workspace, first, "kept"))["kept"];
+        var gone = (await SeedAsync(store, workspace, second, "gone"))["gone"];
+        var card = await SetCardAsync(store, workspace, "IDENTITY: before");
+        var lease = await BegunOmniAsync(store, workspace);
+        await RemoveAsync(store, workspace, second, gone, purged);
+
+        var result = await store.Dreams.CommitAsync(
+            lease,
+            Omni(workspace),
+            CardWrite(["IDENTITY: kept", "IDENTITY: gone"], card.UpdatedAt, complete: true) with { CardSourceIds = [kept, gone] },
+            Ct);
+
+        result.CardConflict.ShouldBeFalse();
+        result.Card.ShouldNotBeNull().Entries.ShouldBe(["IDENTITY: before"]);
+        (await OmniErrorAsync(store, workspace)).ShouldBe(DreamOutcomes.PartialError([DreamPartialReason.InvalidReference]));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CardRefreshAroundTheCommitDoesNotBringBackADeletedSource(bool refreshCompletesFirst)
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var source = (await SeedAsync(store, workspace, session, "source"))["source"];
+        var omni = await BegunOmniAsync(store, workspace);
+        await store.Conclusions.TombstoneAsync(workspace, source, Ct);
+        // The deletion enqueued a delayed refresh; a manual request makes it due now.
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        var refresh = await LeaseDreamAsync(store);
+        var request = (await store.Dreams.BeginAsync(refresh, Gates, Ct)).Request;
+        var write = CardWrite(["IDENTITY: source"], null, complete: true) with { CardSourceIds = [source] };
+
+        if (refreshCompletesFirst)
+        {
+            await store.Dreams.CommitAsync(refresh, request, Finish(), Ct);
+            await store.Dreams.CommitAsync(omni, Omni(workspace), write, Ct);
+        }
+        else
+        {
+            await store.Dreams.CommitAsync(omni, Omni(workspace), write, Ct);
+            await store.Dreams.CommitAsync(refresh, request, Finish(), Ct);
+        }
+
+        (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CommitKeepsATargetEnrichedSinceItsDeletionWasStaged()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "old", "new");
+        var lease = await BegunOmniAsync(store, workspace);
+        await AppendFromBobAsync(store, workspace, session);
+        var derivation = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        await store.Conclusions.CommitDerivationAsync(
+            derivation, new DerivationChanges(workspace, [], [], [new ConclusionReplacement(ids["old"], "old, in detail", null)]), Ct);
+
+        var result = await store.Dreams.CommitAsync(
+            lease, Omni(workspace), Finish(DreamPhase.Induction) with { Tombstones = [new(ids["old"], ids["new"], "old")] }, Ct);
+
+        (result.Tombstoned, result.Dropped).ShouldBe((0, 1));
+        (await LiveAsync(store, workspace)).Select(c => c.Content).ShouldBe(["old, in detail", "new"], ignoreOrder: true);
+        (await OmniErrorAsync(store, workspace)).ShouldBe(DreamOutcomes.PartialError([DreamPartialReason.InvalidReference]));
     }
 
     // ---------------------------------------------------------------- helpers
@@ -1644,7 +2198,7 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     private static DreamCommit Step(
         DreamPhase phase,
         IReadOnlyList<NewConclusion>? created = null,
-        IReadOnlyList<string>? tombstoned = null,
+        IReadOnlyList<DreamTombstone>? tombstoned = null,
         bool complete = false) =>
         new(created ?? [], tombstoned ?? [], null, null, phase, [], complete);
 
@@ -1699,6 +2253,19 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
     private static async Task<CollectionRecord> CollectionAsync(IMemoryStore store, string workspace) =>
         (await store.Conclusions.GetCollectionAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull();
 
+    private static async Task<IReadOnlyList<string>> CardEntriesAsync(IMemoryStore store, string workspace) =>
+        (await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull().Entries;
+
+    private async Task<IReadOnlyList<DreamItemSnapshot>> OpenDreamsAsync(IMemoryStore store, string workspace) =>
+        [.. (await ItemsAsync(store, workspace)).Where(item => item.State == DreamItemState.Open)];
+
+    /// <summary>The error of the completed card refresh that gave up: the one completed item whose error says so.</summary>
+    private async Task<string?> RefreshErrorAsync(IMemoryStore store, string workspace) =>
+        (await ItemsAsync(store, workspace))
+            .Single(item => item.State != DreamItemState.Open && item.Error is { } error
+                && (error.Contains("card_cleared", StringComparison.Ordinal) || error.Contains("card_kept", StringComparison.Ordinal)))
+            .Error;
+
     private static Task<PeerCardRecord> SetCardAsync(IMemoryStore store, string workspace, params string[] entries) =>
         store.PeerCards.SetAsync(workspace, Alice, Bob, entries, PeerCardAuthor.Api, Ct);
 
@@ -1746,6 +2313,61 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         (await store.Dreams.BeginAsync(lease, Gates, Ct)).Ended.ShouldBeNull();
         return lease;
     }
+
+    /// <summary>Runs the due card refresh with a card written under it, so that its own write conflicts.</summary>
+    private static async Task ConflictingRefreshAsync(IMemoryStore store, string workspace)
+    {
+        var lease = await LeaseDreamAsync(store);
+        var request = (await store.Dreams.BeginAsync(lease, Gates, Ct)).Request;
+        var read = (await SetCardAsync(store, workspace, "IDENTITY: written meanwhile")).UpdatedAt;
+        var result = await store.Dreams.CommitAsync(
+            lease, request, new DreamCommit([], [], ["IDENTITY: stale"], read.AddTicks(-1), null, [], Complete: true), Ct);
+        result.CardConflict.ShouldBeTrue();
+    }
+
+    /// <summary>Schedules a deletion refresh and refuses its card write until one attempt is left.</summary>
+    private static async Task UpToLastAttemptAsync(IMemoryStore store, FakeTimeProvider clock, string workspace)
+    {
+        await store.Dreams.ScheduleAsync(Refresh(workspace, DreamTrigger.Deletion), Start, Ct);
+        for (var run = 0; run < DreamCommit.MaxCardConflictRequeues; run++)
+        {
+            var (lease, request) = await BegunRefreshAsync(store);
+            var result = await store.Dreams.CommitAsync(lease, request, SourceGone(expected: null), Ct);
+            result.CardCleared.ShouldBeFalse();
+            clock.Advance(DreamDefaults.DeletionRefreshDelay);
+        }
+    }
+
+    private static async Task<(WorkLease Lease, DreamRequest Request)> BegunRefreshAsync(IMemoryStore store)
+    {
+        var lease = await LeaseDreamAsync(store);
+        return (lease, (await store.Dreams.BeginAsync(lease, Gates, Ct)).Request);
+    }
+
+    /// <summary>A card write that is refused because the conclusion it cites does not exist.</summary>
+    private static DreamCommit SourceGone(DateTimeOffset? expected) =>
+        CardWrite(["IDENTITY: stale"], expected, complete: true) with { CardSourceIds = ["gone"] };
+
+    /// <summary>Tombstones the conclusion, or deletes its whole session, which removes it from storage.</summary>
+    private static async Task RemoveAsync(IMemoryStore store, string workspace, string session, string id, bool purged)
+    {
+        if (!purged)
+        {
+            await store.Conclusions.TombstoneAsync(workspace, id, Ct);
+            return;
+        }
+
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, session);
+        while (await store.Deletion.PurgeBatchAsync(job, target, 500, Ct))
+        {
+        }
+    }
+
+    private async Task<string?> OmniErrorAsync(IMemoryStore store, string workspace) =>
+        (await ItemsAsync(store, workspace))
+            .Single(item => item.WorkUnitKey == WorkUnitKeys.Dream(DreamType.Omni, workspace, Alice, Bob)).Error;
 
     /// <summary>A commit writing the card, expecting <paramref name="expected"/> (<see langword="null"/>: no card yet).</summary>
     private static DreamCommit CardWrite(IReadOnlyList<string> entries, DateTimeOffset? expected, bool complete) =>

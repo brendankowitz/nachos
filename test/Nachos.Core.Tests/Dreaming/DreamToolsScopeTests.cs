@@ -147,6 +147,14 @@ internal static class DreamToolKit
     public static IReadOnlyList<AIFunction> Tools(MemoryFixture f, string agent, DreamAgentContext context) =>
         Toolset(f).For(agent, context, new InputBudget(1_000_000), []);
 
+    /// <summary>Reads bob's recent conclusions about alice as the run of <paramref name="context"/> would.</summary>
+    /// <returns><paramref name="context"/>, which now counts them as read.</returns>
+    public static async Task<DreamAgentContext> ReadAsync(MemoryFixture f, DreamAgentContext context)
+    {
+        await CallAsync(Tools(f, DreamAgentLoop.DeductionAgent, context), DreamToolNames.GetRecentConclusions, new JsonObject { ["limit"] = 50 });
+        return context;
+    }
+
     /// <summary>A function with <paramref name="name"/> that answers <c>"ok"</c>.</summary>
     public static AIFunction Stub(string name) => new TestFunction(name, _ => "ok");
 

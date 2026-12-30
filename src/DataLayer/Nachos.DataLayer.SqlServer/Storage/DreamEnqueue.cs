@@ -24,6 +24,14 @@ internal static class DreamEnqueue
         "nachos:dream:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(workUnitKey)));
 
     /// <summary>
+    /// Enqueues the successor of a card refresh that ended in <c>card_conflict</c>, inside its commit. The caller holds the
+    /// unit's application lock (<see cref="LockAsync"/>), taken before its item's row lock, as every producer does.
+    /// </summary>
+    internal static Task RequeueAfterConflictAsync(
+        NachosDbContext db, long workspaceId, DreamRequest request, int requeues, DateTimeOffset availableAt, DateTimeOffset now, CancellationToken ct) =>
+        ApplyAsync(db, workspaceId, KeyOf(request), request, sessionId: null, availableAt, now, ct, requeues);
+
+    /// <summary>
     /// The body of one <c>ScheduleAsync</c> attempt, after its admission: locks the request's unit and applies the dedupe
     /// table to it. <paramref name="sessionId"/> is the id of the request's (admitted) session, if any.
     /// </summary>
@@ -105,7 +113,7 @@ internal static class DreamEnqueue
         WorkUnitKeys.Dream(request.Type, request.WorkspaceName, request.ObserverName, request.ObservedName);
 
     /// <summary>Takes the unit's exclusive application lock, owned by the caller's transaction.</summary>
-    private static async Task LockAsync(NachosDbContext db, string workUnitKey, CancellationToken ct)
+    internal static async Task LockAsync(NachosDbContext db, string workUnitKey, CancellationToken ct)
     {
         var resource = LockResource(workUnitKey);
         var result = await db.Database
@@ -122,12 +130,13 @@ internal static class DreamEnqueue
     }
 
     /// <summary>
-    /// The dedupe table (D5, D29) over the unit's open items: inserts an item, promotes the unstarted one, or does nothing.
+    /// The dedupe table (D5, D29) over the unit's open items: inserts an item, promotes the unstarted one, or does nothing;
+    /// a deletion that meets an unstarted item also clears that item's session scope.
     /// </summary>
     /// <remarks>
     /// The items are found by an unlocked read (every producer of the unit is serialized by its application lock, so each
     /// committed insert is visible), then update-locked one at a time by clustered key in ascending id, as a claim locks the
-    /// unit's first open row before anything else of it and a worker locks only its item's row (D26, spec §13.1). Each row
+    /// unit's first open row before anything else of it and a worker locks only its item's row, except a card refresh commit queuing its successor, which holds that application lock (D26, spec §13.1). Each row
     /// is re-read under its lock; one a worker ended meanwhile is no longer open and drops out (an ended item never
     /// reopens), and a started_at a worker set meanwhile is seen. Index keys are locked only by the promotion, under the
     /// row it already holds. Seeking the unit index under update locks instead would hold a key a claim holding the first
@@ -141,7 +150,8 @@ internal static class DreamEnqueue
         long? sessionId,
         DateTimeOffset availableAt,
         DateTimeOffset now,
-        CancellationToken ct)
+        CancellationToken ct,
+        int conflictRequeues = 0)
     {
         var candidates = await db.Database
             .SqlQueryRaw<long>(
@@ -163,8 +173,13 @@ internal static class DreamEnqueue
         switch (request.Trigger)
         {
             case DreamTrigger.Idle when open.Count > 0:
-            case DreamTrigger.Deletion when unstarted.Row is not null:
             case DreamTrigger.Manual when unstarted.Row is null && open.Count > 0:
+                return DreamScheduleResult.NoOp;
+            case DreamTrigger.Deletion when unstarted.Row is not null:
+                // The deletion is covered by the waiting item only while nothing narrows it: a scoped item's session can be
+                // deleted, taking the item with it.
+                await CoverDeletionAsync(db, unstarted.Row.Id, unstarted.Payload, ct);
+
                 return DreamScheduleResult.NoOp;
             case DreamTrigger.Manual when unstarted.Row is not null:
                 return await PromoteAsync(db, unstarted.Row, unstarted.Payload, request, sessionId, availableAt, ct);
@@ -179,13 +194,27 @@ internal static class DreamEnqueue
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Byte("@dream", (byte)WorkTaskType.Dream),
                 SqlParameters.Text("@key", key),
-                SqlParameters.LongText("@payload", DreamPayload.Create(request, now).ToJsonString()),
+                SqlParameters.LongText("@payload", DreamPayload.Create(request, now, conflictRequeues).ToJsonString()),
                 SqlParameters.Time("@availableAt", availableAt),
                 SqlParameters.OptionalLong("@session", sessionId),
                 SqlParameters.Time("@now", now),
             ],
             ct);
         return DreamScheduleResult.Scheduled;
+    }
+
+    /// <summary>Folds a deletion into an item the caller holds update-locked: it loses any session scope.</summary>
+    private static async Task CoverDeletionAsync(NachosDbContext db, long id, JsonObject payload, CancellationToken ct)
+    {
+        DreamPayload.CoverDeletion(payload);
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            UPDATE i SET Payload = @payload, SessionId = NULL
+            FROM dbo.WorkItems AS i WITH (FORCESEEK)
+            WHERE i.Id = @id
+            """,
+            [SqlParameters.LongText("@payload", payload.ToJsonString()), SqlParameters.Long("@id", id)],
+            ct);
     }
 
     /// <summary>
@@ -246,21 +275,35 @@ internal static class DreamEnqueue
     /// </summary>
     internal static class DreamPayload
     {
-        public static JsonObject Create(DreamRequest request, DateTimeOffset now) => new()
+        public static JsonObject Create(DreamRequest request, DateTimeOffset now, int conflictRequeues = 0)
         {
-            ["dream_type"] = request.Type switch
+            var payload = new JsonObject
             {
-                DreamType.Omni => "omni",
-                DreamType.CardRefresh => "card_refresh",
-                _ => throw new ArgumentOutOfRangeException(nameof(request), request.Type, "Unknown dream type."),
-            },
-            ["observer"] = request.ObserverName,
-            ["observed"] = request.ObservedName,
-            ["rebuild"] = request.Rebuild,
-            ["session_id"] = request.SessionName,
-            ["trigger"] = TriggerName(request.Trigger),
-            ["enqueued_at"] = Timestamp(now),
-        };
+                ["dream_type"] = request.Type switch
+                {
+                    DreamType.Omni => "omni",
+                    DreamType.CardRefresh => "card_refresh",
+                    _ => throw new ArgumentOutOfRangeException(nameof(request), request.Type, "Unknown dream type."),
+                },
+                ["observer"] = request.ObserverName,
+                ["observed"] = request.ObservedName,
+                ["rebuild"] = request.Rebuild,
+                ["session_id"] = request.SessionName,
+                ["trigger"] = TriggerName(request.Trigger),
+                ["enqueued_at"] = Timestamp(now),
+            };
+            if (request.Trigger == DreamTrigger.Deletion)
+            {
+                payload["covers_deletion"] = true;
+            }
+
+            if (conflictRequeues > 0)
+            {
+                payload["conflict_requeues"] = conflictRequeues;
+            }
+
+            return payload;
+        }
 
         /// <summary>The request the payload holds now (after any promotion).</summary>
         public static DreamRequest RequestOf(string workspaceName, JsonObject payload) => new(
@@ -301,6 +344,21 @@ internal static class DreamEnqueue
 
         public static IReadOnlyList<DreamPartialReason> PartialReasons(JsonObject payload) =>
             [.. Names(payload["partial_reasons"]).Select(DreamOutcomes.ParseReason)];
+
+        /// <summary>True when the item must take a deletion's evidence out of the card: created or joined by one.</summary>
+        public static bool CoversDeletion(JsonObject payload) => payload["covers_deletion"] is not null;
+
+        /// <summary>How often this refresh has been enqueued again after a <c>card_conflict</c>.</summary>
+        public static int ConflictRequeues(JsonObject payload) => (int?)payload["conflict_requeues"] ?? 0;
+
+        /// <summary>Records that a deletion joined this unstarted item, and removes its session scope.</summary>
+        public static void CoverDeletion(JsonObject payload)
+        {
+            payload["covers_deletion"] = true;
+            payload["session_id"] = null;
+            // The deletion gets its own retries, whatever an earlier one used up.
+            payload.Remove("conflict_requeues");
+        }
 
         /// <summary>Makes the payload a manual request, widening <c>rebuild</c> and setting the scope (D29).</summary>
         public static void Promote(JsonObject payload, bool rebuild, string? sessionName)

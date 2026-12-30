@@ -70,6 +70,9 @@ internal sealed class FailedEmbeddingsStore(IMemoryStore inner, Func<Task>? betw
 
         public Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, CancellationToken ct) => inner.ListPendingAsync(limit, ct);
 
+        public Task<IReadOnlyList<PendingEmbedding>> ListPendingAsync(int limit, int skip, CancellationToken ct) =>
+            inner.ListPendingAsync(limit, skip, ct);
+
         public Task<long> CountPendingAsync(CancellationToken ct) => inner.CountPendingAsync(ct);
 
         public Task<long> CountPendingAsync(PendingEmbeddingKind kind, CancellationToken ct) => inner.CountPendingAsync(kind, ct);

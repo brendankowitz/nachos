@@ -30,7 +30,14 @@ public interface IDreamStore
     /// <exception cref="ArgumentException">The lease does not hold exactly one dream item.</exception>
     Task<DreamBegin> BeginAsync(WorkLease lease, DreamGateThresholds thresholds, CancellationToken ct);
 
-    /// <summary>Applies one phase of the leased dream in one fenced transaction, completing the item when asked.</summary>
+    /// <summary>
+    /// Applies one phase of the leased dream in one fenced transaction, completing the item when asked. Evidence is rechecked
+    /// inside it: a tombstone whose replacement is no longer live, or is itself being deleted, or whose target's content has
+    /// changed since it was staged, is skipped and counted as
+    /// dropped, and a card one of whose source conclusions is no longer live is left unchanged; either adds
+    /// <see cref="DreamPartialReason.InvalidReference"/>. A card refresh that covers a deletion and whose card write is refused
+    /// for either reason is enqueued again, at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times in a row.
+    /// </summary>
     /// <exception cref="LeaseLostException">The lease is no longer held, or its item is gone; nothing was written.</exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// A created conclusion's level is not deductive, inductive or contradiction; nothing was written.

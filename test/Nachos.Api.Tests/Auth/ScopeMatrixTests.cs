@@ -250,6 +250,23 @@ public sealed partial class ScopeMatrixTests
     }
 
     [Theory]
+    [InlineData("""{"query":"q","session_id":"s1"}""")]
+    [InlineData("""{"query":"q","filters":{"session_id":"s1"}}""")]
+    [InlineData("""{"query":"q","filters":{"session_id":["s1"]}}""")]
+    [InlineData("""{"query":"q","filters":{"session_id":{"in":["s1"]}}}""")]
+    public async Task Chat_PeerKey_PeerThatLeftTheSession_401(string body)
+    {
+        var (host, _) = await CountingHost();
+        using var __ = host;
+        var key = AuthHost.Key("peer");
+        await host.Send("POST", Chat, body, key, 200);
+
+        await host.Send("DELETE", "/v3/workspaces/A/sessions/s1/peers", """["p1"]""", AuthHost.Key("admin"), 200);
+
+        await host.Send("POST", Chat, body, key, 401);
+    }
+
+    [Theory]
     [InlineData("""{"query":"q","filters":{"session_id":["s1","s2"]}}""")]
     [InlineData("""{"query":"q","filters":{"session_id":"s2"}}""")]
     [InlineData("""{"query":"q","filters":{"session_id":{"in":["s2"]}}}""")]

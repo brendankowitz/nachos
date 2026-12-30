@@ -16,7 +16,10 @@ namespace Nachos.Core.Dialectic;
 /// evidence. A discarded round was never sent, so its rows are dropped, but its calls executed and become evidence.
 /// Records made outside a round are evidence at once.
 /// </para>
-/// <para>Rows are de-duplicated by public id, keeping the first read; calls stay in call order.</para>
+/// <para>
+/// Rows are de-duplicated by public id, keeping the first read, except that a conclusion read in full replaces a shortened
+/// read of it; calls stay in call order.
+/// </para>
 /// <para>Not thread-safe: the tool loop invokes tools one at a time.</para>
 /// </remarks>
 public sealed class EvidenceCollector(string? traceId)
@@ -84,6 +87,9 @@ public sealed class EvidenceCollector(string? traceId)
     /// <exception cref="InvalidOperationException">No round is open.</exception>
     public void DiscardRound() => _committed.Calls.AddRange(EndRound().Calls);
 
+    /// <summary>The committed conclusions, with what the wire does not carry, such as whether each was shortened.</summary>
+    internal IReadOnlyList<ProjectedConclusion> Conclusions => _committed.Conclusions;
+
     /// <summary>The committed evidence, as a new object the caller may change.</summary>
     public Evidence ToEvidence() => new(
         [.. _committed.Conclusions.Select(Observation)],
@@ -121,6 +127,14 @@ public sealed class EvidenceCollector(string? traceId)
             if (_conclusionIds.Add(conclusion.Record.PublicId))
             {
                 Conclusions.Add(conclusion);
+            }
+            else if (!conclusion.Shortened)
+            {
+                var index = Conclusions.FindIndex(c => c.Record.PublicId == conclusion.Record.PublicId);
+                if (Conclusions[index].Shortened)
+                {
+                    Conclusions[index] = conclusion;
+                }
             }
         }
 

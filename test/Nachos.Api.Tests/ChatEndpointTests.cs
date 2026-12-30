@@ -9,8 +9,10 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Configuration;
@@ -176,6 +178,40 @@ public sealed class ChatEndpointTests : ChatApiTest
         detail.GetProperty("msg").GetString().ShouldBe("Duplicate property name.");
     }
 
+    // An unknown member may be a restriction that would not be applied, so it is refused, not ignored.
+    [Theory]
+    [InlineData("""{"query":"q","sessionId":"s1"}""", "sessionId")]
+    [InlineData("""{"query":"q","Session_Id":"s1"}""", "Session_Id")]
+    [InlineData("""{"query":"q","sesion_id":"s1"}""", "sesion_id")]
+    [InlineData("""{"query":"q","session_id":"s1","only":true}""", "only")]
+    [InlineData("""{"query":"q","stream":true,"filter":{}}""", "filter")]
+    [InlineData("""{"query":"q","extra":null}""", "extra")]
+    public async Task Validation422_UnknownRootMember(string body, string member)
+    {
+        await SeedPeers();
+
+        var error = await Post(Chat, body, 422);
+
+        Location(error, "body", member);
+        var detail = error.GetProperty("detail")[0];
+        detail.GetProperty("type").GetString().ShouldBe("extra_forbidden");
+        detail.GetProperty("msg").GetString().ShouldBe("Unknown member.");
+    }
+
+    [Theory]
+    [InlineData("a", 100, 64)]
+    // A cut that would split a surrogate pair keeps neither half.
+    [InlineData("\ud83d\ude00", 40, 63)]
+    public async Task Validation422_UnknownRootMember_NameIsCut(string unit, int count, int length)
+    {
+        await SeedPeers();
+        var name = (length == 63 ? "a" : "") + string.Concat(Enumerable.Repeat(unit, count));
+
+        var error = await Post(Chat, $$"""{"query":"q","{{name}}":1}""", 422);
+
+        error.GetProperty("detail")[0].GetProperty("loc")[1].GetString()!.Length.ShouldBe(length);
+    }
+
     [Fact]
     public async Task Validation422_QueryOverTenThousandCharacters()
     {
@@ -240,6 +276,168 @@ public sealed class ChatEndpointTests : ChatApiTest
         response.Status.ShouldBe(HttpStatusCode.InternalServerError);
         response.ContentType.ShouldBe("application/json");
         response.Text.ShouldNotContain("tool exploded");
+    }
+
+    [Theory]
+    [InlineData("unreachable", false, 503, "30")]
+    [InlineData("unreachable", true, 503, "30")]
+    [InlineData("filtered", false, 502, null)]
+    [InlineData("filtered", true, 502, null)]
+    [InlineData("refused", false, 500, null)]
+    [InlineData("refused", true, 500, null)]
+    public async Task ModelFailure_Status(string failure, bool stream, int status, string? retryAfter)
+    {
+        Model = new ScriptedChatClient();
+        if (failure == "filtered")
+        {
+            Model.EnqueueResponse(new ChatResponse(new ChatMessage(ChatRole.Assistant, ""))
+            {
+                FinishReason = ChatFinishReason.ContentFilter,
+            });
+        }
+        else
+        {
+            Model.EnqueueFailure(new HttpRequestException(
+                "canary", null, failure == "refused" ? HttpStatusCode.BadRequest : null));
+        }
+
+        var logs = new CapturedLogs();
+        Services = services => services.AddSingleton<ILoggerProvider>(logs);
+
+        await SeedPeers();
+        await Conclude("Alice likes tea");
+        using var request = new HttpRequestMessage(HttpMethod.Post, Chat)
+        {
+            Content = new StringContent($$"""{"query":"q","stream":{{(stream ? "true" : "false")}}}""", Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await Client.SendAsync(request);
+
+        ((int)response.StatusCode).ShouldBe(status);
+        (response.Headers.TryGetValues("Retry-After", out var values) ? values.Single() : null).ShouldBe(retryAfter);
+        response.Content.Headers.ContentType?.MediaType.ShouldBe("application/json");
+        var text = await response.Content.ReadAsStringAsync();
+        text.ShouldNotContain("canary");
+        if (status == 502)
+        {
+            JsonNode.Parse(text)!["detail"]!.GetValue<string>().ShouldBe("The model returned no usable answer.");
+        }
+
+        // A permanent failure is an unexpected one, logged whole by the general handler.
+        if (status is 502 or 503)
+        {
+            logs.Text.ShouldNotContain("canary");
+            logs.Text.ShouldContain($"Failure: Nachos.Abstractions.{(status == 502 ? "ModelAnswerException" : "ServiceUnavailableException")}");
+        }
+    }
+
+    [Fact]
+    public async Task AnUnusableAnswersCauseIsLoggedByTypeAndStatusOnly()
+    {
+        var logs = new CapturedLogs();
+        Services = services => services.AddSingleton<ILoggerProvider>(logs);
+        Model = new ScriptedChatClient().EnqueueFailure(new ModelAnswerException(
+            "no answer", new HttpRequestException("canary", null, HttpStatusCode.OK)));
+        await SeedPeers();
+
+        var response = await ChatRaw("""{"query":"q"}""");
+
+        response.Status.ShouldBe(HttpStatusCode.BadGateway);
+        logs.Text.ShouldNotContain("canary");
+        logs.Text.ShouldContain("Nachos.Abstractions.ModelAnswerException <- System.Net.Http.HttpRequestException; provider status: 200.");
+    }
+
+    [Fact]
+    public void TheApiRegistersTheCheckOfDialecticProfiles() =>
+        // What the check does is proved in Core, on a host the test starts itself.
+        Factory.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>()
+            .Select(service => service.GetType().Name).ShouldContain("DialecticProfileCheck");
+
+    /// <summary>Every log entry of the host as text, with any exception passed along.</summary>
+    private sealed class CapturedLogs : ILoggerProvider, ILogger
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _entries = new();
+
+        public string Text => string.Join('\n', _entries);
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            _entries.Enqueue($"{formatter(state, exception)} {exception}");
+
+        public void Dispose()
+        {
+        }
+    }
+
+    [Theory]
+    [InlineData("unreachable")]
+    [InlineData("filtered")]
+    public async Task ModelFailureAfterTheFirstFrame_AbortsWithoutATerminalFrame(string failure)
+    {
+        var logs = new CapturedLogs();
+        Services = services =>
+        {
+            UseChatClient(services, new FailsMidStream(failure));
+            services.AddSingleton<ILoggerProvider>(logs);
+        };
+        await SeedPeers();
+        await Conclude("Alice likes tea");
+        using var request = new HttpRequestMessage(HttpMethod.Post, Chat)
+        {
+            Content = new StringContent("""{"query":"q","stream":true,"reasoning_level":"minimal"}""", Encoding.UTF8, "application/json"),
+        };
+        using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using var body = await response.Content.ReadAsStreamAsync();
+        using var read = new MemoryStream();
+
+        var error = await Record.ExceptionAsync(() => body.CopyToAsync(read));
+
+        error.ShouldNotBeNull("a stream that failed must never end cleanly");
+        var text = Encoding.UTF8.GetString(read.ToArray());
+        text.ShouldNotContain("\"done\":true");
+        text.ShouldNotContain("canary");
+        // The server logs the failure as it aborts, which the client can see first.
+        SpinWait.SpinUntil(() => logs.Text.Contains("A chat stream failed", StringComparison.Ordinal), TimeSpan.FromSeconds(10))
+            .ShouldBeTrue("the failure was not logged");
+        logs.Text.ShouldNotContain("canary");
+    }
+
+    /// <summary>Streams one piece of an answer, then fails: the connection drops, or the provider filters the rest.</summary>
+    private sealed class FailsMidStream(string failure) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            // The one tool round of this level; the answer is then streamed.
+            Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
+                [new FunctionCallContent("call-1", "search_messages", new Dictionary<string, object?> { ["query"] = "tea" })])));
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "part");
+            // Lets the first frame reach the client before the failure.
+            await Task.Delay(200, cancellationToken);
+            if (failure == "unreachable")
+            {
+                throw new HttpRequestException("canary");
+            }
+
+            yield return new ChatResponseUpdate { FinishReason = ChatFinishReason.ContentFilter };
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
     }
 
     [Theory]

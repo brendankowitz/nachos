@@ -179,6 +179,9 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                         }
 
                         RequireReferences(workspace, inserts);
+                        RequireReplacementTargets(
+                            replacements.Select(r => r.ConclusionId),
+                            id => workspace.Conclusions.GetValueOrDefault(id) is { IsLive: true });
 
                         var inserted = Insert(workspace, inserts, now);
                         var touched = inserted.Select(c => (c.ObserverName, c.ObservedName)).ToHashSet();
@@ -403,6 +406,20 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 VectorMath.OwnOptional(c.Embedding, nameof(conclusions)),
                 [.. c.SourceIds])),
         ];
+    }
+
+    /// <summary>
+    /// Fails a derivation that replaces a conclusion no longer there: the replacement's text is new, so skipping it would
+    /// lose it. The queue's retry derives the batch again over what is live.
+    /// </summary>
+    /// <exception cref="ConflictException">A replaced conclusion is missing or tombstoned; the message names ids only.</exception>
+    private static void RequireReplacementTargets(IEnumerable<string> targetIds, Func<string, bool> isLive)
+    {
+        string[] gone = [.. targetIds.Distinct(StringComparer.Ordinal).Where(id => !isLive(id))];
+        if (gone.Length > 0)
+        {
+            throw new ConflictException($"Replaced conclusions no longer exist: {string.Join(", ", gone)}. The batch is derived again.");
+        }
     }
 
     /// <exception cref="NotFoundException">A conclusion names a peer or session that does not exist.</exception>

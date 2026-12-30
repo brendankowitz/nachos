@@ -12,4 +12,20 @@ public sealed record DreamCommitResult(
     int Dropped,
     bool Discarded,
     PeerCardRecord? Card,
-    DreamOutcome? Terminal);
+    DreamOutcome? Terminal)
+{
+    /// <summary>
+    /// The requested deletions the commit applied, by id. <see cref="Tombstoned"/> also counts the conclusions the support
+    /// cascade removed with them.
+    /// </summary>
+    public IReadOnlyList<DreamAppliedTombstone> Applied { get; init; } = [];
+
+    /// <summary>
+    /// A card refresh that covered a deletion was refused its card write for the last time, so the commit removed the card's
+    /// entries that had lost evidence (<see cref="DreamPartialReason.CardCleared"/>) and queued one fresh refresh.
+    /// </summary>
+    public bool CardCleared { get; init; }
+}
+
+/// <summary>One deletion a dream commit applied: the conclusion tombstoned and the one that replaces it.</summary>
+public sealed record DreamAppliedTombstone(string ConclusionId, string ReplacedById);

@@ -33,10 +33,10 @@ public sealed class ResultsFileTests : IDisposable
         var metrics = json["metrics"]!.AsObject();
         var byLevel = metrics["accuracy"]!["by_level"]!.AsArray();
         byLevel.Select(row => row!["key"]!.GetValue<string>()).ShouldBe(["low", "high"]);
-        byLevel[0]!.ToJsonString().ShouldBe("""{"key":"low","correct":2,"total":3,"accuracy":0.6666666666666666}""");
+        byLevel[0]!.ToJsonString().ShouldBe("""{"key":"low","correct":2,"total":3,"failed":0,"accuracy":0.6666666666666666}""");
         metrics["accuracy"]!["by_kind"]!.AsArray().Select(row => row!["key"]!.GetValue<string>())
             .ShouldBe(["fact", "cross-session", "abstention"]);
-        metrics["conclusion_precision"]!.ToJsonString().ShouldBe("""{"supported":3,"total":4,"precision":0.75}""");
+        metrics["conclusion_precision"]!.ToJsonString().ShouldBe("""{"supported":3,"total":4,"failed":0,"precision":0.75}""");
         metrics["dedup_ratio_mean"]!.GetValue<double>().ShouldBe(0.25);
 
         var usage = json["usage"]!.AsArray();
@@ -49,7 +49,7 @@ public sealed class ResultsFileTests : IDisposable
 
         var question = json["questions"]!.AsArray()[0]!.AsObject();
         question.Select(p => p.Key).ShouldBe(
-            ["corpus", "question", "kind", "level", "verdict", "content", "evidence", "input_tokens", "output_tokens"]);
+            ["corpus", "question", "kind", "level", "verdict", "content", "evidence", "input_tokens", "output_tokens", "failure"]);
         question["kind"]!.GetValue<string>().ShouldBe("fact");
         question["verdict"]!.GetValue<string>().ShouldBe("correct");
         question["evidence"]!.ToJsonString().ShouldBe("""{"conclusions":2,"messages":1,"tool_calls":1}""");

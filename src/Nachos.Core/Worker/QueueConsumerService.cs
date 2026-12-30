@@ -22,7 +22,8 @@ namespace Nachos.Core.Worker;
 /// exponential, jittered retry delay; items on their <see cref="DeriverOptions.MaxAttempts"/>th attempt are dead-lettered,
 /// and once the store has recorded that, the handler's <see cref="IWorkHandler.OnDeadLettered"/> is called (a hook that
 /// throws is logged and changes nothing).
-/// A lost lease (<see cref="LeaseLostException"/>) ends the unit without failing it, since it has a new owner.
+/// A lost lease (<see cref="LeaseLostException"/>) ends the unit without failing it: it has a new owner, or items it
+/// claimed are gone and its lease is left to expire.
 /// </para>
 /// <para>
 /// A transient failure is not the unit's fault, so it consumes no attempt: the unit is released

@@ -105,6 +105,8 @@ internal sealed record EvalResults(
         md.Row("Conclusion precision", Metrics.ConclusionPrecision is { Total: > 0 } precision
             ? $"{Number(precision.Supported)} / {Number(precision.Total)} ({Percent(precision.Precision!.Value)})"
             : "not judged");
+        md.Row("Conclusions that could not be judged", Number(Metrics.ConclusionPrecision?.Failed ?? 0));
+        md.Row("Failed answers", $"{Number(Questions.Count(row => row.Verdict == AnswerVerdict.Failed))} of {Number(Questions.Count)}");
         md.Row("Dedup ratio (mean)", Metrics.DedupRatioMean is { } ratio
             ? ratio.ToString("0.000", CultureInfo.InvariantCulture)
             : "no batches recorded");
@@ -126,7 +128,8 @@ internal sealed record EvalResults(
         md.Header("Corpus", "Question", "Kind", "Level", "Verdict", "Conclusions", "Messages", "Tool calls", "Input tokens", "Output tokens");
         foreach (var row in Questions)
         {
-            md.Row(Literal(row.Corpus), Literal(row.Question), EvalJson.Name(row.Kind), Literal(row.Level), EvalJson.Name(row.Verdict),
+            var verdict = row.Failure is { } failure ? $"{EvalJson.Name(row.Verdict)} ({Literal(failure)})" : EvalJson.Name(row.Verdict);
+            md.Row(Literal(row.Corpus), Literal(row.Question), EvalJson.Name(row.Kind), Literal(row.Level), verdict,
                 Number(row.Evidence.Conclusions), Number(row.Evidence.Messages), Number(row.Evidence.ToolCalls),
                 Tokens(row.InputTokens), Tokens(row.OutputTokens));
         }
@@ -155,6 +158,29 @@ internal sealed record EvalResults(
     /// <exception cref="IOException">One of the files already exists; nothing is written.</exception>
     public Task<(string JsonPath, string MarkdownPath)> WriteAsync(string directory, CancellationToken ct) =>
         WriteAsync(directory, RunId, ct);
+
+    /// <summary>
+    /// Writes what a run has so far into <c>&lt;run-id&gt;.partial.json</c>, replacing the previous one, so a run that stops
+    /// early still leaves the answers it paid for.
+    /// </summary>
+    public async Task WritePartialAsync(string directory, CancellationToken ct)
+    {
+        var path = PartialPath(directory);
+        Directory.CreateDirectory(directory);
+        // Written aside and moved, so a run killed mid-write keeps the previous file whole.
+        var next = $"{path}.tmp";
+        await File.WriteAllTextAsync(next, ToJson(), ct).ConfigureAwait(false);
+        File.Move(next, path, overwrite: true);
+    }
+
+    /// <summary>Removes the partial file once the run's results are written.</summary>
+    public void DeletePartial(string directory) => File.Delete(PartialPath(directory));
+
+    private string PartialPath(string directory)
+    {
+        RequireFileSafeRunId();
+        return Path.Combine(directory, $"{RunId}.partial.json");
+    }
 
     /// <summary>
     /// The <c>report</c> operation: re-prices the recorded run at <paramref name="resultsPath"/> with the pricing file at
@@ -283,10 +309,11 @@ internal sealed record EvalResults(
     private static void AccuracyTable(MarkdownBuilder md, string title, string keyHeader, IReadOnlyList<AccuracyRow> rows)
     {
         md.Line().Line($"### {title}").Line();
-        md.Header(keyHeader, "Correct", "Total", "Accuracy");
+        md.Header(keyHeader, "Correct", "Total", "Accuracy", "Failed");
         foreach (var row in rows)
         {
-            md.Row(Literal(row.Key), Number(row.Correct), Number(row.Total), Percent(row.Accuracy));
+            md.Row(Literal(row.Key), Number(row.Correct), Number(row.Total), row.Accuracy is { } share ? Percent(share) : "none scored",
+                Number(row.Failed));
         }
     }
 
@@ -340,13 +367,17 @@ internal sealed record EvalMetrics(AccuracyMetrics Accuracy, PrecisionMetric? Co
 internal sealed record AccuracyMetrics(IReadOnlyList<AccuracyRow> ByLevel, IReadOnlyList<AccuracyRow> ByKind);
 
 /// <param name="Key">The level or kind name.</param>
-/// <param name="Total">At least 1: a row exists only for a level or kind that was asked.</param>
-internal sealed record AccuracyRow(string Key, int Correct, int Total)
+/// <param name="Total">The answers scored, which the failed ones are not among.</param>
+/// <param name="Failed">The answers without a verdict (<see cref="AnswerVerdict.Failed"/>).</param>
+internal sealed record AccuracyRow(string Key, int Correct, int Total, int Failed = 0)
 {
-    public double Accuracy => (double)Correct / Total;
+    /// <summary>Null when every answer failed.</summary>
+    public double? Accuracy => Total == 0 ? null : (double)Correct / Total;
 }
 
-internal sealed record PrecisionMetric(int Supported, int Total)
+/// <param name="Total">The conclusions judged.</param>
+/// <param name="Failed">The conclusions the judge could not be asked about; not in <paramref name="Total"/>.</param>
+internal sealed record PrecisionMetric(int Supported, int Total, int Failed = 0)
 {
     /// <summary>Null when nothing was judged.</summary>
     public double? Precision => Total == 0 ? null : (double)Supported / Total;
@@ -374,6 +405,7 @@ internal sealed record UsageRow(
 /// <param name="Content">The answer as returned; null when it was <c>content: null</c>.</param>
 /// <param name="InputTokens">The question's dialectic calls' input tokens; null when any of them reported none.</param>
 /// <param name="OutputTokens">The question's dialectic calls' output tokens; null when any of them reported none.</param>
+/// <param name="Failure">Why the verdict is <see cref="AnswerVerdict.Failed"/> (an <see cref="EvalFailure"/> category); else null.</param>
 internal sealed record QuestionResult(
     string Corpus,
     string Question,
@@ -383,6 +415,7 @@ internal sealed record QuestionResult(
     string? Content,
     EvidenceCounts Evidence,
     long? InputTokens,
-    long? OutputTokens);
+    long? OutputTokens,
+    string? Failure = null);
 
 internal sealed record EvidenceCounts(int Conclusions, int Messages, int ToolCalls);

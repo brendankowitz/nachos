@@ -4,7 +4,7 @@
 // `set -a; . <file>; set +a; npm ci; npm test`.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { test } from 'node:test';
+import { test as nodeTest } from 'node:test';
 import { AuthenticationError, Honcho } from '@honcho-ai/sdk';
 import { loadExpectedCalls, sdkOrRaw, writeRecord } from './sdk-exceptions.mjs';
 
@@ -20,6 +20,16 @@ const authPeer = env.NACHOS_AUTH_PEER ?? 'member';
 
 const client = (workspaceId, { apiKey = env.NACHOS_ADMIN_KEY, ...options } = {}) =>
   new Honcho({ baseURL: env.NACHOS_BASE_URL, workspaceId, apiKey, timeout: 10_000, ...options });
+
+// One named record per smoke scenario that passed, so the CI gate requires each by name, not by a count that the
+// harness's own tests also feed.
+const test = (name, ...rest) => {
+  const scenario = rest.pop();
+  nodeTest(name, ...rest, async (t) => {
+    await scenario(t);
+    writeRecord({ record: 'SMOKE', sdk: 'typescript', scenario: name });
+  });
+};
 
 // A fresh workspace per test: scenarios never see each other's rows.
 const freshWorkspace = () => `ts-${randomUUID().replaceAll('-', '').slice(0, 12)}`;

@@ -52,6 +52,50 @@ public sealed class TelemetryTests
         span.GetTagItem(AgentCallTags.WorkspaceTag).ShouldBe(workspaceName);
     }
 
+    [Theory]
+    [InlineData("deriver", false)]
+    [InlineData("summarizer", false)]
+    [InlineData("summarizer", true)]
+    public async Task AFailedModelCall_PutsNoProviderTextOnItsSpan(string agent, bool streaming)
+    {
+        var workspaceName = $"ws-{Guid.NewGuid():N}";
+        using var spans = Listen();
+        var failure = new HttpRequestException("canary-provider-exception");
+        var options = new LlmOptions { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } };
+        using var clients = new NachosChatClients(options, _ => new ScriptedChatClient().EnqueueFailure(failure), NullLogger.Instance);
+
+        var thrown = await Should.ThrowAsync<HttpRequestException>(
+            () => Call(clients.ForAgent(agent), streaming, AgentCallTags.CreateOptions(agent, workspaceName)));
+
+        thrown.ShouldBeSameAs(failure);
+        var span = SpanOf(spans, workspaceName);
+        span.Status.ShouldBe(ActivityStatusCode.Error);
+        span.TagObjects.Concat(span.Events.SelectMany(e => e.Tags)).Select(tag => $"{tag.Key}={tag.Value}")
+            .Concat(span.Events.Select(e => e.Name)).Append(span.StatusDescription ?? "")
+            .ShouldAllBe(text => !text.Contains("canary", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancelledModelCall_PutsNoCancellationTextOnItsSpan(bool streaming)
+    {
+        var workspaceName = $"ws-{Guid.NewGuid():N}";
+        using var spans = Listen();
+        var failure = new TaskCanceledException("canary-cancellation");
+        var options = new LlmOptions { Profiles = { [LlmOptions.DefaultProfileName] = new ModelProfile() } };
+        using var clients = new NachosChatClients(options, _ => new ScriptedChatClient().EnqueueFailure(failure), NullLogger.Instance);
+
+        // Not Should.ThrowAsync: for a cancelled task it hands back an exception of its own.
+        var thrown = await Record.ExceptionAsync(
+            () => Call(clients.ForAgent("deriver"), streaming, AgentCallTags.CreateOptions("deriver", workspaceName)));
+
+        thrown.ShouldBeSameAs(failure);
+        var span = SpanOf(spans, workspaceName);
+        span.TagObjects.Select(tag => $"{tag.Value}").Append(span.StatusDescription ?? "")
+            .ShouldAllBe(text => !text.Contains("canary", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task SingleProfile_TaggedOnSpan()
     {
@@ -465,13 +509,13 @@ public sealed class TelemetryTests
             {
                 using (sources[1].StartActivity(ProbeName).ShouldNotBeNull())
                 {
-                    AgentCallTags.ChatActivity().ShouldBeNull();
+                    AgentCallTags.InvocationSpan().ShouldBeNull();
                 }
 
                 Activity.Current = outerSpan.ShouldNotBeNull();
                 using (sources[0].StartActivity(ProbeName).ShouldNotBeNull())
                 {
-                    AgentCallTags.ChatActivity().ShouldBeNull();
+                    AgentCallTags.InvocationSpan().ShouldBeNull();
                 }
             }
             finally

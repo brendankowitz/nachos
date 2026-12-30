@@ -73,6 +73,11 @@ public sealed class CreateInductiveConclusionsTool : AIFunction
         {
             created = [.. Items(arguments).Select(Read)];
             await RequireLiveAsync(created.SelectMany(c => c.SourceIds), cancellationToken).ConfigureAwait(false);
+            if (created.SelectMany(c => c.SourceIds).Intersect(_staged.TombstonedConclusionIds, StringComparer.Ordinal).FirstOrDefault()
+                is { } deleted)
+            {
+                throw new ToolArgumentException($"source_ids: '{deleted}' is being deleted in this task, so it cannot be a source.");
+            }
         }
         catch (ToolArgumentException ex)
         {

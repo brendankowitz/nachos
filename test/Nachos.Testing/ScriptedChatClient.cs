@@ -43,6 +43,10 @@ public sealed class ScriptedChatClient : IChatClient
         Enqueue(request => Complete(
             new ChatResponse(new ChatMessage(ChatRole.Assistant, text)), request, usage, text.Length));
 
+    /// <summary>Queues <paramref name="response"/> as it is, for content or a finish reason the other methods cannot make.</summary>
+    public ScriptedChatClient EnqueueResponse(ChatResponse response) =>
+        Enqueue(request => Complete(response, request, null, response.Text.Length));
+
     /// <summary>Queues a structured-output answer; <c>GetResponseAsync&lt;T&gt;</c> deserializes it with the same options it uses by default.</summary>
     public ScriptedChatClient EnqueueJson<T>(T payload, UsageDetails? usage = null) =>
         EnqueueText(JsonSerializer.Serialize(payload, AIJsonUtilities.DefaultOptions), usage);

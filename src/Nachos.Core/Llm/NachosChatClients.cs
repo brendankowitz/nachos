@@ -58,6 +58,23 @@ public sealed class NachosChatClients : IDisposable
         }
     }
 
+    /// <summary>Checks that <paramref name="profileName"/> and its fallback chain are configured; builds no client.</summary>
+    /// <exception cref="InvalidOperationException">A profile of the chain is not configured, or appears twice.</exception>
+    internal void CheckProfile(string profileName) => ResolveChain(profileName);
+
+    /// <summary>
+    /// Checks the profile <c>Llm:Agents:{agent}</c> names, and its fallback chain, as <see cref="CheckProfile"/> does. An
+    /// agent with no entry is not checked.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">A profile of the chain is not configured, or appears twice.</exception>
+    internal void CheckAgent(string agent)
+    {
+        if (_options.Agents.TryGetValue(agent, out var profile))
+        {
+            CheckProfile(profile);
+        }
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -151,7 +168,15 @@ public sealed class NachosChatClients : IDisposable
             IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
             using var invocation = AgentCallTags.BeginInvocation(_source);
-            return await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HiddenModelError hidden)
+            {
+                hidden.Rethrow();
+                throw;
+            }
         }
 
         public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
@@ -165,9 +190,17 @@ public sealed class NachosChatClients : IDisposable
             while (true)
             {
                 bool hasNext;
-                using (invocation.Enter())
+                try
                 {
-                    hasNext = await updates.MoveNextAsync().ConfigureAwait(false);
+                    using (invocation.Enter())
+                    {
+                        hasNext = await updates.MoveNextAsync().ConfigureAwait(false);
+                    }
+                }
+                catch (HiddenModelError hidden)
+                {
+                    hidden.Rethrow();
+                    throw;
                 }
 
                 if (!hasNext)

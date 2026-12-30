@@ -120,14 +120,21 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                             DreamPayload.MarkStarted(item.Payload, collection.NewExplicitCount, now);
                         }
 
+                        var card = CardOf(workspace, request);
                         return new DreamBegin(
                             request,
                             new DreamSnapshot(
                                 DreamPayload.SnapshotNewExplicit(item.Payload),
                                 collection.LastDreamAt,
-                                CardOf(workspace, request),
+                                card,
                                 DreamPayload.PhasesDone(item.Payload),
-                                DreamPayload.PartialReasons(item.Payload)),
+                                DreamPayload.PartialReasons(item.Payload))
+                            {
+                                CoversDeletion = DreamPayload.CoversDeletion(item.Payload),
+                                CardEntriesLostEvidence = card is null
+                                    ? []
+                                    : CardProvenance.Lost(card.Entries, card.EntrySources, id => IsLiveIn(workspace, id, request)),
+                            },
                             Ended: null);
                     }
                 }
@@ -207,22 +214,46 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             };
         }
 
+        bool IsLiveHere(string id) =>
+            workspace.Conclusions.GetValueOrDefault(id) is { IsLive: true } stored && stored.InCollection(observer, observed);
+
+        // Evidence is rechecked before anything is tombstoned: a deletion whose replacement is gone, or is itself being
+        // deleted, is skipped, so the target and its replacement are never both lost.
         var dropped = 0;
         var tombstonedIds = new List<string>();
-        foreach (var id in commit.TombstonedIds)
+        var targets = commit.Tombstones.Select(t => t.ConclusionId).ToHashSet(StringComparer.Ordinal);
+        foreach (var (id, replacedBy, expected) in commit.Tombstones)
         {
             if (workspace.Conclusions.GetValueOrDefault(id) is not { } stored || !stored.InCollection(observer, observed))
             {
                 dropped++;
             }
-            else if (stored.IsLive)
+            else if (!stored.IsLive)
             {
-                workspace.Conclusions[id] = stored with { DeletedAt = now };
+                continue;
+            }
+            // A target whose text changed since the deletion was staged says something the dream never judged.
+            else if (targets.Contains(replacedBy) || !IsLiveHere(replacedBy)
+                || !string.Equals(stored.Record.Content, expected, StringComparison.Ordinal))
+            {
+                dropped++;
+            }
+            else
+            {
                 tombstonedIds.Add(id);
             }
         }
 
+        foreach (var id in tombstonedIds)
+        {
+            workspace.Conclusions[id] = workspace.Conclusions[id] with { DeletedAt = now };
+        }
+
         var tombstoned = tombstonedIds.Count + ConclusionSupportCascade.Run(workspace, tombstonedIds, now);
+
+        // A superseded source is not a lost one: the card's ids follow the replacement.
+        var superseded = commit.Tombstones.Where(t => tombstonedIds.Contains(t.ConclusionId, StringComparer.Ordinal))
+            .ToDictionary(t => t.ConclusionId, t => t.ReplacedById, StringComparer.Ordinal);
 
         var created = 0;
 
@@ -264,13 +295,24 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
 
         var reasons = DreamPayload.PartialReasons(item.Payload).Concat(commit.PartialReasons).ToList();
         var cardConflict = false;
-        if (commit.CardEntries is { } entries)
+        // The card is written whole or not at all: an entry's source that is gone by now would stay on the card.
+        var cardSourceGone = commit.CardEntries is not null && !commit.CardSourceIds.All(IsLiveHere);
+        if (commit.CardEntries is { } entries && !cardSourceGone)
         {
             var current = workspace.PeerCards.GetValueOrDefault((observer, observed));
             if (current?.UpdatedAt == commit.ExpectedCardUpdatedAt)
             {
+                var replaces = request.Type == DreamType.CardRefresh && DreamPayload.CoversDeletion(item.Payload);
                 workspace.PeerCards[(observer, observed)] =
-                    new PeerCardRecord(workspace.Name, observer, observed, entries, now, PeerCardAuthor.Dream);
+                    new PeerCardRecord(workspace.Name, observer, observed, entries, now, PeerCardAuthor.Dream)
+                    {
+                        EntrySources = CardProvenance.Merge(
+                            current?.Entries ?? [],
+                            CardProvenance.Supersede(current?.EntrySources ?? CardProvenance.None, superseded),
+                            entries,
+                            commit.CardEntrySources,
+                            ids => replaces && !ids.All(IsLiveHere)),
+                    };
             }
             else
             {
@@ -279,12 +321,31 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             }
         }
 
-        if (dropped > 0)
+        // The card this commit did not write (or wrote, where this changes nothing) follows the replacements too.
+        if (superseded.Count > 0 && workspace.PeerCards.GetValueOrDefault((observer, observed)) is { } stale)
+        {
+            workspace.PeerCards[(observer, observed)] =
+                stale with { EntrySources = CardProvenance.Supersede(stale.EntrySources, superseded) };
+        }
+
+        if (dropped > 0 || cardSourceGone)
         {
             reasons.Add(DreamPartialReason.InvalidReference);
         }
 
+        DreamPartialReason? gaveUp = null;
+        if (commit.Complete && (cardConflict || cardSourceGone) && request.Type == DreamType.CardRefresh
+            && DreamPayload.CoversDeletion(item.Payload))
+        {
+            gaveUp = RefusedDeletionRefresh(workspace, item, request, now);
+            if (gaveUp is { } reason)
+            {
+                reasons.Add(reason);
+            }
+        }
+
         DreamPayload.RecordProgress(item.Payload, commit.Phase, reasons);
+
         DreamOutcome? terminal = null;
         if (commit.Complete)
         {
@@ -293,7 +354,62 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             terminal = persisted.Count == 0 ? DreamOutcome.Succeeded : DreamOutcome.PartiallySucceeded;
         }
 
-        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, CardOf(workspace, request), terminal);
+        var applied = tombstonedIds.ToHashSet(StringComparer.Ordinal);
+        return new DreamCommitResult(cardConflict, created, tombstoned, dropped, Discarded: false, CardOf(workspace, request), terminal)
+        {
+            Applied = [.. commit.Tombstones.Where(t => applied.Remove(t.ConclusionId))
+                .Select(t => new DreamAppliedTombstone(t.ConclusionId, t.ReplacedById))],
+            CardCleared = gaveUp == DreamPartialReason.CardCleared,
+        };
+    }
+
+    /// <summary>
+    /// A card refresh that covered a deletion was refused its card write, so the deleted evidence could stay on the card.
+    /// It is enqueued again at most <see cref="DreamCommit.MaxCardConflictRequeues"/> times. After that the entries that lost
+    /// evidence are dropped, the others kept, and one fresh refresh queued. With none lost there is nothing to drop and
+    /// nothing is queued, so this cannot repeat by itself.
+    /// </summary>
+    /// <returns><see cref="DreamPartialReason.CardCleared"/> when entries were dropped.</returns>
+    private DreamPartialReason? RefusedDeletionRefresh(
+        WorkspaceEntry workspace, QueuedItem item, DreamRequest request, DateTimeOffset now)
+    {
+        var requeues = DreamPayload.ConflictRequeues(item.Payload);
+        if (requeues < DreamCommit.MaxCardConflictRequeues)
+        {
+            Enqueue(requeues + 1);
+            return null;
+        }
+
+        var pair = (request.ObserverName, request.ObservedName);
+        if (workspace.PeerCards.GetValueOrDefault(pair) is not { } card)
+        {
+            return null;
+        }
+
+        var lost = CardProvenance.Lost(card.Entries, card.EntrySources, id => IsLiveIn(workspace, id, request));
+        if (lost.Count == 0)
+        {
+            return null;
+        }
+
+        string[] kept = [.. card.Entries.Except(lost, StringComparer.Ordinal)];
+        workspace.PeerCards[pair] = card with
+        {
+            Entries = kept,
+            UpdatedAt = now,
+            UpdatedBy = PeerCardAuthor.Dream,
+            EntrySources = CardProvenance.Retain(card.Entries, card.EntrySources, kept),
+        };
+        Enqueue(0);
+        return DreamPartialReason.CardCleared;
+
+        void Enqueue(int count) => state.Queue.EnqueueDream(
+            new DreamRequest(
+                request.WorkspaceName, DreamType.CardRefresh, request.ObserverName, request.ObservedName,
+                Rebuild: false, SessionName: null, DreamTrigger.Deletion),
+            now + DreamDefaults.DeletionRefreshDelay,
+            now,
+            count);
     }
 
     /// <summary>
@@ -377,6 +493,10 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
         workspace.IsDeleting
         || (item.SessionName is { } name && workspace.Sessions.GetValueOrDefault(name) is not { IsDeleting: false });
 
+    private static bool IsLiveIn(WorkspaceEntry workspace, string id, DreamRequest request) =>
+        workspace.Conclusions.GetValueOrDefault(id) is { IsLive: true } stored
+        && stored.InCollection(request.ObserverName, request.ObservedName);
+
     private static PeerCardRecord? CardOf(WorkspaceEntry workspace, DreamRequest request) =>
         workspace.PeerCards.TryGetValue((request.ObserverName, request.ObservedName), out var card)
             ? card with { Entries = [.. card.Entries] }
@@ -394,7 +514,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
     private static OwnedCommit Own(DreamCommit commit)
     {
         ArgumentNullException.ThrowIfNull(commit.Created);
-        ArgumentNullException.ThrowIfNull(commit.TombstonedConclusionIds);
+        ArgumentNullException.ThrowIfNull(commit.Tombstones);
         ArgumentNullException.ThrowIfNull(commit.PartialReasons);
         if (commit.Created.FirstOrDefault(c => c.Level is not (ConclusionLevel.Deductive or ConclusionLevel.Inductive or ConclusionLevel.Contradiction)) is { } misplaced)
         {
@@ -415,12 +535,15 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                     VectorMath.OwnOptional(c.Embedding, nameof(commit)),
                     [.. c.SourceIds.Distinct(StringComparer.Ordinal)])),
             ],
-            [.. commit.TombstonedConclusionIds.Distinct(StringComparer.Ordinal)],
+            [.. commit.Tombstones.DistinctBy(t => t.ConclusionId, StringComparer.Ordinal)],
             commit.CardEntries is null ? null : [.. commit.CardEntries],
             commit.ExpectedCardUpdatedAt,
             commit.Phase,
             [.. commit.PartialReasons],
-            commit.Complete);
+            commit.Complete,
+            [.. commit.CardSourceIds.Distinct(StringComparer.Ordinal)],
+            commit.CardEntrySources.ToDictionary(
+                pair => pair.Key, pair => (IReadOnlyList<string>)[.. pair.Value], StringComparer.Ordinal));
     }
 
     /// <summary>A public id unused in the workspace, so the insert cannot fail on a (astronomically unlikely) collision.</summary>
@@ -440,10 +563,12 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
 
     private sealed record OwnedCommit(
         IReadOnlyList<OwnedConclusion> Created,
-        IReadOnlyList<string> TombstonedIds,
+        IReadOnlyList<DreamTombstone> Tombstones,
         string[]? CardEntries,
         DateTimeOffset? ExpectedCardUpdatedAt,
         DreamPhase? Phase,
         IReadOnlyList<DreamPartialReason> PartialReasons,
-        bool Complete);
+        bool Complete,
+        string[] CardSourceIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> CardEntrySources);
 }

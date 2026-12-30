@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
@@ -22,17 +23,20 @@ namespace Nachos.Core.Dreaming;
 /// <see cref="LeaseLostException"/>, cancellation) propagates unchanged too.
 /// </para>
 /// </remarks>
-public sealed class CardRefreshDream : IDreamRun
+public sealed partial class CardRefreshDream : IDreamRun
 {
     private readonly IMemoryStore _store;
     private readonly CardRefreshSpecialist _specialist;
+    private readonly ILogger<CardRefreshDream> _logger;
 
-    public CardRefreshDream(IMemoryStore store, CardRefreshSpecialist specialist)
+    public CardRefreshDream(IMemoryStore store, CardRefreshSpecialist specialist, ILogger<CardRefreshDream> logger)
     {
+        ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(specialist);
         _store = store;
         _specialist = specialist;
+        _logger = logger;
     }
 
     /// <exception cref="DreamSpecialistException">The specialist failed; nothing was committed.</exception>
@@ -43,11 +47,26 @@ public sealed class CardRefreshDream : IDreamRun
         var (lease, request, snapshot) = context;
         var card = snapshot.Card;
         // The agent reads as the observer (M4 D8): the observer's own memory, unrestricted by any caller's policy.
-        var staged = await _specialist.RunAsync(new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted), ct)
+        var staged = await _specialist.RunAsync(new DreamAgentContext(request, card, VisibilityPolicy.Unrestricted) 
+            {
+                CoversDeletion = snapshot.CoversDeletion,
+                CardEntriesLostEvidence = snapshot.CardEntriesLostEvidence,
+            }, ct)
             .ConfigureAwait(false);
+        if (staged.InputExhausted)
+        {
+            LogInputExhausted(request.WorkspaceName, request.ObserverName, request.ObservedName);
+        }
+
         var result = await _store.Dreams.CommitAsync(
-            lease, request, staged.ToCommit(phase: null, card?.UpdatedAt, [], complete: true), ct).ConfigureAwait(false);
+            lease, request,
+            staged.ToCommit(phase: null, card?.UpdatedAt, staged.InputExhausted ? [DreamPartialReason.InputBudget] : [], complete: true),
+            ct).ConfigureAwait(false);
+        DreamCommitLog.Write(_logger, request, result, staged, card?.UpdatedAt);
         return result.Terminal
             ?? throw new InvalidOperationException("The dream store completed a dream without reporting its outcome.");
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The card refresh of {Workspace} ({Observer}, {Observed}) ran out of Dream:MaxInputTokens before it was done.")]
+    private partial void LogInputExhausted(string workspace, string observer, string observed);
 }

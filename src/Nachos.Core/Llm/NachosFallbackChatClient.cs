@@ -12,7 +12,7 @@ namespace Nachos.Core.Llm;
 /// back after that; the pin belongs to one request, whose calls run one at a time, and to this chain.
 /// The profile name of the link that answered is tagged on the OpenTelemetry chat span as <see cref="AgentCallTags.ProfileTag"/>,
 /// and each fallback is recorded on it as an event; outside a <see cref="NachosChatClients"/> pipeline there is no such span
-/// (see <see cref="AgentCallTags.ChatActivity"/>).
+/// (see <see cref="AgentCallTags.InvocationSpan"/>).
 /// </summary>
 public sealed partial class NachosFallbackChatClient : DelegatingChatClient
 {
@@ -138,7 +138,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
     private void Answered(int link, FallbackPin? pin)
     {
         pin?.Set(link);
-        AgentCallTags.ChatActivity()?.SetTag(AgentCallTags.ProfileTag, _profileNames[link]);
+        AgentCallTags.InvocationSpan()?.SetTag(AgentCallTags.ProfileTag, _profileNames[link]);
     }
 
     private void ReportFallback(int failedAttempt, Exception exception)
@@ -147,7 +147,7 @@ public sealed partial class NachosFallbackChatClient : DelegatingChatClient
         var to = _profileNames[failedAttempt + 1];
         var status = ProviderFailure.StatusOf(exception);
         LogFallback(_logger, exception, from, exception.GetType().Name, status, to);
-        AgentCallTags.ChatActivity()?.AddEvent(new ActivityEvent("nachos.llm.fallback", tags: new ActivityTagsCollection
+        AgentCallTags.InvocationSpan()?.AddEvent(new ActivityEvent("nachos.llm.fallback", tags: new ActivityTagsCollection
         {
             ["nachos.llm.from_profile"] = from,
             ["nachos.llm.to_profile"] = to,
