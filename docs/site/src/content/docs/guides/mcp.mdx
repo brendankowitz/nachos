@@ -147,8 +147,8 @@ calling an unknown tool.
 - A deletion removes stored data for good. It queues an update of the peer cards
   concerned, which can run a model and cost tokens, even with `EnableDreams` off.
 - A dream runs a model. It can delete conclusions and rewrite a peer card.
-- These settings only decide which tools are offered. The server also starts dreams by itself, and
-  the REST routes stay as they are.
+- These settings only decide which tools are offered. The server can still start dreams by
+  itself, and the REST routes stay as they are.
 
 ## Limits
 
@@ -174,7 +174,8 @@ A shortened result says so:
 - `omitted` says how many entries each list lost. `session_get_context` loses its oldest
   messages first, every other list its last entries.
 
-Ask for less to see the rest: a smaller `size`, or the next page. Without `truncated`,
+Ask for less to see the rest, for example a smaller `size`; the next page does not hold
+the entries that were left out of this one. Without `truncated`,
 nothing was shortened, but `size`, `limit`, `tokens` and `max_conclusions` still apply.
 
 `nachos mcp` also has these limits:
@@ -197,7 +198,7 @@ A failed call returns a tool result with a `code` and a `detail`:
 | `unauthorized` | Check that the key is set, valid and allowed to use this workspace, peer or session. |
 | `not_found` | Check the ids. The workspace must exist, and `message_add` needs a session: call `session_create` first. |
 | `conflict` | Read `detail`: what is stored does not allow the change, for example because the session is being deleted. |
-| `invalid` | Correct the argument that `detail` names. |
+| `invalid` | Read `detail` and correct the arguments; compare them with the tool's input schema. |
 | `too_large` | Ask for less. The same call fails again. |
 | `unavailable` | Try again later. The server is busy, could not be reached or did not answer in time. |
 | `internal` | Look in the log of the API or of `nachos mcp`. |
@@ -210,7 +211,7 @@ key stores nothing more. A call that you cancel gives no result, and its change 
 If a tool is missing, compare your key with [the list above](#what-each-key-can-use) and
 check whether the tool is [off by default](#turn-on-deletes-and-dreams).
 
-`nachos mcp` writes its log to standard error; many clients keep it in a log file. The
+`nachos mcp` writes its log to standard error; your client decides where that goes. The
 level is `Warning`. Set `Logging__LogLevel__Default` in `env` to change it, for example to
 `Information`. If the process ends at once, the reason is there too: a missing or
 malformed `--server`, a key with characters that cannot be sent, or an unknown log level.
