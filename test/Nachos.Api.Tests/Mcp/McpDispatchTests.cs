@@ -2,18 +2,21 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Server;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
 using Nachos.Api.Mcp;
 using Nachos.Api.Tests.Auth;
 using Shouldly;
 
 namespace Nachos.Api.Tests.Mcp;
 
-/// <summary>INV-3 to INV-6 and INV-8: what crosses between an <c>/mcp</c> request and the inner requests it makes.</summary>
+/// <summary>INV-3 to INV-6, INV-8 and INV-12: what crosses between an <c>/mcp</c> request and the inner requests it makes.</summary>
 public sealed class McpDispatchTests
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
@@ -333,5 +336,57 @@ public sealed class McpDispatchTests
         body.ShouldNotContain(Secret);
         var entry = logs.Entries.Where(entry => entry.Level >= LogLevel.Error).ShouldHaveSingleItem();
         entry.Text.ShouldContain("session_get_context");
+    }
+
+    // INV-12, for every tool.
+    [Fact]
+    public async Task StoredJsonThatCannotBeRead_IsInternal_AndLoggedOnce()
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        var damage = CorruptStore.AddTo(host);
+        await host.SeedAll();
+        foreach (var tool in host.Tools())
+        {
+            damage.Text = null;
+            (await Call(tool)).ShouldNotContain("\"isError\":true");
+            damage.Text = """{"stored-text":""";
+            await ShouldFailOnce(logs, () => Call(tool), tool.ProtocolTool.Name);
+        }
+
+        async Task<string> Call(McpServerTool tool) => (await host.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/call",
+            new JsonObject { ["name"] = tool.ProtocolTool.Name, ["arguments"] = McpHost.Required(tool) }))).Body;
+    }
+
+    // Text that parses gets past the store. Ill-formed text fails when the route writes its answer, with a part of a long one
+    // written already; a repeated member fails when the client reads the answer.
+    [Theory]
+    [InlineData("""{"stored-text":1,"stored-text":2}""", 0)]
+    [InlineData("""{"stored-text":1,"stored-text":2}""", 30)]
+    [InlineData("""{"stored-text":"\ud800"}""", 0)]
+    [InlineData("""{"stored-text":"\ud800"}""", 30)]
+    public async Task StoredJsonThatCannotBeUsed_IsInternal_AndLoggedOnce(string stored, int earlier)
+    {
+        var logs = new LogCapture();
+        using var host = McpHost.Create(logs: logs);
+        var damage = CorruptStore.AddTo(host);
+        await host.SeedAll();
+        await host.Store.Messages.AppendAsync("A", "s1", new([.. Enumerable.Range(0, earlier + 1).Select(_ =>
+            new NewMessage("p1", string.Concat(Enumerable.Repeat("remembering ", 200)), 1, null, null))]), default);
+        damage.Text = stored;
+
+        await ShouldFailOnce(logs, async () => (await host.Post(AuthHost.Key("admin"), McpHost.Rpc("tools/call", new
+        {
+            name = "session_get_context", arguments = new { workspace_id = "A", session_id = "s1", tokens = 20_000 },
+        }))).Body, "session_get_context");
+    }
+
+    private static async Task ShouldFailOnce(LogCapture logs, Func<Task<string>> call, string because)
+    {
+        logs.Entries.Clear();
+        var body = await call();
+        body.ShouldContain("\"code\":\"internal\"", Case.Sensitive, because);
+        body.ShouldNotContain("stored-text", Case.Sensitive, because);
+        logs.Entries.Where(entry => entry.Level >= LogLevel.Error).ShouldHaveSingleItem(because);
     }
 }

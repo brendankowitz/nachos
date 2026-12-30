@@ -1,7 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Microsoft.Extensions.DependencyInjection;
-using ModelContextProtocol.Server;
 using Nachos.Api.Tests.Auth;
 using Shouldly;
 
@@ -10,25 +8,6 @@ namespace Nachos.Api.Tests.Mcp;
 /// <summary>INV-10: what a tool does not declare is refused before the tool runs. Every registered tool is covered.</summary>
 public sealed class McpArgumentTests
 {
-    private static McpServerTool[] Tools(AuthHost host)
-    {
-        McpServerTool[] tools = [.. host.Services.GetServices<McpServerTool>()];
-        tools.ShouldNotBeEmpty();
-        return tools;
-    }
-
-    /// <summary>A value of the declared type for every argument the tool requires.</summary>
-    private static JsonObject Required(McpServerTool tool)
-    {
-        var schema = tool.ProtocolTool.InputSchema;
-        return new(schema.GetProperty("required").EnumerateArray().Select(name => name.GetString()!).Select(name =>
-            KeyValuePair.Create(name, schema.GetProperty("properties").GetProperty(name).GetProperty("type").ToString() switch
-            {
-                "string" => (JsonNode?)(name == "session_id" ? "s1" : name == "workspace_id" ? "A" : "p1"),
-                var type => throw new InvalidOperationException($"{tool.ProtocolTool.Name}.{name}: add a value of type {type} here."),
-            })));
-    }
-
     private static async Task<JsonElement> Call(AuthHost host, string tool, JsonObject arguments, string identity = "admin")
     {
         var (_, _, body) = await host.Post(AuthHost.Key(identity),
@@ -55,20 +34,20 @@ public sealed class McpArgumentTests
             return Task.CompletedTask;
         });
         await host.SeedAll();
-        foreach (var tool in Tools(host))
+        foreach (var tool in host.Tools())
         {
             var name = tool.ProtocolTool.Name;
             Volatile.Write(ref reached, 0);
             // The last one differs from a declared name in case only.
             foreach (var argument in new[] { "sesion_id", "WORKSPACE_ID" })
             {
-                var arguments = Required(tool);
+                var arguments = McpHost.Required(tool);
                 arguments[argument] = "x";
                 ShouldBeInvalid(await Call(host, name, arguments), $"Unknown argument: {argument}.", name);
             }
 
             reached.ShouldBe(0, name);
-            await Call(host, name, Required(tool));
+            await Call(host, name, McpHost.Required(tool));
             reached.ShouldBeGreaterThan(0, name);
         }
     }
@@ -77,7 +56,7 @@ public sealed class McpArgumentTests
     public void EveryInputSchema_SaysThatNothingElseIsAccepted()
     {
         using var host = McpHost.Create();
-        foreach (var tool in Tools(host))
+        foreach (var tool in host.Tools())
         {
             tool.ProtocolTool.InputSchema.GetProperty("additionalProperties").ValueKind.ShouldBe(JsonValueKind.False, tool.ProtocolTool.Name);
         }
@@ -109,12 +88,12 @@ public sealed class McpArgumentTests
         await host.SeedAll();
         var visible = JsonElement.Parse(Json((await host.Post(AuthHost.Key("session"), McpHost.Rpc("tools/list"))).Body))
             .GetProperty("result").GetProperty("tools").EnumerateArray().Select(tool => tool.GetProperty("name").GetString()).ToHashSet();
-        var hidden = Tools(host).Where(tool => !visible.Contains(tool.ProtocolTool.Name)).ToArray();
+        var hidden = host.Tools().Where(tool => !visible.Contains(tool.ProtocolTool.Name)).ToArray();
         hidden.ShouldNotBeEmpty();
         foreach (var tool in hidden)
         {
             var name = tool.ProtocolTool.Name;
-            foreach (var arguments in new[] { Required(tool), new JsonObject(), new JsonObject { ["other"] = 1 } })
+            foreach (var arguments in new[] { McpHost.Required(tool), new JsonObject(), new JsonObject { ["other"] = 1 } })
             {
                 var answer = (await Call(host, name, (JsonObject)arguments.DeepClone(), "session")).GetRawText();
                 answer.ShouldBe((await Call(host, "no_such_tool", arguments, "session")).GetRawText().Replace("no_such_tool", name, StringComparison.Ordinal));

@@ -3,11 +3,13 @@ using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Client;
+using ModelContextProtocol.Server;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
@@ -109,6 +111,26 @@ internal static class McpHost
 
     internal static StringContent CallContext(string session = "s1") => Rpc("tools/call",
         new { name = "session_get_context", arguments = new { workspace_id = "A", session_id = session } });
+
+    /// <summary>Every tool the host registers, for tests that must cover each one.</summary>
+    internal static McpServerTool[] Tools(this AuthHost host)
+    {
+        McpServerTool[] tools = [.. host.Services.GetServices<McpServerTool>()];
+        tools.ShouldNotBeEmpty();
+        return tools;
+    }
+
+    /// <summary>A value of the declared type for every argument the tool requires.</summary>
+    internal static JsonObject Required(McpServerTool tool)
+    {
+        var schema = tool.ProtocolTool.InputSchema;
+        return new(schema.GetProperty("required").EnumerateArray().Select(name => name.GetString()!).Select(name =>
+            KeyValuePair.Create(name, schema.GetProperty("properties").GetProperty(name).GetProperty("type").ToString() switch
+            {
+                "string" => (JsonNode?)(name == "session_id" ? "s1" : name == "workspace_id" ? "A" : "p1"),
+                var type => throw new InvalidOperationException($"{tool.ProtocolTool.Name}.{name}: add a value of type {type} here."),
+            })));
+    }
 
     /// <summary>The in-process handler as a request with this token gets it, in a scope of its own.</summary>
     internal static InnerClient Inner(this AuthHost host, string? token) => new(host.Services, token, capture: true);
