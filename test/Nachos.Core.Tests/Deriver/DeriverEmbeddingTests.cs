@@ -286,7 +286,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
 
     /// <summary>The contents of <paramref name="observer"/>'s conclusions that a vector read finds, whatever their distance.</summary>
     private async Task<IReadOnlyList<string>> SearchableAsync(string observer) =>
-        [.. (await _fixture.Store.Conclusions.QueryAsync(WorkspaceId, FlakyEmbeddingGenerator.Axis(0), 100, null, null, Ct))
+        [.. (await _fixture.Store.Conclusions.QueryAsync(WorkspaceId, FlakyEmbeddingGenerator.Axis(0), 1000, null, null, Ct))
             .Where(match => match.Conclusion.ObserverName == observer)
             .Select(match => match.Conclusion.Content)];
 
