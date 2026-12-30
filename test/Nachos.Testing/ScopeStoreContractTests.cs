@@ -1,0 +1,247 @@
+using System.Text.Json.Nodes;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Filtering;
+using Nachos.Abstractions.Stores;
+using Nachos.Abstractions.Work;
+using Shouldly;
+using Xunit;
+
+namespace Nachos.Testing;
+
+/// <summary><see cref="IScopeStore"/> over one provider: scopes, their memberships, the work they queue and deletion.</summary>
+public abstract class ScopeStoreContractTests : M3ContractTestBase
+{
+    [Fact]
+    public async Task GetOrCreate_CreatesTheScopeAndItsInternalObserver_Once()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var workspace = await NewWorkspaceAsync(store);
+
+        var (created, isNew) = await store.Scopes.GetOrCreateAsync(workspace, "team", new() { ["a"] = 1 }, Ct);
+        var (again, isNewAgain) = await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+
+        isNew.ShouldBeTrue();
+        isNewAgain.ShouldBeFalse();
+        (created.Name, created.SessionCount, created.CreatedAt).ShouldBe(("team", 0L, clock.GetUtcNow()));
+        again.Metadata.ToJsonString().ShouldBe("""{"a":1}""");
+        (await store.Peers.GetAsync(workspace, "scope.team", Ct)).ShouldNotBeNull().IsInternal.ShouldBeTrue();
+        (await store.Peers.ListAsync(workspace, PeerKind.Regular, null, new PageRequest(), Ct)).Total.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task GetOrCreate_ReplacesMetadataOnlyWhenGiven()
+    {
+        var (store, _) = await NewStoreAsync();
+        var workspace = await NewWorkspaceAsync(store);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", new() { ["a"] = 1 }, Ct);
+
+        var (replaced, _) = await store.Scopes.GetOrCreateAsync(workspace, "team", new() { ["b"] = 2 }, Ct);
+
+        replaced.Metadata.ToJsonString().ShouldBe("""{"b":2}""");
+        (await store.Scopes.GetAsync(workspace, "team", Ct)).ShouldNotBeNull().Metadata.ToJsonString().ShouldBe("""{"b":2}""");
+    }
+
+    [Fact]
+    public async Task GetOrCreate_InParallel_CreatesOne()
+    {
+        var (store, _) = await NewStoreAsync();
+        var workspace = await NewWorkspaceAsync(store);
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 12)
+            .Select(_ => Task.Run(() => store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct))));
+
+        results.Count(result => result.Created).ShouldBe(1);
+        (await store.Scopes.ListAsync(workspace, null, new PageRequest(), Ct)).Total.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Names_AreCaseSensitive_AndBounded_AndAnAbsentScopeIsNull()
+    {
+        var (store, _) = await NewStoreAsync();
+        var workspace = await NewWorkspaceAsync(store);
+        var longest = new string('n', ScopeRecord.MaxNameLength);
+
+        await store.Scopes.GetOrCreateAsync(workspace, longest, null, Ct);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+
+        (await store.Scopes.GetAsync(workspace, "Team", Ct)).ShouldBeNull();
+        (await store.Scopes.GetAsync(workspace, longest, Ct)).ShouldNotBeNull();
+        await Should.ThrowAsync<NachosValidationException>(() => store.Scopes.GetOrCreateAsync(workspace, longest + "n", null, Ct));
+        await Should.ThrowAsync<NotFoundException>(() => store.Scopes.GetAsync(Unique("ws"), "team", Ct));
+    }
+
+    [Fact]
+    public async Task GetOrCreate_OverARegularPeerOfTheObserversName_IsAConflict()
+    {
+        var (store, _) = await NewStoreAsync();
+        var workspace = await NewWorkspaceAsync(store);
+        await store.Peers.GetOrCreateAsync(workspace, "scope.team", null, null, Ct);
+
+        await Should.ThrowAsync<ConflictException>(() => store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct));
+
+        (await store.Scopes.GetAsync(workspace, "team", Ct)).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task List_IsInCreationOrder_Paged_AndFiltered()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var workspace = await NewWorkspaceAsync(store);
+        foreach (var name in (string[])["c", "a", "b"])
+        {
+            await store.Scopes.GetOrCreateAsync(workspace, name, new() { ["name"] = name }, Ct);
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        var page = await store.Scopes.ListAsync(workspace, null, new PageRequest(Page: 1, Size: 2), Ct);
+        var reversed = await store.Scopes.ListAsync(workspace, null, new PageRequest(Reverse: true), Ct);
+        var filtered = await store.Scopes.ListAsync(
+            workspace, FilterParser.Parse("""{"metadata":{"name":"a"}}""", ResourceKind.Peer), new PageRequest(), Ct);
+
+        (page.Total, string.Join(',', page.Items.Select(scope => scope.Name))).ShouldBe((3L, "c,a"));
+        string.Join(',', reversed.Items.Select(scope => scope.Name)).ShouldBe("b,a,c");
+        filtered.Items.ShouldHaveSingleItem().Name.ShouldBe("a");
+    }
+
+    [Fact]
+    public async Task Add_MakesMembers_AndQueuesOneBackfillForEachNewOne()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, first) = await NewSessionAsync(store);
+        var second = await AddSessionAsync(store, workspace);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+
+        await store.Scopes.AddSessionsAsync(workspace, "team", [first], Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [second, first, second], Ct);
+
+        (await MembersAsync(store, workspace)).ShouldBe([first, second], ignoreOrder: true);
+        (await store.Scopes.GetAsync(workspace, "team", Ct))!.SessionCount.ShouldBe(2);
+        (await store.Scopes.ListBackfillsAsync(workspace, "team", Ct)).ShouldBe(
+            new[] { first, second }.Order(StringComparer.Ordinal)
+                .Select(name => new ScopeBackfillStatus(name, ScopeBackfillState.Pending, clock.GetUtcNow(), 0)));
+        var queued = await QueuedAsync(store, WorkTaskType.ScopeBackfill);
+        queued.Select(item => item.Session).ShouldBe([first, second], ignoreOrder: true);
+        queued.ShouldAllBe(item => item.Scope == "team" && item.Generation == 1);
+    }
+
+    [Fact]
+    public async Task Add_WithAnUnknownSession_ChangesNothing()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+
+        await Should.ThrowAsync<NotFoundException>(() => store.Scopes.AddSessionsAsync(workspace, "team", [session, "absent"], Ct));
+        await Should.ThrowAsync<NotFoundException>(() => store.Scopes.AddSessionsAsync(workspace, "absent", [session], Ct));
+
+        (await MembersAsync(store, workspace)).ShouldBeEmpty();
+        (await QueuedAsync(store, WorkTaskType.ScopeBackfill)).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Remove_EndsTheMembership_AndANewJoinIsTheNextGeneration()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var other = await AddSessionAsync(store, workspace);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session, other], Ct);
+
+        (await MembersAsync(store, workspace)).ShouldBeEmpty();
+        (await store.Scopes.ListBackfillsAsync(workspace, "team", Ct)).ShouldBeEmpty();
+        await Should.ThrowAsync<NotFoundException>(() => store.Scopes.RemoveSessionsAsync(workspace, "team", ["absent"], Ct));
+        (await QueuedAsync(store, WorkTaskType.ScopeRemoval)).ShouldHaveSingleItem().ShouldBe(("team", session, 1));
+
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+
+        (await MembersAsync(store, workspace)).ShouldBe([session]);
+        (await QueuedAsync(store, WorkTaskType.ScopeBackfill)).Select(item => item.Generation).ShouldBe([1, 2], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task DeletingASession_EndsItsMembershipAtOnce_AndItsPurgeRemovesIt()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var kept = await AddSessionAsync(store, workspace);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session, kept], Ct);
+
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        (await MembersAsync(store, workspace)).ShouldBe([kept]);
+        (await store.Scopes.GetAsync(workspace, "team", Ct))!.SessionCount.ShouldBe(1);
+        (await store.Scopes.ListBackfillsAsync(workspace, "team", Ct)).ShouldHaveSingleItem().SessionName.ShouldBe(kept);
+        await Should.ThrowAsync<ConflictException>(() => store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct));
+        await Should.ThrowAsync<ConflictException>(() => store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct));
+
+        var lease = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        await RunDeletionAsync(store, lease, DeletionTarget.Session(workspace, session));
+
+        (await MembersAsync(store, workspace)).ShouldBe([kept]);
+        (await store.Sessions.GetAsync(workspace, session, Ct)).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task DeletingAWorkspace_PurgesItsScopes()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        // The session is being deleted and not yet purged, so its membership row is the workspace purge's to remove.
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+        await Should.ThrowAsync<ConflictException>(() => store.Scopes.GetOrCreateAsync(workspace, "other", null, Ct));
+        // The session's job is claimed first and left unrun.
+        (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var lease = (await AcquireAsync(store, WorkTaskType.Deletion, "worker-2")).ShouldNotBeNull();
+        lease.WorkUnitKey.ShouldBe(WorkUnitKeys.Deletion(workspace, DeletionTargetKind.Workspace, workspace));
+        await RunDeletionAsync(store, lease, DeletionTarget.Workspace(workspace));
+
+        await Should.ThrowAsync<NotFoundException>(() => store.Scopes.GetAsync(workspace, "team", Ct));
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        (await store.Scopes.GetAsync(workspace, "team", Ct)).ShouldBeNull();
+    }
+
+    private static async Task<string> AddSessionAsync(IMemoryStore store, string workspace)
+    {
+        var name = Unique("sess");
+        await store.Sessions.GetOrCreateAsync(workspace, name, null, null, null, Ct);
+        return name;
+    }
+
+    private static async Task<IReadOnlyList<string>> MembersAsync(IMemoryStore store, string workspace) =>
+        [.. (await store.Scopes.ListSessionsAsync(workspace, "team", new PageRequest(), Ct)).Items.Select(session => session.Name)];
+
+    // Claims every queued item of one type, leaving none behind for the next call to see again.
+    private static async Task<List<(string Scope, string Session, int Generation)>> QueuedAsync(IMemoryStore store, WorkTaskType type)
+    {
+        var queued = new List<(string, string, int)>();
+        while (await AcquireAsync(store, type) is { } lease)
+        {
+            queued.AddRange(lease.Items.Select(item => (
+                item.Payload[ScopePayload.ScopeKey]!.GetValue<string>(),
+                item.Payload[ScopePayload.SessionKey]!.GetValue<string>(),
+                item.Payload[ScopePayload.GenerationKey]!.GetValue<int>())));
+            await store.WorkQueue.CompleteAsync(lease, Ct);
+        }
+
+        return queued;
+    }
+
+    private static async Task RunDeletionAsync(IMemoryStore store, WorkLease lease, DeletionTarget target)
+    {
+        await store.Deletion.CancelOtherWorkAsync(lease, target, Ct);
+        while (await store.Deletion.PurgeBatchAsync(lease, target, 2, Ct))
+        {
+        }
+
+        await store.Deletion.RemoveAsync(lease, target, Ct);
+    }
+}

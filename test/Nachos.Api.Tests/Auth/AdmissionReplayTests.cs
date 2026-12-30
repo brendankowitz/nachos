@@ -260,6 +260,8 @@ public sealed class AdmissionReplayTests
         public IWorkspaceStore Workspaces => inner.Workspaces;
         public IPeerStore Peers => inner.Peers;
         public ISessionStore Sessions => inner.Sessions;
+
+        public IScopeStore Scopes => inner.Scopes;
         public IMessageStore Messages => this;
         public IGrantStore Grants => inner.Grants;
         public IIdempotencyStore Idempotency => this;

@@ -104,6 +104,8 @@ internal sealed class CommitPausingStore : IMemoryStore
 
     public ISessionStore Sessions => _inner.Sessions;
 
+    public IScopeStore Scopes => _inner.Scopes;
+
     public IMessageStore Messages => _inner.Messages;
 
     public IGrantStore Grants => _inner.Grants;

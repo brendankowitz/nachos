@@ -345,7 +345,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
     /// <summary>
     /// A session's purge order: message chunks, summaries, its explicit conclusions (a batch that removes any ends there,
     /// and they start the support cascade, D7, D26), its work items other than the job's own, membership windows,
-    /// memberships, messages.
+    /// memberships, messages. Its scope memberships go after its work items.
     /// </summary>
     private static readonly PurgeStep[] SessionSteps =
     [
@@ -353,6 +353,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         PurgeStep.Rows("dbo.SessionSummaries", "r.SessionId = @session"),
         PurgeStep.Conclusions("r.WorkspaceId = @workspace AND r.SessionId = @session", afterDelete: "IF EXISTS (SELECT 1 FROM @gone) SET @left = 0;"),
         PurgeStep.Rows("dbo.WorkItems", "r.WorkspaceId = @workspace AND r.SessionId = @session AND " + NotOwnUnit, " WITH (FORCESEEK)"),
+        PurgeStep.Rows("dbo.ScopeSessions", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
         PurgeStep.Rows("dbo.SessionPeerWindows", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
         PurgeStep.Rows("dbo.SessionPeers", "r.WorkspaceId = @workspace AND r.SessionId = @session"),
         PurgeStep.Rows("dbo.Messages", "r.SessionId = @session"),
@@ -373,7 +374,9 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         PurgeStep.Rows("dbo.SessionPeerWindows", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.SessionPeers", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.Messages", "r.WorkspaceId = @workspace"),
+        PurgeStep.Rows("dbo.ScopeSessions", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.Sessions", "r.WorkspaceId = @workspace"),
+        PurgeStep.Rows("dbo.Scopes", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.Collections", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.PeerCards", "r.WorkspaceId = @workspace"),
         PurgeStep.Rows("dbo.IdempotencyRecords", "r.WorkspaceId = @workspace"),
