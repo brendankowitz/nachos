@@ -186,8 +186,9 @@ Apache-2.0 attribution and NOTICE conditions for MiniLM.
 
 ## Model Context Protocol C# SDK 2.4.1
 
-The API's MCP endpoint and `Nachos.Mcp` use `ModelContextProtocol`,
-`ModelContextProtocol.Core` and `ModelContextProtocol.AspNetCore` 2.4.1
+The API's MCP endpoint, `Nachos.Mcp` and the CLI's `nachos mcp` use
+`ModelContextProtocol` and `ModelContextProtocol.Core` 2.4.1, and the API also
+`ModelContextProtocol.AspNetCore` 2.4.1
 (© Model Context Protocol a Series of LF Projects, LLC.), published under the
 **Apache License 2.0** from
 [modelcontextprotocol/csharp-sdk](https://github.com/modelcontextprotocol/csharp-sdk).

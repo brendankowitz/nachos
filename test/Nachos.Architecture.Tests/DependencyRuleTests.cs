@@ -131,6 +131,17 @@ public sealed class DependencyRuleTests
         references.Where(n => IsAny(n, "Nachos.Cli", "Nachos.Worker", "Nachos.AppHost")).ShouldBeEmpty();
     }
 
+    // "nachos mcp" serves the tools through the HTTP client; no host's code may take a shorter way.
+    [Fact]
+    public void Cli_ReachesTheApi_OnlyThroughTheClient()
+    {
+        var references = DeclaredNachosReferences("Nachos.Cli");
+
+        references.ShouldContain("Nachos.Client");
+        references.ShouldContain("Nachos.Mcp");
+        references.Where(n => IsAny(n, "Nachos.Api", "Nachos.Worker", "Nachos.AppHost")).ShouldBeEmpty();
+    }
+
     [Fact]
     public void DataLayer_DependsOnNo_Api_Client_Or_Cli()
     {

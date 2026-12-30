@@ -1,0 +1,170 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Shouldly;
+
+namespace Nachos.Api.Tests.Mcp;
+
+/// <summary>The built <c>nachos mcp</c> as a child process, spoken to in the lines an MCP client writes and reads.</summary>
+internal sealed class StdioServer : IAsyncDisposable
+{
+    /// <summary>For what must happen. Long, because it is only waited out by a test that fails.</summary>
+    private static readonly TimeSpan Limit = TimeSpan.FromMinutes(1);
+
+    private readonly Process _process;
+    private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _calls = new();
+    private readonly StringBuilder _output = new(), _error = new();
+    private readonly Task _reading;
+    private int _lastId;
+
+    private StdioServer(Process process)
+    {
+        _process = process;
+        _reading = Task.WhenAll(ReadOutput(), ReadError());
+    }
+
+    /// <summary>All that was written to standard output so far.</summary>
+    internal string Output { get { lock (_output) return _output.ToString(); } }
+    internal string Error { get { lock (_error) return _error.ToString(); } }
+    internal int Id => _process.Id;
+
+    /// <param name="url">The value of <c>--server</c>.</param>
+    /// <param name="key">The key in the environment, or null for none.</param>
+    /// <param name="level">The log level, or null for the default.</param>
+    /// <param name="arguments">Further arguments.</param>
+    internal static StdioServer Start(string url, string? key, string? level = null, params string[] arguments)
+    {
+        var start = new ProcessStartInfo("dotnet")
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false),
+        };
+        // Neither this machine's settings nor a proxy take part. The time zone is one that a time without an offset shows.
+        foreach (var name in new[] { "NACHOS_API_KEY", "Logging__LogLevel__Default", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy" })
+        {
+            start.Environment.Remove(name);
+        }
+
+        start.Environment["TZ"] = "Asia/Tokyo";
+        if (key is not null) start.Environment["NACHOS_API_KEY"] = key;
+        if (level is not null) start.Environment["Logging__LogLevel__Default"] = level;
+        foreach (var argument in (string[])[Cli(), "mcp", "--server", url, .. arguments])
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        return new(Process.Start(start)!);
+    }
+
+    // .../test/Nachos.Api.Tests/bin/<configuration>/<framework>/ has its counterpart under src/Nachos.Cli.
+    private static string Cli()
+    {
+        var output = new DirectoryInfo(AppContext.BaseDirectory);
+        var root = output.Parent!.Parent!.Parent!.Parent!.Parent!.FullName;
+        return Path.Combine(root, "src", "Nachos.Cli", "bin", output.Parent.Name, output.Name, "Nachos.Cli.dll");
+    }
+
+    /// <summary>The handshake, whose result it returns.</summary>
+    internal async Task<JsonElement> Initialize()
+    {
+        var answer = await Request("initialize", new JsonObject
+        {
+            ["protocolVersion"] = "2025-11-25", ["capabilities"] = new JsonObject(),
+            ["clientInfo"] = new JsonObject { ["name"] = "test", ["version"] = "1" },
+        });
+        await Line("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
+        return answer.GetProperty("result");
+    }
+
+    /// <summary>The whole answer to a request.</summary>
+    internal async Task<JsonElement> Request(string method, JsonObject? parameters = null)
+    {
+        var id = Interlocked.Increment(ref _lastId);
+        var call = _calls[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await Line(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters?.DeepClone() ?? new JsonObject() }.ToJsonString());
+        try
+        {
+            return await call.Task.WaitAsync(Limit);
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException($"No answer to {method}. Standard error: {Error}");
+        }
+    }
+
+    /// <summary>The result of a tool call.</summary>
+    internal async Task<JsonElement> Call(string tool, JsonObject arguments) =>
+        (await Request("tools/call", new() { ["name"] = tool, ["arguments"] = arguments.DeepClone() })).GetProperty("result");
+
+    /// <summary>Writes one line as it is.</summary>
+    internal async Task Line(string line)
+    {
+        await _process.StandardInput.WriteAsync(line + "\n");
+        await _process.StandardInput.FlushAsync();
+    }
+
+    internal void CloseInput() => _process.StandardInput.Close();
+
+    /// <summary>Sends a signal to the process (Unix only).</summary>
+    internal async Task Signal(string name)
+    {
+        using var kill = Process.Start("/bin/kill", ["-s", name, _process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        await kill.WaitForExitAsync();
+        kill.ExitCode.ShouldBe(0);
+    }
+
+    /// <summary>Waits for the process to end by itself and for all its output.</summary>
+    internal async Task<int> Exit(TimeSpan? limit = null)
+    {
+        try
+        {
+            await Task.WhenAll(_process.WaitForExitAsync(), _reading).WaitAsync(limit ?? Limit);
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException($"The process did not end. Standard error: {Error}");
+        }
+
+        return _process.ExitCode;
+    }
+
+    private async Task ReadOutput()
+    {
+        while (await _process.StandardOutput.ReadLineAsync() is { } line)
+        {
+            lock (_output) _output.AppendLine(line);
+            JsonElement message;
+            try
+            {
+                message = JsonElement.Parse(line);
+            }
+            catch (JsonException)
+            {
+                // The tests look at the whole output themselves.
+                continue;
+            }
+
+            if (message.TryGetProperty("id", out var id) && id.TryGetInt32(out var number) && _calls.TryRemove(number, out var call))
+            {
+                call.SetResult(message);
+            }
+        }
+    }
+
+    private async Task ReadError()
+    {
+        while (await _process.StandardError.ReadLineAsync() is { } line)
+        {
+            lock (_error) _error.AppendLine(line);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (!_process.HasExited) _process.Kill(entireProcessTree: true);
+        await _reading.WaitAsync(Limit);
+        _process.Dispose();
+    }
+}

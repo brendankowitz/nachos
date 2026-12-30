@@ -1,0 +1,151 @@
+using System.CommandLine;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
+using Nachos.Client;
+using Nachos.Mcp;
+
+namespace Nachos.Cli;
+
+/// <summary>
+/// <c>nachos mcp</c>: the MCP server on the user's machine, over standard input and output. It reaches Nachos only through the
+/// REST API with the caller's own key, so that API authorizes every call.
+/// </summary>
+internal static class McpCommands
+{
+    /// <summary>The only place a key is taken from: an argument could be read by every user of the machine.</summary>
+    private const string KeyVariable = "NACHOS_API_KEY";
+
+    /// <summary>The name that the other Nachos hosts read this setting from.</summary>
+    private const string LogLevelVariable = "Logging__LogLevel__Default";
+
+    /// <summary>
+    /// The most tool calls that run at the same time; the others wait. With <see cref="ToolClient.MaxResponseBytes"/> it bounds
+    /// the answers this process holds together to 64 MiB as they come from the server.
+    /// </summary>
+    private const int MaxCalls = 4;
+
+    /// <summary>
+    /// Bounds a call as a whole, retries included. Long, because a chat runs a model and has no other limit; the client can
+    /// cancel a call sooner.
+    /// </summary>
+    private static readonly TimeSpan CallTimeout = TimeSpan.FromMinutes(10);
+
+    public static Command Create()
+    {
+        var server = new Option<string>("--server") { Description = "The URL of the Nachos server.", HelpName = "url", Required = true };
+        var deletes = new Option<bool>("--enable-deletes") { Description = "Offer the tools that delete a session or a conclusion for good." };
+        var dreams = new Option<bool>("--enable-dreams") { Description = "Offer the tool that schedules a dream, which runs a model on the server." };
+        var command = new Command("mcp",
+            $"Run an MCP server over standard input and output, for an MCP client to start. It calls the Nachos server with the key in the environment variable {KeyVariable}.")
+        {
+            server, deletes, dreams,
+        };
+        command.Validators.Add(result =>
+        {
+            if (UsageErrors.SingleValue(result, server) is { } url && ServerAddress(url) is null)
+            {
+                UsageErrors.Add(result, UsageError.ServerInvalid);
+            }
+        });
+        command.SetAction((parse, ct) =>
+        {
+            var error = parse.InvocationConfiguration.Error;
+            return CommandFailure.GuardAsync(error, () => RunAsync(ServerAddress(parse.GetValue(server)!)!,
+                options => (options.EnableDeletes, options.EnableDreams) = (parse.GetValue(deletes), parse.GetValue(dreams)), error, ct));
+        });
+        return command;
+    }
+
+    private static Uri? ServerAddress(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var address) && address.Scheme is "http" or "https" &&
+        address.UserInfo.Length == 0 && address.Query.Length == 0 && address.Fragment.Length == 0
+            ? address
+            : null;
+
+    private static async Task<int> RunAsync(Uri address, Action<NachosMcpOptions> switches, TextWriter error, CancellationToken ct)
+    {
+        var level = LogLevel.Warning;
+        if (Environment.GetEnvironmentVariable(LogLevelVariable) is { Length: > 0 } name &&
+            !(Enum.TryParse(name, ignoreCase: true, out level) && Enum.IsDefined(level)))
+        {
+            await error.WriteLineAsync($"error: {LogLevelVariable} must be one of: {string.Join(", ", Enum.GetNames<LogLevel>())}.");
+            return ExitCodes.Error;
+        }
+
+        var key = Environment.GetEnvironmentVariable(KeyVariable) is { Length: > 0 } value ? value : null;
+        using var calls = new SemaphoreSlim(MaxCalls);
+        var services = new ServiceCollection();
+        services.AddLogging(logging => logging.SetMinimumLevel(level).AddProvider(new StderrLoggerProvider(error)));
+        services.AddNachosMcp(switches).WithStdioServerTransport()
+            .WithRequestFilters(filters => filters.AddCallToolFilter(next => async (request, cancellationToken) =>
+            {
+                await calls.WaitAsync(cancellationToken);
+                try
+                {
+                    return await next(request, cancellationToken);
+                }
+                finally
+                {
+                    calls.Release();
+                }
+            }));
+        services.AddNachosClient(options => (options.BaseAddress, options.ApiKey) = (address, key))
+            .ConfigureHttpClient(http => http.Timeout = CallTimeout)
+            .AddHttpMessageHandler(provider => new BoundedAnswerHandler(provider.GetRequiredService<IOptions<McpServerOptions>>()));
+        services.AddScoped(provider => new ToolClient(provider.GetRequiredService<NachosHttpClient>()));
+        await using var provider = services.BuildServiceProvider();
+        try
+        {
+            _ = provider.GetRequiredService<NachosHttpClient>();
+        }
+        catch (OptionsValidationException invalid)
+        {
+            // The address has been checked, and these texts never hold a value.
+            await error.WriteLineAsync($"error: The key in {KeyVariable} cannot be used. {string.Join(" ", invalid.Failures)}");
+            return ExitCodes.Error;
+        }
+
+        if (key is null)
+        {
+            await error.WriteLineAsync($"warning: {KeyVariable} is not set, so requests carry no key. Only a server without authentication accepts them.");
+        }
+
+        if (address.Scheme == Uri.UriSchemeHttp && !address.IsLoopback)
+        {
+            await error.WriteLineAsync("warning: --server is an http URL of another machine, so the key and all data travel unencrypted. Use https.");
+        }
+
+        return await ServeAsync(provider, error, ct);
+    }
+
+    /// <summary>Serves until standard input closes or the process is told to stop.</summary>
+    private static async Task<int> ServeAsync(ServiceProvider provider, TextWriter error, CancellationToken ct)
+    {
+        // Standard output is the protocol's, and the transport opens it by itself: whatever else is written there goes to stderr.
+        Console.SetOut(error);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            var transport = provider.GetRequiredService<ITransport>();
+            var serving = provider.GetRequiredService<McpServer>().RunAsync(stop.Token);
+            // When the input ends, the server would wait for the calls that still run, although no answer can be sent any more.
+            await Task.WhenAny(serving, transport.MessageReader.Completion);
+            await stop.CancelAsync();
+            await serving;
+            return ExitCodes.Success;
+        }
+        catch (OperationCanceledException)
+        {
+            return ExitCodes.Success;
+        }
+        catch (Exception failure)
+        {
+            // Not its message, which can quote what the client sent.
+            await error.WriteLineAsync($"error: The connection to the MCP client failed ({failure.GetType().Name}).");
+            return ExitCodes.Error;
+        }
+    }
+}
