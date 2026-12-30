@@ -610,6 +610,26 @@ public sealed class DreamEvidenceToolTests
     }
 
     [Fact]
+    public async Task AConclusionReadOnlyInPartCannotBeDeleted()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        var longOne = await f.AddAsync(string.Join(' ', Enumerable.Repeat("tea", 6_000)), session: null);
+        var context = DreamToolKit.Context();
+        var read = await DreamToolKit.CallAsync(
+            DreamToolKit.Tools(f, DreamAgentLoop.DeductionAgent, context), DreamToolNames.GetRecentConclusions);
+        read["conclusions"]!.AsArray().ShouldHaveSingleItem()!["truncated"]!.GetValue<bool>().ShouldBeTrue("the premise");
+        var replacement = await f.AddAsync("alice likes coffee now");
+        var staged = new DreamStagedChanges();
+
+        var result = await CallAsync(
+            new DeleteConclusionsTool(f.Conclusions, context, staged, maxDeletions: 25),
+            DreamArgs.Deletions(DreamArgs.Deletion(longOne.PublicId, replacement.PublicId)));
+
+        Error(result).ShouldContain("in full");
+        ShouldStageNothing(staged, "read in part");
+    }
+
+    [Fact]
     public async Task AManualRefreshThatCoversNoDeletionHasNoLostEvidenceExemption()
     {
         using var f = await new MemoryFixture().SeedAsync();

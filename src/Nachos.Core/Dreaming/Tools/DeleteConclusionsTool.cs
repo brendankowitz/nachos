@@ -18,7 +18,7 @@ namespace Nachos.Core.Dreaming.Tools;
 /// The whole call is checked before anything is staged: every id must be a live conclusion of the dream's collection
 /// that the dream's policy shows, and not one this run cited as evidence (a new conclusion's source,
 /// a replacement or a card source); the run's
-/// cap must hold; no target may read differently from what a read tool of this run showed; and every <c>replaced_by</c> must be another live conclusion of the collection that the policy
+/// cap must hold; no target may read differently from what a read tool of this run showed in full; and every <c>replaced_by</c> must be another live conclusion of the collection that the policy
 /// shows, of level <see cref="ConclusionLevel.Explicit"/> and with no source conclusions, created strictly after
 /// its target, and not staged for deletion in this run (before, or as a target of the same call). A replacement that
 /// is explicit and has no sources is never taken by the commit's support cascade, so the deletion cannot remove the
@@ -180,7 +180,9 @@ public sealed class DeleteConclusionsTool : AIFunction
         // One read per distinct id: a target can be another item's replacement, and ids repeat.
         var read = new Dictionary<string, ConclusionRecord?>(StringComparer.Ordinal);
         var targets = new Dictionary<string, ConclusionRecord>(StringComparer.Ordinal);
-        var shown = _context.Reads.ToEvidence().Conclusions.ToDictionary(c => c.Id, c => c.Content, StringComparer.Ordinal);
+        // A conclusion the model got only the start of was not shown: it cannot judge what it did not see.
+        var shown = _context.Reads.Conclusions.Where(c => !c.Shortened)
+            .ToDictionary(c => c.Record.PublicId, c => c.Record.Content, StringComparer.Ordinal);
         for (var index = 0; index < items.Length; index++)
         {
             var (id, replacedBy) = items[index];
@@ -196,7 +198,7 @@ public sealed class DeleteConclusionsTool : AIFunction
             if (!shown.TryGetValue(id, out var seen))
             {
                 throw new ToolArgumentException(
-                    $"items[{index}].id: '{id}' has not been read in this task; read it with the conclusion tools before deleting it.");
+                    $"items[{index}].id: '{id}' has not been read in full in this task, so it cannot be deleted; read it with the conclusion tools first.");
             }
 
             if (!string.Equals(seen, target.Content, StringComparison.Ordinal))
