@@ -303,7 +303,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
             if (current?.UpdatedAt == commit.ExpectedCardUpdatedAt)
             {
                 var replaces = request.Type == DreamType.CardRefresh && DreamPayload.CoversDeletion(item.Payload);
-                workspace.PeerCards[(observer, observed)] =
+                workspace.PeerCards[(observer, observed)] = InMemoryPeerCardStore.Out(
                     new PeerCardRecord(
                         workspace.Name,
                         observer,
@@ -318,7 +318,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                             entries,
                             commit.CardEntrySources,
                             ids => replaces && !ids.All(IsLiveHere)),
-                    };
+                    });
             }
             else
             {
@@ -505,7 +505,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
 
     private static PeerCardRecord? CardOf(WorkspaceEntry workspace, DreamRequest request) =>
         workspace.PeerCards.TryGetValue((request.ObserverName, request.ObservedName), out var card)
-            ? card with { Entries = [.. card.Entries] }
+            ? InMemoryPeerCardStore.Out(card)
             : null;
 
     private static DateTimeOffset? Latest(DateTimeOffset? first, DateTimeOffset? second) =>

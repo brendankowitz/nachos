@@ -1136,6 +1136,55 @@ public abstract class DreamStoreContractTests : M3ContractTestBase
         result.Card.ShouldNotBeNull().UpdatedAt.ShouldBeGreaterThan(read);
     }
 
+    /// <summary>A card is changed only by a write, not through an object a caller passed in or got back.</summary>
+    [Fact]
+    public async Task EditingACardPassedInOrReturnedChangesNothingStored()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await ArrangeAsync(store);
+        var ids = await SeedAsync(store, workspace, session, "a");
+        string[] cited = [ids["a"]];
+        var lease = await BegunOmniAsync(store, workspace);
+        var committed = (await store.Dreams.CommitAsync(
+            lease,
+            Omni(workspace),
+            CardWrite(["A"], null, complete: true) with
+            {
+                CardEntrySources = new Dictionary<string, IReadOnlyList<string>> { ["A"] = cited },
+                CardSourceIds = [ids["a"]],
+            },
+            Ct)).Card.ShouldNotBeNull();
+
+        cited[0] = "changed";
+        Spoil(committed);
+        Spoil((await store.PeerCards.GetAsync(workspace, Alice, Bob, Ct)).ShouldNotBeNull());
+        Spoil(await SetCardAsync(store, workspace, "A"));
+        await store.Dreams.ScheduleAsync(Refresh(workspace), Start, Ct);
+        var next = await LeaseDreamAsync(store);
+        Spoil((await store.Dreams.BeginAsync(next, Gates, Ct)).Snapshot.ShouldNotBeNull().Card.ShouldNotBeNull());
+
+        (await CardEntriesAsync(store, workspace)).ShouldBe(["A"]);
+        (await SourcesAsync(store, workspace)).ShouldBe([$"A={ids["a"]}"]);
+
+        static void Spoil(PeerCardRecord card)
+        {
+            if (card.Entries is string[] { Length: > 0 } array)
+            {
+                array[0] = "changed";
+            }
+
+            foreach (var list in card.EntrySources.Values.OfType<string[]>())
+            {
+                list[0] = "changed";
+            }
+
+            if (card.EntrySources is Dictionary<string, IReadOnlyList<string>> sources)
+            {
+                sources.Clear();
+            }
+        }
+    }
+
     [Fact]
     public async Task CommitReturnsPostCommitCardForInduction()
     {
