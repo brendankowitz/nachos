@@ -93,6 +93,39 @@ public sealed class DeriverEmbeddingTests : IDisposable
         (await PendingAsync()).ShouldBe([Refused, Refused]);
     }
 
+    /// <summary>70 facts go out as 64 and 6; the refused one is in the first or the second request.</summary>
+    [Theory]
+    [InlineData(5, 64)]
+    [InlineData(66, 6)]
+    public async Task OnlyTheRefusedRequest_IsSentAgainOneByOne(int refused, int resent)
+    {
+        string[] facts = [.. Enumerable.Range(0, 70).Select(i => i == refused ? Refused : $"Alice owns book {i}.")];
+        _embeddings.Fail = texts => texts.Contains(Refused) ? Http(HttpStatusCode.BadRequest) : null;
+
+        await _fixture.HandleAsync(await SayAndAnswerAsync(facts));
+
+        _embeddings.Calls.Where(texts => texts.Length > 1).Select(texts => texts.Length).ShouldBe([64, 6]);
+        _embeddings.Calls.Where(texts => texts.Length == 1).SelectMany(texts => texts)
+            .ShouldBe(refused < 64 ? facts[..64] : facts[64..]);
+        _embeddings.Calls.Count.ShouldBe(2 + resent);
+        (await PendingAsync()).ShouldBe([Refused, Refused]);
+        (await SearchableAsync("bob")).ShouldBe(facts.Where(fact => fact != Refused), ignoreOrder: true);
+    }
+
+    /// <summary>The second request shows that the model works, so no probe is sent for the first, whose facts are all refused.</summary>
+    [Fact]
+    public async Task ARequestOfOnlyRefusedFacts_NeedsNoProbe_WhenAnotherRequestIsEmbedded()
+    {
+        string[] facts = [.. Enumerable.Range(0, 65).Select(i => $"Alice owns book {i}.")];
+        _embeddings.Fail = texts => texts is [var only] && only == facts[64] ? null : Http(HttpStatusCode.BadRequest);
+
+        await _fixture.HandleAsync(await SayAndAnswerAsync(facts));
+
+        _embeddings.Calls.Count.ShouldBe(1 + 64 + 1);
+        (await SearchableAsync("bob")).ShouldBe([facts[64]]);
+        (await PendingAsync()).Count.ShouldBe(2 * 64);
+    }
+
     /// <summary>A model that refuses everything has a configuration problem, or fails; the facts are not at fault.</summary>
     [Theory]
     [InlineData(HttpStatusCode.BadRequest, false)]
@@ -249,7 +282,7 @@ public sealed class DeriverEmbeddingTests : IDisposable
             [.. facts.Select(fact => new ExtractedFact(fact, [source]))]));
 
     private async Task<IReadOnlyList<string>> PendingAsync() =>
-        [.. (await _fixture.Store.Embeddings.ListPendingAsync(100, Ct)).Select(pending => pending.Content)];
+        [.. (await _fixture.Store.Embeddings.ListPendingAsync(1000, Ct)).Select(pending => pending.Content)];
 
     /// <summary>The contents of <paramref name="observer"/>'s conclusions that a vector read finds, whatever their distance.</summary>
     private async Task<IReadOnlyList<string>> SearchableAsync(string observer) =>
