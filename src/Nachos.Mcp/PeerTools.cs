@@ -162,6 +162,7 @@ internal sealed class PeerTools(ToolClient client)
 
     [McpServerTool(Name = "peer_create", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Workspace + "/peers")]
+    [IfUnanswered("peer_list shows whether the peer exists. Repeating the call changes nothing more.")]
     [Description("Makes sure that a peer (a person or an agent) exists, and returns it. A peer that exists already is returned unchanged, whatever metadata you give; created_at shows when it was created.")]
     public async Task<CallToolResult> PeerCreateAsync(
         [Description("The workspace id.")] string workspace_id,
@@ -181,6 +182,7 @@ internal sealed class PeerTools(ToolClient client)
 
     [McpServerTool(Name = "peer_set_card", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
     [RestRoute("PUT", Routes.Peer + "/card")]
+    [IfUnanswered("peer_get_card shows the card as it is. Repeating the call changes nothing more.")]
     [Description("Replaces a whole peer card, the short list of lasting facts a peer holds about itself or, with target, about another peer. Entries you leave out are gone, so read the card with peer_get_card first. A later dream may rewrite the card.")]
     public async Task<CallToolResult> PeerSetCardAsync(
         [Description("The workspace id.")] string workspace_id,

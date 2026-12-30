@@ -9,7 +9,7 @@ namespace Nachos.Api.Mcp;
 /// tool call is authenticated, authorized, validated and answered by the same code as the REST request it stands for.
 /// </summary>
 internal sealed class InProcessHandler(
-    InProcessPipeline pipeline, IServiceScopeFactory scopes, McpCaller caller, ResponseCharge charge,
+    InProcessPipeline pipeline, IServiceScopeFactory scopes, McpCaller caller, ToolCall call, ResponseCharge charge,
     IOptions<KestrelServerOptions> server)
     : HttpMessageHandler
 {
@@ -82,7 +82,7 @@ internal sealed class InProcessHandler(
         }
 
         var body = new LimitedResponseBody(MaxResponseBytes, charge, stop);
-        context.Response.Body = body;
+        context.Response.Body = call.Changes ? new AnswerOutline(body) : body;
         try
         {
             await pipeline.InvokeAsync(context);

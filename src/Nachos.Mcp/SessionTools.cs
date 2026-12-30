@@ -95,6 +95,7 @@ internal sealed class SessionTools(ToolClient client)
 
     [McpServerTool(Name = "session_create", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Workspace + "/sessions")]
+    [IfUnanswered("session_list and session_list_peers show the session and its members. Repeating the call changes nothing more.")]
     [Description("Makes sure that a session exists, and returns it. A session that exists already is returned unchanged, whatever metadata you give; created_at shows when it was created. The peers you give become its members in both cases, as with session_add_peers.")]
     public async Task<CallToolResult> SessionCreateAsync(
         [Description("The workspace id.")] string workspace_id,
@@ -118,6 +119,7 @@ internal sealed class SessionTools(ToolClient client)
 
     [McpServerTool(Name = "session_add_peers", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
     [RestRoute("POST", Routes.Session + "/peers")]
+    [IfUnanswered("session_list_peers shows the members. Repeating the call changes nothing more.")]
     [Description("Adds peers to a session. For a peer that is a member already, the observe settings you give replace the ones it has in this session, and a setting you leave out goes back to its default.")]
     public async Task<CallToolResult> SessionAddPeersAsync(
         [Description("The workspace id.")] string workspace_id,
@@ -132,6 +134,7 @@ internal sealed class SessionTools(ToolClient client)
 
     [McpServerTool(Name = "session_remove_peers", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
     [RestRoute("DELETE", Routes.Session + "/peers")]
+    [IfUnanswered("session_list_peers shows the members. Repeating the call changes nothing more.")]
     [Description("Ends the membership of peers in a session. A peer's past stays: its messages, what was concluded from them, and its view of the messages sent while it was a member. A peer that is not a member is ignored.")]
     public async Task<CallToolResult> SessionRemovePeersAsync(
         [Description("The workspace id.")] string workspace_id,

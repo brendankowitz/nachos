@@ -1,0 +1,273 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Server;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Api.Mcp;
+using Nachos.Api.Tests.Auth;
+using Nachos.Core.Llm;
+using Shouldly;
+
+namespace Nachos.Api.Tests.Mcp;
+
+/// <summary>
+/// A tool that changes something is answered once the change is made. So the answer must not fail for its size, and where it
+/// can still be lost the error must not read as if nothing had happened.
+/// </summary>
+public sealed class McpLostAnswerTests
+{
+    private static readonly string Large = new('x', 3_000_000);
+
+    private static async Task<JsonElement> Call(AuthHost host, string tool, JsonObject arguments, CancellationToken ct = default)
+    {
+        var (_, _, body) = await host.Post(AuthHost.Key("admin"),
+            McpHost.Rpc("tools/call", new JsonObject { ["name"] = tool, ["arguments"] = arguments.DeepClone() }), ct: ct);
+        return JsonElement.Parse(body[body.IndexOf('{', StringComparison.Ordinal)..]).GetProperty("result");
+    }
+
+    private static JsonArray Many(int count, Func<int, JsonObject> entry) => [.. Enumerable.Range(0, count).Select(entry)];
+
+    // Each answer over REST, which holds what is stored with the resource and what was sent, is larger than a call may keep on
+    // its own.
+    private static readonly Dictionary<string, JsonObject> LargeAnswers = new()
+    {
+        ["peer_create"] = new() { ["peer_id"] = "p1" },
+        ["peer_set_card"] = new() { ["peer_id"] = "p1", ["peer_card"] = new JsonArray([.. Enumerable.Range(0, 60).Select(i => JsonValue.Create($"{i} {Large[..5_000]}"))]) },
+        ["session_create"] = new() { ["session_id"] = "s1", ["peers"] = new JsonArray(new JsonObject { ["peer_id"] = "n1" }) },
+        ["session_add_peers"] = new() { ["session_id"] = "s1", ["peers"] = new JsonArray(new JsonObject { ["peer_id"] = "n2" }) },
+        ["session_remove_peers"] = new() { ["session_id"] = "s1", ["peer_ids"] = new JsonArray("n1") },
+        ["message_add"] = new()
+        {
+            ["session_id"] = "s1",
+            ["messages"] = Many(100, i => new() { ["peer_id"] = "p1", ["content"] = $"{i} {Large[..3_000]}", ["metadata"] = new JsonObject { ["{\"content\":["] = Large[..3_000] } }),
+        },
+        ["conclusion_create"] = new()
+        {
+            ["conclusions"] = Many(100, i => new() { ["observer_id"] = "p1", ["observed_id"] = "p1", ["content"] = $"{i} {Large[..5_000]}" }),
+        },
+    };
+
+    public static TheoryData<string> ToolsWithLargeAnswers => new(LargeAnswers.Keys);
+
+    [Theory]
+    [MemberData(nameof(ToolsWithLargeAnswers))]
+    public async Task AWrite_IsAnsweredWhateverTheSizeOfWhatIsStored_AndWithoutTheSharedBytes(string tool)
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var admin = host.Rest(AuthHost.Key("admin"));
+        await admin.UpdatePeerAsync("A", "p1", new() { ["large"] = Large });
+        await admin.UpdateSessionAsync("A", "s1", new() { ["large"] = Large });
+        // Other calls hold all of them.
+        host.Services.GetRequiredService<ResponseBudget>().TryTake(ResponseBudget.TotalBytes).ShouldBeTrue();
+        var arguments = (JsonObject)LargeAnswers[tool].DeepClone();
+        arguments["workspace_id"] = "A";
+
+        var result = await Call(host, tool, arguments);
+
+        result.GetProperty("isError").GetBoolean().ShouldBeFalse(result.ToString());
+        result.GetProperty("structuredContent").TryGetProperty("truncated", out _).ShouldBeFalse();
+        // A tool that reads still needs them.
+        (await Call(host, "peer_list", new() { ["workspace_id"] = "A" })).GetProperty("structuredContent").GetProperty("code").GetString().ShouldBe("unavailable");
+    }
+
+    [Fact]
+    public void EveryToolThatChangesSomething_HasALargeAnswer()
+    {
+        using var host = McpHost.Create();
+        LargeAnswers.Keys.ShouldBe(Changing(host).Select(tool => tool.ProtocolTool.Name), ignoreOrder: true);
+    }
+
+    private static IEnumerable<McpServerTool> Changing(AuthHost host) =>
+        host.Tools().Where(tool => tool.ProtocolTool.Annotations!.ReadOnlyHint == false);
+
+    // Ids are what is left of the answer, and those have a length too.
+    [Fact]
+    public async Task TheLargestBatch_WithTheLongestIds_NeedsNoSharedBytes()
+    {
+        using var host = McpHost.Create();
+        await host.SeedAll();
+        var admin = host.Rest(AuthHost.Key("admin"));
+        string workspace = new('w', 512), session = new('s', 512), peer = new('p', 512);
+        await admin.GetOrCreateWorkspaceAsync(workspace);
+        await admin.GetOrCreateSessionAsync(workspace, session, peers: new Dictionary<string, SessionPeerConfig> { [peer] = new() });
+        host.Services.GetRequiredService<ResponseBudget>().TryTake(ResponseBudget.TotalBytes).ShouldBeTrue();
+
+        var messages = await Call(host, "message_add", new()
+        {
+            ["workspace_id"] = workspace, ["session_id"] = session,
+            ["messages"] = Many(100, i => new() { ["peer_id"] = peer, ["content"] = "x" }),
+        });
+        var conclusions = await Call(host, "conclusion_create", new()
+        {
+            ["workspace_id"] = workspace,
+            ["conclusions"] = Many(100, i => new() { ["observer_id"] = peer, ["observed_id"] = peer, ["session_id"] = session, ["content"] = $"{i}" }),
+        });
+
+        messages.GetProperty("isError").GetBoolean().ShouldBeFalse(messages.ToString());
+        // INV-11: with such ids the result itself is too long, and says so.
+        var kept = messages.GetProperty("structuredContent");
+        (kept.GetProperty("messages").GetArrayLength() + kept.GetProperty("omitted").GetProperty("messages").GetInt32()).ShouldBe(100);
+        conclusions.GetProperty("structuredContent").GetProperty("conclusions").GetArrayLength().ShouldBe(100);
+    }
+
+    public static TheoryData<string, string> Failures => new()
+    {
+        { "busy", "unavailable" }, { "too large", "too_large" }, { "503", "unavailable" }, { "service", "unavailable" },
+        { "500", "internal" }, { "unreadable", "internal" }, { "unexpected", "internal" },
+    };
+
+    private static Exception Failure(string kind) => kind switch
+    {
+        "busy" => new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "secret", statusCode: System.Net.HttpStatusCode.ServiceUnavailable),
+        "too large" => new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, "secret"),
+        "503" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.ServiceUnavailable),
+        "service" => new ServiceUnavailableException("secret"),
+        "500" => new HttpRequestException("secret", null, System.Net.HttpStatusCode.InternalServerError),
+        "unreadable" => new JsonException("secret"),
+        _ => new InvalidOperationException("secret"),
+    };
+
+    [Theory]
+    [MemberData(nameof(Failures))]
+    public async Task AFailureThatLeavesTheOutcomeOpen_SaysSo_ForEveryToolThatChangesSomething(string kind, string code)
+    {
+        var calls = 0;
+        using var host = McpHost.Create();
+        host.AnswerToolsWith(() =>
+        {
+            calls++;
+            throw Failure(kind);
+        });
+        foreach (var tool in host.Tools())
+        {
+            var name = tool.ProtocolTool.Name;
+            calls = 0;
+            var error = (await Call(host, name, McpHost.Required(tool, new("m1", "m2", "c1", "c2")))).GetProperty("structuredContent");
+
+            // Never made again by itself.
+            calls.ShouldBe(1, name);
+            error.GetProperty("code").GetString().ShouldBe(code, name);
+            var detail = error.GetProperty("detail").GetString()!;
+            detail.ShouldNotContain("secret");
+            if (tool.ProtocolTool.Annotations!.ReadOnlyHint == true)
+            {
+                detail.ShouldNotContain("may have been made", Case.Sensitive, name);
+                continue;
+            }
+
+            detail.ShouldContain("The change may have been made", Case.Sensitive, name);
+            detail.ShouldNotContain("ry again", Case.Sensitive, name);
+            detail.ShouldNotContain("will fail again", Case.Sensitive, name);
+            detail.ShouldContain(tool.ProtocolTool.Annotations.IdempotentHint == true ? "changes nothing more" : "twice", Case.Insensitive, name);
+            // The tool it names to check with is one there is.
+            var others = host.Tools().Where(other => other.ProtocolTool.Annotations!.ReadOnlyHint == true).Select(other => other.ProtocolTool.Name);
+            others.ShouldContain(other => detail.Contains(other, StringComparison.Ordinal), name);
+        }
+    }
+
+    [Fact]
+    public async Task ARefusal_LeavesNothingOpen()
+    {
+        using var host = McpHost.Create();
+        host.AnswerToolsWith(() => throw new ConflictException("being deleted"));
+        foreach (var tool in Changing(host))
+        {
+            (await Call(host, tool.ProtocolTool.Name, McpHost.Required(tool, new("m1", "m2", "c1", "c2")))).GetProperty("structuredContent")
+                .GetRawText().ShouldBe("""{"code":"conflict","detail":"being deleted"}""");
+        }
+    }
+
+    // The store makes the change and fails afterwards, as a lost connection to a database would.
+    [Fact]
+    public async Task AChangeWhoseAnswerIsLost_IsMadeOnce()
+    {
+        var reached = 0;
+        using var host = McpHost.Create(_ =>
+        {
+            Interlocked.Increment(ref reached);
+            return Task.CompletedTask;
+        });
+        var damage = CorruptStore.AddTo(host);
+        await host.SeedAll();
+        var admin = host.Rest(AuthHost.Key("admin"));
+        reached = 0;
+        damage.Text = "not json";
+
+        var error = (await Call(host, "conclusion_create", new()
+        {
+            ["workspace_id"] = "A", ["conclusions"] = Many(1, _ => new() { ["observer_id"] = "p1", ["observed_id"] = "p1", ["content"] = "made" }),
+        })).GetProperty("structuredContent");
+
+        damage.Text = null;
+        reached.ShouldBe(1);
+        error.GetProperty("detail").GetString()!.ShouldContain("The change may have been made");
+        (await admin.ListConclusionsAsync("A", null, new(Reverse: true))).Items.Count(conclusion => conclusion.Content == "made").ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task ACancelledCall_MayHaveMadeItsChange()
+    {
+        var logs = new LogCapture();
+        var generator = new BlockingGenerator();
+        using var host = McpHost.Create(logs: logs);
+        var services = host.ServicesOverride!;
+        host.ServicesOverride = collection =>
+        {
+            services(collection);
+            collection.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(generator);
+        };
+        await host.SeedAll();
+        logs.Entries.Clear();
+        generator.Block = true;
+        using var caller = new CancellationTokenSource();
+        var call = Call(host, "conclusion_create", new()
+        {
+            ["workspace_id"] = "A", ["conclusions"] = Many(1, _ => new() { ["observer_id"] = "p1", ["observed_id"] = "p1", ["content"] = "made" }),
+        }, caller.Token);
+        await generator.Reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        await caller.CancelAsync();
+
+        await Should.ThrowAsync<OperationCanceledException>(() => call);
+        await generator.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        (await host.Rest(AuthHost.Key("admin")).ListConclusionsAsync("A", null, new(Reverse: true))).Items
+            .Count(conclusion => conclusion.Content == "made").ShouldBe(1);
+        await using var mcp = await host.Connect(AuthHost.Key("admin"));
+        mcp.ServerInstructions.ShouldNotBeNull().ShouldContain("A call that you cancel gives no result, and what it changes may have been changed all the same");
+    }
+
+    private sealed class BlockingGenerator : IEmbeddingGenerator<string, Embedding<float>>
+    {
+        private readonly DeterministicEmbeddingGenerator _inner = new();
+        internal bool Block { get; set; }
+        internal TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(IEnumerable<string> values,
+            EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            if (Block)
+            {
+                Reached.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+                finally
+                {
+                    Stopped.TrySetResult();
+                }
+            }
+
+            return await _inner.GenerateAsync(values, options, cancellationToken);
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => _inner.GetService(serviceType, serviceKey);
+
+        public void Dispose() => _inner.Dispose();
+    }
+}

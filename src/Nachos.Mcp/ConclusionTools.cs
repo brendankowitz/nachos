@@ -65,6 +65,7 @@ internal sealed class ConclusionTools(ToolClient client)
 
     [McpServerTool(Name = "conclusion_create", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false)]
     [RestRoute("POST", Routes.Workspace + "/conclusions")]
+    [IfUnanswered("conclusion_list with reverse set to true shows the newest conclusions. Repeating the call stores them twice if they are there.")]
     [Description("Stores conclusions that you state yourself, instead of having them drawn from messages: all of them or, if one is refused, none. The peers and sessions they name must exist. Repeating the call stores them again. The result gives the ids in the order of your list, not the text.")]
     public async Task<CallToolResult> ConclusionCreateAsync(
         [Description("The workspace id.")] string workspace_id,

@@ -53,7 +53,7 @@ public sealed class McpResponseLimitTests
         var captured = new InProcessPipeline();
         captured.Capture(pipeline);
         return new InProcessHandler(captured, new ServiceCollection().BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
-            new McpCaller(), new ResponseCharge(new ResponseBudget()), Options.Create(new KestrelServerOptions()));
+            new McpCaller(), new ToolCall(), new ResponseCharge(new ResponseBudget()), Options.Create(new KestrelServerOptions()));
     }
 
     private static async Task<HttpResponseMessage> Send(InProcessHandler handler, CancellationToken ct = default)

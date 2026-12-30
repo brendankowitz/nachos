@@ -13,6 +13,7 @@ internal static class McpEndpoint
     {
         services.AddSingleton<InProcessPipeline>();
         services.AddScoped<McpCaller>();
+        services.AddScoped<ToolCall>();
         services.AddSingleton<ResponseBudget>();
         services.AddScoped<ResponseCharge>();
         services.AddScoped<InProcessHandler>();
@@ -39,6 +40,9 @@ internal static class McpEndpoint
             };
         }).WithRequestFilters(filters => filters.AddCallToolFilter(next => async (request, cancellationToken) =>
         {
+            // Without a match no tool runs. A tool that does not say it only reads is taken for one that changes something.
+            request.Services!.GetRequiredService<ToolCall>().Changes =
+                request.MatchedPrimitive is McpServerTool { ProtocolTool.Annotations: not { ReadOnlyHint: true } };
             try
             {
                 return await next(request, cancellationToken);
