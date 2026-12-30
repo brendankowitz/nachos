@@ -17,6 +17,9 @@ public sealed class DreamOptions
     /// <summary>The largest <see cref="MaxToolRounds"/>.</summary>
     public const int ToolRoundsLimit = 50;
 
+    /// <summary>The largest <see cref="MaxToolCallsPerRound"/>.</summary>
+    public const int ToolCallsPerRoundLimit = 64;
+
     /// <summary>
     /// The longest wait, in milliseconds, the scheduler's timer accepts: <see cref="uint.MaxValue"/> − 1 (about 49.7 days),
     /// the longest timeout of <see cref="System.Threading.Timer"/>. Measured on .NET 10: <c>Task.Delay(TimeSpan, TimeProvider, CancellationToken)</c>
@@ -65,6 +68,12 @@ public sealed class DreamOptions
 
     /// <summary>The most model rounds with tool calls one dream specialist may take; from 1 to 50 (<see cref="ToolRoundsLimit"/>); default 12.</summary>
     public int MaxToolRounds { get; set; } = 12;
+
+    /// <summary>
+    /// The most tool calls of one model reply that run, from 1 to 64 (<see cref="ToolCallsPerRoundLimit"/>); default 16.
+    /// Further calls of that reply are answered with an error.
+    /// </summary>
+    public int MaxToolCallsPerRound { get; set; } = 16;
 
     /// <summary>
     /// The input-token budget of one dream specialist run, not of each model call: the prompt, context, tool declarations

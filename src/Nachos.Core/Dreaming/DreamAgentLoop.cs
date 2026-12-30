@@ -29,6 +29,10 @@ namespace Nachos.Core.Dreaming;
 /// <see cref="DreamSpecialistException"/>, because the tool may have staged a change the agent would never see.
 /// </para>
 /// <para>
+/// One reply runs at most <see cref="DreamOptions.MaxToolCallsPerRound"/> of its calls, and none after a result was cut for
+/// the budget: each of the others is answered with a fixed error and stages nothing.
+/// </para>
+/// <para>
 /// Failures: a call the adapter could not parse or that names a tool not offered is answered with
 /// <see cref="BoundDialecticTool.ErrorResult"/>, as in M4; running past <see cref="DreamOptions.MaxToolRounds"/> rounds of
 /// tool calls throws <see cref="DreamSpecialistException"/> with <see cref="DreamPartialReason.ToolRoundCap"/>; an answer
@@ -49,6 +53,9 @@ public sealed class DreamAgentLoop
     private const string InvalidArguments = "the arguments are not valid JSON";
     private const string UnknownTool = "unknown tool";
 
+    // The dialectic's wording for the same refusal.
+    private static readonly string NotRunResult = BoundDialecticTool.ErrorResult("this call was not run: the input budget is used up");
+
     private static readonly PromptTemplate DeductionPrompt = Load("dream-deduction.v1.md");
     private static readonly PromptTemplate InductionPrompt = Load("dream-induction.v1.md");
     private static readonly PromptTemplate CardRefreshPrompt = Load("dream-card-refresh.v1.md");
@@ -56,6 +63,7 @@ public sealed class DreamAgentLoop
     private readonly NachosChatClients _chatClients;
     private readonly ITokenCounter _tokenCounter;
     private readonly int _maxToolRounds;
+    private readonly int _maxToolCallsPerRound;
 
     public DreamAgentLoop(NachosChatClients chatClients, ITokenCounter tokenCounter, IOptions<DreamOptions> options)
     {
@@ -65,6 +73,7 @@ public sealed class DreamAgentLoop
         _chatClients = chatClients;
         _tokenCounter = tokenCounter;
         _maxToolRounds = options.Value.MaxToolRounds;
+        _maxToolCallsPerRound = options.Value.MaxToolCallsPerRound;
     }
 
     /// <summary>The dream agents, as the <c>nachos.agent</c> tag and <c>Llm:Agents</c> name them (D8).</summary>
@@ -204,13 +213,19 @@ public sealed class DreamAgentLoop
         InputBudget budget,
         CancellationToken ct)
     {
-        var planned = calls.Select(call =>
+        var overLimit = $"at most {_maxToolCallsPerRound} tool calls run in one round; this call was not run";
+        // A call that may run is held at the longer of the two answers it can get without running, so either always fits.
+        var mayRun = _tokenCounter.Count(NotRunResult) > _tokenCounter.Count(BoundDialecticTool.EmptyResult)
+            ? NotRunResult
+            : BoundDialecticTool.EmptyResult;
+        var planned = calls.Select((call, index) =>
         {
-            // A call that will not run is answered with a fixed error; one that will is held at the empty result until it runs.
-            var tool = call.Exception is null ? offered.GetValueOrDefault(call.Name) : null;
+            // A call that will not run is answered with a fixed error; one that may run is held until it does.
+            var tool = call.Exception is null && index < _maxToolCallsPerRound ? offered.GetValueOrDefault(call.Name) : null;
             var held = tool is not null
-                ? BoundDialecticTool.EmptyResult
-                : BoundDialecticTool.ErrorResult(call.Exception is not null ? InvalidArguments : UnknownTool);
+                ? mayRun
+                : BoundDialecticTool.ErrorResult(
+                    index >= _maxToolCallsPerRound ? overLimit : call.Exception is not null ? InvalidArguments : UnknownTool);
             return (Call: call, Tool: tool, Held: held);
         }).ToList();
         var reserve = new ChatMessage(ChatRole.Tool, [.. planned.Select(p => new FunctionResultContent(p.Call.CallId, p.Held))]);
@@ -225,7 +240,13 @@ public sealed class DreamAgentLoop
         foreach (var (call, tool, held) in planned)
         {
             var result = held;
-            if (tool is not null)
+            if (tool is not null && budget.ToolResultCut)
+            {
+                // No longer than what the call was held at.
+                result = NotRunResult;
+                budget.Refund(_tokenCounter.Count(held) - _tokenCounter.Count(result));
+            }
+            else if (tool is not null)
             {
                 budget.Refund(_tokenCounter.Count(held));
                 result = ModelInputRendering.ResultJson(

@@ -39,6 +39,9 @@ public static class NachosDreamerBuilderExtensions
                 o => o.MaxToolRounds is >= 1 and <= DreamOptions.ToolRoundsLimit,
                 $"Dream:MaxToolRounds must be from 1 to {DreamOptions.ToolRoundsLimit}.")
             .Validate(
+                o => o.MaxToolCallsPerRound is >= 1 and <= DreamOptions.ToolCallsPerRoundLimit,
+                $"Dream:MaxToolCallsPerRound must be from 1 to {DreamOptions.ToolCallsPerRoundLimit}.")
+            .Validate(
                 o => o.MaxInputTokens >= 1 && o.MaxDeletionsPerSpecialist >= 1,
                 "Dream:MaxInputTokens and Dream:MaxDeletionsPerSpecialist must be positive.")
             .Validate(o => o.MaxTargetsPerReplacement >= 1, "Dream:MaxTargetsPerReplacement must be positive.")

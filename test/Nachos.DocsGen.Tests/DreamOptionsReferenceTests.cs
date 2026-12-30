@@ -24,6 +24,7 @@ public sealed class DreamOptionsReferenceTests
                 "Dream:MaxDeletionsPerSpecialist",
                 "Dream:MaxInputTokens",
                 "Dream:MaxTargetsPerReplacement",
+                "Dream:MaxToolCallsPerRound",
                 "Dream:MaxToolRounds",
                 "Dream:MinIntervalHours",
                 "Dream:MinNewExplicit",

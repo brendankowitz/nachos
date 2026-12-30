@@ -252,6 +252,9 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
 
 A specialist run is bounded by `Dream:MaxToolRounds` (12) rounds of tool calls and by one budget of
 `Dream:MaxInputTokens` (32,000) tokens for the transcript it builds, counting each part once.
+One model reply runs at most `Dream:MaxToolCallsPerRound` (16) of its tool calls, and none after a
+result was cut to fit the budget. Each of the others is answered with an error, so it reads or
+changes nothing and the model can call again.
 With the fake AI, the three agents answer "no changes" without calling a tool, so a local run
 completes a dream and changes nothing.
 
@@ -359,6 +362,7 @@ improves answers.
 | `Dream:ScanIntervalSeconds` | 60 | How often the scheduler scans. |
 | `Dream:CandidateBatchSize` | 200 | Pairs per page, at most 1,000. |
 | `Dream:MaxToolRounds` | 12 | Tool rounds per specialist, at most 50. |
+| `Dream:MaxToolCallsPerRound` | 16 | Tool calls of one model reply that run, from 1 to 64. |
 | `Dream:MaxInputTokens` | 32,000 | Model input budget per specialist. |
 | `Dream:MaxDeletionsPerSpecialist` | 25 | Conclusions one run may delete. |
 | `Dream:MaxCardRemovalsPerRun` | 10 | Peer card entries one run may remove or change. |
