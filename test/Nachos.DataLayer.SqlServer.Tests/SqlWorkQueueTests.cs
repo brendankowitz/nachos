@@ -726,6 +726,24 @@ public sealed class SqlWorkQueueTests(SqlServerFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task CommitAfterOneOfSeveralClaimedItemsIsGone_IsALostLease_AndWritesNothing()
+    {
+        var database = await DatabaseAsync();
+        var store = database.CreateStore(TimeProvider.System);
+        var (workspace, session) = await ArrangeAsync(store);
+        await AppendAsync(store, workspace, session, "peer", count: 3);
+        var lease = (await store.WorkQueue.TryAcquireAsync("owner", Batching, TimeSpan.FromMinutes(1), Ct)).ShouldNotBeNull();
+        lease.Items.Count.ShouldBe(3);
+        await ExecuteAsync(database, $"DELETE FROM dbo.WorkItems WHERE Id = {lease.Items[0].Id}");
+
+        await Should.ThrowAsync<LeaseLostException>(
+            () => store.Conclusions.CommitDerivationAsync(lease, OneConclusionPerItem(workspace, lease), Ct));
+
+        (await ScalarAsync<int>(database, "SELECT COUNT(*) FROM dbo.Conclusions c JOIN dbo.Workspaces w ON w.Id = c.WorkspaceId WHERE w.Name = @w", ("@w", workspace)))
+            .ShouldBe(0);
+    }
+
     // ---------------------------------------------------------------- enqueue atomicity
 
     /// <summary>

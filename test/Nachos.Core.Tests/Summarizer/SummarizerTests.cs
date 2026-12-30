@@ -449,11 +449,11 @@ internal sealed class SummarizerFixture : IDisposable
         return (await Store.WorkQueue.TryAcquireAsync(owner, policy, Lease, Ct)).ShouldNotBeNull();
     }
 
-    public async Task HandleAsync(WorkLease lease)
+    public async Task HandleAsync(WorkLease lease, CancellationToken? cancellationToken = null)
     {
         using var scope = _provider.CreateScope();
         var handler = scope.ServiceProvider.GetServices<IWorkHandler>().Single(h => h.TaskType == WorkTaskType.Summary);
-        await handler.HandleAsync(lease, Ct);
+        await handler.HandleAsync(lease, cancellationToken ?? Ct);
     }
 
     public async Task<QueueCounts> QueueAsync() =>

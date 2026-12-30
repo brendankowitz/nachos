@@ -246,16 +246,16 @@ public sealed partial class DeriverService : IWorkHandler
             ct).ConfigureAwait(false);
 
         var remaining = _options.MaxInputTokens
-            - _tokenCounter.Count(system)
-            - _tokenCounter.Count(Transcript(target, instructions, []));
+            - _tokenCounter.Count(system, ct)
+            - _tokenCounter.Count(Transcript(target, instructions, []), ct);
         var included = targets.Select(message => (message.Seq, Entry: Entry(message, isTarget: true))).ToList();
-        remaining -= included.Sum(e => Cost(e.Entry));
+        remaining -= included.Sum(e => Cost(e.Entry, ct));
 
         var context = window.Where(message => !targetIds.Contains(message.PublicId)).OrderByDescending(message => message.Seq);
         foreach (var message in context)
         {
             var entry = Entry(message, isTarget: false);
-            var cost = Cost(entry);
+            var cost = Cost(entry, ct);
             if (cost > remaining)
             {
                 break;
@@ -283,7 +283,7 @@ public sealed partial class DeriverService : IWorkHandler
         return entry;
     }
 
-    private int Cost(JsonObject entry) => _tokenCounter.Count(entry.ToJsonString(TranscriptJson));
+    private int Cost(JsonObject entry, CancellationToken ct) => _tokenCounter.Count(entry.ToJsonString(TranscriptJson), ct);
 
     /// <summary>
     /// The user message's JSON. Message-level instructions arrive with each message, from whoever posts it, so they travel
