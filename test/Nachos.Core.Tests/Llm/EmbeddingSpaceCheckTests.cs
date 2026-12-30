@@ -482,7 +482,22 @@ public sealed class EmbeddingSpaceCheckTests
         var error = await Should.ThrowAsync<InvalidOperationException>(() => check.StartAsync(CancellationToken.None));
 
         error.InnerException.ShouldBeNull();
-        error.Message.ShouldContain("Embeddings settings");
+        error.Message.ShouldContain($"Failure: {typeof(HttpRequestException).FullName}; provider status: {(int)status}");
+        error.Message.ShouldContain("The generator reports no model name");
+    }
+
+    /// <summary>The message replaces the provider's exception, so it alone must say what to correct.</summary>
+    [Fact]
+    public async Task RefusedProbe_NamesTheConfiguredModelAndTheSettingsToCheck()
+    {
+        var refusal = new HttpRequestException("refused", null, HttpStatusCode.NotFound);
+        var check = Check(new ThrowingGenerator(refusal, model: "my-deployment"));
+
+        var error = await Should.ThrowAsync<InvalidOperationException>(() => check.StartAsync(CancellationToken.None));
+
+        error.Message.ShouldContain("'my-deployment'");
+        error.Message.ShouldContain("AzureOpenAI:EmbeddingDeployment");
+        error.Message.ShouldContain("Embeddings:RequestDimensions");
     }
 
     [Fact]
@@ -523,13 +538,14 @@ public sealed class EmbeddingSpaceCheckTests
         public void StopApplication() => Stopped.TrySetResult();
     }
 
-    private sealed class ThrowingGenerator(Exception failure) : IEmbeddingGenerator<string, Embedding<float>>
+    private sealed class ThrowingGenerator(Exception failure, string? model = null) : IEmbeddingGenerator<string, Embedding<float>>
     {
         public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
             IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default) =>
             Task.FromException<GeneratedEmbeddings<Embedding<float>>>(failure);
 
-        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public object? GetService(Type serviceType, object? serviceKey = null) =>
+            model is not null && serviceType == typeof(EmbeddingGeneratorMetadata) ? new EmbeddingGeneratorMetadata(defaultModelId: model) : null;
 
         public void Dispose()
         {

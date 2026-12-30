@@ -228,10 +228,14 @@ public sealed partial class EmbeddingSpaceCheck(
         {
             if (!ProviderFailure.IsTransient(exception, cancellationToken) && !ProviderFailure.IsAuthorizationFailure(exception))
             {
-                // Without the provider's exception: the host logs what a hosted service fails to start with.
+                // Without the provider's exception: the host logs what a hosted service fails to start with. The message
+                // therefore names what to check itself.
+                var model = EmbeddingModelName.Of(generator);
                 throw new InvalidOperationException(
-                    "The embedding dimension probe was refused, so the embedding configuration cannot work. Check the " +
-                    "Embeddings settings (deployment or model name, RequestDimensions) and the embedding endpoint. " +
+                    "The embedding dimension probe was refused, so the embedding configuration cannot work. " +
+                    (model == EmbeddingModelName.Unknown ? "The generator reports no model name. " : $"The configured model is '{model}'. ") +
+                    "Check that the endpoint has it (AzureOpenAI:Endpoint and AzureOpenAI:EmbeddingDeployment, or the settings of " +
+                    "the registered generator) and that it accepts Embeddings:RequestDimensions. " +
                     $"Failure: {FailureTypes.Of(exception)}; provider status: {FailureTypes.StatusOf(exception)}.");
             }
 
