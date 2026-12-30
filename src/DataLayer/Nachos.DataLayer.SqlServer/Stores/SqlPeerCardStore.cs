@@ -1,4 +1,6 @@
+using System.Data;
 using System.Text.Json;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
@@ -7,7 +9,8 @@ using Nachos.DataLayer.SqlServer.Storage;
 
 namespace Nachos.DataLayer.SqlServer.Stores;
 
-/// <remarks>Entries are stored as a JSON array of strings; a set replaces the whole card (update, else insert).</remarks>
+/// <remarks>Entries are stored as a JSON array of strings; a set replaces the whole card (update, else insert)
+/// and keeps the source ids of the entries it leaves unchanged (<see cref="CardProvenance.Retain"/>).</remarks>
 internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
 {
     public async Task<PeerCardRecord?> GetAsync(string workspaceName, string observerName, string observedName, CancellationToken ct)
@@ -18,7 +21,7 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
         var row = (await db.Database
                 .SqlQueryRaw<CardRow>(
                     """
-                    SELECT c.Entries, c.UpdatedAt, c.UpdatedBy
+                    SELECT c.Entries, c.EntrySources, c.UpdatedAt, c.UpdatedBy
                     FROM dbo.PeerCards AS c
                     JOIN dbo.Peers AS o ON o.Id = c.ObserverPeerId
                     JOIN dbo.Peers AS d ON d.Id = c.ObservedPeerId
@@ -31,15 +34,44 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
                     SqlParameters.Text("@observed", observedName))
                 .ToListAsync(ct))
             .SingleOrDefault();
-        return row is null
-            ? null
-            : new PeerCardRecord(
-                workspaceName,
-                observerName,
-                observedName,
-                JsonSerializer.Deserialize<string[]>(row.Entries) ?? throw new InvalidOperationException("A stored peer card is JSON null."),
-                row.UpdatedAt,
-                (PeerCardAuthor)row.UpdatedBy);
+        return row is null ? null : ToRecord(row, workspaceName, observerName, observedName);
+    }
+
+    internal static PeerCardRecord ToRecord(CardRow row, string workspaceName, string observerName, string observedName) =>
+        new(
+            workspaceName,
+            observerName,
+            observedName,
+            JsonSerializer.Deserialize<string[]>(row.Entries) ?? throw new InvalidOperationException("A stored peer card is JSON null."),
+            row.UpdatedAt,
+            (PeerCardAuthor)row.UpdatedBy)
+        {
+            EntrySources = ReadSources(row.EntrySources),
+        };
+
+    /// <summary>The <c>EntrySources</c> column's form of <paramref name="sources"/>: NULL when no entry has any.</summary>
+    internal static SqlParameter SourcesParameter(IReadOnlyDictionary<string, IReadOnlyList<string>> sources) =>
+        new("@sources", SqlDbType.NVarChar, -1) { Value = sources.Count == 0 ? DBNull.Value : JsonSerializer.Serialize(sources) };
+
+    // The column has no CHECK, so it can hold any text. A value of another shape means no sources are known, so it neither
+    // fails the card read nor marks an entry as having lost its evidence.
+    private static IReadOnlyDictionary<string, IReadOnlyList<string>> ReadSources(string? stored)
+    {
+        if (stored is null)
+        {
+            return CardProvenance.None;
+        }
+
+        try
+        {
+            return (JsonSerializer.Deserialize<Dictionary<string, string?[]?>>(stored) ?? [])
+                .Where(pair => pair.Value is { Length: > 0 } ids && ids.All(id => id is not null))
+                .ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string>)pair.Value!, StringComparer.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return CardProvenance.None;
+        }
     }
 
     /// <remarks>
@@ -65,39 +97,65 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
         var observer = await RequirePeerIdAsync(db, workspaceId, workspaceName, observerName, ct);
         var observed = await RequirePeerIdAsync(db, workspaceId, workspaceName, observedName, ct);
 
-        object[] parameters =
+        // The ids of unchanged entries are carried over from the row as it is under its update lock.
+        async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> RetainedAsync()
+        {
+            var row = (await db.Database
+                    .SqlQueryRaw<CardRow>(
+                        """
+                        SELECT Entries, EntrySources, UpdatedAt, UpdatedBy FROM dbo.PeerCards WITH (UPDLOCK, ROWLOCK)
+                        WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer AND ObservedPeerId = @observed
+                        """,
+                        SqlParameters.Long("@workspace", workspaceId),
+                        SqlParameters.Long("@observer", observer),
+                        SqlParameters.Long("@observed", observed))
+                    .ToListAsync(ct))
+                .SingleOrDefault();
+            if (row is null)
+            {
+                return CardProvenance.None;
+            }
+
+            var previous = ToRecord(row, workspaceName, observerName, observedName);
+            return CardProvenance.Retain(previous.Entries, previous.EntrySources, owned);
+        }
+
+        object[] Parameters(IReadOnlyDictionary<string, IReadOnlyList<string>> sources) =>
         [
             SqlParameters.Long("@workspace", workspaceId),
             SqlParameters.Long("@observer", observer),
             SqlParameters.Long("@observed", observed),
             SqlParameters.LongText("@entries", stored),
+            SourcesParameter(sources),
             SqlParameters.Time("@now", now),
             SqlParameters.Byte("@by", (byte)updatedBy),
         ];
         const string Update = """
-            UPDATE dbo.PeerCards SET Entries = @entries, UpdatedAt = @now, UpdatedBy = @by
+            UPDATE dbo.PeerCards SET Entries = @entries, EntrySources = @sources, UpdatedAt = @now, UpdatedBy = @by
             WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer AND ObservedPeerId = @observed
             """;
-        if (await db.Database.ExecuteSqlRawAsync(Update, parameters, ct) == 0)
+        var retained = await RetainedAsync();
+        if (await db.Database.ExecuteSqlRawAsync(Update, Parameters(retained), ct) == 0)
         {
             try
             {
                 await db.Database.ExecuteSqlRawAsync(
                     """
-                    INSERT dbo.PeerCards (WorkspaceId, ObserverPeerId, ObservedPeerId, Entries, UpdatedAt, UpdatedBy)
-                    VALUES (@workspace, @observer, @observed, @entries, @now, @by)
+                    INSERT dbo.PeerCards (WorkspaceId, ObserverPeerId, ObservedPeerId, Entries, EntrySources, UpdatedAt, UpdatedBy)
+                    VALUES (@workspace, @observer, @observed, @entries, @sources, @now, @by)
                     """,
-                    parameters,
+                    Parameters(retained),
                     ct);
             }
             catch (Exception ex) when (SqlErrors.IsUniqueViolation(ex))
             {
-                await db.Database.ExecuteSqlRawAsync(Update, parameters, ct);
+                retained = await RetainedAsync();
+                await db.Database.ExecuteSqlRawAsync(Update, Parameters(retained), ct);
             }
         }
 
         await transaction.CommitAsync(ct);
-        return new PeerCardRecord(workspaceName, observerName, observedName, [.. owned], now, updatedBy);
+        return new PeerCardRecord(workspaceName, observerName, observedName, [.. owned], now, updatedBy) { EntrySources = retained };
     }
 
     private static async Task<long> RequirePeerIdAsync(
@@ -105,5 +163,5 @@ internal sealed class SqlPeerCardStore(SqlStoreRuntime runtime) : IPeerCardStore
         await db.Peers.Named(workspaceId, peerName).Select(p => (long?)p.Id).FirstOrDefaultAsync(ct)
             ?? throw Lookups.PeerNotFound(workspaceName, peerName);
 
-    private sealed record CardRow(string Entries, DateTimeOffset UpdatedAt, byte UpdatedBy);
+    internal sealed record CardRow(string Entries, string? EntrySources, DateTimeOffset UpdatedAt, byte UpdatedBy);
 }

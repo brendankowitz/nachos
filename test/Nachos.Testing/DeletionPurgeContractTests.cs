@@ -19,6 +19,9 @@ public abstract class DeletionPurgeContractTests : M3ContractTestBase
         string content, string? session = null, ConclusionLevel level = ConclusionLevel.Explicit, IReadOnlyList<string>? sources = null) =>
         new("alice", "bob", session, level, content, null, sources ?? [], null);
 
+    /// <summary>Every stored dream item (E4), read past the store's public surface.</summary>
+    protected abstract Task<IReadOnlyList<DreamItemSnapshot>> ReadDreamItemsAsync(IMemoryStore store);
+
     /// <summary>A session with messages, chunks, a summary, memberships and an explicit conclusion.</summary>
     private static async Task<(string Workspace, string Session)> PopulatedSessionAsync(IMemoryStore store, int messages = 10)
     {
@@ -48,6 +51,36 @@ public abstract class DeletionPurgeContractTests : M3ContractTestBase
         }
 
         await store.Deletion.RemoveAsync(lease, target, Ct);
+    }
+
+    /// <summary>
+    /// A purge's deletion refresh never touches a pending manual refresh of the pair (D5): the rebuild it asked for and when
+    /// it is due stay as they were. Guard.
+    /// </summary>
+    [Fact]
+    public async Task DeletionDedupePreservesManualRebuild()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await store.Sessions.AddPeersAsync(workspace, session, Members("alice", "bob"), Ct);
+        var stated = (await store.Conclusions.InsertAsync(workspace, [Conclusion("bob likes tea", session)], Ct)).Single();
+        var derived = (await store.Conclusions.InsertAsync(
+            workspace, [Conclusion("bob enjoys hot drinks", level: ConclusionLevel.Deductive, sources: [stated.PublicId])], Ct)).Single();
+        var dueAt = Start.AddHours(1);
+        (await store.Dreams.ScheduleAsync(
+                new DreamRequest(workspace, DreamType.CardRefresh, "alice", "bob", Rebuild: true, null, DreamTrigger.Manual), dueAt, Ct))
+            .ShouldBe(DreamScheduleResult.Scheduled);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        await RunJobAsync(store, (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull(), DeletionTarget.Session(workspace, session));
+
+        (await store.Conclusions.GetAsync(workspace, derived.PublicId, Ct)).ShouldBeNull();
+        (await ReadDreamItemsAsync(store)).Where(item => item.WorkUnitKey.Contains($":{workspace}:", StringComparison.Ordinal)).ShouldBe(
+        [
+            new DreamItemSnapshot(
+                WorkUnitKeys.Dream(DreamType.CardRefresh, workspace, "alice", "bob"),
+                DreamTrigger.Manual, Rebuild: true, Started: false, DreamItemState.Open, null, dueAt, null, [], []),
+        ]);
     }
 
     [Fact]
@@ -291,6 +324,12 @@ public abstract class DeletionPurgeContractTests : M3ContractTestBase
         var elsewhere = (await store.Conclusions.InsertAsync(workspace, [Conclusion("bob likes jazz")], Ct)).Single();
         var retracted = (await store.Conclusions.InsertAsync(workspace, [Conclusion("bob likes rock")], Ct)).Single();
         var unrelated = (await store.Conclusions.InsertAsync(workspace, [Conclusion("bob likes blues")], Ct)).Single();
+
+        // A tombstoned source is no support, whether or not the reconciler has purged it yet; a conclusion that cites
+        // none of the deleted session's conclusions is not re-evaluated by its deletion. The sources are tombstoned before
+        // their dependents exist, as the direct tombstone itself cascades (D37).
+        await store.Conclusions.TombstoneAsync(workspace, retracted.PublicId, Ct);
+        await store.Conclusions.TombstoneAsync(workspace, unrelated.PublicId, Ct);
         var derived = await store.Conclusions.InsertAsync(
             workspace,
             [
@@ -301,10 +340,6 @@ public abstract class DeletionPurgeContractTests : M3ContractTestBase
             ],
             Ct);
 
-        // A tombstoned source is no support, whether or not the reconciler has purged it yet; a conclusion that cites
-        // none of the deleted session's conclusions is not re-evaluated by its deletion.
-        await store.Conclusions.TombstoneAsync(workspace, retracted.PublicId, Ct);
-        await store.Conclusions.TombstoneAsync(workspace, unrelated.PublicId, Ct);
 
         // The reconciler purges both tombstones before the job runs, so "a source is missing" is no proof that this
         // deletion removed it: derived[3] lost its source long ago and must not be re-evaluated.
@@ -353,8 +388,8 @@ public abstract class DeletionPurgeContractTests : M3ContractTestBase
         await RunJobAsync(store, second, target, batchSize: 1);
 
         (await store.Conclusions.GetAsync(workspace, derived.PublicId, Ct)).ShouldBeNull();
-        // Tombstoning does not cascade: this one cites a conclusion that was tombstoned, not removed.
-        (await store.Conclusions.GetAsync(workspace, secondHand.PublicId, Ct)).ShouldNotBeNull();
+        // The cascade runs to the fixpoint (D11), across the lease change: this one cites a conclusion that fell with it.
+        (await store.Conclusions.GetAsync(workspace, secondHand.PublicId, Ct)).ShouldBeNull();
     }
 
     /// <summary>

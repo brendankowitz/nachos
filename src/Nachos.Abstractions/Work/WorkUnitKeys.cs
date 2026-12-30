@@ -57,6 +57,24 @@ public static class WorkUnitKeys
         return $"deletion:{Component(workspaceName)}:{DeletionPayload.Name(kind)}:{Component(name)}";
     }
 
+    /// <summary>
+    /// <c>dream:{type}:{workspace}:{observer}:{observed}</c> (<c>type</c> is <c>omni</c> or <c>card_refresh</c>), the unit
+    /// of one collection's dreams of that type.
+    /// </summary>
+    public static string Dream(DreamType type, string workspaceName, string observerName, string observedName)
+    {
+        ArgumentNullException.ThrowIfNull(workspaceName);
+        ArgumentNullException.ThrowIfNull(observerName);
+        ArgumentNullException.ThrowIfNull(observedName);
+        var typeName = type switch
+        {
+            DreamType.Omni => "omni",
+            DreamType.CardRefresh => "card_refresh",
+            _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Unknown dream type."),
+        };
+        return $"dream:{typeName}:{Component(workspaceName)}:{Component(observerName)}:{Component(observedName)}";
+    }
+
     private static string Component(string name) =>
         name.Length is > 0 and <= MaxComponentLength && name.All(IsVerbatim)
             ? name

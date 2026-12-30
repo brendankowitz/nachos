@@ -40,7 +40,8 @@ internal sealed class QueuedItem(
 
     public int TokenCount { get; } = tokenCount;
 
-    public string? SessionName { get; } = sessionName;
+    /// <summary>The relational session scope; a dream promotion may change it together with the payload's <c>session_id</c>.</summary>
+    public string? SessionName { get; set; } = sessionName;
 
     public string? MessageId { get; } = messageId;
 

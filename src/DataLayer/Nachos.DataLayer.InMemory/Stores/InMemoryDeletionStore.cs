@@ -251,11 +251,12 @@ internal sealed class InMemoryDeletionStore(InMemoryState state) : IDeletionStor
         }
     }
 
-    /// <summary>A session's purge steps: chunks, summaries, its conclusions, unsupported tombstones, work items, members, messages.</summary>
+    /// <summary>A session's purge steps: chunks, summaries, its conclusions, work items, members, messages.</summary>
     /// <remarks>
-    /// The ids of the conclusions deleted are kept on the session (the job's checkpoint), so a resumed job still knows
-    /// which derived conclusions to re-evaluate: only those citing a deleted one, tombstoned when none of their sources is
-    /// still live (present and not tombstoned).
+    /// Each conclusion's removal runs, in the same critical section, the support cascade from it and the deletion card
+    /// refreshes of its own pair and of each pair the cascade reached (<see cref="InMemoryConclusionStore.CascadeAndRefresh"/>,
+    /// D9, D11, D38), so no checkpoint is needed for a resumed job to re-evaluate its dependents. Only a removal that took
+    /// place seeds its own pair.
     /// </remarks>
     private List<Func<IReadOnlyList<Action>>> SessionSteps(WorkspaceEntry workspace, SessionEntry session, string ownWorkUnitKey)
     {
@@ -268,16 +269,11 @@ internal sealed class InMemoryDeletionStore(InMemoryState state) : IDeletionStor
                 workspace.Conclusions.Values.Where(c => string.Equals(c.Record.SessionName, name, StringComparison.Ordinal)).Select(c => c.Record.PublicId),
                 id =>
                 {
-                    session.PurgedConclusionIds.Add(id);
-                    workspace.Conclusions.Remove(id);
+                    (string, string)[] pair = workspace.Conclusions.Remove(id, out var removed)
+                        ? [(removed.Record.ObserverName, removed.Record.ObservedName)]
+                        : [];
+                    InMemoryConclusionStore.CascadeAndRefresh(state, workspace, [id], pair, state.Clock.GetUtcNow());
                 }),
-            () => Each(
-                workspace.Conclusions.Values
-                    .Where(c => c.IsLive
-                        && c.Record.SourceIds.Any(session.PurgedConclusionIds.Contains)
-                        && !c.Record.SourceIds.Any(source => workspace.Conclusions.GetValueOrDefault(source) is { IsLive: true }))
-                    .Select(c => c.Record.PublicId),
-                id => workspace.Conclusions[id] = workspace.Conclusions[id] with { DeletedAt = state.Clock.GetUtcNow() }),
             () => WorkItems(workspace.Name, name, ownWorkUnitKey),
             () => Each(session.Members.Keys, peer => session.Members.Remove(peer)),
             () => Enumerable.Range(0, session.Messages.Count).Select(_ => (Action)session.RemoveLastMessage).ToList(),

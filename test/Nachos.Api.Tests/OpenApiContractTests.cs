@@ -253,6 +253,52 @@ public sealed class OpenApiContractTests : ApiTest
         scope.TryGetProperty("maxLength", out _).ShouldBeFalse();
     }
 
+    [Fact]
+    public async Task ScheduleDreamListsNoContentNotFoundConflictAndUnprocessable()
+    {
+        var document = await Send(HttpMethod.Get, "/openapi/v1.json");
+        var operation = document.GetProperty("paths").GetProperty("/v3/workspaces/{workspace_id}/schedule_dream").GetProperty("post");
+        var responses = operation.GetProperty("responses");
+
+        responses.EnumerateObject().Select(response => response.Name).Order().ShouldBe(["204", "404", "409", "422"]);
+        responses.GetProperty("204").TryGetProperty("content", out _).ShouldBeFalse();
+        References(responses.GetProperty("404").GetProperty("content").GetProperty("application/json").GetProperty("schema"))
+            .ShouldBe(["#/components/schemas/ErrorResponse"]);
+        References(responses.GetProperty("409").GetProperty("content").GetProperty("application/json").GetProperty("schema"))
+            .ShouldBe(["#/components/schemas/ErrorResponse"]);
+        References(operation.GetProperty("requestBody").GetProperty("content").GetProperty("application/json").GetProperty("schema"))
+            .ShouldBe(["#/components/schemas/ScheduleDreamRequest"]);
+
+        // The manifest's flat schema has no inline enum for a referenced type, so this pins the request body directly:
+        // the manifest's required set, its property names and nullability, and the DreamType wire names.
+        using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "honcho-v3-wire.json")));
+        var wire = manifest.RootElement.GetProperty("schemas").GetProperty("ScheduleDreamRequest");
+        var schema = document.GetProperty("components").GetProperty("schemas").GetProperty("ScheduleDreamRequest");
+        Required(schema).Order().ShouldBe(Required(wire).Order());
+        var properties = schema.GetProperty("properties");
+        properties.EnumerateObject().Select(p => p.Name).Order()
+            .ShouldBe(wire.GetProperty("properties").EnumerateObject().Select(p => p.Name).Order());
+        Types(document, properties.GetProperty("rebuild")).ShouldBe(["boolean"]);
+        Types(document, properties.GetProperty("observed")).Order().ShouldBe(["null", "string"]);
+        Types(document, properties.GetProperty("session_id")).Order().ShouldBe(["null", "string"]);
+        Types(document, properties.GetProperty("observer")).ShouldBe(["string"]);
+        Enum(properties.GetProperty("dream_type"))
+            .ShouldBe(manifest.RootElement.GetProperty("schemas").GetProperty("DreamType").GetProperty("enum")
+                .EnumerateArray().Select(value => value.GetString()!));
+    }
+
+    [Fact]
+    public async Task DeleteConclusionListsConflict409()
+    {
+        var document = await Send(HttpMethod.Get, "/openapi/v1.json");
+        var responses = document.GetProperty("paths").GetProperty("/v3/workspaces/{workspace_id}/conclusions/{conclusion_id}")
+            .GetProperty("delete").GetProperty("responses");
+
+        responses.EnumerateObject().Select(response => response.Name).Order().ShouldBe(["204", "409", "422"]);
+        References(responses.GetProperty("409").GetProperty("content").GetProperty("application/json").GetProperty("schema"))
+            .ShouldBe(["#/components/schemas/ErrorResponse"]);
+    }
+
     private static string[] Enum(JsonElement schema) =>
         [.. schema.GetProperty("enum").EnumerateArray().Select(value => value.GetString()!)];
 

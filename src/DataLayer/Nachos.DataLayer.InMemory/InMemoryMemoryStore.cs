@@ -62,6 +62,7 @@ public sealed partial class InMemoryMemoryStore : IMemoryStore
         Summaries = new InMemorySummaryStore(_state);
         Search = new InMemoryMessageSearch(_state);
         Deletion = new InMemoryDeletionStore(_state);
+        Dreams = new InMemoryDreamStore(_state);
     }
 
     public ISummaryStore Summaries { get; }
@@ -69,6 +70,8 @@ public sealed partial class InMemoryMemoryStore : IMemoryStore
     public IMessageSearch Search { get; }
 
     public IDeletionStore Deletion { get; }
+
+    public IDreamStore Dreams { get; }
 
     public IWorkspaceStore Workspaces { get; }
 

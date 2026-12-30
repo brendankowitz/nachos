@@ -45,6 +45,7 @@ namespace Nachos.Api.Json;
 [JsonSerializable(typeof(ConclusionGet))]
 [JsonSerializable(typeof(ConclusionQuery))]
 [JsonSerializable(typeof(PeerCardSet))]
+[JsonSerializable(typeof(ScheduleDreamRequest))]
 [JsonSerializable(typeof(PeerCardResponse))]
 [JsonSerializable(typeof(PeerRepresentationGet))]
 [JsonSerializable(typeof(RepresentationResponse))]

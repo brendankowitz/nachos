@@ -28,6 +28,7 @@ internal sealed class ObservedStore(IMemoryStore inner) : IMemoryStore, IWorkQue
     public ISummaryStore Summaries => inner.Summaries;
     public IMessageSearch Search => inner.Search;
     public IDeletionStore Deletion => this;
+    public IDreamStore Dreams => inner.Dreams;
 
     /// <summary>A <see cref="TransientStoreException"/> is transient, as a store would report a deadlock.</summary>
     public bool IsTransientFailure(Exception exception) =>
@@ -146,6 +147,8 @@ internal sealed class ObservedStore(IMemoryStore inner) : IMemoryStore, IWorkQue
         FailBacklog
             ? throw new InvalidOperationException("The store is unavailable.")
             : inner.WorkQueue.GetBacklogAsync(taskTypes, ct);
+
+    public Task<int> CountOutstandingAsync(string workspaceName, CancellationToken ct) => inner.WorkQueue.CountOutstandingAsync(workspaceName, ct);
 
     public Task<int> PruneSucceededAsync(TimeSpan retention, CancellationToken ct) =>
         inner.WorkQueue.PruneSucceededAsync(retention, ct);
