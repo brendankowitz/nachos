@@ -133,6 +133,9 @@ public sealed partial class DeriverService : IWorkHandler
     /// A work item is malformed, the model's answer is not an <see cref="ExtractionResult"/>, or the embedding generator
     /// returned the wrong number or size of vectors.
     /// </exception>
+    /// <exception cref="ModelAnswerException">
+    /// The provider marked an answer of the batch as filtered or cut short; nothing was written, and the attempt counts.
+    /// </exception>
     /// <exception cref="LeaseLostException">The lease was lost; nothing was written.</exception>
     /// <exception cref="ConflictException">
     /// A conclusion the batch replaces was deleted after it was read; nothing was written, and a retry derives the batch again.
@@ -387,6 +390,9 @@ public sealed partial class DeriverService : IWorkHandler
             : $"\n## Additional instructions\n\n{string.Join("\n\n", present)}\n";
     }
 
+    /// <summary>One model call. A missing finish reason is accepted: not every client reports one.</summary>
+    /// <exception cref="ModelAnswerException">The provider marked the answer as filtered or cut short.</exception>
+    /// <exception cref="InvalidOperationException">The answer is not an <see cref="ExtractionResult"/>.</exception>
     private async Task<ExtractionResult> ExtractAsync(
         string workUnitKey, string workspaceName, string system, string transcript, CancellationToken ct)
     {
@@ -394,6 +400,14 @@ public sealed partial class DeriverService : IWorkHandler
             [new ChatMessage(ChatRole.System, system), new ChatMessage(ChatRole.User, transcript)],
             AgentCallTags.CreateOptions(AgentName, workspaceName, Prompt),
             cancellationToken: ct).ConfigureAwait(false);
+        // Checked before the JSON: a filtered or cut answer can still parse, but facts are missing from it or changed.
+        if (response.FinishReason is { } reason && (reason == ChatFinishReason.ContentFilter || reason == ChatFinishReason.Length))
+        {
+            throw new ModelAnswerException(
+                $"The deriver model's answer for work unit '{workUnitKey}' is incomplete (finish reason: {reason.Value}); " +
+                "the unit will be retried.");
+        }
+
         return response.TryGetResult(out var result)
             ? result
             : throw new InvalidOperationException(

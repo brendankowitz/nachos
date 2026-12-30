@@ -65,6 +65,10 @@ The numbered arrows follow these steps:
    the enabled ones are targets; a batch where every message is disabled is completed without
    calling a model.
 
+   An answer that the provider marks as filtered (`content_filter`) or cut off at the output limit
+   (`length`) is never stored, not even in part: the whole batch is tried again, and each try uses
+   up an attempt.
+
    Each observer gets facts only from a request whose messages it could read. An observer that
    joined late, or was away for a while, does not receive a detail from a message outside its
    [membership windows](/nachos/concepts/observation-model/#membership-windows), even when the
