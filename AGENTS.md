@@ -53,7 +53,7 @@ A full build prints `CS1573` and `CS0419` warnings from the XML export that [Doc
 - `Nachos.DocsGen.Tests` needs the repository root: `NACHOS_DOCSGEN_TEST_ROOT="$PWD" dotnet test test/Nachos.DocsGen.Tests -c Release`. In PowerShell, set `$env:NACHOS_DOCSGEN_TEST_ROOT = $PWD.Path` first.
 - `Nachos.Core.Tests` skips the real-model tests unless `NACHOS_LOCAL_MODEL_DIR` is set.
 - `Nachos.Infra.Tests` needs Bicep CLI 0.48.1+, `bash` and `pwsh`; without them tests skip or fail.
-- `Nachos.DataLayer.SqlServer.Tests`, `Nachos.Cli.Tests` and `Nachos.AppHost.Tests` need Docker (together about 67 min on CI).
+- `Nachos.DataLayer.SqlServer.Tests`, `Nachos.Cli.Tests` and `Nachos.AppHost.Tests` need Docker (together about 67 min on CI when they ran in one job).
 - `dotnet test Nachos.slnx -c Release` runs everything, so it needs Docker and the DocsGen variable.
 - Store contract tests are written once in `test/Nachos.Testing` and run by both provider test projects. Add store behaviour there.
 
@@ -69,7 +69,8 @@ dotnet test test/Nachos.Cli.Tests -c Release --filter 'FullyQualifiedName!~.Gran
 [`eng/ci/Invoke-CheckedTests.ps1`](eng/ci/Invoke-CheckedTests.ps1) `-Slice Portable|Sql|Schema|Infra` runs what CI runs. Build Release first.
 
 - `Portable` runs every test project except Infra, without the Docker tests (about 3 min on CI's Ubuntu, longer on Windows).
-- `Sql` runs the three Docker projects without filters. `Schema` runs the schema subset (about 32 min on CI).
+- `Sql` runs the three Docker projects without filters. `Schema` runs the schema subset (about 32 min on CI when it ran in one job).
+- CI splits `Sql` and `Schema` into parallel parts with `-Part <name>`. [`TestParts.ps1`](eng/ci/TestParts.ps1) defines them. The last part of a project takes every test that no earlier part took, and a final job checks that every listed test ran exactly once. Without `-Part`, the script runs the whole slice.
 - It fails on skipped tests, except the POSIX-only Infra tests on Windows. For `Portable`, fetch both local models and set `NACHOS_LOCAL_MODEL_DIR`, as [`ci.yml`](.github/workflows/ci.yml) does.
 - It refuses stale results. Delete `artifacts/ci/tests/<Slice>` before a rerun.
 - A new test project must be added to a lane in this script, or the script stops.
