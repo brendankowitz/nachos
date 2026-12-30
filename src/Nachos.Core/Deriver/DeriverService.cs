@@ -71,6 +71,12 @@ public sealed partial class DeriverService : IWorkHandler
     /// <summary>Messages per visibility read: the most one <see cref="IMessageSearch.ListAsync"/> returns.</summary>
     private const int VisibilityReadSize = 100;
 
+    /// <summary>
+    /// The most facts one embedding request holds. A batch can make many model calls, and providers limit the inputs and the
+    /// tokens of a request.
+    /// </summary>
+    private const int MaxEmbeddingInputs = 64;
+
     private readonly IMemoryStore _store;
     private readonly HybridSearchService _search;
     private readonly NachosChatClients _chatClients;
@@ -437,25 +443,39 @@ public sealed partial class DeriverService : IWorkHandler
         return valid;
     }
 
-    /// <summary>The embedding of each distinct fact content, from one request; no request when there are no facts.</summary>
+    /// <summary>
+    /// The embedding of each distinct fact content, <see cref="MaxEmbeddingInputs"/> to a request, one request after the
+    /// other; no request when there are no facts.
+    /// </summary>
     private async Task<IReadOnlyDictionary<string, ReadOnlyMemory<float>>> EmbedAsync(
         string workUnitKey, List<ExtractedStatement> facts, CancellationToken ct)
     {
-        var contents = facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).ToList();
-        if (contents.Count == 0)
+        var embeddings = new Dictionary<string, ReadOnlyMemory<float>>(StringComparer.Ordinal);
+        foreach (var contents in facts.Select(fact => fact.Content).Distinct(StringComparer.Ordinal).Chunk(MaxEmbeddingInputs))
         {
-            return new Dictionary<string, ReadOnlyMemory<float>>();
+            var vectors = await RequestEmbeddingsAsync(workUnitKey, contents, ct).ConfigureAwait(false);
+            foreach (var (content, vector) in contents.Zip(vectors))
+            {
+                embeddings.Add(content, vector);
+            }
         }
 
+        return embeddings;
+    }
+
+    /// <summary>One embedding request: the vector of each of <paramref name="contents"/>, in their order.</summary>
+    private async Task<IReadOnlyList<ReadOnlyMemory<float>>> RequestEmbeddingsAsync(
+        string workUnitKey, string[] contents, CancellationToken ct)
+    {
         var embeddings = await _embeddings.GenerateAsync(contents, cancellationToken: ct).ConfigureAwait(false);
-        if (embeddings.Count != contents.Count || embeddings.Any(e => e.Vector.Length != VectorSpace.Dimensions))
+        if (embeddings.Count != contents.Length || embeddings.Any(e => e.Vector.Length != VectorSpace.Dimensions))
         {
             throw new InvalidOperationException(
-                $"The embedding generator returned {embeddings.Count} vectors for {contents.Count} facts of work unit " +
+                $"The embedding generator returned {embeddings.Count} vectors for {contents.Length} facts of work unit " +
                 $"'{workUnitKey}', or vectors that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration.");
         }
 
-        return contents.Zip(embeddings).ToDictionary(pair => pair.First, pair => pair.Second.Vector, StringComparer.Ordinal);
+        return [.. embeddings.Select(embedding => embedding.Vector)];
     }
 
     /// <summary>

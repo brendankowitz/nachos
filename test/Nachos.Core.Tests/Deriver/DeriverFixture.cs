@@ -175,6 +175,12 @@ internal sealed class FlakyEmbeddingGenerator : IEmbeddingGenerator<string, Embe
 
     public bool FailNext { get; set; }
 
+    /// <summary>The number of the call that fails, counted from 1 over the generator's life.</summary>
+    public int? FailOnCall { get; set; }
+
+    /// <summary>The number of the call whose answer lacks its last vector, counted as <see cref="FailOnCall"/> is.</summary>
+    public int? ShortAnswerOnCall { get; set; }
+
     public Dictionary<string, float[]> Vectors { get; } = new(StringComparer.Ordinal);
 
     /// <summary>A unit vector along <paramref name="axis"/>, tilted towards axis 1 by <paramref name="tilt"/>.</summary>
@@ -190,11 +196,13 @@ internal sealed class FlakyEmbeddingGenerator : IEmbeddingGenerator<string, Embe
 
     public List<string> Inputs { get; } = [];
 
+    public List<int> RequestSizes { get; } = [];
+
     public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
         IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
     {
         Calls++;
-        if (FailNext)
+        if (FailNext || Calls == FailOnCall)
         {
             FailNext = false;
             throw new HttpRequestException("embedding service unavailable");
@@ -202,12 +210,18 @@ internal sealed class FlakyEmbeddingGenerator : IEmbeddingGenerator<string, Embe
 
         var texts = values.ToList();
         Inputs.AddRange(texts);
+        RequestSizes.Add(texts.Count);
         var generated = new GeneratedEmbeddings<Embedding<float>>();
         foreach (var text in texts)
         {
             generated.Add(Vectors.TryGetValue(text, out var vector)
                 ? new Embedding<float>(vector)
                 : (await _inner.GenerateAsync([text], options, cancellationToken))[0]);
+        }
+
+        if (Calls == ShortAnswerOnCall)
+        {
+            generated.RemoveAt(generated.Count - 1);
         }
 
         return generated;

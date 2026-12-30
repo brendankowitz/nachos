@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Deriver;
+using Nachos.Core.Llm;
 using Nachos.Core.Tests.Worker;
 using Nachos.Core.Tokens;
 using Nachos.Core.Worker;
@@ -370,6 +371,102 @@ public sealed class DeriverVisibilityTests
         {
             (await fixture.ConclusionsAsync(observer)).ShouldHaveSingleItem().TimesDerived.ShouldBe(times, observer);
         }
+    }
+
+    // ---------------------------------------------------------------- embedding requests
+
+    private static string Numbered(int number) => $"Alice owns book {number}.";
+
+    /// <summary>
+    /// Two calls: bob's view states facts 0 to 79, carol's 70 to 149, so 150 distinct facts fill two requests and part of a third.
+    /// </summary>
+    private static TranscriptChatClient ManyFactsModel() => new(transcript =>
+        [.. Enumerable.Range(transcript.Contents.Contains(Detail) ? 0 : 70, 80).Select(i => Fact(Numbered(i), transcript.TargetIds[^1]))]);
+
+    private static async Task SayWithALateJoinerAsync(DeriverFixture fixture)
+    {
+        await fixture.SeedAsync();
+        await fixture.SayAsync("bob", Detail);
+        await fixture.JoinAsync("carol");
+        await fixture.SayAsync("alice", Assent);
+    }
+
+    [Fact]
+    public async Task FactsOfSeveralCalls_AreEmbeddedOnceEach_InRequestsOfAtMostSixtyFour()
+    {
+        using var model = ManyFactsModel();
+        using var fixture = new DeriverFixture(chat: model);
+        await SayWithALateJoinerAsync(fixture);
+
+        await DeriveAsync(fixture);
+
+        model.Transcripts.Count.ShouldBe(2);
+        fixture.Embeddings.RequestSizes.ShouldBe([64, 64, 22]);
+        fixture.Embeddings.Inputs.ShouldBe(Enumerable.Range(0, 150).Select(Numbered));
+        using var generator = new DeterministicEmbeddingGenerator();
+        for (var i = 0; i < 150; i++)
+        {
+            var own = await fixture.Store.Conclusions.QueryAsync(
+                WorkspaceId, await generator.GenerateVectorAsync(Numbered(i)), 10, 0.0001, null, Ct);
+            string[] observers = i < 70 ? ["alice", "bob"] : i < 80 ? ["alice", "bob", "carol"] : ["carol"];
+            own.Select(match => (match.Conclusion.ObserverName, match.Conclusion.Content))
+                .ShouldBe(observers.Select(observer => (observer, Numbered(i))), ignoreOrder: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(64, new[] { 64 })]
+    [InlineData(65, new[] { 64, 1 })]
+    public async Task OneEmbeddingRequest_HoldsUpToSixtyFourFacts(int facts, int[] expectedSizes)
+    {
+        using var model = new TranscriptChatClient(transcript =>
+            [.. Enumerable.Range(0, facts).Select(i => Fact(Numbered(i), transcript.TargetIds[^1]))]);
+        using var fixture = new DeriverFixture(chat: model);
+        await fixture.SeedAsync();
+        await fixture.SayAsync("alice", Assent);
+
+        await DeriveAsync(fixture);
+
+        fixture.Embeddings.RequestSizes.ShouldBe(expectedSizes);
+    }
+
+    [Fact]
+    public async Task FailedSecondEmbeddingRequest_StoresNothing_AndARetryStoresEverything()
+    {
+        using var model = ManyFactsModel();
+        using var fixture = new DeriverFixture(chat: model);
+        await SayWithALateJoinerAsync(fixture);
+        fixture.Embeddings.FailOnCall = 2;
+        var lease = await fixture.AcquireAsync();
+
+        await Should.ThrowAsync<HttpRequestException>(() => fixture.HandleAsync(lease));
+
+        fixture.Embeddings.Calls.ShouldBe(2);
+        (await StoredAsync()).ShouldBe(0);
+        (await fixture.QueueAsync()).ShouldBe(new QueueCounts(0, 1, 0, 0));
+
+        await fixture.Store.WorkQueue.FailAsync(lease, "embedding failed", TimeSpan.Zero, 5, Ct);
+        await DeriveAsync(fixture);
+        (await StoredAsync()).ShouldBe(240);
+
+        async Task<long> StoredAsync() =>
+            (await fixture.Store.Conclusions.ListAsync(WorkspaceId, null, ConclusionOrder.CreatedAt, new(Size: 1), Ct)).Total;
+    }
+
+    /// <summary>Each answer is checked on its own: a short one must not shift the vectors of the facts after it.</summary>
+    [Fact]
+    public async Task SecondEmbeddingAnswerWithAVectorMissing_StoresNothing()
+    {
+        using var model = ManyFactsModel();
+        using var fixture = new DeriverFixture(chat: model);
+        await SayWithALateJoinerAsync(fixture);
+        fixture.Embeddings.ShortAnswerOnCall = 2;
+        var lease = await fixture.AcquireAsync();
+
+        (await Should.ThrowAsync<InvalidOperationException>(() => fixture.HandleAsync(lease))).Message.ShouldContain("63 vectors for 64 facts");
+
+        (await fixture.ConclusionsAsync("alice")).ShouldBeEmpty();
+        (await fixture.ConclusionsAsync("carol")).ShouldBeEmpty();
     }
 
     // ---------------------------------------------------------------- the bound

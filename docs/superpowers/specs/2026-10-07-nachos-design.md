@@ -709,7 +709,7 @@ Multi-row locks are always taken in `Id` order. Integration tests (§17, item 2)
 
 **Persistence:**
 
-1. Embed the facts.
+1. Embed the distinct facts, at most 64 to a request. If a request fails, nothing is stored and the batch is retried.
 2. For each observer collection, run exact then semantic dedup (≤ 0.05). On a duplicate, either record a corroboration (`ConclusionCorroborations`, with the source batch key) or replace the existing fact when the new one is richer.
 3. Insert the remaining facts with provenance.
 4. Update the dream-scheduler counters.
