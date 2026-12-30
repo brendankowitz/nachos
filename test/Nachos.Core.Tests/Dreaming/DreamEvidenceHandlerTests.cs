@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
+using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Core.Dreaming;
 using Nachos.Testing;
@@ -298,6 +299,56 @@ public sealed class DreamEvidenceHandlerTests
 
         ErrorOf(host.Chat.Requests[3]).ShouldContain("MaxCardRemovalsPerRun");
         (await host.CardAsync()).ShouldNotBeNull().Entries.ShouldBe(entries[9..]);
+    }
+
+    /// <summary>
+    /// The cap counts per run. A dream whose lease is lost after Deduction committed reruns Induction alone, with a count of
+    /// its own, so over its life one dream removes at most twice the cap.
+    /// </summary>
+    [Fact]
+    public async Task ARetriedOmniDreamRemovesAtMostTwiceTheCap()
+    {
+        const int Cap = DreamOptions.DefaultMaxCardRemovalsPerRun;
+        await using var host = new DreamHost();
+        string[] entries = [.. Enumerable.Range(0, (2 * Cap) + 2).Select(i => $"ATTRIBUTE: fact {i}")];
+        await ArrangeCardAsync(host, DreamHost.Omni(), entries);
+        var sources = new List<string> { (await host.ConclusionsAsync()).Single().PublicId };
+        for (var i = 1; i < 4; i++)
+        {
+            sources.Add((await host.DeriveAsync($"alice trivial {i}")).PublicId);
+        }
+
+        // Removes entries[from..to] from the card that starts at entries[from].
+        JsonObject Removing(int from, int to)
+        {
+            var arguments = DreamArgs.Card([.. entries[to..].Select(DreamArgs.Unsourced)]);
+            arguments["removed"] = new JsonArray(
+                [.. Enumerable.Range(from, to - from).Select(i => DreamArgs.Entry(entries[i], sources[(i - from) / 3]))]);
+            return arguments;
+        }
+
+        WorkLease? competitor = null;
+        host.Model.BeforeCall = async call =>
+        {
+            if (call == 3)
+            {
+                competitor = await host.StealAsync();
+            }
+        };
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Removing(0, Cap))
+            .EnqueueText("removed the cap")
+            .EnqueueText("lost the lease");
+        await Should.ThrowAsync<LeaseLostException>(async () => await host.HandleAsync(await host.LeaseAsync()));
+
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Removing(Cap, (2 * Cap) + 1))
+            .EnqueueToolCall(DreamToolNames.UpdatePeerCard, Removing(Cap, 2 * Cap))
+            .EnqueueText("removed the cap again");
+        await host.HandleAsync(competitor.ShouldNotBeNull());
+
+        ErrorOf(host.Chat.Requests[^2]).ShouldContain("MaxCardRemovalsPerRun");
+        (await host.CardAsync()).ShouldNotBeNull().Entries.ShouldBe(entries[(2 * Cap)..]);
     }
 
     /// <summary>Each card cap set to 1: two removals by one conclusion, or by two, are refused.</summary>
