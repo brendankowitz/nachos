@@ -98,6 +98,8 @@ internal static class McpCommands
             }));
         services.AddNachosClient(options => (options.BaseAddress, options.ApiKey) = (address, key))
             .ConfigureHttpClient(http => http.Timeout = CallTimeout)
+            // A proxy that the environment names is for other machines.
+            .UseSocketsHttpHandler((handler, _) => handler.UseProxy = !address.IsLoopback)
             .AddHttpMessageHandler(provider => new BoundedAnswerHandler(provider.GetRequiredService<IOptions<McpServerOptions>>()));
         services.AddScoped(provider => new ToolClient(provider.GetRequiredService<NachosHttpClient>()));
         await using var provider = services.BuildServiceProvider();

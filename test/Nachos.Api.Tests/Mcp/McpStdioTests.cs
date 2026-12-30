@@ -195,6 +195,29 @@ public sealed class McpStdioTests
         (server.Output + server.Error).ShouldNotContain(key);
     }
 
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("localhost")]
+    public async Task AServerOnThisMachine_IsReachedWithoutAProxy(string name)
+    {
+        var (host, _) = await Listen();
+        using var api = host;
+        using var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+        var address = $"http://127.0.0.1:{((IPEndPoint)proxy.LocalEndpoint).Port}";
+        await using var server = StdioServer.StartIn($"http://{name}:{host.Http.BaseAddress!.Port}", AuthHost.Key("admin"),
+            new Dictionary<string, string?> { ["http_proxy"] = address, ["all_proxy"] = address });
+        await server.Initialize();
+
+        var call = server.Call("peer_list", new() { ["workspace_id"] = "A" });
+        using var stop = new CancellationTokenSource();
+        var throughProxy = proxy.AcceptTcpClientAsync(stop.Token).AsTask();
+
+        (await Task.WhenAny(call, throughProxy)).ShouldBe(call);
+        (await call).GetProperty("isError").GetBoolean().ShouldBeFalse();
+        await stop.CancelAsync();
+    }
+
     [Fact]
     public async Task WithoutAKey_ItSaysSoOnce_AndTheServerDecides()
     {

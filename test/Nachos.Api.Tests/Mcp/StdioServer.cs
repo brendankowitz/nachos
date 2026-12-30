@@ -34,7 +34,14 @@ internal sealed class StdioServer : IAsyncDisposable
     /// <param name="key">The key in the environment, or null for none.</param>
     /// <param name="level">The log level, or null for the default.</param>
     /// <param name="arguments">Further arguments.</param>
-    internal static StdioServer Start(string url, string? key, string? level = null, params string[] arguments)
+    internal static StdioServer Start(string url, string? key, string? level = null, params string[] arguments) =>
+        StartIn(url, key, new Dictionary<string, string?> { ["Logging__LogLevel__Default"] = level }, arguments);
+
+    /// <param name="url">The value of <c>--server</c>.</param>
+    /// <param name="key">The key in the environment, or null for none.</param>
+    /// <param name="environment">Further variables.</param>
+    /// <param name="arguments">Further arguments.</param>
+    internal static StdioServer StartIn(string url, string? key, IReadOnlyDictionary<string, string?> environment, params string[] arguments)
     {
         var start = new ProcessStartInfo("dotnet")
         {
@@ -42,14 +49,18 @@ internal sealed class StdioServer : IAsyncDisposable
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false),
         };
         // Neither this machine's settings nor a proxy take part. The time zone is one that a time without an offset shows.
-        foreach (var name in new[] { "NACHOS_API_KEY", "Logging__LogLevel__Default", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy" })
+        foreach (var name in new[] { "NACHOS_API_KEY", "Logging__LogLevel__Default", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy" })
         {
             start.Environment.Remove(name);
         }
 
         start.Environment["TZ"] = "Asia/Tokyo";
         if (key is not null) start.Environment["NACHOS_API_KEY"] = key;
-        if (level is not null) start.Environment["Logging__LogLevel__Default"] = level;
+        foreach (var (name, value) in environment.Where(variable => variable.Value is not null))
+        {
+            start.Environment[name] = value;
+        }
+
         foreach (var argument in (string[])[Cli(), "mcp", "--server", url, .. arguments])
         {
             start.ArgumentList.Add(argument);
