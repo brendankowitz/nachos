@@ -30,6 +30,9 @@ internal sealed class WorkBatch
     /// <summary>The snapshot taken for <paramref name="messageId"/>, which must be a message of the batch.</summary>
     public RepresentationWork WorkOf(string messageId) => _work[messageId];
 
+    /// <summary>Whether <paramref name="observer"/> is in the snapshot of <paramref name="messageId"/>, a message of the batch.</summary>
+    public bool IsObserver(string observer, string messageId) => WorkOf(messageId).Observers.Contains(observer, StringComparer.Ordinal);
+
     /// <summary>Changes that only complete the batch's items.</summary>
     public DerivationChanges Nothing() => new(WorkspaceName, [], [], []);
 

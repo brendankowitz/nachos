@@ -32,8 +32,8 @@ sequenceDiagram
   Note over S,W: The unit is due at 512 tokens or after 30 minutes
   W->>S: Claim the unit: take its lease with a new fencing token
   S->>W: The unit's items, attempts + 1
-  W->>S: Read configuration, target messages, recent context
-  W->>L: Extract facts about the sender
+  W->>S: Read configuration, targets, recent context, who could read it
+  W->>L: Extract facts about the sender, per distinct view
   L->>W: Facts, each citing its source messages
   W->>E: Embed the facts
   W->>S: Per observer: exact, then nearest existing conclusion
@@ -64,6 +64,15 @@ The numbered arrows follow these steps:
    batch that mixes enabled and disabled messages, the disabled ones are sent as context and only
    the enabled ones are targets; a batch where every message is disabled is completed without
    calling a model.
+
+   Each observer gets facts only from a request whose messages it could read. An observer that
+   joined late, or was away for a while, does not receive a detail from a message outside its
+   [membership windows](/nachos/concepts/observation-model/#membership-windows), even when the
+   sender agrees with that message later. Observers that could read the same messages share one
+   model call, so a batch that everyone could read makes one. Otherwise each distinct view gets its
+   own call, up to four, or up to the number of target messages when that is larger. Beyond that,
+   each target gets one call that shows only what all of its observers could read, so some context
+   can be missing. Conclusions stored before this rule was added are not checked again.
 5. **Deduplication (9 and 10).** Each fact is embedded, then compared, for each observer, with
    that observer's conclusions about the sender from the same session: an exact match first, then
    the nearest by embedding. A fact within `Nachos:Deriver:DedupMaxDistance` (cosine, 0.05 by

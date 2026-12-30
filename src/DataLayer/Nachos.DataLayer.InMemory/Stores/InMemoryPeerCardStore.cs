@@ -38,7 +38,12 @@ internal sealed class InMemoryPeerCardStore(InMemoryState state) : IPeerCardStor
                     workspace.RequirePeer(observedName);
                     var previous = workspace.PeerCards.GetValueOrDefault((observerName, observedName));
                     var card = new PeerCardRecord(
-                        workspaceName, observerName, observedName, owned, state.Clock.GetUtcNow(), updatedBy)
+                        workspaceName,
+                        observerName,
+                        observedName,
+                        owned,
+                        PeerCardRecord.NextUpdatedAt(state.Clock.GetUtcNow(), previous?.UpdatedAt),
+                        updatedBy)
                     {
                         EntrySources = previous is null
                             ? CardProvenance.None
@@ -50,5 +55,14 @@ internal sealed class InMemoryPeerCardStore(InMemoryState state) : IPeerCardStor
             },
             ct);
 
-    private static PeerCardRecord Out(PeerCardRecord card) => card with { Entries = [.. card.Entries] };
+    /// <summary>
+    /// The card with entries and sources of its own, for a card that goes into or out of the store: an object the caller
+    /// holds is never the stored one.
+    /// </summary>
+    internal static PeerCardRecord Out(PeerCardRecord card) => card with
+    {
+        Entries = [.. card.Entries],
+        EntrySources = card.EntrySources.ToDictionary(
+            pair => pair.Key, pair => (IReadOnlyList<string>)[.. pair.Value], StringComparer.Ordinal),
+    };
 }

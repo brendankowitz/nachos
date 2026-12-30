@@ -161,7 +161,7 @@ public sealed class DreamAgentLoop
                 throw CutShort(agent, ChatFinishReason.ContentFilter);
             }
 
-            var toolMessage = await RunRoundAsync(reply, calls, offered, budget, ct).ConfigureAwait(false);
+            var toolMessage = await RunRoundAsync(reply, calls, offered, userContext.Reads, budget, ct).ConfigureAwait(false);
             if (toolMessage is null)
             {
                 break;
@@ -215,6 +215,7 @@ public sealed class DreamAgentLoop
         ChatMessage reply,
         List<FunctionCallContent> calls,
         Dictionary<string, AIFunction> offered,
+        EvidenceCollector reads,
         InputBudget budget,
         CancellationToken ct)
     {
@@ -239,34 +240,47 @@ public sealed class DreamAgentLoop
 
         // ModelInputRendering counts a message as the sum of its parts, so the running charges below sum to exactly the
         // round's count: the reply, the tool message's role and call ids, and each result as sent.
-        var results = new List<AIContent>(planned.Count);
-        foreach (var (call, tool, held) in planned)
+        // What this round's calls read is not shown to the model until the round's message reaches it, so it counts for none
+        // of them: a deletion cannot rest on a read made in the same reply. The rows of a round
+        // that throws are never sent.
+        reads.BeginRound();
+        try
         {
-            var result = held;
-            if (tool is not null && budget.ToolResultCut)
+            var results = new List<AIContent>(planned.Count);
+            foreach (var (call, tool, held) in planned)
             {
-                // No longer than what the call was held at.
-                result = BoundDialecticTool.NotRunResult;
-                budget.Refund(_tokenCounter.Count(held, ct) - _tokenCounter.Count(result, ct));
-            }
-            else if (tool is not null)
-            {
-                budget.Refund(_tokenCounter.Count(held, ct));
-                result = ModelInputRendering.ResultJson(
-                    await tool.InvokeAsync(new AIFunctionArguments(call.Arguments), ct).ConfigureAwait(false));
-                // A read tool charged its normal result on its exact text; an error, or any other tool's result, is charged here.
-                var charged = tool is BoundDialecticTool && !IsError(result);
-                if (!charged && !budget.TryCharge(_tokenCounter.Count(result, ct)))
+                var result = held;
+                if (tool is not null && budget.ToolResultCut)
                 {
-                    throw new DreamSpecialistException(
-                        $"The {call.Name} result did not fit Dream:MaxInputTokens after the tool ran.", reason: null);
+                    // No longer than what the call was held at.
+                    result = BoundDialecticTool.NotRunResult;
+                    budget.Refund(_tokenCounter.Count(held, ct) - _tokenCounter.Count(result, ct));
                 }
+                else if (tool is not null)
+                {
+                    budget.Refund(_tokenCounter.Count(held, ct));
+                    result = ModelInputRendering.ResultJson(
+                        await tool.InvokeAsync(new AIFunctionArguments(call.Arguments), ct).ConfigureAwait(false));
+                    // A read tool charged its normal result on its exact text; an error, or any other tool's result, is charged here.
+                    var charged = tool is BoundDialecticTool && !IsError(result);
+                    if (!charged && !budget.TryCharge(_tokenCounter.Count(result, ct)))
+                    {
+                        throw new DreamSpecialistException(
+                            $"The {call.Name} result did not fit Dream:MaxInputTokens after the tool ran.", reason: null);
+                    }
+                }
+
+                results.Add(new FunctionResultContent(call.CallId, result));
             }
 
-            results.Add(new FunctionResultContent(call.CallId, result));
+            reads.CommitRound();
+            return new ChatMessage(ChatRole.Tool, results);
         }
-
-        return new ChatMessage(ChatRole.Tool, results);
+        catch
+        {
+            reads.DiscardRound();
+            throw;
+        }
     }
 
     /// <summary>The response's last assistant message, keeping only the content kinds the budget measures.</summary>
