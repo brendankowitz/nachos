@@ -84,9 +84,9 @@ public sealed class McpLongResultTests
     [InlineData("conclusion_get", false)]
     [InlineData("session_create", true)]
     [InlineData("peer_create", true)]
-    public async Task AnIdThatIsTooLong_GivesAnErrorInsteadOfTheResult(string name, bool changes)
+    public async Task AnIdThatIsOneCharacterTooLong_GivesAnErrorInsteadOfTheResult(string name, bool changes)
     {
-        var id = new string('x', 3_000_000);
+        var id = "x";
         using var host = McpHost.Create();
         host.AnswerToolsWith(() => name switch
         {
@@ -98,16 +98,59 @@ public sealed class McpLongResultTests
         var tool = host.Tools().Single(tool => tool.ProtocolTool.Name == name);
         await using var mcp = await host.Connect(AuthHost.Key("admin"));
 
-        var result = await mcp.CallToolAsync(name, McpHost.Required(tool, Ids).ToDictionary(a => a.Key, a => (object?)a.Value));
+        id = new string('x', id.Length + ToolResult.MaxCharacters - Text(await Call()).Length);
+        var whole = await Call();
+        whole.IsError.ShouldNotBe(true);
+        Text(whole).Length.ShouldBe(ToolResult.MaxCharacters);
+        Text(whole).ShouldContain($"\"{id}\"");
+        whole.StructuredContent!.Value.TryGetProperty("truncated", out _).ShouldBeFalse();
 
+        id += "x";
+        var result = await Call();
         result.IsError.ShouldBe(true);
-        result.Content.ShouldHaveSingleItem().ShouldBeOfType<TextContentBlock>().Text.Length.ShouldBeLessThan(2_000);
+        Text(result).Length.ShouldBeLessThan(2_000);
         var error = result.StructuredContent!.Value;
         error.GetProperty("code").GetString().ShouldBe("too_large");
         var detail = error.GetProperty("detail").GetString()!;
         detail.ShouldStartWith("The answer is too large.");
         detail.Contains("The change may have been made", StringComparison.Ordinal).ShouldBe(changes, detail);
+
+        async Task<CallToolResult> Call() =>
+            await mcp.CallToolAsync(name, McpHost.Required(tool, Ids).ToDictionary(a => a.Key, a => (object?)a.Value));
     }
+
+    // Without a part to shorten, a result that is over the limit gets longer still, by the member that says so. With one, the
+    // longest id that fits fills the result to the last character.
+    [Fact]
+    public void NextToAPartThatIsShortened_AnIdMayFillTheResultExactly()
+    {
+        int fits = 1, over = ToolResult.MaxCharacters;
+        while (over - fits > 1)
+        {
+            var length = (fits + over) / 2;
+            if (Result(length) is null) over = length;
+            else fits = length;
+        }
+
+        var result = Result(fits).ShouldNotBeNull();
+        Text(result).Length.ShouldBe(ToolResult.MaxCharacters);
+        result.StructuredContent!.Value.GetProperty("id").GetString()!.Length.ShouldBe(fits);
+        result.StructuredContent!.Value.GetProperty("cut").GetRawText().ShouldBe("""{"content":"chars"}""");
+
+        static CallToolResult? Result(int length)
+        {
+            try
+            {
+                return ToolResult.Success(new() { ["id"] = new string('x', length), ["content"] = new string('y', 100_000) }, "content");
+            }
+            catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded)
+            {
+                return null;
+            }
+        }
+    }
+
+    private static string Text(CallToolResult result) => result.Content.ShouldHaveSingleItem().ShouldBeOfType<TextContentBlock>().Text;
 
     [Theory]
     [MemberData(nameof(Shapes))]
