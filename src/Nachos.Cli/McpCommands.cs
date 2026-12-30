@@ -30,8 +30,8 @@ internal static class McpCommands
     private const int MaxCalls = 4;
 
     /// <summary>
-    /// Bounds a call as a whole, and each of its attempts: a slow request is waited for, not made again. Long, because a chat runs
-    /// a model; the client can cancel a call sooner.
+    /// Bounds a call as a whole, however many requests it makes. Long, because a chat runs a model; the client can cancel a call
+    /// sooner.
     /// </summary>
     private static readonly TimeSpan CallTimeout = TimeSpan.FromMinutes(10);
 
@@ -139,8 +139,9 @@ internal static class McpCommands
     internal static IMcpServerBuilder AddServer(IServiceCollection services, Uri address, string? key, Action<NachosMcpOptions> switches, TimeSpan callTimeout)
     {
         var places = new SemaphoreSlim(MaxCalls);
-        services.AddNachosClient(options => (options.BaseAddress, options.ApiKey, options.AttemptTimeout) = (address, key, callTimeout))
-            .ConfigureHttpClient(http => http.Timeout = callTimeout)
+        services.AddNachosClient(options => (options.BaseAddress, options.ApiKey, options.AttemptTimeout) = (address, key, Timeout.InfiniteTimeSpan))
+            // The limit of the call, below, is the only one: a slow request is waited for, not made again.
+            .ConfigureHttpClient(http => http.Timeout = Timeout.InfiniteTimeSpan)
             .UseSocketsHttpHandler((handler, _) =>
             {
                 // A proxy that the environment names is for other machines.
@@ -161,7 +162,18 @@ internal static class McpCommands
             await places.WaitAsync(cancellationToken);
             try
             {
-                return await next(request, cancellationToken);
+                using var limit = new CancellationTokenSource(callTimeout, request.Services!.GetRequiredService<TimeProvider>());
+                using var either = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
+                try
+                {
+                    return await next(request, either.Token);
+                }
+                catch (OperationCanceledException ended) when (limit.IsCancellationRequested)
+                {
+                    // As HttpClient reports a limit of its own. If the client has cancelled the call too, that is what counts
+                    // further out, where its token is looked at first.
+                    throw new OperationCanceledException("The call took too long.", new TimeoutException(null, ended));
+                }
             }
             finally
             {

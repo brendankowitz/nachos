@@ -86,9 +86,11 @@ public sealed class McpCallTests
             return new(provider, serving, stop, client, log);
         }
 
-        internal async Task<JsonElement> ListPeers(string workspace, CancellationToken ct = default)
+        internal Task<JsonElement> ListPeers(string workspace, CancellationToken ct = default) => Call("peer_list", new() { ["workspace_id"] = workspace }, ct);
+
+        internal async Task<JsonElement> Call(string tool, Dictionary<string, object?> arguments, CancellationToken ct = default)
         {
-            var result = await client.CallToolAsync("peer_list", new Dictionary<string, object?> { ["workspace_id"] = workspace }, cancellationToken: ct).AsTask().WaitAsync(Limit, ct);
+            var result = await client.CallToolAsync(tool, arguments, cancellationToken: ct).AsTask().WaitAsync(Limit, ct);
             return result.StructuredContent!.Value;
         }
 
@@ -102,7 +104,9 @@ public sealed class McpCallTests
         }
     }
 
-    private static HttpResponseMessage Page() => new(HttpStatusCode.OK) { Content = new StringContent(NoPeers, Encoding.UTF8, "application/json") };
+    private static HttpResponseMessage Page() => Json(NoPeers);
+
+    private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
     // On this clock the client's own limit for an attempt, 30 seconds, is 0.3, and that of a call is 6.
     [Fact]
@@ -364,6 +368,75 @@ public sealed class McpCallTests
 
         var answer = await waiting;
         answer.TryGetProperty("total", out _).ShouldBeTrue(answer.ToString());
+    }
+
+    // Each request is well within the limit, all four together are not.
+    [Fact]
+    public async Task TheLimitOfACall_IsForAllItsRequestsTogether()
+    {
+        using var api = new Api(async (number, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(0.8), ct);
+            return number < 4 ? Page() : Json("""{"total_work_units":0,"completed_work_units":0,"in_progress_work_units":0,"pending_work_units":0}""");
+        });
+        await using var session = await Session.Open(api, TimeSpan.FromSeconds(2));
+
+        var answer = await session.Call("workspace_inspect", new() { ["workspace_id"] = "A" });
+
+        answer.GetRawText().ShouldBe("""{"code":"unavailable","detail":"The answer did not come in time. Try again later."}""");
+        session.Log.ShouldAllBe(line => line.StartsWith("Information: ", StringComparison.Ordinal));
+    }
+
+    // The limit is 1 second on this clock.
+    [Fact]
+    public async Task ACallThatChangesSomething_AndEndsAtItsLimit_SaysThatTheChangeMayHaveBeenMade()
+    {
+        using var api = new Api(async (_, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return Page();
+        });
+        await using var session = await Session.Open(api, TimeSpan.FromSeconds(100), new FastClock());
+
+        var answer = await session.Call("message_add", new()
+        {
+            ["workspace_id"] = "A", ["session_id"] = "s1", ["messages"] = new[] { new { peer_id = "p1", content = "x" } },
+        });
+
+        answer.GetProperty("code").GetString().ShouldBe("unavailable");
+        answer.GetProperty("detail").GetString()!.ShouldStartWith(
+            "The answer did not come in time. The change may have been made all the same. message_list with reverse set to true shows the newest messages.");
+        api.Requests.ShouldHaveSingleItem();
+        session.Log.ShouldAllBe(line => line.StartsWith("Information: ", StringComparison.Ordinal));
+    }
+
+    // The request ends only after both, so neither can be seen first by chance.
+    [Fact]
+    public async Task ACallThatTheClientCancelsJustBeforeItsLimit_IsCancelled()
+    {
+        var limit = TimeSpan.FromSeconds(1);
+        using var cancelled = new SemaphoreSlim(0);
+        var end = new TaskCompletionSource();
+        using var api = new Api(async (_, ct) =>
+        {
+            await using var told = ct.Register(() => cancelled.Release());
+            await end.Task;
+            ct.ThrowIfCancellationRequested();
+            return Page();
+        });
+        await using var session = await Session.Open(api, limit);
+        using var withdrawn = new CancellationTokenSource();
+        var call = session.ListPeers("A", withdrawn.Token);
+        (await api.Arrived.WaitAsync(Limit)).ShouldBeTrue();
+
+        await withdrawn.CancelAsync();
+        (await cancelled.WaitAsync(Limit)).ShouldBeTrue();
+        await Task.Delay(limit * 1.5);
+        end.SetResult();
+
+        await Should.ThrowAsync<OperationCanceledException>(() => call);
+        await session.Withdrawn(1);
+        session.Log.ShouldAllBe(line => line.StartsWith("Information: ", StringComparison.Ordinal));
     }
 
     [Fact]
