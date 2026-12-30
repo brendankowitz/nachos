@@ -22,7 +22,8 @@ namespace Nachos.Core.Memory;
 public sealed partial class ConclusionService(
     IMemoryStore store,
     ILogger<ConclusionService>? logger = null,
-    IEmbeddingGenerator<string, Embedding<float>>? embeddings = null)
+    IEmbeddingGenerator<string, Embedding<float>>? embeddings = null,
+    MessageChunker? chunker = null)
 {
     private readonly ILogger _logger = logger ?? NullLogger<ConclusionService>.Instance;
 
@@ -57,7 +58,8 @@ public sealed partial class ConclusionService(
 
     /// <summary>
     /// The <paramref name="topK"/> visible conclusions nearest to <paramref name="query"/>, nearest first, none farther
-    /// than <paramref name="maxDistance"/> when it is set.
+    /// than <paramref name="maxDistance"/> when it is set. A long query is embedded as its first chunk alone, and a blank
+    /// one finds nothing and embeds nothing.
     /// </summary>
     public async Task<IReadOnlyList<ConclusionRecord>> QueryAsync(
         string workspaceName,
@@ -69,7 +71,15 @@ public sealed partial class ConclusionService(
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(policy);
-        var vector = await QueryEmbedding.EmbedAsync(embeddings, query, ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            // No rows, but a workspace that does not exist is still said to be missing.
+            _ = await store.Workspaces.GetAsync(workspaceName, ct).ConfigureAwait(false)
+                ?? throw new NotFoundException($"Workspace '{workspaceName}' not found.");
+            return [];
+        }
+
+        var vector = await QueryEmbedding.EmbedAsync(embeddings, chunker?.FirstChunk(query, ct) ?? query, ct).ConfigureAwait(false);
         var matches = await store.Conclusions.QueryAsync(workspaceName, vector, topK, maxDistance, policy.Restrict(filter), ct)
             .ConfigureAwait(false);
         return [.. matches.Select(m => m.Conclusion).Where(policy.Allows)];
@@ -131,7 +141,9 @@ public sealed partial class ConclusionService(
 
     private async Task TryEmbedAsync(string workspaceName, IReadOnlyList<ConclusionRecord> created, CancellationToken ct)
     {
-        if (embeddings is null)
+        // While the gate is closed the rows stay pending for the reconciler: waiting here, with them committed, would
+        // invite a retry that creates them again.
+        if (embeddings is null || embeddings.GetService<GatedEmbeddingGenerator>() is { IsOpen: false })
         {
             return;
         }
@@ -156,12 +168,12 @@ public sealed partial class ConclusionService(
         {
             // The conclusions are committed; failing the request now would invite a duplicating retry. A provider
             // timeout surfaces as a TaskCanceledException, so only the caller's own cancellation propagates.
-            LogEmbeddingDeferred(_logger, ex, created.Count);
+            LogEmbeddingDeferred(_logger, created.Count, FailureTypes.Of(ex), FailureTypes.StatusOf(ex), FailureTypes.FramesOf(ex));
         }
     }
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding {Count} created conclusions failed; the reconciler will embed them.")]
-    private static partial void LogEmbeddingDeferred(ILogger logger, Exception exception, int count);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding {Count} created conclusions failed; the reconciler will embed them. Failure: {Failure}; provider status: {Status}.\n{Frames}")]
+    private static partial void LogEmbeddingDeferred(ILogger logger, int count, string failure, string status, string frames);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The embedding generator returned unusable vectors for {Count} created conclusions (expected {Dimensions} dimensions each); the reconciler will retry them.")]
     private static partial void LogUnusableEmbeddings(ILogger logger, int count, int dimensions);

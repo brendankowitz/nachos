@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
+using Nachos.Core.Llm;
 using Nachos.Core.Memory;
 
 namespace Nachos.Core.Dreaming;
@@ -80,7 +81,8 @@ public sealed partial class OmniDream : IDreamRun
             }
             catch (DreamSpecialistException ex)
             {
-                LogSpecialistFailed(ex, phase, request.WorkspaceName, request.ObserverName, request.ObservedName);
+                LogSpecialistFailed(
+                    phase, request.WorkspaceName, request.ObserverName, request.ObservedName, FailureTypes.Describe(ex));
                 failures.Add(ex);
                 reasons.Add(phase == DreamPhase.Deduction ? DreamPartialReason.DeductionFailed : DreamPartialReason.InductionFailed);
                 if (ex.Reason is { } reason)
@@ -138,6 +140,7 @@ public sealed partial class OmniDream : IDreamRun
     [LoggerMessage(Level = LogLevel.Warning, Message = "The {Phase} specialist of the omni dream of {Workspace} ({Observer}, {Observed}) ran out of Dream:MaxInputTokens before it was done.")]
     private partial void LogInputExhausted(DreamPhase phase, string workspace, string observer, string observed);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "The {Phase} specialist of the omni dream of {Workspace} ({Observer}, {Observed}) failed; its phase commits nothing.")]
-    private partial void LogSpecialistFailed(Exception exception, DreamPhase phase, string workspace, string observer, string observed);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The {Phase} specialist of the omni dream of {Workspace} ({Observer}, {Observed}) failed; its phase commits nothing. Failure: {Failure}")]
+    private partial void LogSpecialistFailed(
+        DreamPhase phase, string workspace, string observer, string observed, string failure);
 }

@@ -33,7 +33,7 @@ public sealed class HybridSearchService(
 
     /// <summary>
     /// The <paramref name="limit"/> best visible messages of <paramref name="request"/> for <paramref name="query"/>. A
-    /// blank query finds nothing and calls nothing. A query with no word (<see cref="LexicalQuery.Terms"/>) skips lexical
+    /// blank query finds nothing and reads only that the workspace exists. A query with no word (<see cref="LexicalQuery.Terms"/>) skips lexical
     /// retrieval. Lexical retrieval reads the whole query; vector retrieval embeds only its first chunk when there is a
     /// chunker.
     /// </summary>
@@ -46,15 +46,18 @@ public sealed class HybridSearchService(
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        if (string.IsNullOrWhiteSpace(query))
+        var terms = LexicalQuery.Terms(query);
+        if (string.IsNullOrWhiteSpace(query) || (terms.Count == 0 && embeddings is null))
         {
+            // Nothing to retrieve by: no rows, but a workspace that does not exist is still said to be missing.
+            _ = await store.Workspaces.GetAsync(request.WorkspaceName, ct).ConfigureAwait(false)
+                ?? throw new NotFoundException($"Workspace '{request.WorkspaceName}' not found.");
             return [];
         }
 
         var visible = request with { Filter = policy.RestrictMessages(request.Filter) };
         var take = CandidatesPerResult * limit;
         var vectorCap = request.Scope is MessageSearchScope.Workspace ? options.Value.Search.MaxVectorCandidates : null;
-        var terms = LexicalQuery.Terms(query);
         var vector = VectorAsync();
         var lexical = terms.Count == 0
             ? Task.FromResult<IReadOnlyList<MessageHit>>([])
@@ -71,7 +74,7 @@ public sealed class HybridSearchService(
                 return [];
             }
 
-            var text = chunker is null ? query : chunker.Chunk(query)[0];
+            var text = chunker?.FirstChunk(query, ct) ?? query;
             var embedded = await QueryEmbedding.EmbedAsync(embeddings, text, ct).ConfigureAwait(false);
             return await store.Search.VectorAsync(visible, embedded, take, vectorCap, ct)
                 .ConfigureAwait(false);

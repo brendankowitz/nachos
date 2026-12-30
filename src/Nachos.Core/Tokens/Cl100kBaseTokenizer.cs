@@ -1,13 +1,22 @@
+using System.Buffers;
 using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.ML.Tokenizers;
+using Nachos.Core.Tokens.O200k;
 
 namespace Nachos.Core.Tokens;
 
 /// <summary>The <c>cl100k_base</c> tokenizer of OpenAI's text-embedding-3 and ada-002 models, for sizing message chunks.</summary>
-internal static class Cl100kBaseTokenizer
+/// <remarks>
+/// It gives the ids and offsets of <see cref="TiktokenTokenizer"/> over the same pattern and vocabulary, but merges each
+/// piece with <see cref="BytePairMerger"/>: the package's merge takes time that grows with the square of a piece's
+/// length, and a piece, such as a run of one letter, can be as long as the text. A token that holds part of a character
+/// has the whole character in its offset.
+/// </remarks>
+internal sealed class Cl100kBaseTokenizer : Tokenizer
 {
     // Pattern and vocabulary provenance: THIRD-PARTY-NOTICES.md.
     private const string Pattern =
@@ -15,20 +24,41 @@ internal static class Cl100kBaseTokenizer
 
     private const string VocabularyResource = "cl100k_base.tiktoken.deflate";
     private const string VocabularySha256 = "05DD7477A7FEEDA8B71EB826B7E4C702E5DF6F44C35D6CE4D1EF3F7BFC8A0F36";
+    private const int VocabularySize = 100_256;
 
-    private static readonly Lazy<TiktokenTokenizer> Shared = new(Create);
+    private static readonly Lazy<Cl100kBaseTokenizer> Shared = new(Create);
 
-    public static TiktokenTokenizer Instance => Shared.Value;
+    private readonly Regex _pieces;
+    private readonly RankTable _ranks;
+    // Only Decode needs the package's tokenizer, which holds the vocabulary a second time; nothing in Nachos decodes.
+    private readonly Lazy<TiktokenTokenizer> _decoder;
 
-    private static TiktokenTokenizer Create()
+    private Cl100kBaseTokenizer(Regex pieces, RankTable ranks) =>
+        (_pieces, _ranks, _decoder) = (pieces, ranks, new(() => CreateDecoder(pieces)));
+
+    public static Cl100kBaseTokenizer Instance => Shared.Value;
+
+    private static Cl100kBaseTokenizer Create()
     {
-        using var resource = Assembly.Load("Microsoft.ML.Tokenizers.Data.Cl100kBase")
-            .GetManifestResourceStream(VocabularyResource);
+        using var resource = OpenVocabulary();
         return Create(resource);
     }
 
+    private static Stream? OpenVocabulary() =>
+        Assembly.Load("Microsoft.ML.Tokenizers.Data.Cl100kBase").GetManifestResourceStream(VocabularyResource);
+
+    private static TiktokenTokenizer CreateDecoder(Regex pieces)
+    {
+        // The bytes were checked when this tokenizer was made.
+        using var resource = OpenVocabulary()!;
+        using var vocabulary = new DeflateStream(resource, CompressionMode.Decompress);
+        // No special tokens: message text such as "<|endoftext|>" is ordinary text to size, not a control token.
+        return TiktokenTokenizer.Create(
+            vocabulary, new RegexPreTokenizer(pieces, specialTokens: null), normalizer: null, specialTokens: null);
+    }
+
     // The caller owns the compressed stream, positioned at its start; the tokenizer retains no stream.
-    internal static TiktokenTokenizer Create(Stream? resource)
+    internal static Cl100kBaseTokenizer Create(Stream? resource)
     {
         // The embedded resource name/format is not a public contract; reject changed bytes, never fall back.
         if (resource is null)
@@ -43,8 +73,148 @@ internal static class Cl100kBaseTokenizer
 
         resource.Position = 0;
         using var vocabulary = new DeflateStream(resource, CompressionMode.Decompress, leaveOpen: true);
-        // No special tokens: message text such as "<|endoftext|>" is ordinary text to size, not a control token.
-        var preTokenizer = new RegexPreTokenizer(new Regex(Pattern, RegexOptions.CultureInvariant), specialTokens: null);
-        return TiktokenTokenizer.Create(vocabulary, preTokenizer, normalizer: null, specialTokens: null);
+        return new Cl100kBaseTokenizer(
+            new Regex(Pattern, RegexOptions.CultureInvariant), RankTable.Load(vocabulary, VocabularySize));
+    }
+
+    // Tokenizer's own members take no cancellation token; the work these are given does, and is looked at between and
+    // inside pieces.
+    internal int Count(ReadOnlySpan<char> text, TokenizerWork work) =>
+        Encode(text, considerPreTokenization: true, tokens: null, work);
+
+    internal IReadOnlyList<EncodedToken> Tokens(string text, TokenizerWork work)
+    {
+        var tokens = new List<EncodedToken>();
+        Encode(text, considerPreTokenization: true, tokens, work);
+        return tokens;
+    }
+
+    protected override EncodeResults<EncodedToken> EncodeToTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings)
+    {
+        var source = text is null ? textSpan : text.AsSpan();
+        var tokens = new List<EncodedToken>();
+        Encode(source, settings.ConsiderPreTokenization, tokens, new TokenizerWork());
+        return new EncodeResults<EncodedToken> { Tokens = tokens, NormalizedText = null, CharsConsumed = source.Length };
+    }
+
+    protected override int CountTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings) =>
+        Encode(text is null ? textSpan : text.AsSpan(), settings.ConsiderPreTokenization, tokens: null, new TokenizerWork());
+
+    // The longest run of tokens, from one end, that is within the limit and splits no character. The package also answers
+    // with a cut inside a character in some texts; the chunker asks only for the count of a whole text.
+    protected override int GetIndexByTokenCount(
+        string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings, bool fromEnd, out string? normalizedText,
+        out int tokenCount)
+    {
+        var source = text is null ? textSpan : text.AsSpan();
+        var tokens = new List<EncodedToken>();
+        Encode(source, settings.ConsiderPreTokenization, tokens, new TokenizerWork());
+        normalizedText = null;
+        var index = fromEnd ? source.Length : 0;
+        tokenCount = 0;
+        for (var taken = 1; taken <= Math.Min(settings.MaxTokenCount, tokens.Count); taken++)
+        {
+            var at = fromEnd ? tokens.Count - taken : taken - 1;
+            var neighbour = fromEnd ? at - 1 : at + 1;
+            var offset = tokens[at].Offset;
+            var splits = neighbour >= 0 && neighbour < tokens.Count && (fromEnd
+                ? tokens[neighbour].Offset.End.Value > offset.Start.Value
+                : tokens[neighbour].Offset.Start.Value < offset.End.Value);
+            if (!splits)
+            {
+                (index, tokenCount) = (fromEnd ? offset.Start.Value : offset.End.Value, taken);
+            }
+        }
+
+        return index;
+    }
+
+    public override OperationStatus Decode(IEnumerable<int> ids, Span<char> destination, out int idsConsumed, out int charsWritten) =>
+        _decoder.Value.Decode(ids, destination, out idsConsumed, out charsWritten);
+
+    /// <summary>The number of tokens of <paramref name="text"/>; they are added to <paramref name="tokens"/> when given.</summary>
+    private int Encode(ReadOnlySpan<char> text, bool considerPreTokenization, List<EncodedToken>? tokens, TokenizerWork work)
+    {
+        work.ThrowIfCancelled();
+        var merger = new BytePairMerger(_ranks, work);
+        if (!considerPreTokenization)
+        {
+            return text.IsEmpty ? 0 : EncodePiece(text, 0, merger, tokens);
+        }
+
+        var count = 0;
+        foreach (var piece in _pieces.EnumerateMatches(text))
+        {
+            work.Step();
+            count += EncodePiece(text.Slice(piece.Index, piece.Length), piece.Index, merger, tokens);
+        }
+
+        return count;
+    }
+
+    private int EncodePiece(ReadOnlySpan<char> piece, int start, BytePairMerger merger, List<EncodedToken>? tokens)
+    {
+        var bytes = ArrayPool<byte>.Shared.Rent(piece.Length * 3);
+        // For each byte, the first and the last-but-one index of the character it belongs to.
+        var from = tokens is null ? null : ArrayPool<int>.Shared.Rent(piece.Length * 3);
+        var to = tokens is null ? null : ArrayPool<int>.Shared.Rent(piece.Length * 3);
+        try
+        {
+            var length = 0;
+            for (var i = 0; i < piece.Length;)
+            {
+                int written;
+                if (Rune.DecodeFromUtf16(piece[i..], out var rune, out var chars) == OperationStatus.Done)
+                {
+                    written = rune.EncodeToUtf8(bytes.AsSpan(length));
+                }
+                else
+                {
+                    // A lone surrogate keeps its own three bytes, as the package encodes it.
+                    chars = 1;
+                    var half = piece[i];
+                    bytes[length] = (byte)(0xE0 | (half >> 12));
+                    bytes[length + 1] = (byte)(0x80 | ((half >> 6) & 0x3F));
+                    bytes[length + 2] = (byte)(0x80 | (half & 0x3F));
+                    written = 3;
+                }
+
+                if (from is not null)
+                {
+                    from.AsSpan(length, written).Fill(start + i);
+                    to!.AsSpan(length, written).Fill(start + i + chars);
+                }
+
+                length += written;
+                i += chars;
+            }
+
+            if (tokens is null)
+            {
+                return merger.Encode(bytes.AsSpan(0, length), ids: null);
+            }
+
+            var ids = new List<int>();
+            var count = merger.Encode(bytes.AsSpan(0, length), ids);
+            var at = 0;
+            foreach (var id in ids)
+            {
+                var end = at + _ranks.Length(id);
+                var range = new Range(from![at], to![end - 1]);
+                tokens.Add(new EncodedToken(id, piece[(range.Start.Value - start)..(range.End.Value - start)].ToString(), range));
+                at = end;
+            }
+
+            return count;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(bytes);
+            if (from is not null)
+            {
+                ArrayPool<int>.Shared.Return(from);
+                ArrayPool<int>.Shared.Return(to!);
+            }
+        }
     }
 }

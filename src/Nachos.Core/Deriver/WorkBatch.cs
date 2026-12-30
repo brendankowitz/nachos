@@ -1,5 +1,6 @@
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Work;
+using Nachos.Core.Llm;
 
 namespace Nachos.Core.Deriver;
 
@@ -29,6 +30,9 @@ internal sealed class WorkBatch
 
     /// <summary>The snapshot taken for <paramref name="messageId"/>, which must be a message of the batch.</summary>
     public RepresentationWork WorkOf(string messageId) => _work[messageId];
+
+    /// <summary>Whether <paramref name="observer"/> is in the snapshot of <paramref name="messageId"/>, a message of the batch.</summary>
+    public bool IsObserver(string observer, string messageId) => WorkOf(messageId).Observers.Contains(observer, StringComparer.Ordinal);
 
     /// <summary>Changes that only complete the batch's items.</summary>
     public DerivationChanges Nothing() => new(WorkspaceName, [], [], []);
@@ -70,8 +74,10 @@ internal sealed class WorkBatch
             }
             catch (FormatException ex)
             {
-                throw new InvalidOperationException(
-                    $"Representation work item {item.Id} of unit '{item.WorkUnitKey}' has an unreadable payload: {ex.Message}", ex);
+                throw FailureReasons.With(
+                    new InvalidOperationException(
+                        $"Representation work item {item.Id} of unit '{item.WorkUnitKey}' has an unreadable payload: {ex.Message}", ex),
+                    FailureReasons.MalformedWorkItem);
             }
 
             if (!work.TryAdd(messageId, snapshot))
@@ -86,5 +92,7 @@ internal sealed class WorkBatch
     }
 
     private static InvalidOperationException Malformed(WorkItemRecord item, string problem) =>
-        new($"Representation work item {item.Id} of unit '{item.WorkUnitKey}' {problem}.");
+        FailureReasons.With(
+            new InvalidOperationException($"Representation work item {item.Id} of unit '{item.WorkUnitKey}' {problem}."),
+            FailureReasons.MalformedWorkItem);
 }

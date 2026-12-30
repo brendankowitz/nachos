@@ -922,6 +922,7 @@ public sealed partial class SqlMembershipWindowTests(SqlServerFixture fixture)
                 ("[dbo].[CK_SessionPeerWindows_FromSeq]", "SqlCheckConstraint"),
                 ("[dbo].[CK_SessionPeerWindows_Range]", "SqlCheckConstraint"),
                 ("[dbo].[Collections].[IX_Collections_DreamDue]", "SqlIndex"),
+                ("[dbo].[FencingTokens]", "SqlTable"),
                 ("[dbo].[FK_SessionPeerWindows_SessionPeers]", "SqlForeignKeyConstraint"),
                 ("[dbo].[SessionPeerWindows].[UX_SessionPeerWindows_Open]", "SqlIndex"),
                 ("[dbo].[SessionPeerWindows]", "SqlTable"),

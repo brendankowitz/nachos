@@ -34,9 +34,9 @@ namespace Nachos.Core.Worker;
 /// failure that would fail any input ends the step for the tick instead: the service failing (429, 503, a gateway error,
 /// a timeout, a connection error; not 500, which one input can provoke) or a misconfigured generator (401, 403, 404,
 /// vectors of the wrong number or size). Such failures never count. Any other failure counts only when another
-/// embedding of the tick succeeded, or when the service rejected that input (HTTP 400) and then embedded a short fixed
-/// probe text, so a setting that makes every request a 400 cannot fail the whole backlog. During an outage
-/// nothing counts. A conclusion with
+/// embedding of the tick succeeded, or when the service rejected that input (HTTP 400, 413 or 422) or returned a vector with
+/// a NaN or infinite component for it, and then embedded a short fixed probe text, so a setting that makes every request a
+/// 400 cannot fail the whole backlog. During an outage nothing counts. A conclusion with
 /// <see cref="ReconcilerOptions.EmbeddingMaxAttempts"/> counted failures, at most one per tick, is marked failed and
 /// leaves the backlog (until its content is replaced). Failure counts live in memory and restart with the lease holder.
 /// From the <see cref="ReconcilerOptions.FailedEmbeddingTicksBeforeError"/>th consecutive tick in which embeddings
@@ -52,9 +52,6 @@ public sealed partial class ReconcilerService : BackgroundService
 {
     /// <summary>Bounds one tick's embedding work, so the other steps run even under a large backlog.</summary>
     private const int MaxBatchesPerTick = 100;
-
-    /// <summary>Embedded when every input of a tick was rejected, to tell bad inputs from a generator that rejects all.</summary>
-    private const string ProbeText = "embedding health check";
 
     private readonly IMemoryStore _store;
     private readonly TimeProvider _clock;
@@ -221,7 +218,7 @@ public sealed partial class ReconcilerService : BackgroundService
         {
             // The gauges would otherwise keep reporting the last good tick's values while the store is failing.
             _metrics.ClearBacklog();
-            LogTickFailed(ex);
+            LogTickFailed(FailureTypes.Describe(ex));
             return false;
         }
     }
@@ -251,7 +248,7 @@ public sealed partial class ReconcilerService : BackgroundService
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             // Last, and isolated, so one message the chunker or the store rejects cannot stop the purges and gauges.
-            LogBackfillFailed(ex);
+            LogBackfillFailed(FailureTypes.Describe(ex));
             return 0;
         }
     }
@@ -265,7 +262,7 @@ public sealed partial class ReconcilerService : BackgroundService
 
         var messages = await _store.Embeddings.ListUnchunkedMessagesAsync(_options.BackfillBatch, ct).ConfigureAwait(false);
         var chunks = messages
-            .SelectMany(message => _chunker.Chunk(message.Content)
+            .SelectMany(message => _chunker.Chunk(message.Content, ct)
                 .Select((content, index) => new MessageChunk(message.WorkspaceName, message.SessionName, message.PublicId, index, content)))
             .ToList();
         if (chunks.Count > 0)
@@ -322,10 +319,10 @@ public sealed partial class ReconcilerService : BackgroundService
                 break;
             }
 
-            // A batch with failures that saved nothing is worth reading past only if the generator rejected its inputs and
+            // A batch with failures that saved nothing is worth reading past only if they are of its inputs and the generator
             // is shown to work. Otherwise it may be failing everything, and reading on would count the whole backlog.
             if (added.Count > 0 && embedded == before
-                && !(added.All(f => IsRejection(f.Error))
+                && !(added.All(f => IsOfTheInput(f.Error))
                      && (generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false))))
             {
                 break;
@@ -338,14 +335,15 @@ public sealed partial class ReconcilerService : BackgroundService
         failures = failures.DistinctBy(f => FailureKey(f.Pending)).ToList();
 
         // When nothing was embedded, a rejection may be of the request (a setting the model refuses) rather than of the
-        // input, so it counts only once the probe has been embedded: a configuration mistake must not fail the backlog.
-        if (embedded == 0 && failures.Any(f => IsRejection(f.Error)))
+        // input, and a vector that is not finite may be all the model returns, so it counts only once the probe has been
+        // embedded: a configuration mistake must not fail the backlog.
+        if (embedded == 0 && failures.Any(f => IsOfTheInput(f.Error)))
         {
             generatorWorks ??= await ProbeAsync(generator, ct).ConfigureAwait(false);
         }
 
         var counted = failures
-            .Where(f => !IsBatchWide(f.Error, ct) && (embedded > 0 || (IsRejection(f.Error) && generatorWorks == true)))
+            .Where(f => !IsBatchWide(f.Error, ct) && (embedded > 0 || (IsOfTheInput(f.Error) && generatorWorks == true)))
             .ToList();
         if (counted.Count < failures.Count)
         {
@@ -381,21 +379,21 @@ public sealed partial class ReconcilerService : BackgroundService
         var last = failures[^1].Error;
         if (failures.Any(f => ProviderFailure.IsTransient(f.Error, ct)))
         {
-            LogEmbeddingUnavailablePersists(last, _failedEmbeddingTicks);
+            LogEmbeddingUnavailablePersists(_failedEmbeddingTicks, FailureTypes.Describe(last));
         }
         else
         {
-            LogEmbeddingMisconfigured(last, _failedEmbeddingTicks);
+            LogEmbeddingMisconfigured(_failedEmbeddingTicks, FailureTypes.Describe(last));
         }
     }
 
-    /// <summary>Whether the generator embeds <see cref="ProbeText"/>.</summary>
+    /// <summary>Whether <see cref="EmbeddingRequests.ProbeAsync"/> finds that the generator works.</summary>
     private static async Task<bool> ProbeAsync(IEmbeddingGenerator<string, Embedding<float>> generator, CancellationToken ct)
     {
         try
         {
-            var probe = await generator.GenerateAsync([ProbeText], cancellationToken: ct).ConfigureAwait(false);
-            return probe.Count == 1 && probe[0].Vector.Length == VectorSpace.Dimensions;
+            await EmbeddingRequests.ProbeAsync(generator, ct).ConfigureAwait(false);
+            return true;
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
@@ -413,34 +411,35 @@ public sealed partial class ReconcilerService : BackgroundService
         IReadOnlyList<ReadOnlyMemory<float>> vectors;
         try
         {
-            vectors = await GenerateAsync(generator, pending, ct).ConfigureAwait(false);
+            vectors = await EmbeddingRequests.GenerateAsync(generator, [.. pending.Select(p => p.Content)], ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             if (pending.Count == 1)
             {
-                LogEmbeddingFailed(ex, pending[0].Kind, pending[0].SourceId);
+                LogEmbeddingFailed(pending[0].Kind, pending[0].SourceId, FailureTypes.Describe(ex));
                 failures.Add((pending[0], ex));
                 return 0;
             }
 
             if (IsBatchWide(ex, ct))
             {
-                LogBatchFailedForAll(ex, pending.Count);
+                LogBatchFailedForAll(pending.Count, FailureTypes.Describe(ex));
                 failures.AddRange(pending.Select(item => (item, ex)));
                 return 0;
             }
 
-            LogBatchFailed(ex, pending.Count);
+            LogBatchFailed(pending.Count, FailureTypes.Describe(ex));
             return await EmbedOneByOneAsync(generator, pending, failures, ct).ConfigureAwait(false);
         }
 
+        var saved = 0;
         for (var i = 0; i < pending.Count; i++)
         {
-            await SaveAsync(pending[i], vectors[i], ct).ConfigureAwait(false);
+            saved += await TrySaveAsync(pending[i], vectors[i], failures, ct).ConfigureAwait(false) ? 1 : 0;
         }
 
-        return pending.Count;
+        return saved;
     }
 
     private async Task<int> EmbedOneByOneAsync(
@@ -455,28 +454,20 @@ public sealed partial class ReconcilerService : BackgroundService
             ReadOnlyMemory<float> vector;
             try
             {
-                vector = (await GenerateAsync(generator, [item], ct).ConfigureAwait(false))[0];
+                vector = (await EmbeddingRequests.GenerateAsync(generator, [item.Content], ct).ConfigureAwait(false))[0];
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                LogEmbeddingFailed(ex, item.Kind, item.SourceId);
+                LogEmbeddingFailed(item.Kind, item.SourceId, FailureTypes.Describe(ex));
                 failures.Add((item, ex));
                 continue;
             }
 
-            await SaveAsync(item, vector, ct).ConfigureAwait(false);
-            embedded++;
+            embedded += await TrySaveAsync(item, vector, failures, ct).ConfigureAwait(false) ? 1 : 0;
         }
 
         return embedded;
     }
-
-    /// <summary>
-    /// True when the service refused this input (HTTP 400, which includes content-filter refusals), as opposed to being
-    /// unavailable.
-    /// </summary>
-    private static bool IsRejection(Exception exception) =>
-        ProviderFailure.StatusOf(exception) == (int)HttpStatusCode.BadRequest;
 
     /// <summary>
     /// True when the failure is not of one input but would fail any: the service failed (a transient failure such as 429,
@@ -491,25 +482,37 @@ public sealed partial class ReconcilerService : BackgroundService
         ProviderFailure.StatusOf(exception) == (int)HttpStatusCode.NotFound ||
         exception is EmbeddingShapeException;
 
-    /// <exception cref="EmbeddingShapeException">The generator returned the wrong number or size of vectors.</exception>
-    private static async Task<IReadOnlyList<ReadOnlyMemory<float>>> GenerateAsync(
-        IEmbeddingGenerator<string, Embedding<float>> generator, IReadOnlyList<PendingEmbedding> pending, CancellationToken ct)
+    /// <summary>
+    /// True when the failure can be of the one input: the provider refused it, or returned a vector for it that is not
+    /// finite. It is, once the generator has embedded another text.
+    /// </summary>
+    private static bool IsOfTheInput(Exception exception) =>
+        ProviderFailure.IsInputRefusal(exception) || exception is EmbeddingNotFiniteException;
+
+    /// <returns>
+    /// False when the vector is not finite; the item is then added to <paramref name="failures"/>. The store's own failures
+    /// are thrown: they are not of the item.
+    /// </returns>
+    private async Task<bool> TrySaveAsync(
+        PendingEmbedding pending,
+        ReadOnlyMemory<float> vector,
+        List<(PendingEmbedding Pending, Exception Error)> failures,
+        CancellationToken ct)
     {
-        var embeddings = await generator.GenerateAsync(pending.Select(p => p.Content), cancellationToken: ct).ConfigureAwait(false);
-        if (embeddings.Count != pending.Count || embeddings.Any(e => e.Vector.Length != VectorSpace.Dimensions))
+        try
         {
-            throw new EmbeddingShapeException(
-                $"The embedding generator returned {embeddings.Count} vectors for {pending.Count} conclusions, or vectors " +
-                $"that are not {VectorSpace.Dimensions} long. Check the Embeddings configuration.");
+            EmbeddingRequests.RequireFinite(vector);
+        }
+        catch (EmbeddingNotFiniteException ex)
+        {
+            LogEmbeddingFailed(pending.Kind, pending.SourceId, FailureTypes.Describe(ex));
+            failures.Add((pending, ex));
+            return false;
         }
 
-        return [.. embeddings.Select(e => e.Vector)];
-    }
-
-    private async Task SaveAsync(PendingEmbedding pending, ReadOnlyMemory<float> vector, CancellationToken ct)
-    {
         await _store.Embeddings.SaveAsync(pending, vector, _embeddingModel, ct).ConfigureAwait(false);
         _embeddingFailures.Remove(FailureKey(pending));
+        return true;
     }
 
     private static (PendingEmbeddingKind Kind, string Workspace, string Source, int Chunk) FailureKey(PendingEmbedding pending) =>
@@ -534,9 +537,6 @@ public sealed partial class ReconcilerService : BackgroundService
 
     private sealed record EmbeddingOutcome(int Embedded, int Failed, int MarkedFailed);
 
-    /// <summary>The generator answered with vectors of the wrong number or size: its configuration, not an input.</summary>
-    private sealed class EmbeddingShapeException(string message) : InvalidOperationException(message);
-
     [LoggerMessage(Level = LogLevel.Warning, Message = "No embedding generator is registered; the reconciler will not embed pending conclusions or message chunks.")]
     private partial void LogNoGenerator();
 
@@ -549,32 +549,32 @@ public sealed partial class ReconcilerService : BackgroundService
     [LoggerMessage(Level = LogLevel.Warning, Message = "Releasing the reconciler lease failed; another replica takes over when it expires.")]
     private partial void LogReleaseFailed(Exception exception);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "A reconciler tick failed; the next one is delayed.")]
-    private partial void LogTickFailed(Exception exception);
+    [LoggerMessage(Level = LogLevel.Error, Message = "A reconciler tick failed; the next one is delayed. Failure: {Failure}")]
+    private partial void LogTickFailed(string failure);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "{Failures} embedding failures this tick are not counted towards marking items failed: they would fail any input (the service is down or the generator misconfigured), or nothing was embedded.")]
     private partial void LogServiceUnavailable(int failures);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Embedding has failed with nothing embedded for {Ticks} reconciler ticks in a row, with transient failures; the embedding service has been unavailable or throttling. Check its health and quota; persistent throttling (429) can also mean Reconciler:EmbeddingBatchSize is too large for the deployment's rate limit.")]
-    private partial void LogEmbeddingUnavailablePersists(Exception exception, int ticks);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Embedding has failed with nothing embedded for {Ticks} reconciler ticks in a row, with transient failures; the embedding service has been unavailable or throttling. Check its health and quota; persistent throttling (429) can also mean Reconciler:EmbeddingBatchSize is too large for the deployment's rate limit. Failure: {Failure}")]
+    private partial void LogEmbeddingUnavailablePersists(int ticks, string failure);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Embedding has failed with nothing embedded for {Ticks} reconciler ticks in a row, and not transiently: likely a misconfiguration. Check the Embeddings endpoint, deployment, dimensions and role assignment.")]
-    private partial void LogEmbeddingMisconfigured(Exception exception, int ticks);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Embedding has failed with nothing embedded for {Ticks} reconciler ticks in a row, and not transiently: likely a misconfiguration. Check the Embeddings endpoint, deployment, dimensions and role assignment. Failure: {Failure}")]
+    private partial void LogEmbeddingMisconfigured(int ticks, string failure);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding a batch of {Count} items failed; embedding them one by one.")]
-    private partial void LogBatchFailed(Exception exception, int count);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding a batch of {Count} items failed; embedding them one by one. Failure: {Failure}")]
+    private partial void LogBatchFailed(int count, string failure);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding a batch of {Count} items failed in a way that would fail any input (the service is throttled or unavailable, or the generator is misconfigured); retrying them next tick, not one by one.")]
-    private partial void LogBatchFailedForAll(Exception exception, int count);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding a batch of {Count} items failed in a way that would fail any input (the service is throttled or unavailable, or the generator is misconfigured); retrying them next tick, not one by one. Failure: {Failure}")]
+    private partial void LogBatchFailedForAll(int count, string failure);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding {Kind} {SourceId} failed.")]
-    private partial void LogEmbeddingFailed(Exception exception, PendingEmbeddingKind kind, string sourceId);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Embedding {Kind} {SourceId} failed. Failure: {Failure}")]
+    private partial void LogEmbeddingFailed(PendingEmbeddingKind kind, string sourceId, string failure);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "{Kind} {SourceId} in workspace {WorkspaceName} failed to embed {Failures} times; marked failed, it is invisible to semantic reads until its content changes.")]
     private partial void LogMarkedFailed(PendingEmbeddingKind kind, string sourceId, string workspaceName, int failures);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Chunking unchunked messages failed; the other reconciler steps ran, and the backfill is retried next tick.")]
-    private partial void LogBackfillFailed(Exception exception);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Chunking unchunked messages failed; the other reconciler steps ran, and the backfill is retried next tick. Failure: {Failure}")]
+    private partial void LogBackfillFailed(string failure);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Reconciler tick: embedded {Embedded}, {Failed} embedding failures ({MarkedFailed} marked failed), chunked {Backfilled} unchunked messages, purged {Tombstones} tombstones, pruned {Items} work items and {Idempotency} idempotency records.")]
     private partial void LogTick(int embedded, int failed, int markedFailed, int backfilled, int tombstones, int items, int idempotency);

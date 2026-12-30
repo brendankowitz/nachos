@@ -1,5 +1,8 @@
 using Microsoft.ML.Tokenizers;
 using Nachos.Core.Llm;
+using Nachos.Core.Tokens;
+using Nachos.Core.Tokens.O200k;
+using Nachos.Core.Validation;
 
 namespace Nachos.Core.Memory;
 
@@ -15,6 +18,9 @@ public sealed class MessageChunker
     private readonly Tokenizer _tokenizer;
     private readonly int _chunkTokens;
     private readonly int _stepTokens;
+
+    /// <summary>What a cl100k_base call counts its work with, so a test can cancel part way through one.</summary>
+    internal Func<CancellationToken, TokenizerWork> NewWork { get; init; } = static ct => new TokenizerWork(ct);
 
     /// <param name="chunking">The active embedding model's tokenizer and limit.</param>
     /// <param name="chunkTokens">The configured <c>Embeddings:ChunkTokens</c>; the model's limit caps it.</param>
@@ -32,16 +38,36 @@ public sealed class MessageChunker
     /// a piece of <paramref name="content"/> itself, never the tokenizer's normalized form, and re-tokenizes to at most the
     /// chunk size, even where a cut changes how the tokenizer merges the text around it.
     /// </summary>
-    public IReadOnlyList<string> Chunk(string content)
+    /// <param name="content">The message's content.</param>
+    /// <param name="cancellationToken">Looked for between chunks, and with cl100k_base inside the tokenizing too.</param>
+    public IReadOnlyList<string> Chunk(string content, CancellationToken cancellationToken = default) =>
+        Chunk(content, firstOnly: false, out _, cancellationToken);
+
+    // cut: with firstOnly, whether the chunk returned ends before the content does.
+    private List<string> Chunk(string content, bool firstOnly, out bool cut, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(content);
+        cut = false;
         if (string.IsNullOrWhiteSpace(content))
         {
             return [];
         }
 
+        ct.ThrowIfCancellationRequested();
+        // cl100k_base is ours and can be cancelled part way; a host's own tokenizer cannot.
+        var cl100k = _tokenizer as Cl100kBaseTokenizer;
+        string? normalized = null;
+        int tokenCount;
+        if (cl100k is not null)
+        {
+            tokenCount = cl100k.Count(content, NewWork(ct));
+        }
         // One pass counts every token and reports the normalized text (2.0.0 has no CountTokens overload that returns it).
-        _tokenizer.GetIndexByTokenCount(content, int.MaxValue, out var normalized, out var tokenCount);
+        else
+        {
+            _tokenizer.GetIndexByTokenCount(content, int.MaxValue, out normalized, out tokenCount);
+        }
+
         if (tokenCount <= _chunkTokens)
         {
             return [content];
@@ -50,21 +76,65 @@ public sealed class MessageChunker
         // A normalizing tokenizer (BERT lower-cases, strips accents, spaces out CJK) reports offsets into its normalized
         // text, whose length can differ from the original, so its offsets cannot locate a cut in the original.
         return normalized is null || string.Equals(normalized, content, StringComparison.Ordinal)
-            ? ChunkByTokenOffsets(content, _tokenizer.EncodeToTokens(content, out _))
-            : ChunkByMeasuring(content);
+            ? ChunkByTokenOffsets(content, cl100k?.Tokens(content, NewWork(ct)) ?? _tokenizer.EncodeToTokens(content, out _), firstOnly, out cut, ct)
+            : ChunkByMeasuring(content, firstOnly, out cut, ct);
     }
 
-    private List<string> ChunkByTokenOffsets(string text, IReadOnlyList<EncodedToken> tokens)
+    /// <summary>
+    /// A first chunk of <paramref name="content"/>, or null when it is blank, reading only as far into it as that chunk
+    /// needs and never past <see cref="InputLimits.MaxQueryCharacters"/> characters. A query is embedded as this alone, so
+    /// the rest of a long one is never tokenized.
+    /// </summary>
+    /// <remarks>
+    /// It is usually the first of <see cref="Chunk(string, CancellationToken)"/>. It need not be: a normalizing (BERT) tokenizer can cut a
+    /// prefix differently from the whole text, and content past the cap is not read. An embedding query needs no exact
+    /// boundary.
+    /// </remarks>
+    public string? FirstChunk(string content, CancellationToken cancellationToken = default) =>
+        FirstChunk(content, out _, cancellationToken);
+
+    internal string? FirstChunk(string content, out int charactersRead, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(content);
+        if (content.Length > InputLimits.MaxQueryCharacters)
+        {
+            // So that leading white space alone does not read as blank.
+            content = content.TrimStart();
+        }
+
+        var most = Math.Min(content.Length, InputLimits.MaxQueryCharacters);
+        // A chunk the token limit cut is taken; until then, take twice as much.
+        for (var length = (int)Math.Min(most, _chunkTokens * 8L); ; length = (int)Math.Min(most, length * 2L))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            charactersRead = length < content.Length && char.IsHighSurrogate(content[length - 1]) ? length - 1 : length;
+            var chunks = Chunk(content[..charactersRead], firstOnly: true, out var cut, cancellationToken);
+            if (cut || length == most)
+            {
+                return chunks.Count == 0 ? null : chunks[0];
+            }
+        }
+    }
+
+    private List<string> ChunkByTokenOffsets(
+        string text, IReadOnlyList<EncodedToken> tokens, bool firstOnly, out bool cut, CancellationToken ct)
+    {
+        cut = false;
         var chunks = new List<string>();
         var first = 0;
         while (true)
         {
+            ct.ThrowIfCancellationRequested();
             var last = Math.Min(first + _chunkTokens, tokens.Count);
             var chunk = Fit(text, tokens, first, ref last);
             if (!string.IsNullOrWhiteSpace(chunk))
             {
                 chunks.Add(chunk);
+                if (firstOnly)
+                {
+                    cut = last < tokens.Count;
+                    return chunks;
+                }
             }
 
             if (last >= tokens.Count)
@@ -82,13 +152,15 @@ public sealed class MessageChunker
     /// keeps about 20% of the chunk size as overlap. It needs no offsets: it counts candidate pieces, a logarithmic number
     /// of them per chunk.
     /// </summary>
-    private List<string> ChunkByMeasuring(string content)
+    private List<string> ChunkByMeasuring(string content, bool firstOnly, out bool cut, CancellationToken ct)
     {
+        cut = false;
         var overlapTokens = _chunkTokens - _stepTokens;
         var chunks = new List<string>();
         var start = SkipWhiteSpace(content, 0);
         while (start < content.Length)
         {
+            ct.ThrowIfCancellationRequested();
             var end = LongestFit(content, start);
             if (end < content.Length)
             {
@@ -99,6 +171,11 @@ public sealed class MessageChunker
             if (!string.IsNullOrWhiteSpace(chunk))
             {
                 chunks.Add(chunk);
+                if (firstOnly)
+                {
+                    cut = end < content.Length;
+                    return chunks;
+                }
             }
 
             if (end >= content.Length)

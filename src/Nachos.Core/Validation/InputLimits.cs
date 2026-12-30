@@ -21,7 +21,7 @@ public static class InputLimits
 
     /// <summary>
     /// The longest custom-instruction text, per token of <c>Deriver.MaxCustomInstructionsTokens</c>. Ordinary text runs
-    /// well under it. Counting one long run of the same kind of character takes time that grows with its square.
+    /// well under it, so the limit turns away a text that could not fit before anything tokenizes it.
     /// </summary>
     public const int MaxInstructionCharactersPerToken = 8;
 

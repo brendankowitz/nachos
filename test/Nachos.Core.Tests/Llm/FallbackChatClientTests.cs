@@ -128,6 +128,25 @@ public sealed class FallbackChatClientTests
     }
 
     [Fact]
+    public async Task FallbackLog_NamesTheFailureTypesAndStatus_NeverItsMessage()
+    {
+        var logger = new ListLogger();
+        var failure = new HttpRequestException("private prompt", new TimeoutException("private inner"), HttpStatusCode.TooManyRequests);
+        var primary = new ScriptedChatClient().EnqueueFailure(failure);
+        var secondary = new ScriptedChatClient().EnqueueText("from fallback");
+        using var client = Create(primary, secondary, logger);
+
+        await client.GetResponseAsync(Prompt, cancellationToken: CancellationToken.None);
+
+        var entry = logger.Entries.ShouldHaveSingleItem();
+        entry.Message.ShouldContain(typeof(HttpRequestException).FullName!);
+        entry.Message.ShouldContain(typeof(TimeoutException).FullName!);
+        entry.Message.ShouldContain("429");
+        entry.Message.ShouldNotContain("private");
+        logger.Exceptions.ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task Streaming_FailureBeforeFirstUpdate_UsesNextProfile()
     {
         var primary = new ScriptedChatClient().EnqueueFailure(new HttpRequestException("busy", null, HttpStatusCode.TooManyRequests));
@@ -422,6 +441,9 @@ public sealed class FallbackChatClientTests
         }
     }
 
+    private static NachosFallbackChatClient Create(IChatClient primary, IChatClient secondary, ILogger logger) =>
+        new(primary, [secondary], ["primary", "secondary"], logger);
+
     private static NachosFallbackChatClient Create(IChatClient primary, IChatClient secondary) =>
         new(primary, [secondary], ["primary", "secondary"], new ListLogger());
 
@@ -537,12 +559,20 @@ public sealed class FallbackChatClientTests
     {
         public List<(LogLevel Level, string Message)> Entries { get; } = [];
 
+        public List<Exception> Exceptions { get; } = [];
+
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
         public bool IsEnabled(LogLevel logLevel) => true;
 
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
             Entries.Add((logLevel, formatter(state, exception)));
+            if (exception is not null)
+            {
+                Exceptions.Add(exception);
+            }
+        }
     }
 
     private static PipelineResponse StatusResponse(int status)

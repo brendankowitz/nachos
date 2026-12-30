@@ -3,6 +3,8 @@ using System.Net;
 using Microsoft.Extensions.Logging;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
+using Nachos.Core.Llm;
+using Nachos.Core.Memory;
 using Nachos.Core.Worker;
 using Shouldly;
 
@@ -387,6 +389,51 @@ public sealed class QueueConsumerTests
         cancelled.Task.IsCompleted.ShouldBeFalse();
         fixture.Store.Failures.ShouldBeEmpty();
         handler.Calls.ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task AQueryBeforeTheEmbeddingModelIsChecked_ReleasesWithoutUsingAnAttempt()
+    {
+        await using var fixture = new WorkerFixture(configureNachos: options => options.Deriver.MaxAttempts = 2);
+        await fixture.SeedAsync();
+        await fixture.SayAsync("one");
+        var handler = fixture.Handler!;
+        var gate = new EmbeddingSpaceGate();
+        gate.Close();
+        using var closed = new GatedEmbeddingGenerator(new DeterministicEmbeddingGenerator(), gate);
+        const int early = 3;
+        var calls = 0;
+        handler.Behavior = async (lease, ct) =>
+        {
+            if (Interlocked.Increment(ref calls) <= early)
+            {
+                await QueryEmbedding.EmbedAsync(closed, "what a dream searches for", ct);
+            }
+
+            await fixture.Store.WorkQueue.CompleteAsync(lease, ct);
+        };
+
+        await fixture.StartConsumerAsync();
+        await Pump.UntilAsync(fixture.Clock, async () => (await fixture.QueueAsync()).Completed == 1, TimeSpan.FromSeconds(30));
+
+        handler.Calls.Select(c => c.Lease.Items.Single().Attempts).ShouldBe(Enumerable.Repeat(1, early + 1));
+        fixture.Store.Failures.ShouldBeEmpty();
+    }
+
+    /// <summary>Unlike the closed gate, a missing generator names no time to retry after: waiting does not configure one.</summary>
+    [Fact]
+    public async Task AQueryWithoutAnEmbeddingGenerator_DeadLettersAfterMaxAttempts()
+    {
+        await using var fixture = new WorkerFixture(configureNachos: options => options.Deriver.MaxAttempts = 2);
+        await fixture.SeedAsync();
+        await fixture.SayAsync("I live in Paris.");
+        fixture.Handler!.Behavior = (_, ct) => QueryEmbedding.EmbedAsync(generator: null, "Paris", ct);
+
+        await fixture.StartConsumerAsync();
+        await Pump.UntilAsync(fixture.Clock, async () => (await fixture.QueueAsync()).DeadLettered == 1, TimeSpan.FromSeconds(5));
+
+        fixture.Handler.Calls.Select(c => c.Lease.Items.Single().Attempts).ShouldBe([1, 2]);
+        fixture.Store.Releases.ShouldBeEmpty();
     }
 
     [Fact]

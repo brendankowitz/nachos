@@ -31,10 +31,13 @@ internal sealed class DeriverFixture : IDisposable
     private readonly List<IServiceScope> _scopes = [];
 
     /// <param name="decorateStore">Wraps the store the Deriver sees; <see cref="Store"/> stays the undecorated one.</param>
+    /// <param name="chat">The model to use instead of <see cref="Chat"/>; ignored with <paramref name="configureAi"/>.</param>
     public DeriverFixture(
         Action<NachosBuilder>? configureAi = null,
         Action<NachosOptions>? configureOptions = null,
-        Func<IMemoryStore, IMemoryStore>? decorateStore = null)
+        Func<IMemoryStore, IMemoryStore>? decorateStore = null,
+        IChatClient? chat = null,
+        Nachos.Core.Tokens.ITokenCounter? counter = null)
     {
         Store = new InMemoryMemoryStore(Clock);
         var services = new ServiceCollection();
@@ -43,12 +46,17 @@ internal sealed class DeriverFixture : IDisposable
         services.AddSingleton<IConfiguration>(new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { ["Llm:Profiles:default:Model"] = "scripted" })
             .Build());
+        if (counter is not null)
+        {
+            services.AddSingleton(counter);
+        }
+
         services.AddNachos(builder =>
         {
             builder.UseInMemory();
             if (configureAi is null)
             {
-                builder.UseChatClient((_, _) => Chat).UseEmbeddingGenerator(_ => Embeddings, _ => EmbeddingChunking.Cl100kBase());
+                builder.UseChatClient((_, _) => chat ?? Chat).UseEmbeddingGenerator(_ => Embeddings, _ => EmbeddingChunking.Cl100kBase());
             }
             else
             {
@@ -80,10 +88,10 @@ internal sealed class DeriverFixture : IDisposable
     private static CancellationToken Ct => CancellationToken.None;
 
     /// <summary>Runs the registered representation handler in a scope of its own, as a worker would.</summary>
-    public async Task HandleAsync(WorkLease lease)
+    public async Task HandleAsync(WorkLease lease, CancellationToken ct = default)
     {
         using var scope = _provider.CreateScope();
-        await Handler(scope.ServiceProvider).HandleAsync(lease, Ct);
+        await Handler(scope.ServiceProvider).HandleAsync(lease, ct);
     }
 
     /// <summary>The handler, from a scope that lives as long as the fixture.</summary>
@@ -109,6 +117,13 @@ internal sealed class DeriverFixture : IDisposable
             new Dictionary<string, SessionPeerConfig> { ["alice"] = new(), ["bob"] = new(ObserveOthers: true) },
             Ct);
     }
+
+    /// <summary>Makes the peers members that observe others, from the session's next message on.</summary>
+    public Task JoinAsync(params string[] peers) =>
+        Store.Sessions.AddPeersAsync(
+            WorkspaceId, SessionId, peers.ToDictionary(peer => peer, _ => new SessionPeerConfig(ObserveOthers: true)), Ct);
+
+    public Task LeaveAsync(string peer) => Store.Sessions.RemovePeersAsync(WorkspaceId, SessionId, [peer], Ct);
 
     /// <summary>
     /// Appends one message; by default only alice's messages enqueue derivation, so every lease is alice's unit.
@@ -160,6 +175,12 @@ internal sealed class FlakyEmbeddingGenerator : IEmbeddingGenerator<string, Embe
 
     public bool FailNext { get; set; }
 
+    /// <summary>The number of the call that fails, counted from 1 over the generator's life.</summary>
+    public int? FailOnCall { get; set; }
+
+    /// <summary>The number of the call whose answer lacks its last vector, counted as <see cref="FailOnCall"/> is.</summary>
+    public int? ShortAnswerOnCall { get; set; }
+
     public Dictionary<string, float[]> Vectors { get; } = new(StringComparer.Ordinal);
 
     /// <summary>A unit vector along <paramref name="axis"/>, tilted towards axis 1 by <paramref name="tilt"/>.</summary>
@@ -173,23 +194,34 @@ internal sealed class FlakyEmbeddingGenerator : IEmbeddingGenerator<string, Embe
 
     public int Calls { get; private set; }
 
+    public List<string> Inputs { get; } = [];
+
+    public List<int> RequestSizes { get; } = [];
+
     public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
         IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
     {
         Calls++;
-        if (FailNext)
+        if (FailNext || Calls == FailOnCall)
         {
             FailNext = false;
             throw new HttpRequestException("embedding service unavailable");
         }
 
         var texts = values.ToList();
+        Inputs.AddRange(texts);
+        RequestSizes.Add(texts.Count);
         var generated = new GeneratedEmbeddings<Embedding<float>>();
         foreach (var text in texts)
         {
             generated.Add(Vectors.TryGetValue(text, out var vector)
                 ? new Embedding<float>(vector)
                 : (await _inner.GenerateAsync([text], options, cancellationToken))[0]);
+        }
+
+        if (Calls == ShortAnswerOnCall)
+        {
+            generated.RemoveAt(generated.Count - 1);
         }
 
         return generated;

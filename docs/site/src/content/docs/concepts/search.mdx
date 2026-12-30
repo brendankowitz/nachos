@@ -47,8 +47,8 @@ flowchart LR
 ```
 
 The two retrievals run at the same time. With no word left after sanitizing, the lexical side is
-skipped; with no embedding generator, the vector side returns nothing. Either way the other side
-still answers.
+skipped; with no embedding generator, the vector side returns nothing. When only one of the two is
+out, the other still answers; with no word and no generator, the result is empty.
 
 1. **Vector.** The query is embedded (only its first chunk, so a very long query is never
    rejected by the model), and each candidate message is ranked by the cosine distance of its
@@ -111,7 +111,8 @@ in the meantime.
 
 A host with no embedding generator searches lexically only and logs that once at startup; search
 is not an error then. A transient failure of the embedding service is a `503` with
-`Retry-After`, as for the other semantic reads.
+`Retry-After`, as for the other semantic reads. So is a search while the host starts, until the embedding model has been
+checked against the database: "The embedding model has not yet been checked against the database; retry shortly.", with `Retry-After: 5`.
 
 ## Scale
 

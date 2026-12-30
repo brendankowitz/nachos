@@ -224,17 +224,27 @@ public sealed partial class EmbeddingSpaceCheck(
             embeddings = await ungated.GenerateAsync(["nachos embedding dimension probe"], cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            // Without the provider's exception, as below.
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (Exception exception)
         {
             if (!ProviderFailure.IsTransient(exception, cancellationToken) && !ProviderFailure.IsAuthorizationFailure(exception))
             {
+                // Without the provider's exception: the host logs what a hosted service fails to start with. The message
+                // therefore names what to check itself.
+                var model = EmbeddingModelName.Of(generator);
                 throw new InvalidOperationException(
-                    "The embedding dimension probe was refused, so the embedding configuration cannot work. Check the " +
-                    "Embeddings settings (deployment or model name, RequestDimensions) and the embedding endpoint.",
-                    exception);
+                    "The embedding dimension probe was refused, so the embedding configuration cannot work. " +
+                    (model == EmbeddingModelName.Unknown ? "The generator reports no model name. " : $"The configured model is '{model}'. ") +
+                    "Check that the endpoint has it (AzureOpenAI:Endpoint and AzureOpenAI:EmbeddingDeployment, or the settings of " +
+                    "the registered generator) and that it accepts Embeddings:RequestDimensions. " +
+                    $"Failure: {FailureTypes.Of(exception)}; provider status: {FailureTypes.StatusOf(exception)}.");
             }
 
-            LogProbeFailed(logger, exception);
+            LogProbeFailed(logger, FailureTypes.Of(exception), FailureTypes.StatusOf(exception), FailureTypes.FramesOf(exception));
             return;
         }
 
@@ -258,8 +268,8 @@ public sealed partial class EmbeddingSpaceCheck(
     [LoggerMessage(
         Level = LogLevel.Warning,
         Message = "The embedding dimension probe could not complete, so the vector size was not verified. Startup continues; " +
-                  "check the embedding endpoint, deployment name and role assignment.")]
-    private static partial void LogProbeFailed(ILogger logger, Exception exception);
+                  "check the embedding endpoint, deployment name and role assignment. Failure: {Failure}; provider status: {Status}.\n{Frames}")]
+    private static partial void LogProbeFailed(ILogger logger, string failure, string status, string frames);
 
     [LoggerMessage(
         Level = LogLevel.Warning,

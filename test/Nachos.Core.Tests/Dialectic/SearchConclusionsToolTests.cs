@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Nachos.Abstractions.Domain;
 using Nachos.Core.Dialectic.Tools;
+using Nachos.Core.Llm;
 using Nachos.Core.Memory;
 using Nachos.Core.Tests.Memory;
 using Shouldly;
@@ -26,6 +27,21 @@ public sealed class SearchConclusionsToolTests
             .InvokeAsync(ToolKit.Context(policy), arguments, CancellationToken.None);
         result.Messages.ShouldBeEmpty();
         return [.. result.Conclusions.Select(c => c.PublicId)];
+    }
+
+    [Fact]
+    public async Task ALongQuery_IsEmbeddedAsItsFirstChunk()
+    {
+        var chunker = new MessageChunker(EmbeddingChunking.Cl100kBase(), 50);
+        var query = string.Join(' ', Enumerable.Repeat("tea", 200));
+        using var fixture = await new MemoryFixture().SeedAsync();
+        var conclusions = new ConclusionService(fixture.Store, null, fixture.Embeddings, chunker);
+
+        await new SearchConclusionsTool(conclusions).InvokeAsync(ToolKit.Context(), Args(query), CancellationToken.None);
+
+        var first = chunker.FirstChunk(query).ShouldNotBeNull();
+        first.Length.ShouldBeLessThan(query.Length);
+        fixture.Embeddings.Inputs.ShouldHaveSingleItem().ShouldBe(first);
     }
 
     [Fact]

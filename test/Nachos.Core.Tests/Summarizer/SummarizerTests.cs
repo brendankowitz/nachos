@@ -100,6 +100,62 @@ public sealed class SummarizerTests : IDisposable
         (await _fixture.QueueAsync()).Completed.ShouldBe(0);
     }
 
+    [Theory]
+    [InlineData("length", SummaryKind.Short, "Nachos:Summary:MaxTokensShort (now 1000)", FailureReasons.CutAtShortSummaryLimit)]
+    [InlineData("length", SummaryKind.Long, "Nachos:Summary:MaxTokensLong (now 4000)", FailureReasons.CutAtLongSummaryLimit)]
+    [InlineData("content_filter", SummaryKind.Short, "content filter", FailureReasons.ContentFiltered)]
+    [InlineData("content_filter", SummaryKind.Long, "content filter", FailureReasons.ContentFiltered)]
+    public async Task ACutAnswer_SavesNothing_AndSaysWhatToDo(string reason, SummaryKind cut, string advice, string code)
+    {
+        await _fixture.SeedAsync();
+        await _fixture.SayAsync(8, longEvery: 8);
+        ChatResponse Answer(SummaryKind kind) => new(new ChatMessage(ChatRole.Assistant, "Alice said that the"))
+        {
+            FinishReason = kind == cut ? new ChatFinishReason(reason) : ChatFinishReason.Stop,
+        };
+        _fixture.Chat.EnqueueResponse(Answer(SummaryKind.Short)).EnqueueResponse(Answer(SummaryKind.Long));
+        var lease = await _fixture.AcquireAsync();
+
+        var error = await Should.ThrowAsync<InvalidOperationException>(() => _fixture.HandleAsync(lease));
+
+        error.Message.ShouldContain(advice);
+        error.Message.ShouldNotContain("Alice said");
+        FailureReasons.Of(error).ShouldBe(code);
+        (await _fixture.Store.Summaries.ListAsync(WorkspaceId, SessionId, Ct)).ShouldBeEmpty();
+        (await _fixture.QueueAsync()).Completed.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task AnEmptySummary_FailsWithItsReason()
+    {
+        await _fixture.SeedAsync();
+        await _fixture.SayAsync(4);
+        _fixture.Chat.EnqueueText(" ");
+        var lease = await _fixture.AcquireAsync();
+
+        var error = await Should.ThrowAsync<InvalidOperationException>(() => _fixture.HandleAsync(lease));
+
+        FailureReasons.Of(error).ShouldBe(FailureReasons.EmptySummary);
+    }
+
+    [Theory]
+    [InlineData("stop")]
+    [InlineData(null)]
+    public async Task AWholeAnswer_IsSaved(string? reason)
+    {
+        await _fixture.SeedAsync();
+        await _fixture.SayAsync(4);
+        _fixture.Chat.EnqueueResponse(new ChatResponse(new ChatMessage(ChatRole.Assistant, "Alice said so."))
+        {
+            FinishReason = reason is null ? null : new ChatFinishReason(reason),
+        });
+
+        await _fixture.HandleAsync(await _fixture.AcquireAsync());
+
+        (await _fixture.Store.Summaries.GetAsync(WorkspaceId, SessionId, SummaryKind.Short, Ct))
+            .ShouldNotBeNull().Content.ShouldBe("Alice said so.");
+    }
+
     [Fact]
     public async Task InputBoundedToNewest()
     {
@@ -408,11 +464,11 @@ internal sealed class SummarizerFixture : IDisposable
         return (await Store.WorkQueue.TryAcquireAsync(owner, policy, Lease, Ct)).ShouldNotBeNull();
     }
 
-    public async Task HandleAsync(WorkLease lease)
+    public async Task HandleAsync(WorkLease lease, CancellationToken? cancellationToken = null)
     {
         using var scope = _provider.CreateScope();
         var handler = scope.ServiceProvider.GetServices<IWorkHandler>().Single(h => h.TaskType == WorkTaskType.Summary);
-        await handler.HandleAsync(lease, Ct);
+        await handler.HandleAsync(lease, cancellationToken ?? Ct);
     }
 
     public async Task<QueueCounts> QueueAsync() =>

@@ -22,4 +22,14 @@ public sealed class CardProvenanceTests
 
         CardProvenance.Lost(["A", "B", "C"], sources, id => id == "live").ShouldBe(["A"]);
     }
+
+    /// <summary>One instance is shared by every card without sources, so it cannot be written to through any cast.</summary>
+    [Fact]
+    public void NoneCannotBeWrittenTo()
+    {
+        var none = (IDictionary<string, IReadOnlyList<string>>)CardProvenance.None;
+
+        Should.Throw<NotSupportedException>(() => none.Add("entry", ["id"]));
+        CardProvenance.None.ShouldBeEmpty();
+    }
 }

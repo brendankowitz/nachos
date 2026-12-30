@@ -58,12 +58,98 @@ public sealed class TransportBoundaryTests : ApiTest
         if (status == 500)
         {
             json.RootElement.GetProperty("detail").GetString().ShouldBe("An unexpected error occurred.");
-            logs.Exceptions.ShouldContain(failure);
+            // Types only: a message can echo request content, so neither it nor the exception reaches the log.
+            logs.Exceptions.ShouldBeEmpty();
+            var logged = logs.Messages.ShouldHaveSingleItem();
+            logged.ShouldContain($"Failure: {failure.GetType().FullName}");
+            logged.ShouldNotContain("private");
         }
         else
         {
             json.RootElement.GetProperty("detail").GetString().ShouldBe("safe detail");
         }
+    }
+
+    [Fact]
+    public async Task UnexpectedFailure_LogsTheFramesOfEveryExceptionAndNoMessage()
+    {
+        static void ThrowsFirst() => throw new FormatException("private first");
+        static void ThrowsSecond() => throw new KeyNotFoundException("private second");
+        static void ThrowsOuter(Exception inner)
+        {
+            var outer = new InvalidOperationException("private outer", inner);
+            outer.Data["private key"] = "private value";
+            throw outer;
+        }
+
+        var aggregate = new AggregateException("private aggregate",
+            Record.Exception(ThrowsFirst)!, Record.Exception(ThrowsSecond)!);
+        var failure = Record.Exception(() => ThrowsOuter(aggregate))!;
+        var service = Substitute.For<INachosClient>();
+        service.ReturnsForAll<Task<Workspace>>(_ => Task.FromException<Workspace>(failure));
+        var logs = new ErrorLog();
+        using var factory = Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton(service);
+            services.AddLogging(logging => logging.AddProvider(logs));
+        }));
+        using var client = factory.CreateClient();
+
+        using var response = await client.PostAsync("/v3/workspaces",
+            new StringContent("""{"id":"w"}""", Encoding.UTF8, "application/json"));
+
+        ((int)response.StatusCode).ShouldBe(500);
+        logs.Exceptions.ShouldBeEmpty();
+        var logged = logs.Messages.ShouldHaveSingleItem();
+        foreach (var expected in new[]
+        {
+            nameof(InvalidOperationException), nameof(AggregateException), nameof(FormatException),
+            nameof(KeyNotFoundException), nameof(ThrowsOuter), nameof(ThrowsFirst), nameof(ThrowsSecond),
+        })
+        {
+            logged.ShouldContain(expected);
+        }
+
+        logged.ShouldNotContain("private");
+    }
+
+    [Fact]
+    public async Task FailureAfterTheClientHasGone_LogsItsTypeAndNeitherItsMessageNorTheException()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<Workspace> FailOnceGone(CancellationToken ct)
+        {
+            entered.SetResult();
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw new InvalidOperationException("private failure");
+        }
+
+        var service = Substitute.For<INachosClient>();
+        service.ReturnsForAll<Task<Workspace>>(call => FailOnceGone(call.Arg<CancellationToken>()));
+        var logs = new ErrorLog();
+        using var factory = Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton(service);
+            services.AddLogging(logging => logging.AddProvider(logs));
+        }));
+        using var client = factory.CreateClient();
+        using var gone = new CancellationTokenSource();
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var send = client.PostAsync("/v3/workspaces",
+            new StringContent("""{"id":"w"}""", Encoding.UTF8, "application/json"), gone.Token);
+        await entered.Task.WaitAsync(patience.Token);
+        await gone.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => send);
+        while (logs.Messages.IsEmpty)
+        {
+            await Task.Delay(20, patience.Token);
+        }
+
+        logs.Exceptions.ShouldBeEmpty();
+        var logged = logs.Messages.ShouldHaveSingleItem();
+        logged.ShouldContain($"Failure: {typeof(InvalidOperationException).FullName}");
+        logged.ShouldNotContain("private");
     }
 
     [Fact]
@@ -275,15 +361,20 @@ public sealed class TransportBoundaryTests : ApiTest
     private sealed class ErrorLog : ILoggerProvider, ILogger
     {
         public ConcurrentBag<Exception> Exceptions { get; } = [];
+        public ConcurrentBag<string> Messages { get; } = [];
         public ILogger CreateLogger(string categoryName) => this;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Error;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            if (logLevel >= LogLevel.Error && exception is not null)
+            if (logLevel >= LogLevel.Error)
             {
-                Exceptions.Add(exception);
+                Messages.Add(formatter(state, exception));
+                if (exception is not null)
+                {
+                    Exceptions.Add(exception);
+                }
             }
         }
         public void Dispose() { }

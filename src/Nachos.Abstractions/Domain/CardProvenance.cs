@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+
 namespace Nachos.Abstractions.Domain;
 
 /// <summary>
@@ -8,7 +10,7 @@ namespace Nachos.Abstractions.Domain;
 public static class CardProvenance
 {
     public static IReadOnlyDictionary<string, IReadOnlyList<string>> None { get; } =
-        new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        ReadOnlyDictionary<string, IReadOnlyList<string>>.Empty;
 
     /// <summary>The ids an API write keeps: those of the entries whose text is unchanged.</summary>
     public static IReadOnlyDictionary<string, IReadOnlyList<string>> Retain(

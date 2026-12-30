@@ -16,6 +16,7 @@ using Nachos.Core.Memory;
 using Nachos.Core.Search;
 using Nachos.Core.Tests.Deriver;
 using Nachos.Core.Tests.Memory;
+using Nachos.Core.Validation;
 using Nachos.DataLayer.InMemory;
 using NSubstitute;
 using Shouldly;
@@ -87,6 +88,16 @@ public sealed class HybridSearchTests
         var outage = await Should.ThrowAsync<ServiceUnavailableException>(() => SessionSearchAsync(f, "tea"));
 
         outage.RetryAfter.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task AQueryWithoutWords_IsStillRankedByItsVector()
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+        f.Embeddings.Vectors["!!!"] = FlakyEmbeddingGenerator.Axis(0);
+        await f.PostAsync("alice", "tea", vector: FlakyEmbeddingGenerator.Axis(0));
+
+        (await SessionSearchAsync(f, "!!!")).ShouldBe(["tea"]);
     }
 
     [Fact]
@@ -193,6 +204,20 @@ public sealed class HybridSearchTests
 
         found.Select(m => m.Content).ShouldBe(["I like lemons"]);
         generator.Inputs.ShouldContain(input => input.StartsWith("citrus", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ASearchCalledDirectly_EmbedsNoMoreThanTheLongestQuery()
+    {
+        var generator = new TokenLimitedEmbeddingGenerator(EmbeddingChunking.DefaultMaxTokens);
+        var chunker = new MessageChunker(EmbeddingChunking.Cl100kBase(), EmbeddingChunking.DefaultMaxTokens);
+        using var f = await new MemoryFixture().SeedAsync();
+        var service = new HybridSearchService(f.Store, Options.Create(new NachosOptions()), generator, chunker);
+
+        await service.SearchAsync(new MessageSearchRequest(W, new MessageSearchScope.Workspace(), null), "x" + new string(' ', 12_000), 10,
+            VisibilityPolicy.Unrestricted, default);
+
+        generator.Inputs.ShouldHaveSingleItem().Length.ShouldBeLessThanOrEqualTo(InputLimits.MaxQueryCharacters);
     }
 
     [Fact]

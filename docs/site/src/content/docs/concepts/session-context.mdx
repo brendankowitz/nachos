@@ -9,6 +9,20 @@ sidebar:
 conversation: the newest messages, a summary of what came before them and, when asked, what is
 known about a peer. Its one hard rule: **the context never exceeds its token budget.**
 
+:::caution[Joining a session opens all of it]
+A peer joins a session by being added or by sending a message. Joining gives the peer's key the
+whole session, including what was sent before the peer joined or while it was away. When the peer
+leaves, the session routes are closed to its key. To keep earlier messages from a new
+participant, start a new session.
+
+`peer_perspective` does not filter messages or summaries. [Membership
+windows](/nachos/concepts/observation-model/#membership-windows) limit what is remembered for a
+peer and what [peer search](/nachos/concepts/search/#the-three-routes) and
+[chat](/nachos/concepts/dialectic-chat/#what-a-chat-can-read) read, unlike session search. Those
+two still find what was sent while the peer was a member, also after it left, but its key can
+then no longer name that session in a chat.
+:::
+
 ## Summaries
 
 The worker (or, with the in-memory provider, the API process) keeps two rolling summaries per
@@ -36,6 +50,11 @@ the last message it covers.
 and anything outside the range is a `422`. The budget counts **content tokens**, with the same
 counter that fills `token_count`: the representation text, each peer-card entry, the summary
 content and each message's content. The JSON around them and the field names are not counted.
+
+The counter is `o200k_base`, with the token ids of OpenAI's tiktoken 0.14.0. A `token_count` is
+computed when its message or summary is written and is not recomputed. Earlier builds counted
+some text differently, mostly characters outside the Basic Multilingual Plane, so rows they wrote
+keep their old counts, and a budget adds them as stored.
 
 The context is filled in this order. The diagrams follow a budget of 10,000 tokens, with a
 3,000-token representation, a 200-token card and a 2,500-token long summary:
