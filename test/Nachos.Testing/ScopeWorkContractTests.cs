@@ -215,15 +215,27 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         var (workspace, session) = await SeedAsync(store);
         var kept = await NewSessionInAsync(store, workspace);
         await store.Scopes.AddSessionsAsync(workspace, "team", [session, kept], Ct);
-        // The scope's collection first, so it would head the scan's page.
+        // A collection to start the scan after, then the scope's, so that it would head the next page.
+        await store.Peers.GetOrCreateAsync(workspace, "zed", null, null, Ct);
+        await store.Conclusions.InsertAsync(workspace, [Fact("zed", "alice", session, "first")], Ct);
         var scoped = await store.Conclusions.InsertAsync(
             workspace, [Fact(Observer, "alice", session, "scoped"), Fact(Observer, "alice", kept, "scoped kept")], Ct);
         var mine = await store.Conclusions.InsertAsync(
             workspace, [Fact("alice", "alice", session, "own"), Fact("alice", "alice", kept, "own kept")], Ct);
 
-        var listed = (await store.Dreams.ListCandidatesAsync(0, 0, 100, Ct)).Items;
-        listed.ShouldHaveSingleItem().ObserverName.ShouldBe("alice");
-        (await store.Dreams.ListCandidatesAsync(0, 0, 1, Ct)).Items.ShouldHaveSingleItem().ObserverName.ShouldBe("alice");
+        // The scan covers every workspace, so only this one's candidates are asserted.
+        var listed = new List<DreamCandidate>();
+        for (long? after = 0; after is { } from;)
+        {
+            var page = await store.Dreams.ListCandidatesAsync(0, from, 100, Ct);
+            listed.AddRange(page.Items.Where(candidate => candidate.WorkspaceName == workspace));
+            after = page.NextAfter;
+        }
+
+        listed.Select(candidate => candidate.ObserverName).ShouldBe(["zed", "alice"]);
+        var next = (await store.Dreams.ListCandidatesAsync(0, await CursorAtAsync(store, workspace, "zed"), 1, Ct)).Items;
+        var only = next.ShouldHaveSingleItem();
+        (only.WorkspaceName, only.ObserverName).ShouldBe((workspace, "alice"));
 
         var outstanding = await store.WorkQueue.CountOutstandingAsync(workspace, Ct);
         foreach (var (type, trigger) in new[]
@@ -574,6 +586,29 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         }
 
         return step;
+    }
+
+    /// <summary>The scan's cursor just past the workspace's candidate of <paramref name="observer"/>.</summary>
+    private static async Task<long> CursorAtAsync(IMemoryStore store, string workspace, string observer)
+    {
+        bool Found(DreamCandidate candidate) => candidate.WorkspaceName == workspace && candidate.ObserverName == observer;
+        long after = 0;
+        foreach (var size in new[] { 100, 1 })
+        {
+            while (true)
+            {
+                var page = await store.Dreams.ListCandidatesAsync(0, after, size, Ct);
+                if (page.Items.Any(Found))
+                {
+                    after = size == 1 ? page.NextAfter.ShouldNotBeNull() : after;
+                    break;
+                }
+
+                after = page.NextAfter.ShouldNotBeNull();
+            }
+        }
+
+        return after;
     }
 
     private static async Task<IReadOnlyList<string>> ScopeFactsAsync(IMemoryStore store, string workspace) =>
