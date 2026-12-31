@@ -256,7 +256,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// One transaction in the lock order of <see cref="SqlWorkQueue"/>: the fence (the lease row, update-locked to commit),
     /// the deletion barrier's S locks (<see cref="WriteAdmission.AdmitWorkerAsync"/>: under a workspace or session being
     /// deleted, or a lease session that is gone, the result is discarded and the items complete as
-    /// <see cref="SqlWorkQueue.ResourceDeleted"/>), the lease's work items (succeeded), the collections (created for
+    /// <see cref="SqlWorkQueue.ResourceDeleted"/>), the update locks of the scope rows the inserts write for, the lease's work items (succeeded), the collections (created for
     /// inserts; then the dream counters, in <c>Id</c> order), the conclusions (inserts; then one update per corroborated or replaced row, in <c>Id</c> order), and last the
     /// lease release. Corroboration and replacement targets are read first, from the snapshot: a corroboration target
     /// tombstoned after that read still has its collection's <c>LastActivityAt</c> bumped, but its row is not changed, and a
@@ -295,7 +295,11 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             return;
         }
 
-        var targets = await ResolveTargetsAsync(db, workspaceId, changes.Corroborations, changes.CorroborationSources, replacements, ct);
+        var corroborations = changes.Corroborations.ToList();
+        var corroborationSources = new Dictionary<string, IReadOnlyList<string>>(
+            changes.CorroborationSources ?? new Dictionary<string, IReadOnlyList<string>>(), StringComparer.Ordinal);
+        await CorroborateHeldScopeFactsAsync(db, workspaceId, inserts, corroborations, corroborationSources, ct);
+        var targets = await ResolveTargetsAsync(db, workspaceId, corroborations, corroborationSources, replacements, ct);
 
         // A scope that no longer holds the session takes nothing from a derivation of it.
         if (lease.Items is [{ TaskType: WorkTaskType.Representation, SessionName: { } derived }, ..]
@@ -338,6 +342,65 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         await RederiveAsync(db, targets, ct);
         await SqlWorkQueue.FreeLeaseAsync(db, lease, ct);
         await transaction.CommitAsync(ct);
+    }
+
+    // A scope holds a fact once: a backfill may have copied one that this derivation planned to insert, so such an insert
+    // corroborates the copy instead. The scope's row lock is the one a backfill step holds, so neither misses the other's.
+    private static async Task CorroborateHeldScopeFactsAsync(
+        NachosDbContext db,
+        long workspaceId,
+        List<OwnedConclusion> inserts,
+        List<string> corroborations,
+        Dictionary<string, IReadOnlyList<string>> corroborationSources,
+        CancellationToken ct)
+    {
+        var scoped = inserts.Where(c => ScopeRecord.IsObserverName(c.Source.ObserverName)).ToList();
+        foreach (var name in scoped.Select(c => c.Source.ObserverName[ScopeRecord.ObserverPrefix.Length..])
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+        {
+            await db.Database
+                .SqlQueryRaw<long>(
+                    "SELECT t.Id AS [Value] FROM dbo.Scopes AS t WITH (UPDLOCK, ROWLOCK) WHERE t.WorkspaceId = @workspace AND t.Name = @name AND DATALENGTH(t.Name) = DATALENGTH(@name)",
+                    SqlParameters.Long("@workspace", workspaceId), SqlParameters.Text("@name", name))
+                .ToListAsync(ct);
+        }
+
+        foreach (var planned in scoped)
+        {
+            var source = planned.Source;
+            if (await FindScopeAsync(db, workspaceId, source.ObserverName, source.ObservedName, source.SessionName, ct) is not { } key)
+            {
+                continue;
+            }
+
+            var held = (await db.Database
+                .SqlQueryRaw<string>(
+                    """
+                    SELECT TOP (1) PublicId AS [Value] FROM dbo.Conclusions
+                    WHERE CollectionId = @collection AND Level = @level AND ContentHash = @hash
+                      AND Content = @content COLLATE Latin1_General_100_BIN2_UTF8 AND DeletedAt IS NULL
+                      AND (@session IS NULL OR SessionId = @session)
+                    """,
+                    SqlParameters.Long("@collection", key.CollectionId),
+                    SqlParameters.Byte("@level", (byte)source.Level),
+                    SqlParameters.Binary("@hash", ContentHash.Of(source.Content)),
+                    SqlParameters.LongText("@content", source.Content),
+                    SqlParameters.OptionalLong("@session", key.SessionId))
+                .ToListAsync(ct))
+                .SingleOrDefault();
+            if (held is null)
+            {
+                continue;
+            }
+
+            inserts.Remove(planned);
+            corroborations.Add(held);
+            if (source.InternalMetadata?["source_message_ids"] is JsonArray ids)
+            {
+                corroborationSources[held] =
+                    [.. corroborationSources.GetValueOrDefault(held, []).Union(ids.Select(id => id!.GetValue<string>()), StringComparer.Ordinal)];
+            }
+        }
     }
 
     public async Task<IReadOnlyList<ConclusionRecord>> InsertAsync(
