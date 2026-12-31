@@ -379,7 +379,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         PurgeStep.Rows("dbo.Peers", "r.WorkspaceId = @workspace"),
     ];
 
-    private static readonly string SessionPurge = PurgeStep.Batch(SessionSteps);
+    internal static readonly string SessionPurge = PurgeStep.Batch(SessionSteps);
 
     private static readonly string WorkspacePurge = PurgeStep.Batch(WorkspaceSteps);
 

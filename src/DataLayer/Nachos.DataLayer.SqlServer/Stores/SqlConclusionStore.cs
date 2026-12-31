@@ -423,6 +423,17 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         await transaction.CommitAsync(ct);
     }
 
+    /// <summary>The live conclusions of the collection that have a source among the given public ids.</summary>
+    internal const string DerivedFromSql = "SELECT TOP (@limit) * FROM (" + SelectRows + """
+         WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL AND EXISTS (
+            SELECT 1 FROM dbo.ConclusionSources AS cs
+            JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId AND src.WorkspaceId = @workspace
+            JOIN OPENJSON(@ids) AS j
+              ON src.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(src.PublicId) = DATALENGTH(j.[value])
+            WHERE cs.DerivedId = c.Id)) AS r
+        ORDER BY r.Id
+        """;
+
     /// <remarks>
     /// One snapshot statement over the collection's live rows, seeking each row's source links; a source matches by exact
     /// public id (<c>BIN2</c> and length, as <see cref="ResolveSourcesAsync"/>), tombstoned or not.
@@ -452,18 +463,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
         var rows = await db.Database
             .SqlQueryRaw<ConclusionRow>(
-                string.Concat(
-                    "SELECT TOP (@limit) * FROM (",
-                    SelectRows,
-                    """
-                     WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL AND EXISTS (
-                        SELECT 1 FROM dbo.ConclusionSources AS cs
-                        JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId AND src.WorkspaceId = @workspace
-                        JOIN OPENJSON(@ids) AS j
-                          ON src.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(src.PublicId) = DATALENGTH(j.[value])
-                        WHERE cs.DerivedId = c.Id)) AS r
-                    ORDER BY r.Id
-                    """),
+                DerivedFromSql,
                 SqlParameters.Int("@limit", limit),
                 SqlParameters.Long("@collection", scope.CollectionId),
                 SqlParameters.Long("@workspace", workspaceId),
@@ -579,6 +579,15 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         }
     }
 
+    /// <summary>What derives from <c>@frontier</c> and was tombstoned at <c>@now</c>.</summary>
+    internal const string FallenSql = """
+        SELECT DISTINCT d.Id, d.CollectionId
+        FROM dbo.ConclusionSources AS cs
+        JOIN OPENJSON(@frontier) WITH (Id bigint '$') AS f ON f.Id = cs.SourceId
+        JOIN dbo.Conclusions AS d ON d.Id = cs.DerivedId
+        WHERE d.WorkspaceId = @workspace AND d.DeletedAt = @now
+        """;
+
     /// <summary>The collections of the rows the cascade from <paramref name="goneIds"/> tombstoned at <paramref name="now"/>.</summary>
     private static async Task<HashSet<long>> FallenCollectionsAsync(
         NachosDbContext db, long workspaceId, IReadOnlyCollection<long> goneIds, DateTimeOffset now, CancellationToken ct)
@@ -590,13 +599,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         {
             var fallen = await db.Database
                 .SqlQueryRaw<TombstonedRow>(
-                    """
-                    SELECT DISTINCT d.Id, d.CollectionId
-                    FROM dbo.ConclusionSources AS cs
-                    JOIN OPENJSON(@frontier) WITH (Id bigint '$') AS f ON f.Id = cs.SourceId
-                    JOIN dbo.Conclusions AS d ON d.Id = cs.DerivedId
-                    WHERE d.WorkspaceId = @workspace AND d.DeletedAt = @now
-                    """,
+                    FallenSql,
                     SqlParameters.LongText("@frontier", JsonSerializer.Serialize(frontier)),
                     SqlParameters.Long("@workspace", workspaceId),
                     SqlParameters.Time("@now", now))
@@ -865,6 +868,13 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         return inserted;
     }
 
+    /// <summary>The conclusions of the given public ids, live or tombstoned.</summary>
+    internal const string ResolveSourcesSql = """
+        SELECT c.Id, c.PublicId FROM dbo.Conclusions AS c
+        JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
+        WHERE c.WorkspaceId = @workspace
+        """;
+
     /// <summary>The internal ids of the workspace's conclusions (live or tombstoned) with these public ids.</summary>
     private static async Task<Dictionary<string, long>> ResolveSourcesAsync(
         NachosDbContext db, long workspaceId, IEnumerable<string> publicIds, CancellationToken ct)
@@ -877,16 +887,19 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
         var rows = await db.Database
             .SqlQueryRaw<SourceRow>(
-                """
-                SELECT c.Id, c.PublicId FROM dbo.Conclusions AS c
-                JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
-                WHERE c.WorkspaceId = @workspace
-                """,
+                ResolveSourcesSql,
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(distinct)),
                 SqlParameters.Long("@workspace", workspaceId))
             .ToListAsync(ct);
         return rows.ToDictionary(row => row.PublicId, row => row.Id, StringComparer.Ordinal);
     }
+
+    /// <summary>The live conclusions of the given public ids.</summary>
+    internal const string ResolveTargetsSql = """
+        SELECT c.Id, c.PublicId, c.CollectionId FROM dbo.Conclusions AS c
+        JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
+        WHERE c.WorkspaceId = @workspace AND c.DeletedAt IS NULL
+        """;
 
     /// <summary>
     /// The live conclusions a derivation corroborates or replaces, in <c>Id</c> order, each with how much it is re-derived
@@ -909,11 +922,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
         var live = await db.Database
             .SqlQueryRaw<TargetRow>(
-                """
-                SELECT c.Id, c.PublicId, c.CollectionId FROM dbo.Conclusions AS c
-                JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
-                WHERE c.WorkspaceId = @workspace AND c.DeletedAt IS NULL
-                """,
+                ResolveTargetsSql,
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(ids)),
                 SqlParameters.Long("@workspace", workspaceId))
             .ToListAsync(ct);
@@ -1053,6 +1062,14 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         return [.. records.Zip(rows).Select(pair => new ConclusionMatch(pair.First, pair.Second.Distance!.Value))];
     }
 
+    /// <summary>The stored sources of the given conclusions.</summary>
+    internal const string SourceLinksSql = """
+        SELECT cs.DerivedId, cs.Position, src.PublicId
+        FROM dbo.ConclusionSources AS cs
+        JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId AND src.WorkspaceId = @workspace
+        WHERE cs.DerivedId IN (SELECT CAST([value] AS bigint) FROM OPENJSON(@ids))
+        """;
+
     /// <summary>The source public ids of each row that has any, in <c>Position</c> order, leaving out purged sources.</summary>
     private static async Task<Dictionary<long, IReadOnlyList<string>>> SourceIdsAsync(
         NachosDbContext db, long workspaceId, List<ConclusionRow> rows, CancellationToken ct)
@@ -1064,12 +1081,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
         var links = await db.Database
             .SqlQueryRaw<SourceLinkRow>(
-                """
-                SELECT cs.DerivedId, cs.Position, src.PublicId
-                FROM dbo.ConclusionSources AS cs
-                JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId AND src.WorkspaceId = @workspace
-                WHERE cs.DerivedId IN (SELECT CAST([value] AS bigint) FROM OPENJSON(@ids))
-                """,
+                SourceLinksSql,
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(rows.Select(row => row.Id))))
             .ToListAsync(ct);

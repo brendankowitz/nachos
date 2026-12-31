@@ -18,11 +18,18 @@ internal static class SqlDreamRunReader
         JOIN dbo.Peers AS d ON d.Id = c.ObservedPeerId
         """;
 
+    /// <summary>The runs of the pair {1} of the workspace {0}.</summary>
+    internal const string ListSql = $"{Columns} WHERE r.WorkspaceId = {{0}} AND r.CollectionId = {{1}}";
+
+    /// <summary>The run by its public id.</summary>
+    internal const string RunSql =
+        $"{Columns} WHERE r.WorkspaceId = @workspace AND r.PublicId = @run AND DATALENGTH(r.PublicId) = DATALENGTH(@run)";
+
     public static Task<Page<DreamRunRecord>> ListAsync(
         NachosDbContext db, long workspaceId, string workspaceName, long collectionId, PageRequest page, CancellationToken ct) =>
         Paging.ToPageAsync(
             db.Database.SqlQueryRaw<RunRow>(
-                $"{Columns} WHERE r.WorkspaceId = {{0}} AND r.CollectionId = {{1}}", workspaceId, collectionId),
+                ListSql, workspaceId, collectionId),
             page,
             (rows, reverse) => reverse
                 ? rows.OrderByDescending(row => row.StartedAt).ThenByDescending(row => row.Id)
@@ -30,12 +37,34 @@ internal static class SqlDreamRunReader
             row => ToRecord(row, workspaceName),
             ct);
 
+    /// <summary>What the run created.</summary>
+    internal const string CreatedSql = """
+        SELECT c.Id, c.PublicId, o.Name AS ObserverName, d.Name AS ObservedName,
+               CAST(NULL AS nvarchar(32)) AS ReplacedById, CAST(NULL AS tinyint) AS Cause
+        FROM dbo.Conclusions AS c
+        JOIN dbo.Collections AS p ON p.Id = c.CollectionId
+        JOIN dbo.Peers AS o ON o.Id = p.ObserverPeerId
+        JOIN dbo.Peers AS d ON d.Id = p.ObservedPeerId
+        WHERE c.DreamCreatedRunId = @run AND c.WorkspaceId = @workspace
+        """;
+
+    /// <summary>What the run deleted, with what replaced it.</summary>
+    internal const string DeletedSql = """
+        SELECT c.Id, c.PublicId, o.Name AS ObserverName, d.Name AS ObservedName, n.PublicId AS ReplacedById, c.DreamDeleteCause AS Cause
+        FROM dbo.Conclusions AS c
+        JOIN dbo.Collections AS p ON p.Id = c.CollectionId
+        JOIN dbo.Peers AS o ON o.Id = p.ObserverPeerId
+        JOIN dbo.Peers AS d ON d.Id = p.ObservedPeerId
+        LEFT JOIN dbo.Conclusions AS n ON n.Id = c.DreamReplacedById AND n.WorkspaceId = c.WorkspaceId
+        WHERE c.DreamDeletedRunId = @run AND c.WorkspaceId = @workspace
+        """;
+
     public static async Task<DreamRunDetail?> FindAsync(
         NachosDbContext db, long workspaceId, string workspaceName, string runId, CancellationToken ct)
     {
         var found = await db.Database
             .SqlQueryRaw<RunRow>(
-                $"{Columns} WHERE r.WorkspaceId = @workspace AND r.PublicId = @run AND DATALENGTH(r.PublicId) = DATALENGTH(@run)",
+                RunSql,
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Text("@run", runId))
             .ToListAsync(ct);
@@ -46,29 +75,13 @@ internal static class SqlDreamRunReader
 
         var created = await db.Database
             .SqlQueryRaw<MarkedRow>(
-                """
-                SELECT c.Id, c.PublicId, o.Name AS ObserverName, d.Name AS ObservedName,
-                       CAST(NULL AS nvarchar(32)) AS ReplacedById, CAST(NULL AS tinyint) AS Cause
-                FROM dbo.Conclusions AS c
-                JOIN dbo.Collections AS p ON p.Id = c.CollectionId
-                JOIN dbo.Peers AS o ON o.Id = p.ObserverPeerId
-                JOIN dbo.Peers AS d ON d.Id = p.ObservedPeerId
-                WHERE c.DreamCreatedRunId = @run AND c.WorkspaceId = @workspace
-                """,
+                CreatedSql,
                 SqlParameters.Long("@run", run.Id),
                 SqlParameters.Long("@workspace", workspaceId))
             .ToListAsync(ct);
         var deleted = await db.Database
             .SqlQueryRaw<MarkedRow>(
-                """
-                SELECT c.Id, c.PublicId, o.Name AS ObserverName, d.Name AS ObservedName, n.PublicId AS ReplacedById, c.DreamDeleteCause AS Cause
-                FROM dbo.Conclusions AS c
-                JOIN dbo.Collections AS p ON p.Id = c.CollectionId
-                JOIN dbo.Peers AS o ON o.Id = p.ObserverPeerId
-                JOIN dbo.Peers AS d ON d.Id = p.ObservedPeerId
-                LEFT JOIN dbo.Conclusions AS n ON n.Id = c.DreamReplacedById AND n.WorkspaceId = c.WorkspaceId
-                WHERE c.DreamDeletedRunId = @run AND c.WorkspaceId = @workspace
-                """,
+                DeletedSql,
                 SqlParameters.Long("@run", run.Id),
                 SqlParameters.Long("@workspace", workspaceId))
             .ToListAsync(ct);

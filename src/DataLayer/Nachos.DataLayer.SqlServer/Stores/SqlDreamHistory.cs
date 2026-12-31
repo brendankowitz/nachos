@@ -58,6 +58,12 @@ internal static class SqlDreamHistory
 
     private static readonly string Derived = Walk("@reached", from: "SourceId", to: "DerivedId");
 
+    /// <summary>The collections of the given conclusions and of what derives from them.</summary>
+    internal static readonly string ReachSql = Reach(withAncestors: false);
+
+    /// <summary><see cref="ReachSql"/>, and the collections of everything all these derive from.</summary>
+    internal static readonly string ReachWithAncestorsSql = Reach(withAncestors: true);
+
     internal static readonly string RevokeSql = $"""
         {WalkState}
         DECLARE @reached {EmptyIds}
@@ -178,6 +184,12 @@ internal static class SqlDreamHistory
         return twins;
     }
 
+    /// <summary>The first conclusions of a session, by id.</summary>
+    internal const string SessionBatchSql = """
+        SELECT TOP (@size) Id, CollectionId FROM dbo.Conclusions WITH (INDEX(IX_Conclusions_Workspace_Session), FORCESEEK)
+        WHERE WorkspaceId = @workspace AND SessionId = @session ORDER BY Id
+        """;
+
     /// <summary>
     /// Chooses the conclusions of a session, which is being deleted, that one purge batch of <paramref name="size"/> rows may
     /// remove, takes the locks of <see cref="LockDeletionAsync"/> for these alone, and gives the batch time to finish. The
@@ -194,10 +206,7 @@ internal static class SqlDreamHistory
         AllowLongStatements(db);
         var chosen = await db.Database
             .SqlQueryRaw<ChosenRow>(
-                """
-                SELECT TOP (@size) Id, CollectionId FROM dbo.Conclusions WITH (INDEX(IX_Conclusions_Workspace_Session), FORCESEEK)
-                WHERE WorkspaceId = @workspace AND SessionId = @session ORDER BY Id
-                """,
+                SessionBatchSql,
                 SqlParameters.Int("@size", Math.Min(size, SqlConclusionStore.PurgeBatch)),
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Long("@session", sessionId))
@@ -249,18 +258,37 @@ internal static class SqlDreamHistory
                 .SqlQueryRaw<long>(RevokeSql, IdsParameter(goneIds), SqlParameters.Long("@workspace", workspaceId))
                 .ToListAsync(ct)).ToHashSet();
 
+    /// <summary>Clears the card copies of every run of the given collections.</summary>
+    internal const string ForgetCardsSql = """
+        UPDATE r SET CardBefore = NULL, CardAfter = NULL
+        FROM OPENJSON(@ids) WITH (Id bigint '$') AS k
+        JOIN dbo.DreamRuns AS r WITH (FORCESEEK) ON r.WorkspaceId = @workspace AND r.CollectionId = k.Id
+        WHERE r.CardBefore IS NOT NULL OR r.CardAfter IS NOT NULL
+        """;
+
     /// <summary>Removes the card copies of every run of the collections.</summary>
     public static async Task ForgetCardsAsync(
         NachosDbContext db, long workspaceId, IReadOnlyCollection<long> collectionIds, CancellationToken ct) =>
         await db.Database.ExecuteSqlRawAsync(
-            """
-            UPDATE r SET CardBefore = NULL, CardAfter = NULL
-            FROM OPENJSON(@ids) WITH (Id bigint '$') AS k
-            JOIN dbo.DreamRuns AS r WITH (FORCESEEK) ON r.WorkspaceId = @workspace AND r.CollectionId = k.Id
-            WHERE r.CardBefore IS NOT NULL OR r.CardAfter IS NOT NULL
-            """,
+            ForgetCardsSql,
             [IdsParameter(collectionIds), SqlParameters.Long("@workspace", workspaceId)],
             ct);
+
+    /// <summary>1 when the pair's card, or a copy one of its runs keeps, holds <c>@cited</c>.</summary>
+    internal const string CardsCiteSql = """
+        SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM dbo.Collections AS k
+                JOIN dbo.PeerCards AS p
+                  ON p.WorkspaceId = k.WorkspaceId AND p.ObserverPeerId = k.ObserverPeerId AND p.ObservedPeerId = k.ObservedPeerId
+                WHERE k.Id = @collection AND k.WorkspaceId = @workspace
+                  AND CHARINDEX(@cited, p.EntrySources COLLATE Latin1_General_100_BIN2) > 0)
+            OR EXISTS (
+                SELECT 1 FROM dbo.DreamRuns AS r WITH (FORCESEEK)
+                WHERE r.WorkspaceId = @workspace AND r.CollectionId = @collection
+                  AND (CHARINDEX(@cited, r.CardBefore COLLATE Latin1_General_100_BIN2) > 0
+                    OR CHARINDEX(@cited, r.CardAfter COLLATE Latin1_General_100_BIN2) > 0))
+            THEN 1 ELSE 0 END AS [Value]
+        """;
 
     /// <summary>
     /// Whether an entry of the pair's card, or of a copy one of its runs keeps, rests on <paramref name="publicId"/>. The
@@ -274,20 +302,7 @@ internal static class SqlDreamHistory
         NachosDbContext db, long workspaceId, long collectionId, string publicId, CancellationToken ct) =>
         (await db.Database
             .SqlQueryRaw<int>(
-                """
-                SELECT CASE WHEN EXISTS (
-                        SELECT 1 FROM dbo.Collections AS k
-                        JOIN dbo.PeerCards AS p
-                          ON p.WorkspaceId = k.WorkspaceId AND p.ObserverPeerId = k.ObserverPeerId AND p.ObservedPeerId = k.ObservedPeerId
-                        WHERE k.Id = @collection AND k.WorkspaceId = @workspace
-                          AND CHARINDEX(@cited, p.EntrySources COLLATE Latin1_General_100_BIN2) > 0)
-                    OR EXISTS (
-                        SELECT 1 FROM dbo.DreamRuns AS r WITH (FORCESEEK)
-                        WHERE r.WorkspaceId = @workspace AND r.CollectionId = @collection
-                          AND (CHARINDEX(@cited, r.CardBefore COLLATE Latin1_General_100_BIN2) > 0
-                            OR CHARINDEX(@cited, r.CardAfter COLLATE Latin1_General_100_BIN2) > 0))
-                    THEN 1 ELSE 0 END AS [Value]
-                """,
+                CardsCiteSql,
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Long("@collection", collectionId),
                 SqlParameters.Text("@cited", JsonSerializer.Serialize(publicId)))
@@ -414,22 +429,24 @@ internal static class SqlDreamHistory
         bool withAncestors,
         CancellationToken ct)
     {
-        var sql = $"""
-            {WalkState}
-            DECLARE @reached {EmptyIds}
-            INSERT @reached (Id, Round) SELECT Id, 0 FROM ({GivenIds}) AS s;
-            {Derived}
-            {(withAncestors ? "UPDATE @reached SET Round = 0;" + Environment.NewLine + Walk("@reached", from: "DerivedId", to: "SourceId") : string.Empty)}
-            SELECT DISTINCT c.CollectionId AS [Value]
-            FROM @reached AS r JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = r.Id
-            WHERE c.WorkspaceId = @workspace;
-            """;
+        var sql = withAncestors ? ReachWithAncestorsSql : ReachSql;
         return
         [
             .. collectionIds,
             .. await db.Database.SqlQueryRaw<long>(sql, IdsParameter(ids), SqlParameters.Long("@workspace", workspaceId)).ToListAsync(ct),
         ];
     }
+
+    private static string Reach(bool withAncestors) => $"""
+        {WalkState}
+        DECLARE @reached {EmptyIds}
+        INSERT @reached (Id, Round) SELECT Id, 0 FROM ({GivenIds}) AS s;
+        {Derived}
+        {(withAncestors ? "UPDATE @reached SET Round = 0;" + Environment.NewLine + Walk("@reached", from: "DerivedId", to: "SourceId") : string.Empty)}
+        SELECT DISTINCT c.CollectionId AS [Value]
+        FROM @reached AS r JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = r.Id
+        WHERE c.WorkspaceId = @workspace;
+        """;
 
     private static void RequireLocked(HashSet<long> reached, HashSet<long> locked)
     {

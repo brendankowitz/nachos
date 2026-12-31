@@ -17,7 +17,8 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// </remarks>
 internal static class ConclusionSupportCascade
 {
-    private const string Round = """
+    /// <summary>One round: tombstones the dependents of <c>@frontier</c> that have no live source left.</summary>
+    internal const string Round = """
         DECLARE @dependents TABLE (Id bigint PRIMARY KEY);
         INSERT @dependents (Id)
         SELECT DISTINCT cs.DerivedId FROM dbo.ConclusionSources AS cs JOIN OPENJSON(@frontier) WITH (Id bigint '$') AS f ON f.Id = cs.SourceId;

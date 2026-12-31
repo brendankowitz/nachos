@@ -1,5 +1,3 @@
-using System.Globalization;
-using System.Xml.Linq;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Domain;
@@ -19,13 +17,13 @@ namespace Nachos.DataLayer.SqlServer.Tests;
 [Collection(M2StoreContracts.Name)]
 public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
 {
-    private const int RetainedConclusions = 20_000;
+    internal const int RetainedConclusions = 20_000;
     private const int RetainedRuns = 5_000;
 
     /// <summary>Far above what the few due rows cost, far below what is retained.</summary>
-    private const long MostRowsRead = 500;
+    internal const long MostRowsRead = 500;
 
-    private static readonly DateTimeOffset Now = new(2026, 3, 31, 12, 0, 0, TimeSpan.Zero);
+    internal static readonly DateTimeOffset Now = new(2026, 3, 31, 12, 0, 0, TimeSpan.Zero);
 
     /// <param name="stale">Whether the statistics are those of the nearly empty tables, before the history was written.</param>
     [Theory]
@@ -98,7 +96,7 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
     /// from its deletion and marked by one of <see cref="RetainedRuns"/> runs; and what is due: five tombstones without a window,
     /// three whose window has ended, and four old runs, two of which never completed.
     /// </summary>
-    private static async Task SeedAsync(SqlTestDatabase database, bool stale)
+    internal static async Task SeedAsync(SqlTestDatabase database, bool stale)
     {
         var store = database.CreateStore(new FakeTimeProvider(Now));
         await store.Workspaces.GetOrCreateAsync("w", null, null, default);
@@ -151,7 +149,7 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
     }
 
     /// <summary>The ids of the conclusions <paramref name="where"/> (fixed SQL) names, as a JSON array.</summary>
-    private static async Task<string> IdsAsync(SqlTestDatabase database, string where) =>
+    internal static async Task<string> IdsAsync(SqlTestDatabase database, string where) =>
         (await ScalarAsync<string>(
             database.ConnectionString, $"SELECT CONCAT('[', STRING_AGG(Id, ','), ']') FROM dbo.Conclusions WHERE {where}")).ShouldNotBeNull();
 
@@ -161,45 +159,9 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
     /// </summary>
     private static async Task ShouldSeekAsync(SqlTestDatabase database, string because, string sql, params SqlParameter[] parameters)
     {
-        await using var connection = new SqlConnection(database.ConnectionString);
-        await connection.OpenAsync();
-        await using (var on = new SqlCommand("SET STATISTICS XML ON;", connection))
-        {
-            await on.ExecuteNonQueryAsync();
-        }
-
-        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
-        await using var command = new SqlCommand(sql, connection, transaction);
-        command.Parameters.AddRange(parameters);
-        var plans = new List<XDocument>();
-        await using (var reader = await command.ExecuteReaderAsync())
-        {
-            do
-            {
-                while (await reader.ReadAsync())
-                {
-                    if (reader.FieldCount == 1 && reader.GetValue(0) is string text && text.StartsWith("<ShowPlanXML", StringComparison.Ordinal))
-                    {
-                        plans.Add(XDocument.Parse(text));
-                    }
-                }
-            }
-            while (await reader.NextResultAsync());
-        }
-
-        await transaction.RollbackAsync();
-        XNamespace ns = "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
-        var accesses = plans.Descendants(ns + "RelOp")
-            .Select(op => (
-                Operator: (string)op.Attribute("PhysicalOp")!,
-                // The operator's own object, not one of an operator below it.
-                Table: (string?)op.Elements().Where(e => e.Name != ns + "RelOp").Elements(ns + "Object").FirstOrDefault()?.Attribute("Table"),
-                Read: op.Elements(ns + "RunTimeInformation").Elements(ns + "RunTimeCountersPerThread")
-                    .Sum(t => long.Parse((string?)t.Attribute("ActualRowsRead") ?? (string)t.Attribute("ActualRows")!, CultureInfo.InvariantCulture))))
-            .Where(access => access.Table is "[Conclusions]" or "[DreamRuns]")
-            .ToList();
-        accesses.ShouldNotBeEmpty(because);
-        accesses.ShouldAllBe(access => !access.Operator.Contains("Scan", StringComparison.Ordinal), because);
-        accesses.Sum(access => access.Read).ShouldBeLessThan(MostRowsRead, because);
+        var plan = await StatementPlan.MeasureAsync(database.ConnectionString, sql, parameters);
+        plan.Accesses.ShouldNotBeEmpty(because);
+        plan.Accesses.ShouldAllBe(access => !access.IsScan, because);
+        plan.RowsRead.ShouldBeLessThan(MostRowsRead, because);
     }
 }

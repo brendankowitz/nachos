@@ -17,6 +17,18 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 internal sealed class SqlDreamRunWriter(
     NachosDbContext db, long workspaceId, long collectionId, long workItemId, DreamRequest request, JsonObject payload)
 {
+    internal const string IdSql =
+        "SELECT Id AS [Value] FROM dbo.DreamRuns WHERE WorkItemId = @item";
+
+    internal const string CardSql =
+        "SELECT CardBefore, CardAfter, CardAfterUpdatedAt FROM dbo.DreamRuns WHERE Id = @id";
+
+    internal const string RecordCardSql =
+        "UPDATE dbo.DreamRuns SET CardBefore = @before, CardAfter = @after, CardAfterUpdatedAt = @updatedAt WHERE Id = @id";
+
+    internal const string CompleteSql =
+        "UPDATE r SET CompletedAt = @now, Outcome = @outcome FROM dbo.DreamRuns AS r WITH (FORCESEEK) WHERE r.WorkItemId = @item";
+
     private long? _id;
 
     /// <summary>The run's id; the row is inserted when none of the item's commits has yet.</summary>
@@ -26,7 +38,7 @@ internal sealed class SqlDreamRunWriter(
         {
             var found = await db.Database
                 .SqlQueryRaw<long>(
-                    "SELECT Id AS [Value] FROM dbo.DreamRuns WHERE WorkItemId = @item",
+                    IdSql,
                     SqlParameters.Long("@item", workItemId))
                 .ToListAsync(ct);
             _id = found is [var id] ? id : await InsertAsync(ct);
@@ -44,7 +56,7 @@ internal sealed class SqlDreamRunWriter(
         var runId = await IdAsync(ct);
         var row = (await db.Database
                 .SqlQueryRaw<CardRow>(
-                    "SELECT CardBefore, CardAfter, CardAfterUpdatedAt FROM dbo.DreamRuns WHERE Id = @id", SqlParameters.Long("@id", runId))
+                    CardSql, SqlParameters.Long("@id", runId))
                 .ToListAsync(ct))
             .Single();
         var history = DreamCardJson.Read(row.CardBefore, row.CardAfter, row.CardAfterUpdatedAt);
@@ -52,7 +64,7 @@ internal sealed class SqlDreamRunWriter(
             runId, (before?.EntrySources ?? CardProvenance.None).Concat(history.Before?.EntrySources ?? CardProvenance.None), ct);
         var recorded = history.Record(before, after, keepsNoText, standing.Contains);
         await db.Database.ExecuteSqlRawAsync(
-            "UPDATE dbo.DreamRuns SET CardBefore = @before, CardAfter = @after, CardAfterUpdatedAt = @updatedAt WHERE Id = @id",
+            RecordCardSql,
             [
                 SqlParameters.OptionalLongText("@before", DreamCardJson.Write(recorded.Before)),
                 SqlParameters.OptionalLongText("@after", DreamCardJson.Write(recorded.After)),
@@ -65,7 +77,7 @@ internal sealed class SqlDreamRunWriter(
     /// <summary>Ends the item's run, if any of its commits, this one included, recorded one.</summary>
     public async Task CompleteAsync(DreamOutcome outcome, DateTimeOffset now, CancellationToken ct) =>
         await db.Database.ExecuteSqlRawAsync(
-            "UPDATE r SET CompletedAt = @now, Outcome = @outcome FROM dbo.DreamRuns AS r WITH (FORCESEEK) WHERE r.WorkItemId = @item",
+            CompleteSql,
             [
                 SqlParameters.Time("@now", now),
                 SqlParameters.Byte("@outcome", (byte)outcome),
@@ -92,6 +104,14 @@ internal sealed class SqlDreamRunWriter(
             .ToListAsync(ct))
         .Single();
 
+    /// <summary>Those of the given conclusions that are live, or that the run tombstoned and left restorable.</summary>
+    internal const string StandingSql = """
+        SELECT c.PublicId AS [Value] FROM dbo.Conclusions AS c
+        JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
+        WHERE c.WorkspaceId = @workspace AND c.CollectionId = @collection
+          AND (c.DeletedAt IS NULL OR (c.DreamDeletedRunId = @run AND c.RestorableUntil IS NOT NULL))
+        """;
+
     /// <summary>The cited conclusions of the run's collection that are live, or that this run itself tombstoned and left restorable.
     /// One it deleted for good does not stand: no later deletion by the user would find a window to end.</summary>
     private async Task<HashSet<string>> StandingAsync(
@@ -102,12 +122,7 @@ internal sealed class SqlDreamRunWriter(
             ? []
             : await db.Database
                 .SqlQueryRaw<string>(
-                    """
-                    SELECT c.PublicId AS [Value] FROM dbo.Conclusions AS c
-                    JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
-                    WHERE c.WorkspaceId = @workspace AND c.CollectionId = @collection
-                      AND (c.DeletedAt IS NULL OR (c.DreamDeletedRunId = @run AND c.RestorableUntil IS NOT NULL))
-                    """,
+                    StandingSql,
                     SqlParameters.LongText("@ids", JsonSerializer.Serialize(ids)),
                     SqlParameters.Long("@workspace", workspaceId),
                     SqlParameters.Long("@collection", collectionId),

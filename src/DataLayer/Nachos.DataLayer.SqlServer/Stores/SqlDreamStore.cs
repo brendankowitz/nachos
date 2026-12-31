@@ -730,6 +730,22 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         return ids.Count == publicIds.Length && (await LockLiveSourcesAsync(db, collectionId, ids, ct)).Count == ids.Count;
     }
 
+    /// <summary>Tombstones the targets that are live in the collection and still have the text judged.</summary>
+    internal const string TombstoneSql = """
+        UPDATE c SET DeletedAt = @now
+        OUTPUT inserted.Id AS [Value]
+        FROM dbo.Conclusions AS c WITH (FORCESEEK)
+        JOIN OPENJSON(@targets) WITH (Id bigint, Hash char(64)) AS j ON c.Id = j.Id
+        WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL AND c.ContentHash = CONVERT(binary(32), j.Hash, 2)
+        """;
+
+    /// <summary>Marks the tombstones of <see cref="TombstoneSql"/> with the run.</summary>
+    internal const string MarkSql = """
+        UPDATE c SET DreamDeletedRunId = @run, DreamReplacedById = j.ReplacedById, DreamDeleteCause = j.Cause
+        FROM dbo.Conclusions AS c WITH (FORCESEEK)
+        JOIN OPENJSON(@marks) WITH (Id bigint, ReplacedById bigint, Cause tinyint) AS j ON c.Id = j.Id
+        """;
+
     /// <summary>
     /// Tombstones the requested conclusions that are live in the pair's collection and whose replacement still is (in
     /// <c>Id</c> order), then runs the support cascade; returns the rows tombstoned in all and how many deletions were dropped:
@@ -794,13 +810,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         // still match.
         var tombstoned = await db.Database
             .SqlQueryRaw<long>(
-                """
-                UPDATE c SET DeletedAt = @now
-                OUTPUT inserted.Id AS [Value]
-                FROM dbo.Conclusions AS c WITH (FORCESEEK)
-                JOIN OPENJSON(@targets) WITH (Id bigint, Hash char(64)) AS j ON c.Id = j.Id
-                WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL AND c.ContentHash = CONVERT(binary(32), j.Hash, 2)
-                """,
+                TombstoneSql,
                 SqlParameters.Time("@now", now),
                 SqlParameters.LongText("@targets", JsonSerializer.Serialize(targets)),
                 SqlParameters.Long("@collection", collectionId))
@@ -816,11 +826,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         // recorded for nothing less.
         var runId = await run.IdAsync(ct);
         await db.Database.ExecuteSqlRawAsync(
-            """
-            UPDATE c SET DreamDeletedRunId = @run, DreamReplacedById = j.ReplacedById, DreamDeleteCause = j.Cause
-            FROM dbo.Conclusions AS c WITH (FORCESEEK)
-            JOIN OPENJSON(@marks) WITH (Id bigint, ReplacedById bigint, Cause tinyint) AS j ON c.Id = j.Id
-            """,
+            MarkSql,
             [
                 SqlParameters.Long("@run", runId),
                 SqlParameters.LongText("@marks", JsonSerializer.Serialize(tombstoned.Order().Select(row => requested[row].Mark))),
@@ -884,6 +890,13 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         return (created, dropped);
     }
 
+    /// <summary>Locks the given conclusions.</summary>
+    internal const string LockSourcesSql = """
+        SELECT c.Id, c.CollectionId, CAST(CASE WHEN c.DeletedAt IS NULL THEN 1 ELSE 0 END AS bit) AS IsLive
+        FROM OPENJSON(@ids) WITH (Id bigint '$') AS j
+        JOIN dbo.Conclusions AS c WITH (UPDLOCK, ROWLOCK, FORCESEEK) ON c.Id = j.Id
+        """;
+
     /// <summary>
     /// The ids of <paramref name="ids"/> live in the collection, read under their update locks in <c>Id</c> order. Every id
     /// given is locked, so the caller passes only ids it has resolved to this collection: another collection's rows, which a
@@ -899,15 +912,21 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 
         var rows = await db.Database
             .SqlQueryRaw<LockedSourceRow>(
-                """
-                SELECT c.Id, c.CollectionId, CAST(CASE WHEN c.DeletedAt IS NULL THEN 1 ELSE 0 END AS bit) AS IsLive
-                FROM OPENJSON(@ids) WITH (Id bigint '$') AS j
-                JOIN dbo.Conclusions AS c WITH (UPDLOCK, ROWLOCK, FORCESEEK) ON c.Id = j.Id
-                """,
+                LockSourcesSql,
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(sorted)))
             .ToListAsync(ct);
         return [.. rows.Where(row => row.IsLive && row.CollectionId == collectionId).Select(row => row.Id)];
     }
+
+    /// <summary>The live conclusions with this content and level, with their sources.</summary>
+    internal const string LiveTwinSql = """
+        SELECT c.Id AS DerivedId, s.PublicId AS SourceId
+        FROM dbo.Conclusions AS c
+        LEFT JOIN dbo.ConclusionSources AS cs ON cs.DerivedId = c.Id
+        LEFT JOIN dbo.Conclusions AS s ON s.Id = cs.SourceId
+        WHERE c.CollectionId = @collection AND c.Level = @level AND c.ContentHash = @hash AND c.DeletedAt IS NULL
+          AND c.Content = @content COLLATE Latin1_General_100_BIN2_UTF8
+        """;
 
     /// <summary>True when a live conclusion of the collection has the row's content, level and source set (exact, by hash first).</summary>
     private static async Task<bool> HasLiveTwinAsync(
@@ -915,14 +934,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
     {
         var links = await db.Database
             .SqlQueryRaw<TwinRow>(
-                """
-                SELECT c.Id AS DerivedId, s.PublicId AS SourceId
-                FROM dbo.Conclusions AS c
-                LEFT JOIN dbo.ConclusionSources AS cs ON cs.DerivedId = c.Id
-                LEFT JOIN dbo.Conclusions AS s ON s.Id = cs.SourceId
-                WHERE c.CollectionId = @collection AND c.Level = @level AND c.ContentHash = @hash AND c.DeletedAt IS NULL
-                  AND c.Content = @content COLLATE Latin1_General_100_BIN2_UTF8
-                """,
+                LiveTwinSql,
                 SqlParameters.Long("@collection", collectionId),
                 SqlParameters.Byte("@level", (byte)row.Source.Level),
                 SqlParameters.Binary("@hash", ContentHash.Of(row.Source.Content)),
@@ -1066,6 +1078,13 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             : SqlPeerCardStore.ToRecord(row, request.WorkspaceName, request.ObserverName, request.ObservedName);
     }
 
+    /// <summary>Those of the given public ids that are live in the collection.</summary>
+    internal const string LiveIdsSql = """
+        SELECT c.PublicId AS [Value] FROM dbo.Conclusions AS c
+        JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
+        WHERE c.WorkspaceId = @workspace AND c.CollectionId = @collection AND c.DeletedAt IS NULL
+        """;
+
     /// <summary>The ids of <paramref name="publicIds"/> that name live conclusions of the collection.</summary>
     private static async Task<HashSet<string>> LiveIdsAsync(
         NachosDbContext db, long workspaceId, long collectionId, IEnumerable<string> publicIds, CancellationToken ct)
@@ -1078,11 +1097,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 
         var rows = await db.Database
             .SqlQueryRaw<string>(
-                """
-                SELECT c.PublicId AS [Value] FROM dbo.Conclusions AS c
-                JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
-                WHERE c.WorkspaceId = @workspace AND c.CollectionId = @collection AND c.DeletedAt IS NULL
-                """,
+                LiveIdsSql,
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(distinct)),
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Long("@collection", collectionId))
@@ -1258,6 +1273,13 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
     }
 
+    /// <summary>The conclusions of the given public ids, live or tombstoned.</summary>
+    internal const string ResolveSql = """
+        SELECT c.Id, c.PublicId, c.CollectionId FROM dbo.Conclusions AS c
+        JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
+        WHERE c.WorkspaceId = @workspace
+        """;
+
     /// <summary>The workspace's conclusions (live or tombstoned) with these public ids, by public id.</summary>
     private static async Task<Dictionary<string, ConclusionRow>> ResolveConclusionsAsync(
         NachosDbContext db, long workspaceId, IEnumerable<string> publicIds, CancellationToken ct)
@@ -1270,11 +1292,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
 
         var rows = await db.Database
             .SqlQueryRaw<ConclusionRow>(
-                """
-                SELECT c.Id, c.PublicId, c.CollectionId FROM dbo.Conclusions AS c
-                JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
-                WHERE c.WorkspaceId = @workspace
-                """,
+                ResolveSql,
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(distinct)),
                 SqlParameters.Long("@workspace", workspaceId))
             .ToListAsync(ct);
