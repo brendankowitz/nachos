@@ -12,7 +12,8 @@ namespace Nachos.Core.Dialectic;
 /// <param name="SessionName">The session the request is restricted to, if any.</param>
 /// <param name="IncludeEvidence">Whether the response reports what was read and run.</param>
 /// <param name="ResponseFormat">The caller's schema, still raw; the service parses it.</param>
-/// <param name="Policy">The request's visibility: the session allowlist the caller named, if any.</param>
+/// <param name="Policy">The request's visibility: the session allowlist the caller named, if any, or its scopes' view.</param>
+/// <param name="Scope">The scopes the caller named, still to be resolved into <paramref name="Policy"/>.</param>
 public sealed record DialecticRequest(
     string WorkspaceName,
     string ObserverName,
@@ -22,4 +23,5 @@ public sealed record DialecticRequest(
     string? SessionName,
     bool IncludeEvidence,
     JsonObject? ResponseFormat,
-    VisibilityPolicy Policy);
+    VisibilityPolicy Policy,
+    ScopeSelection? Scope = null);

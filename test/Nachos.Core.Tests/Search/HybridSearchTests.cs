@@ -159,17 +159,16 @@ public sealed class HybridSearchTests
         error.Type.ShouldBe("string_type");
     }
 
-    [Theory]
-    [InlineData("")]
-    [InlineData("team-a")]
-    public async Task WorkspaceScope_422(string scope)
+    [Fact]
+    public async Task WorkspaceScope_ThatDoesNotExist_IsNotFound_AndEmbedsNothing()
     {
         using var f = await new MemoryFixture().SeedAsync();
 
-        var rejected = await Should.ThrowAsync<NachosValidationException>(
-            () => f.Service.SearchWorkspaceAsync(W, new WorkspaceMessageSearchOptions("tea", Scope: scope)));
+        await Should.ThrowAsync<NotFoundException>(
+            () => f.Service.SearchWorkspaceAsync(W, new WorkspaceMessageSearchOptions("tea", Scope: "team-a")));
+        await Should.ThrowAsync<NachosValidationException>(
+            () => f.Service.SearchWorkspaceAsync(W, new WorkspaceMessageSearchOptions("tea", Scope: "")));
 
-        rejected.Detail.ShouldBe(VisibilityPolicy.ScopeNotSupported);
         f.Embeddings.Calls.ShouldBe(0);
     }
 
@@ -251,7 +250,7 @@ public sealed class HybridSearchTests
         var request = new MessageSearchRequest(W, new MessageSearchScope.PeerPerspective("bob"), null);
         var window = new MessageWindow.Time(null, null, NewestFirst: false);
 
-        var allowlisted = await service.ListAsync(request, window, 10, VisibilityPolicy.Create(["S1"], null), default);
+        var allowlisted = await service.ListAsync(request, window, 10, VisibilityPolicy.Create(["S1"]), default);
         var unrestricted = await service.ListAsync(request, window, 10, VisibilityPolicy.Unrestricted, default);
 
         allowlisted.ShouldBe([inS1]);

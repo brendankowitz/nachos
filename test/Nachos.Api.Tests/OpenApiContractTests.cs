@@ -144,24 +144,13 @@ public sealed class OpenApiContractTests : ApiTest
     }
 
     [Fact]
-    public async Task SessionCreate_AdvertisesConditionalScopeDeferralAndValidation()
+    public async Task SessionCreate_AdvertisesItsValidationAndNoDeferral()
     {
         var document = await Send(HttpMethod.Get, "/openapi/v1.json");
         var operation = document.GetProperty("paths").GetProperty("/v3/workspaces/{workspace_id}/sessions").GetProperty("post");
-        var description = operation.GetProperty("description").GetString()!;
-        description.ShouldContain("nonempty");
-        description.ShouldContain("501");
-        description.ShouldContain("M6");
-        description.ShouldContain("mutation");
-        foreach (var status in new[] { "200", "422", "501" })
-        {
-            operation.GetProperty("responses").TryGetProperty(status, out _).ShouldBeTrue(status);
-        }
+        operation.GetProperty("responses").TryGetProperty("501", out _).ShouldBeFalse();
         operation.GetProperty("responses").GetProperty("422").GetProperty("content")
             .GetProperty("application/json").GetProperty("schema").GetProperty("oneOf").GetArrayLength().ShouldBe(2);
-        var deferred = operation.GetProperty("responses").GetProperty("501").GetProperty("content")
-            .GetProperty("application/json").GetProperty("schema");
-        References(deferred).ShouldContain("#/components/schemas/ErrorResponse");
     }
 
     [Theory]
@@ -172,15 +161,6 @@ public sealed class OpenApiContractTests : ApiTest
         await Post("/v3/workspaces", """{"id":"w"}""");
         await Post(W + "/sessions", $$"""{"id":"s","scopes":{{scopes}}}""");
         Ids(await Post(W + "/sessions/list")).ShouldBe(["s"]);
-    }
-
-    [Fact]
-    public async Task SessionCreate_NonemptyScopeDeferralMutatesNeitherSessionNorPeers()
-    {
-        await Post("/v3/workspaces", """{"id":"w"}""");
-        await Post(W + "/sessions", """{"id":"s","peers":{"p":{}},"scopes":["later"]}""", 501);
-        Ids(await Post(W + "/sessions/list")).ShouldBeEmpty();
-        Ids(await Post(W + "/peers/list")).ShouldBeEmpty();
     }
 
     [Theory]
@@ -235,7 +215,7 @@ public sealed class OpenApiContractTests : ApiTest
     }
 
     [Fact]
-    public async Task DialecticScope_PreservesWireShapeAndDocumentsCurrentRestriction()
+    public async Task DialecticScope_PreservesWireShapeAndSaysWhichKeyItNeeds()
     {
         var document = await Send(HttpMethod.Get, "/openapi/v1.json");
         var scope = document.GetProperty("components").GetProperty("schemas").GetProperty("DialecticOptions")
@@ -246,8 +226,7 @@ public sealed class OpenApiContractTests : ApiTest
         scope.GetProperty("minItems").GetInt32().ShouldBe(1);
         scope.GetProperty("maxItems").GetInt32().ShouldBe(100);
         var description = scope.GetProperty("description").GetString().ShouldNotBeNull();
-        description.ShouldContain("omit this field or send null");
-        description.ShouldContain("422");
+        description.ShouldContain("workspace or admin key");
         // The string member has no length bound.
         scope.TryGetProperty("minLength", out _).ShouldBeFalse();
         scope.TryGetProperty("maxLength", out _).ShouldBeFalse();

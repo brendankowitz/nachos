@@ -12,7 +12,7 @@ namespace Nachos.Abstractions.Contracts;
 /// <param name="IncludeMostFrequent">Adds the most frequently derived conclusions.</param>
 /// <param name="MaxConclusions">How many conclusions the representation holds at most, 1 to 100.</param>
 /// <param name="Filters">A conclusion filter applied to every source.</param>
-/// <param name="Scope">A scope id or a list of them. Scopes are not supported yet, so any value is a 422.</param>
+/// <param name="Scope">A scope id or a list of 1 to 100 of them to read from.</param>
 public sealed record PeerRepresentationGet(
     [property: JsonPropertyName("session_id")] string? SessionId = null,
     [property: JsonPropertyName("target")] string? Target = null,

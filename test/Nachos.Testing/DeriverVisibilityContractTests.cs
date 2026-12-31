@@ -204,6 +204,28 @@ public abstract class DeriverVisibilityContractTests : M3ContractTestBase
             [[.. early, Detail, Welcome, Assent], [Welcome, Assent], [.. early, Welcome, Assent]]);
     }
 
+    /// <summary>A scope's observer is no member, and reads all of a session its scope holds, from before the add too.</summary>
+    [Fact]
+    public async Task AScope_IsShownTheWholeSession_AndGetsFactsOnlyOfTheMessagesThatNamedIt()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        await JoinAsync(store, workspace, session, "alice", "bob");
+        await SayAsync(store, workspace, session, "bob", Detail);
+        await SayAsync(store, workspace, session, "alice", "before");
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        await SayAsync(store, workspace, session, "alice", Assent);
+
+        var chat = await DeriveAsync(store, clock, transcript =>
+            [.. transcript.TargetIds.Select(id => new ExtractedFact(
+                $"{transcript.ContentOf(id)}{(transcript.Holds(Detail) ? " (heard)" : string.Empty)}", [id]))]);
+
+        (await FactsAsync(store, workspace, "scope.team")).ShouldBe([$"{Assent} (heard)"]);
+        (await FactsAsync(store, workspace, "bob")).ShouldBe(["before (heard)", $"{Assent} (heard)"], ignoreOrder: true);
+        chat.Transcripts.ShouldHaveSingleItem();
+    }
+
     private static Task JoinAsync(IMemoryStore store, string workspace, string session, params string[] peers) =>
         store.Sessions.AddPeersAsync(
             workspace, session, peers.ToDictionary(peer => peer, peer => new SessionPeerConfig(ObserveOthers: peer != "alice")), Ct);

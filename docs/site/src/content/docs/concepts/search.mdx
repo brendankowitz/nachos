@@ -24,7 +24,8 @@ of messages, best first.
 - `query` is required (a missing one is a `422`). An empty or whitespace query returns `[]`.
 - `limit` is 1 to 100 (default 10); anything else is a `422`.
 - `filters` is a message filter, as on the message list, applied before ranking.
-- `scope` on the workspace route is a `422` until scopes exist.
+- `scope` on the workspace route is one scope id: only messages of the scope's sessions are searched. It needs a
+  workspace or admin key and cannot be combined with `filters`.
 
 ## How a query is ranked
 

@@ -10,6 +10,7 @@ public sealed class DreamOutcomesTests
     [InlineData("cancelled_new_activity", DreamOutcome.Cancelled)]
     [InlineData("cancelled_not_due", DreamOutcome.Cancelled)]
     [InlineData("cancelled_disabled", DreamOutcome.Cancelled)]
+    [InlineData("cancelled_scope", DreamOutcome.Cancelled)]
     [InlineData("resource_deleted", DreamOutcome.Deleted)]
     [InlineData("superseded_by_workspace_deletion", DreamOutcome.Deleted)]
     [InlineData("partially_succeeded:card_conflict", DreamOutcome.PartiallySucceeded)]

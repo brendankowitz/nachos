@@ -34,7 +34,7 @@ public sealed class DreamEvidenceToolTests
             ("foreign pair", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Foreign.PublicId)), null,
                 ["items[0].replaced_by", $"'{m.Foreign.PublicId}'"]),
             ("hidden by policy", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.InS2.PublicId)),
-                VisibilityPolicy.Create(["S1"], null), ["items[0].replaced_by", $"'{m.InS2.PublicId}'"]),
+                VisibilityPolicy.Create(["S1"]), ["items[0].replaced_by", $"'{m.InS2.PublicId}'"]),
             ("self", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Target.PublicId)), null,
                 ["items[0].replaced_by", $"'{m.Target.PublicId}'", "is the conclusion being deleted"]),
             ("tied", DreamArgs.Deletions(DreamArgs.Deletion(m.Target.PublicId, m.Tied.PublicId)), null,
@@ -185,7 +185,7 @@ public sealed class DreamEvidenceToolTests
         var m = await SeedAsync(f);
         var start = await CardAsync(f, "IDENTITY: Al");
         var context = DreamToolKit.Context(card: start);
-        var hiding = DreamToolKit.Context(policy: VisibilityPolicy.Create(["S1"], null), card: start);
+        var hiding = DreamToolKit.Context(policy: VisibilityPolicy.Create(["S1"]), card: start);
         var unchanged = "IDENTITY: Al";
         var elevenSources = Enumerable.Repeat(m.Replacement.PublicId, 11).ToArray();
         var cases = new (string Name, JsonObject Arguments, DreamAgentContext Context, string[] Expected)[]

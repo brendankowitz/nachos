@@ -12,6 +12,7 @@ internal sealed class NachosAuthorizationHandler(IMemoryStore store, IConfigurat
 {
     private const string SessionContextTemplate = "/v3/workspaces/{workspace_id}/sessions/{session_id}/context";
     private const string ChatTemplate = "/v3/workspaces/{workspace_id}/peers/{peer_id}/chat";
+    private const string RepresentationTemplate = "/v3/workspaces/{workspace_id}/peers/{peer_id}/representation";
 
     protected override async Task HandleRequirementAsync(AuthorizationHandlerContext context, RouteRequirements requirement)
     {
@@ -43,7 +44,12 @@ internal sealed class NachosAuthorizationHandler(IMemoryStore store, IConfigurat
         if (access == RouteAccess.Peer && principal.Peer is not null &&
             principal.Peer == http.Request.RouteValues["peer_id"] as string)
         {
-            context.Succeed(requirement);
+            // A scope holds more than its peer may read: naming one takes a workspace or admin key.
+            if (template != RepresentationTemplate ||
+                (await PeerMemoryEndpoints.ReadRepresentationAsync(http)).Scope is null)
+            {
+                context.Succeed(requirement);
+            }
             return;
         }
         if (access != RouteAccess.Session) return;
@@ -70,8 +76,8 @@ internal sealed class NachosAuthorizationHandler(IMemoryStore store, IConfigurat
     // whose view is read, and "scope" picks a scope's view. Honcho's docs: a scope "requires a workspace- or admin-level
     // key", "a peer-scoped key must be an active member of every session named", a peer-scoped key "cannot ... act on
     // other peers", and "a session-scoped key is confined to its own session" and "cannot reach peer routes". Workspace and
-    // admin keys pass as given. Until M6, NachosService reads with an unrestricted policy, so this is the only gate for
-    // scoped keys. The query is read with the route's own binder, so both act on the same values.
+    // admin keys pass as given. NachosService does not know the caller's key, so this is the only gate for scoped
+    // keys. The query is read with the route's own binder, so both act on the same values.
     private static bool SessionKeyMayReadContext(SessionContextQuery query, string session)
     {
         if (query.Scope is not null || !(query.Sessions ?? []).All(named => named == session)) return false;
@@ -105,6 +111,8 @@ internal sealed class NachosAuthorizationHandler(IMemoryStore store, IConfigurat
         // observer, which is the route's peer_id, so any target passes.
         var chat = await ChatEndpoints.ReadChatAsync(http);
         var request = chat.Prepare(workspace, peer, http.RequestAborted);
+        // A scope holds more than its peer may read: naming one takes a workspace or admin key.
+        if (request.Request.Scope is not null) return false;
         foreach (var session in request.NamedSessions)
         {
             if (!await IsActiveMemberAsync(workspace, session, peer, http.RequestAborted)) return false;

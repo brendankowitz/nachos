@@ -19,6 +19,7 @@ internal sealed class RouteRequirements : IAuthorizationRequirement
     private const string W = "/v3/workspaces/{workspace_id}";
     private const string P = W + "/peers/{peer_id}";
     private const string S = W + "/sessions/{session_id}";
+    private const string Q = W + "/scopes/{scope_id}";
     private const string C = W + "/conclusions";
     internal static RouteAccess For(string method, string template) => (method, template) switch
     {
@@ -29,6 +30,10 @@ internal sealed class RouteRequirements : IAuthorizationRequirement
             or ("GET" or "DELETE", C + "/{conclusion_id}") or ("GET", W + "/queue/status") => RouteAccess.Workspace,
         ("DELETE", W) or ("POST", W + "/search") or ("GET", W + "/jobs") or ("DELETE", S) => RouteAccess.Workspace,
         ("POST", W + "/schedule_dream") => RouteAccess.Workspace,
+        // A scope's members can be more than any one peer or session may read: workspace and admin keys only.
+        ("POST", W + "/scopes") or ("POST", W + "/scopes/list") or ("GET", Q) or ("GET", Q + "/status")
+            or ("POST", Q + "/sessions") or ("POST", Q + "/sessions/list") or ("POST", Q + "/sessions/remove")
+            or ("DELETE", Q + "/sessions/{session_id}") => RouteAccess.Workspace,
         ("PUT", P) or ("POST", P + "/sessions") => RouteAccess.Peer,
         ("GET" or "PUT", P + "/card") or ("GET", P + "/context") or ("POST", P + "/representation")
             or ("POST", P + "/search") or ("POST", P + "/chat") => RouteAccess.Peer,

@@ -60,7 +60,8 @@ internal static partial class ChatEndpoints
             .WithDescription("With stream: true the answer is Server-Sent Events: one data: frame per content delta, then a " +
                 "terminal frame {\"done\":true} carrying the evidence when include_evidence is set. Every error before the " +
                 "first frame is a normal JSON error; a failure after it aborts the connection without a terminal frame. " +
-                "A non-null scope is a 422 until scopes land (M6); explicit null is accepted. Under a peer-scoped key, the key's peer must be peer_id " +
+                "scope is a scope id or a list of them, needs a workspace or admin key and cannot be combined with session_id or " +
+                "filters. Under a peer-scoped key, the key's peer must be peer_id " +
                 "and an active member of session_id and of every session in the filters allowlist; otherwise the answer is " +
                 "401. A session-scoped key is 401. Unlike Honcho, a body member this operation does not define is a 422. " +
                 "A model that is throttled, unreachable or too slow is a 503 with Retry-After; a reply that is no answer " +

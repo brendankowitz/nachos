@@ -81,6 +81,15 @@ public abstract record FilterNode
     /// <summary>Matches no row.</summary>
     public sealed record MatchNone : FilterNode;
 
+    /// <summary>
+    /// What a scope shows, decided by the store as it reads the row, so a membership or a removal is seen at once. A
+    /// conclusion: one the scope's observer holds, either explicit and stated in a current member session, or of another
+    /// level while the scope has no removal outstanding. A message: one of a current member session. A session being
+    /// deleted is not a member. Only valid on conclusions and messages; no wire filter produces it.
+    /// </summary>
+    /// <param name="ScopeName">The scope; one that does not exist shows nothing.</param>
+    public sealed record ScopeView(string ScopeName) : FilterNode;
+
     /// <summary>A comparison on a canonical column (see <see cref="FilterColumns"/>).</summary>
     /// <param name="Column">A <see cref="FilterColumns"/> constant.</param>
     /// <param name="Op">The comparison.</param>

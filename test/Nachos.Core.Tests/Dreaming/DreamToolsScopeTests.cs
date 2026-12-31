@@ -83,7 +83,7 @@ public sealed class DreamToolsScopeTests
         var memory = await DreamToolKit.SeedAsync(f);
 
         var both = DreamToolKit.Tools(f, DreamAgentLoop.DeductionAgent,
-            DreamToolKit.Context(session: "S1", policy: VisibilityPolicy.Create(["S1", "S2"], null)));
+            DreamToolKit.Context(session: "S1", policy: VisibilityPolicy.Create(["S1", "S2"])));
         DreamToolKit.ConclusionIds(await DreamToolKit.CallAsync(both, DreamToolNames.GetRecentConclusions))
             .ShouldBe([memory.InS1.PublicId]);
         DreamToolKit.MessageIds(await DreamToolKit.CallAsync(both, DreamToolNames.SearchMessages, new() { ["query"] = "tea" }))
@@ -91,7 +91,7 @@ public sealed class DreamToolsScopeTests
 
         // The scope names a session the policy hides: the scope narrows, it never widens.
         var hidden = DreamToolKit.Tools(f, DreamAgentLoop.DeductionAgent,
-            DreamToolKit.Context(session: "S1", policy: VisibilityPolicy.Create(["S2"], null)));
+            DreamToolKit.Context(session: "S1", policy: VisibilityPolicy.Create(["S2"])));
         DreamToolKit.ConclusionIds(await DreamToolKit.CallAsync(hidden, DreamToolNames.GetRecentConclusions)).ShouldBeEmpty();
         DreamToolKit.MessageIds(await DreamToolKit.CallAsync(hidden, DreamToolNames.SearchMessages, new() { ["query"] = "tea" }))
             .ShouldBeEmpty();

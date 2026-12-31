@@ -86,6 +86,7 @@ var routes = app.MapGroup("").RequireAuthorization("Nachos");
 routes.MapWorkspaceEndpoints();
 routes.MapPeerEndpoints();
 routes.MapSessionEndpoints();
+routes.MapScopeEndpoints();
 routes.MapMessageEndpoints();
 routes.MapConclusionEndpoints();
 routes.MapPeerMemoryEndpoints();

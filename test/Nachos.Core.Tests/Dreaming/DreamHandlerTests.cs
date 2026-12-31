@@ -57,6 +57,28 @@ public sealed class DreamHandlerTests
     }
 
     [Fact]
+    public async Task ADreamOfAScopeThatExistsAnyway_EndsWithoutAModelCall()
+    {
+        var run = new FakeRun();
+        await using var host = new DreamHost(omni: run);
+        await host.SeedAsync();
+        await host.ScheduleAsync(DreamHost.Omni());
+        var lease = await host.LeaseAsync();
+
+        var scope = host.Services.CreateAsyncScope();
+        await using (scope)
+        {
+            var store = new DreamSchedulerTests.DreamingStore(host.Store, ScopeObserverDreams.Over(host.Store.Dreams));
+            await ActivatorUtilities.CreateInstance<DreamHandler>(scope.ServiceProvider, (IMemoryStore)store)
+                .HandleAsync(lease, CancellationToken.None);
+        }
+
+        host.Item().Error.ShouldBe("cancelled_scope");
+        run.Calls.ShouldBeEmpty();
+        host.Chat.Requests.ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task CancelledIdleDreamCallsNoModel()
     {
         await using var host = new DreamHost();
@@ -874,6 +896,33 @@ internal sealed class TelemetryProbe : IDisposable
     {
         _activities.Dispose();
         _meters.Dispose();
+    }
+}
+
+/// <summary>A dream store whose items read as a scope observer's, as one queued for a scope would.</summary>
+/// <remarks>Public and unsealed because <see cref="DispatchProxy"/> generates a subclass of it.</remarks>
+public class ScopeObserverDreams : DispatchProxy
+{
+    private IDreamStore _inner = null!;
+
+    internal static IDreamStore Over(IDreamStore inner)
+    {
+        var proxy = Create<IDreamStore, ScopeObserverDreams>();
+        ((ScopeObserverDreams)(object)proxy)._inner = inner;
+        return proxy;
+    }
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        ArgumentNullException.ThrowIfNull(targetMethod);
+        var result = targetMethod.Invoke(_inner, args);
+        return result is Task<DreamBegin> begin ? RenameAsync(begin) : result;
+    }
+
+    private static async Task<DreamBegin> RenameAsync(Task<DreamBegin> begin)
+    {
+        var begun = await begin;
+        return begun with { Request = begun.Request with { ObserverName = ScopeRecord.ObserverName("team") } };
     }
 }
 

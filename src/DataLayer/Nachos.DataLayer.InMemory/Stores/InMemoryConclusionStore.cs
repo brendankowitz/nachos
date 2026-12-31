@@ -94,7 +94,8 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 lock (workspace.Gate)
                 {
                     var live = workspace.Conclusions.Values
-                        .Where(c => c.IsLive && InMemoryFilterEvaluator.Matches(prepared, c.Record));
+                        .Where(c => c.IsLive && InMemoryFilterEvaluator.Matches(
+                            prepared, c.Record, scope => ScopeEntry.Sees(workspace, scope, c.Record)));
                     var ordered = order switch
                     {
                         ConclusionOrder.CreatedAt => live.OrderBy(c => c.Record.CreatedAt),
@@ -123,7 +124,8 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 lock (workspace.Gate)
                 {
                     var candidates = workspace.Conclusions.Values
-                        .Where(c => c.IsSearchable && InMemoryFilterEvaluator.Matches(prepared, c.Record));
+                        .Where(c => c.IsSearchable && InMemoryFilterEvaluator.Matches(
+                            prepared, c.Record, scope => ScopeEntry.Sees(workspace, scope, c.Record)));
                     return [.. Nearest(workspace, candidates, query, maxDistance ?? double.PositiveInfinity).Take(topK)];
                 }
             },
@@ -160,7 +162,8 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 var replacements = changes.Replacements
                     .Select(r => (r.ConclusionId, r.Content, Embedding: VectorMath.OwnOptional(r.Embedding, nameof(changes))))
                     .ToList();
-                var corroborated = changes.Corroborations.ToHashSet(StringComparer.Ordinal);
+                var corroborations = changes.Corroborations.ToList();
+                var corroborated = corroborations.ToHashSet(StringComparer.Ordinal);
                 var corroborationSources = (changes.CorroborationSources ?? new Dictionary<string, IReadOnlyList<string>>())
                     .Where(pair => corroborated.Contains(pair.Key) && pair.Value.Count > 0)
                     .Select(pair => (ConclusionId: pair.Key, MessageIds: pair.Value.ToArray()))
@@ -178,6 +181,43 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                             return;
                         }
 
+                        // A scope that no longer holds the session takes nothing from a derivation of it.
+                        if (DerivedSession(lease) is { } derived)
+                        {
+                            bool Lapsed(string observer) => ScopeRecord.IsObserverName(observer)
+                                && !workspace.Scopes.Values.Any(scope =>
+                                    ScopeRecord.ObserverName(scope.Name) == observer && scope.Holds(derived));
+                            bool LapsedTarget(string id) => workspace.Conclusions.GetValueOrDefault(id) is { } target
+                                && Lapsed(target.Record.ObserverName);
+
+                            inserts.RemoveAll(c => Lapsed(c.Source.ObserverName));
+                            corroborations.RemoveAll(LapsedTarget);
+                            corroborated.RemoveWhere(LapsedTarget);
+                            corroborationSources.RemoveAll(pair => LapsedTarget(pair.ConclusionId));
+                            replacements.RemoveAll(r => LapsedTarget(r.ConclusionId));
+                        }
+
+                        // A scope holds a fact once: a backfill may have copied one that this derivation planned to insert.
+                        foreach (var planned in inserts.Where(c => ScopeRecord.IsObserverName(c.Source.ObserverName)).ToList())
+                        {
+                            if (workspace.Conclusions.Values.FirstOrDefault(c => c.IsLive
+                                && c.InCollection(planned.Source.ObserverName, planned.Source.ObservedName)
+                                && c.InSession(planned.Source.SessionName)
+                                && c.Record.Level == planned.Source.Level
+                                && string.Equals(c.Record.Content, planned.Source.Content, StringComparison.Ordinal)) is not { } held)
+                            {
+                                continue;
+                            }
+
+                            inserts.Remove(planned);
+                            corroborations.Add(held.Record.PublicId);
+                            corroborated.Add(held.Record.PublicId);
+                            if (planned.Source.InternalMetadata?["source_message_ids"] is JsonArray ids)
+                            {
+                                corroborationSources.Add((held.Record.PublicId, [.. ids.Select(id => id!.GetValue<string>())]));
+                            }
+                        }
+
                         RequireReferences(workspace, inserts);
                         RequireReplacementTargets(
                             replacements.Select(r => r.ConclusionId),
@@ -187,7 +227,7 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                         var touched = inserted.Select(c => (c.ObserverName, c.ObservedName)).ToHashSet();
 
                         // A replacement is a re-derivation, counted once unless the same id is already corroborated.
-                        var rederived = changes.Corroborations
+                        var rederived = corroborations
                             .Concat(replacements.Select(r => r.ConclusionId).Where(id => !corroborated.Contains(id)));
                         foreach (var id in rederived)
                         {
@@ -369,6 +409,10 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
     /// True when the derivation writes under a resource being deleted: the workspace, a session of the lease's items (one
     /// already removed counts), or a session an insert names. Its result is then discarded (spec §13.1).
     /// </summary>
+    // The session whose messages the lease derives, or null for other work.
+    private static string? DerivedSession(WorkLease lease) =>
+        lease.Items is [{ TaskType: WorkTaskType.Representation, SessionName: { } session }, ..] ? session : null;
+
     private static bool IsUnderDeletion(WorkspaceEntry workspace, WorkLease lease, List<OwnedConclusion> inserts) =>
         workspace.IsDeleting
         || lease.Items.Select(item => item.SessionName).OfType<string>()
@@ -499,7 +543,7 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
     }
 
     /// <summary>A public id unused in the workspace, so the insert cannot fail on a (astronomically unlikely) collision.</summary>
-    private static string NewPublicId(WorkspaceEntry workspace)
+    internal static string NewPublicId(WorkspaceEntry workspace)
     {
         string id;
         do

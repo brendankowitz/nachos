@@ -269,7 +269,8 @@ internal sealed class InMemoryMessageStore(InMemoryState state) : IMessageStore
                 lock (workspace.Gate)
                 {
                     var rows = workspace.RequireSession(sessionName).Messages
-                        .Where(message => InMemoryFilterEvaluator.Matches(prepared, message));
+                        .Where(message => InMemoryFilterEvaluator.Matches(
+                            prepared, message, scope => ScopeEntry.Sees(workspace, scope, message)));
                     return Paging.ToPage(rows, page, JsonCopy.Out);
                 }
             },

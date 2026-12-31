@@ -13,7 +13,7 @@ public sealed class DreamToolsVisibilityTests
     {
         using var f = await new MemoryFixture().SeedAsync();
         var memory = await DreamToolKit.SeedAsync(f);
-        var onlyS1 = DreamToolKit.Context(policy: VisibilityPolicy.Create(["S1"], null));
+        var onlyS1 = DreamToolKit.Context(policy: VisibilityPolicy.Create(["S1"]));
         string[] allReads = [DreamToolNames.GetRecentConclusions, DreamToolNames.SearchConclusions, DreamToolNames.SearchMessages];
 
         foreach (var agent in DreamAgentLoop.Agents)

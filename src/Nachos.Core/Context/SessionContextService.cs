@@ -60,7 +60,7 @@ public sealed partial class SessionContextService(
         IReadOnlyList<string>? card = null;
         if (request.Representation is { } peers)
         {
-            (representation, card) = await ReservePeersAsync(workspaceName, peers, policy.Narrow(peers.Sessions), budget, ct)
+            (representation, card) = await ReservePeersAsync(workspaceName, peers, (peers.Policy ?? policy).Narrow(peers.Sessions), budget, ct)
                 .ConfigureAwait(false);
         }
 

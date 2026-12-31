@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Nachos.Core.Deletion;
+using Nachos.Core.Scopes;
 using Nachos.Core.Worker;
 using Nachos.Hosting;
 
@@ -59,6 +60,8 @@ public static class NachosWorkerServiceCollectionExtensions
                 $"Deletion:BatchSize must be from 1 to {DeletionOptions.MaxBatchSize}.")
             .ValidateOnStart();
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IWorkHandler, DeletionService>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IWorkHandler, ScopeBackfillHandler>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IWorkHandler, ScopeRemovalHandler>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, QueueConsumerService>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, ReconcilerService>());
         // After the consumer and the reconciler: hosted services start in registration order.

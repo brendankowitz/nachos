@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -51,7 +52,8 @@ public sealed partial class ConclusionService(
         string workspaceName, VisibilityPolicy policy, FilterNode? filter, PageRequest page, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(policy);
-        var listed = await store.Conclusions.ListAsync(workspaceName, policy.Restrict(filter), ConclusionOrder.CreatedAt, page, ct)
+        var listed = await store.Conclusions
+            .ListAsync(workspaceName, policy.Restrict(policy.ScopeName is null ? WithoutScopeCopies(filter) : filter), ConclusionOrder.CreatedAt, page, ct)
             .ConfigureAwait(false);
         return listed with { Items = [.. listed.Items.Where(policy.Allows)] };
     }
@@ -80,7 +82,8 @@ public sealed partial class ConclusionService(
         }
 
         var vector = await QueryEmbedding.EmbedAsync(embeddings, chunker?.FirstChunk(query, ct) ?? query, ct).ConfigureAwait(false);
-        var matches = await store.Conclusions.QueryAsync(workspaceName, vector, topK, maxDistance, policy.Restrict(filter), ct)
+        var matches = await store.Conclusions
+            .QueryAsync(workspaceName, vector, topK, maxDistance, policy.Restrict(policy.ScopeName is null ? WithoutScopeCopies(filter) : filter), ct)
             .ConfigureAwait(false);
         return [.. matches.Select(m => m.Conclusion).Where(policy.Allows)];
     }
@@ -90,7 +93,9 @@ public sealed partial class ConclusionService(
         string workspaceName, VisibilityPolicy policy, string conclusionId, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(policy);
-        var conclusion = await store.Conclusions.GetAsync(workspaceName, conclusionId, ct).ConfigureAwait(false);
+        var conclusion = policy.ScopeName is null
+            ? await store.Conclusions.GetAsync(workspaceName, conclusionId, ct).ConfigureAwait(false)
+            : (await InViewAsync(workspaceName, policy, [conclusionId], ct).ConfigureAwait(false)).SingleOrDefault();
         return conclusion is not null && policy.Allows(conclusion) ? conclusion : null;
     }
 
@@ -121,6 +126,14 @@ public sealed partial class ConclusionService(
 
         var derived = await store.Conclusions
             .ListDerivedFromAsync(workspaceName, observerName, observedName, sourcePublicIds, limit, ct).ConfigureAwait(false);
+        if (policy.ScopeName is not null && derived.Count > 0)
+        {
+            var shown = (await InViewAsync(workspaceName, policy, [.. derived.Select(c => c.PublicId)], ct).ConfigureAwait(false))
+                .Select(c => c.PublicId)
+                .ToHashSet(StringComparer.Ordinal);
+            derived = [.. derived.Where(c => shown.Contains(c.PublicId))];
+        }
+
         return [.. derived.Where(policy.Allows)];
     }
 
@@ -138,6 +151,45 @@ public sealed partial class ConclusionService(
     /// <exception cref="NotFoundException">The workspace does not exist.</exception>
     public Task DeleteAsync(string workspaceName, string conclusionId, CancellationToken ct) =>
         store.Conclusions.TombstoneAsync(workspaceName, conclusionId, ct);
+
+    // The scope's view of the named rows: the store applies it, as to any listing.
+    private async Task<IReadOnlyList<ConclusionRecord>> InViewAsync(
+        string workspaceName, VisibilityPolicy policy, IReadOnlyList<string> publicIds, CancellationToken ct)
+    {
+        var shown = new List<ConclusionRecord>(publicIds.Count);
+        foreach (var chunk in publicIds.Chunk(PageRequest.MaxSize))
+        {
+            var named = new FilterNode.Field(FilterColumns.PublicId, FilterOp.In, new JsonArray([.. chunk.Select(id => JsonValue.Create(id))]));
+            var page = await store.Conclusions.ListAsync(
+                workspaceName, policy.Restrict(named), ConclusionOrder.CreatedAt, new PageRequest(Size: PageRequest.MaxSize), ct)
+                .ConfigureAwait(false);
+            shown.AddRange(page.Items);
+        }
+
+        return shown;
+    }
+
+    // A scope's conclusions are copies of what peers already hold, so a read over every observer leaves them out; a read
+    // that names its observers, by equality or a list, gets what it named. An OR names them when every branch does.
+    private static FilterNode? WithoutScopeCopies(FilterNode? filter)
+    {
+        if (NamesObservers(filter))
+        {
+            return filter;
+        }
+
+        FilterNode none = new FilterNode.Not(
+            [new FilterNode.Field(FilterColumns.ObserverId, FilterOp.Contains, JsonValue.Create(ScopeRecord.ObserverPrefix))]);
+        return filter is null ? none : new FilterNode.And([filter, none]);
+    }
+
+    private static bool NamesObservers(FilterNode? filter) => filter switch
+    {
+        FilterNode.Field { Column: FilterColumns.ObserverId, Op: FilterOp.Eq or FilterOp.In } => true,
+        FilterNode.And and => and.Children.Any(NamesObservers),
+        FilterNode.Or or => or.Children.Count > 0 && or.Children.All(NamesObservers),
+        _ => false,
+    };
 
     private async Task TryEmbedAsync(string workspaceName, IReadOnlyList<ConclusionRecord> created, CancellationToken ct)
     {

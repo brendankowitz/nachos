@@ -42,7 +42,7 @@ public sealed class GetMessagesByDateRangeTool(HybridSearchService search) : IDi
         var limit = ToolArguments.OptionalInt(arguments, "limit", 1, MaxLimit, DefaultLimit);
         var newestFirst = OptionalBool(arguments, "newest_first");
 
-        var request = new MessageSearchRequest(context.WorkspaceName, new MessageSearchScope.PeerPerspective(context.ObserverName), null);
+        var request = new MessageSearchRequest(context.WorkspaceName, context.Policy.MessageScope(context.ObserverName), null);
         var found = await search.ListAsync(request, new MessageWindow.Time(after, before, newestFirst), limit, context.Policy, ct)
             .ConfigureAwait(false);
         return new ToolResult([], found);

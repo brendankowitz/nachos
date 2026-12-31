@@ -61,6 +61,11 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
             return existing;
         }
 
+        // Its scopes have lost it, and hold what they took from it until the purge is done.
+        await db.Database.ExecuteSqlRawAsync(
+            "UPDATE t SET Revision = t.Revision + 1, RemovalRevision = t.RemovalRevision + 1 FROM dbo.Scopes AS t JOIN dbo.ScopeSessions AS m ON m.ScopeId = t.Id WHERE m.WorkspaceId = @workspace AND m.SessionId = @session AND m.RemovedAt IS NULL",
+            [SqlParameters.Long("@workspace", workspaceId), SqlParameters.Long("@session", session.Id)],
+            ct);
         await PauseBeforeTransitionAsync(ct);
         var jobId = await EnqueueAsync(db, workspaceId, session.Id, DeletionTarget.Session(workspaceName, sessionName), ct);
         await MarkDeletingAsync(db, "dbo.Sessions", session.Id, jobId, ct);
@@ -209,6 +214,7 @@ internal sealed class SqlDeletionStore(SqlStoreRuntime runtime) : IDeletionStore
         if (scope.SessionId is { } sessionId)
         {
             await db.Database.ExecuteSqlRawAsync("DELETE dbo.Sessions WHERE Id = @session", [SqlParameters.Long("@session", sessionId)], ct);
+            await SqlScopeStore.SettleAllAsync(db, scope.WorkspaceId, ct);
             await SqlWorkQueue.CompleteItemsAsync(db, lease, runtime.Clock.GetUtcNow(), error: null, ct);
             await SqlWorkQueue.FreeLeaseAsync(db, lease, ct);
         }
