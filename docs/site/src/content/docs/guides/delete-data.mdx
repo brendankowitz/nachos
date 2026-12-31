@@ -198,6 +198,9 @@ example `deletion:demo:session:s1`.
   captured response, including message bodies, and is removed when it expires or when its
   workspace is deleted. Replaying the key against a recreated session of the same name answers
   `422`, never the old response.
+- **Clones are separate sessions.** A clone survives the deletion of its source, and removing a
+  peer from the source does not remove it from clones made earlier. Delete or change each clone
+  itself.
 - **Reads of a session in `Deleting` are not all hidden yet.** Search leaves it out, but
   `GET .../context`, `GET .../summaries` and the message list still read it and can return
   partially purged data until the job removes the session.
