@@ -15,29 +15,36 @@ namespace Nachos.Core.Dreaming.Tools;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Every entry cites 1 to <see cref="MaxSourcesPerEntry"/> conclusions (the cap bounds the reads of one
-/// call); each must be a live conclusion of the dream's collection that the dream's policy shows, of level
-/// <see cref="ConclusionLevel.Explicit"/> with no source conclusions, and not staged for deletion in this
-/// run. A conclusion that is explicit and has no sources is never taken by the commit's support cascade.
-/// An entry of the starting card that the call leaves out or changes must be listed in <c>removed</c> with such conclusions,
-/// which count as cited; a card refresh that covers a deletion (<see cref="DreamAgentContext.CoversDeletion"/>) needs no
-/// list, since the evidence of what it drops is gone.
-/// Except in a card refresh that covers a deletion, an entry whose text is ordinally identical to an entry of the card the specialist started from (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin
-/// returned, for Induction the Deduction commit returned) may cite nothing; sources it does cite are
-/// checked like any other. A card refresh that covers a deletion has no exception, not even for an entry kept
-/// from the current card. An empty card cites nothing and is valid, except that an omni dream cannot empty a card that has entries. Only the texts are staged as the card; the sources are
-/// recorded as cited in the run's <see cref="DreamStagedChanges"/>, which then refuses to delete them.
+/// An entry may cite nothing when its text is ordinally identical to an entry of the card the specialist started from
+/// (<see cref="DreamAgentContext.CardEntries"/>: for Deduction the card Begin returned, for Induction the one the Deduction
+/// commit returned) that has not lost its evidence. Every other entry cites 1 to <see cref="MaxSourcesPerEntry"/>
+/// conclusions; the cap bounds the reads of one call. Each cited conclusion, needed or not, must be a live conclusion of the
+/// dream's collection that the dream's policy shows, of level <see cref="ConclusionLevel.Explicit"/> with no source
+/// conclusions, and not staged for deletion in this run. A conclusion that is explicit and has no sources is never taken by
+/// the commit's support cascade.
+/// </para>
+/// <para>
+/// An entry of the starting card that the call leaves out or changes must be listed in <c>removed</c> with such
+/// conclusions. The exceptions are the entries that lost evidence in a card refresh that covers a deletion
+/// (<see cref="DreamAgentContext.EntriesToReSupport"/>): such an entry is cited again or left out, without being listed.
+/// Every other entry of that card follows the ordinary rules. An empty card cites nothing and is valid, except that an omni
+/// dream cannot empty a card that has entries.
 /// </para>
 /// <para>
 /// A run removes or changes at most <see cref="DreamOptions.MaxCardRemovalsPerRun"/> entries of the card, and one
-/// conclusion justifies at most <see cref="DreamOptions.MaxTargetsPerReplacement"/> of them; a card refresh that covers a
-/// deletion is held to neither, and a rebuild starts from no card.
+/// conclusion justifies at most <see cref="DreamOptions.MaxTargetsPerReplacement"/> of them. Entries that lost evidence count
+/// towards neither, and a rebuild starts from no card.
+/// </para>
+/// <para>
+/// Staged with the card are the sources of each new or changed entry and of each entry cited again after it lost evidence;
+/// the store keeps the sources of every other entry, whatever the call cites for it. Those sources and the ones that justify
+/// a removal are recorded as cited in the run's <see cref="DreamStagedChanges"/>, which then refuses to delete them.
 /// </para>
 /// <para>
 /// The check proves that the cited conclusions exist, as described, when the card is staged; it does not prove that an
-/// entry follows from them. The fenced commit rechecks only
-/// that the cited conclusions are still live. Nothing is written here: the run's fenced commit
-/// writes the staged card. Only argument, policy and evidence errors become results; every other exception propagates.
+/// entry follows from them. The fenced commit rechecks only that the recorded ones are still live. Nothing is written here:
+/// the run's fenced commit writes the staged card. Only argument, policy and evidence errors become results; every other
+/// exception propagates.
 /// </para>
 /// </remarks>
 public sealed class UpdatePeerCardTool : AIFunction
@@ -201,7 +208,7 @@ public sealed class UpdatePeerCardTool : AIFunction
             throw new ToolArgumentException($"{path}.text must be a string.");
         }
 
-        // Absent and null read as no sources: only an unchanged entry may have none, and not in a refresh that covers a deletion.
+        // Absent and null read as no sources: only an unchanged entry may have none, and not one that lost its evidence.
         var problem = $"{path}.source_ids must be an array of at most {MaxSourcesPerEntry} conclusion ids.";
         string[] sources = entry["source_ids"] switch
         {

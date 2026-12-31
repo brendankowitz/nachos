@@ -74,6 +74,14 @@ you start any M5 API or worker, with the **M5** CLI run `nachos schema report`,
 review it, and run `nachos schema upgrade`. Both changes are additive and auto-safe.
 An M4 CLI does not know them.
 
+## Scope tables
+
+A later build adds the `Scopes` and `ScopeSessions` tables (additive and
+auto-safe). Its API and worker hosts refuse a database without them, so before you
+start any of them, with the **new** CLI run `nachos schema report`, review it, and
+run `nachos schema upgrade`. An older build's purge does not know these tables, so
+it cannot delete a session or a workspace that belongs to a scope.
+
 ## Lease tokens
 
 A later build adds the `FencingTokens` table (additive and auto-safe) and

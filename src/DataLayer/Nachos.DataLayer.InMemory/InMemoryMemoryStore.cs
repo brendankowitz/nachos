@@ -51,6 +51,7 @@ public sealed partial class InMemoryMemoryStore : IMemoryStore
         _state = new InMemoryState(clock);
         Workspaces = new InMemoryWorkspaceStore(_state);
         Peers = new InMemoryPeerStore(_state);
+        Scopes = new InMemoryScopeStore(_state);
         Sessions = new InMemorySessionStore(_state);
         Messages = new InMemoryMessageStore(_state);
         Grants = new InMemoryGrantStore(_state);
@@ -76,6 +77,8 @@ public sealed partial class InMemoryMemoryStore : IMemoryStore
     public IWorkspaceStore Workspaces { get; }
 
     public IPeerStore Peers { get; }
+
+    public IScopeStore Scopes { get; }
 
     public ISessionStore Sessions { get; }
 

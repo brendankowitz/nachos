@@ -28,6 +28,8 @@ internal sealed class FailedEmbeddingsStore(IMemoryStore inner, Func<Task>? betw
 
     public ISessionStore Sessions => inner.Sessions;
 
+    public IScopeStore Scopes => inner.Scopes;
+
     public IMessageStore Messages => inner.Messages;
 
     public IGrantStore Grants => inner.Grants;

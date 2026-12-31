@@ -236,6 +236,7 @@ internal sealed class InMemoryDeletionStore(InMemoryState state) : IDeletionStor
             }
         });
         steps.Add(() => WorkItems(workspace.Name, sessionName: null, ownWorkUnitKey));
+        steps.Add(() => Each(workspace.Scopes.Keys, name => workspace.Scopes.Remove(name)));
         steps.Add(() => Each(workspace.Peers.Keys, name => workspace.Peers.Remove(name)));
         return steps;
     }
@@ -275,6 +276,9 @@ internal sealed class InMemoryDeletionStore(InMemoryState state) : IDeletionStor
                     InMemoryConclusionStore.CascadeAndRefresh(state, workspace, [id], pair, state.Clock.GetUtcNow());
                 }),
             () => WorkItems(workspace.Name, name, ownWorkUnitKey),
+            () => Each(
+                workspace.Scopes.Values.Where(scope => scope.Members.ContainsKey(name)),
+                scope => scope.Members.Remove(name)),
             () => Each(session.Members.Keys, peer => session.Members.Remove(peer)),
             () => Enumerable.Range(0, session.Messages.Count).Select(_ => (Action)session.RemoveLastMessage).ToList(),
         ];

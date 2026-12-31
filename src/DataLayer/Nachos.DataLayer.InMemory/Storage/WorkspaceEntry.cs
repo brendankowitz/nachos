@@ -60,6 +60,9 @@ internal sealed class WorkspaceEntry(WorkspaceRecord record, long order)
 
     public Dictionary<string, SessionEntry> Sessions { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>Scopes by name.</summary>
+    public Dictionary<string, ScopeEntry> Scopes { get; } = new(StringComparer.Ordinal);
+
     public Dictionary<string, IdempotencyRecord> Idempotency { get; } = new(StringComparer.Ordinal);
 
     /// <summary>Conclusions by public id, live and tombstoned.</summary>
