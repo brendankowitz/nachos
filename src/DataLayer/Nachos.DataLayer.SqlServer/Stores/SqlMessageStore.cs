@@ -18,6 +18,9 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 
 internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
 {
+    // The message, chunk and work item inserts keep WITH (ROWLOCK): without it a large batch takes exclusive page locks
+    // on the new end of a table, which other workspaces' appends wait for until commit.
+
     // 8 parameters per message plus 3 shared stay well under SQL Server's 2,100-parameter limit.
     private const int InsertChunk = 200;
 
@@ -131,7 +134,12 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
         if (idempotency is not null)
         {
             keyHash = SHA256.HashData(Encoding.UTF8.GetBytes(idempotency.Key));
-            await ClaimIdempotencyKeyAsync(db, session.WorkspaceId, idempotency.Key, keyHash, now, ct);
+            // A plain read: the claim, which locks a range of the index all workspaces share, waits for the end of the
+            // append, so that appends elsewhere do not wait for its inserts.
+            if (await IsIdempotencyKeyLiveAsync(db, session.WorkspaceId, keyHash, now, ct))
+            {
+                throw new IdempotencyDuplicateException(idempotency.Key);
+            }
         }
 
         // A session from an earlier build is fenced at this batch, before its senders' joins change the roster.
@@ -176,6 +184,8 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
         if (idempotency is not null)
         {
             var body = ReentryGuard.Invoke(idempotency.SerializeResponse, [.. records.Select(Records.Copy)]);
+            // Held until commit. A request that took the key since the read makes this a duplicate and rolls back.
+            await ClaimIdempotencyKeyAsync(db, session.WorkspaceId, idempotency.Key, keyHash!, now, ct);
             await InsertIdempotencyRecordAsync(
                 db, session.WorkspaceId, idempotency.Key, idempotency.RequestHash, idempotency.ResponseStatus, idempotency.Ttl,
                 keyHash!, body, now, ct);
@@ -290,7 +300,7 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
 
             await db.Database.ExecuteSqlRawAsync(
                 string.Concat(
-                    "INSERT dbo.MessageEmbeddings (WorkspaceId, MessageId, SessionId, ChunkIndex, Content, SyncState, CreatedAt) " +
+                    "INSERT dbo.MessageEmbeddings WITH (ROWLOCK) (WorkspaceId, MessageId, SessionId, ChunkIndex, Content, SyncState, CreatedAt) " +
                     "SELECT WorkspaceId, MessageId, SessionId, ChunkIndex, Content, SyncState, CreatedAt FROM (VALUES ",
                     string.Join(", ", rows),
                     ") AS v (WorkspaceId, MessageId, SessionId, ChunkIndex, Content, SyncState, CreatedAt, Ordinal) ORDER BY Ordinal"),
@@ -422,7 +432,7 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
 
             await db.Database.ExecuteSqlRawAsync(
                 string.Concat(
-                    "INSERT dbo.WorkItems (WorkspaceId, TaskType, WorkUnitKey, Payload, Status, Attempts, AvailableAt, TokenCount, MessageId, SessionId, CreatedAt) " +
+                    "INSERT dbo.WorkItems WITH (ROWLOCK) (WorkspaceId, TaskType, WorkUnitKey, Payload, Status, Attempts, AvailableAt, TokenCount, MessageId, SessionId, CreatedAt) " +
                     "SELECT WorkspaceId, TaskType, WorkUnitKey, Payload, Status, Attempts, AvailableAt, TokenCount, MessageId, SessionId, CreatedAt " +
                     "FROM (VALUES ",
                     string.Join(", ", rows),
@@ -543,7 +553,7 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
             }
 
             var sql = string.Concat(
-                "INSERT dbo.Messages (WorkspaceId, SessionId, PeerId, PublicId, Seq, Content, TokenCount, Metadata, InternalMetadata, CreatedAt) OUTPUT inserted.* VALUES ",
+                "INSERT dbo.Messages WITH (ROWLOCK) (WorkspaceId, SessionId, PeerId, PublicId, Seq, Content, TokenCount, Metadata, InternalMetadata, CreatedAt) OUTPUT inserted.* VALUES ",
                 string.Join(", ", rows));
             foreach (var entity in await db.Messages.FromSqlRaw(sql, [.. parameters]).AsNoTracking().ToListAsync(ct))
             {
