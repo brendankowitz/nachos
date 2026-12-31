@@ -33,6 +33,37 @@ public sealed class SqlScopeWorkContractTests(SqlServerFixture fixture) : ScopeW
             ("@value", observer),
             ("@type", (byte)WorkTaskType.Dream));
 
+    [Fact]
+    public async Task ASettle_LocksNoOtherScopesRow()
+    {
+        var (store, _) = await NewStoreAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, null, Ct);
+        await store.Scopes.GetOrCreateAsync(workspace, "other", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        var lease = (await AcquireAsync(store, WorkTaskType.ScopeBackfill)).ShouldNotBeNull();
+
+        await using var holder = new SqlConnection(Database.ConnectionString);
+        await holder.OpenAsync();
+        await using var transaction = (SqlTransaction)await holder.BeginTransactionAsync();
+        await using var command = holder.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT t.Id FROM dbo.Scopes AS t WITH (XLOCK, ROWLOCK)
+            WHERE t.Name = 'other' AND t.WorkspaceId = (SELECT Id FROM dbo.Workspaces WHERE Name = @workspace)
+            """;
+        command.Parameters.AddWithValue("@workspace", workspace);
+        (await command.ExecuteScalarAsync()).ShouldNotBeNull();
+
+        var step = store.Scopes.BackfillAsync(lease, 10, Ct);
+
+        (await Task.WhenAny(step, Task.Delay(TimeSpan.FromSeconds(10)))).ShouldBe(step, "the step waits for no other scope");
+        (await step).ShouldBe(ScopeStep.Done);
+        await transaction.RollbackAsync();
+    }
+
     private async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
     {
         await using var connection = new SqlConnection(Database.ConnectionString);
