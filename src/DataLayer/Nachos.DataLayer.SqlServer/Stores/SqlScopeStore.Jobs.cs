@@ -26,7 +26,7 @@ internal sealed partial class SqlScopeStore
         WHERE t.PurgedRevision < t.RemovalRevision
           AND NOT EXISTS (
               SELECT 1 FROM dbo.ScopeSessions AS m JOIN dbo.Sessions AS s ON s.Id = m.SessionId
-              WHERE m.ScopeId = t.Id AND ((m.RemovedAt IS NOT NULL AND m.BackfillState <> 1) OR s.LifecycleState = 2));
+              WHERE m.ScopeId = t.Id AND ((m.RemovedAt IS NOT NULL AND m.BackfillState <> 1) OR s.LifecycleState = 2))
         """;
 
     /// <summary>Settles every scope of the workspace, inside the caller's transaction.</summary>

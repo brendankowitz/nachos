@@ -41,17 +41,22 @@ public sealed class SqlScopeWorkContractTests(SqlServerFixture fixture) : ScopeW
         var session = Unique("sess");
         await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
         await store.Sessions.GetOrCreateAsync(workspace, session, null, null, null, Ct);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
         await store.Scopes.GetOrCreateAsync(workspace, "other", null, Ct);
         await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
         var lease = (await AcquireAsync(store, WorkTaskType.ScopeBackfill)).ShouldNotBeNull();
+        // The other scope has a removal outstanding, so it is a row a settle of every scope would take.
+        await store.Scopes.AddSessionsAsync(workspace, "other", [session], Ct);
+        await store.Scopes.RemoveSessionsAsync(workspace, "other", [session], Ct);
 
+        // Held through the name index too, so a plan that reads either index for the other row waits.
         await using var holder = new SqlConnection(Database.ConnectionString);
         await holder.OpenAsync();
         await using var transaction = (SqlTransaction)await holder.BeginTransactionAsync();
         await using var command = holder.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            SELECT t.Id FROM dbo.Scopes AS t WITH (XLOCK, ROWLOCK)
+            SELECT t.Revision FROM dbo.Scopes AS t WITH (XLOCK, ROWLOCK, INDEX(UQ_Scopes_Workspace_Name))
             WHERE t.Name = 'other' AND t.WorkspaceId = (SELECT Id FROM dbo.Workspaces WHERE Name = @workspace)
             """;
         command.Parameters.AddWithValue("@workspace", workspace);
