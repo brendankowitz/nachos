@@ -130,7 +130,8 @@ internal static class SqlDreamHistory
 
     /// <summary>
     /// One batch of <see cref="PruneRunsAsync"/>. Two seeks by age, one for completed runs and one for those that never
-    /// completed, so the runs still kept are not read.
+    /// completed, so the runs still kept are not read. The updates are driven from the batch: left to choose, stale statistics
+    /// make SQL Server read every marked conclusion instead.
     /// </summary>
     internal const string PruneRunsSql = """
         DECLARE @runs TABLE (Id bigint PRIMARY KEY);
@@ -145,9 +146,11 @@ internal static class SqlDreamHistory
               SELECT 1 FROM dbo.Conclusions AS c WITH (INDEX(IX_Conclusions_DreamDeletedRunId), FORCESEEK)
               WHERE c.DreamDeletedRunId = r.Id AND c.RestorableUntil IS NOT NULL);
         UPDATE c SET DreamCreatedRunId = NULL
-        FROM @runs AS r JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.DreamCreatedRunId = r.Id;
+        FROM @runs AS r JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.DreamCreatedRunId = r.Id
+        OPTION (FORCE ORDER, LOOP JOIN);
         UPDATE c SET DreamDeletedRunId = NULL, DreamReplacedById = NULL, DreamDeleteCause = NULL
-        FROM @runs AS r JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.DreamDeletedRunId = r.Id;
+        FROM @runs AS r JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.DreamDeletedRunId = r.Id
+        OPTION (FORCE ORDER, LOOP JOIN);
         DELETE d FROM dbo.DreamRuns AS d WITH (FORCESEEK) JOIN @runs AS r ON r.Id = d.Id;
         SELECT @@ROWCOUNT AS [Value];
         """;
