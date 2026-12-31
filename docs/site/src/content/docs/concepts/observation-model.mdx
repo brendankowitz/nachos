@@ -239,4 +239,5 @@ session key gets `401`, and a scope that does not exist is `404`.
 - A list or query of conclusions that names no observer leaves scope copies out.
 
 Creating a session with `scopes` creates the session and then joins each scope. If the call fails part way,
-send it again: it finishes the joins and changes nothing already done. Adding and removing members can likewise be repeated.
+send it again: it finishes the joins and changes nothing already done. It is not atomic: two concurrent
+creates near the 100-scope limit can both be refused part way and leave scopes and some joins behind. Adding and removing members can likewise be repeated.
