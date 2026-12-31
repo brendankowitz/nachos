@@ -120,6 +120,39 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
         (await RestorableAsync(w)).ShouldBeEmpty();
     }
 
+    /// <summary>A window that has ended counts as ended before any purge has run: what derives from such a row is not kept.</summary>
+    [Fact]
+    public async Task ADreamDoesNotKeepWhatDerivesFromARowWhoseWindowHasEnded()
+    {
+        var w = await ArrangeAsync();
+        var (old, kept) = (await TellAsync(w, "old"), await TellAsync(w, "kept"));
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [old, kept]);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, kept, "old")], HistoryRetention = TimeSpan.FromHours(1) });
+        w.Clock.Advance(TimeSpan.FromHours(1));
+
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(derived, kept, "derived")] });
+
+        (await RowAsync(w, old)).RestorableUntil.ShouldBe(w.Clock.GetUtcNow(), "no purge has run");
+        var row = await RowAsync(w, derived);
+        (row.DeletedAt is not null, row.RestorableUntil).ShouldBe((true, null));
+    }
+
+    /// <summary>A dream may delete for good what an earlier, kept deletion derives from: the keeping of that one ends with it.</summary>
+    [Fact]
+    public async Task ADreamThatDeletesForGoodEndsTheKeepingOfWhatDerivesFromIt()
+    {
+        var w = await ArrangeAsync();
+        var (source, kept) = (await TellAsync(w, "source"), await TellAsync(w, "kept"));
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [source, kept]);
+        var carols = await TellAsync(w, "carol's", ConclusionLevel.Deductive, Carol, sources: [derived]);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(derived, kept, "derived")] });
+        (await RestorableAsync(w)).ShouldBe([derived, carols], ignoreOrder: true);
+
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(source, kept, "source")], HistoryRetention = TimeSpan.Zero });
+
+        (await RestorableAsync(w)).ShouldBeEmpty();
+    }
+
     // ---------------------------------------------------------------- a user's deletion revokes
 
     /// <summary>By any source, transitively, through live and deleted rows, into another pair.</summary>
@@ -610,6 +643,35 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
 
         (await CardAsync(w)).Entries.ShouldBe(["KEPT"]);
         await ShouldKeepNoCopyAsync(w);
+    }
+
+    /// <summary>
+    /// Another dream writes the card between two of the run's changes, and may have dropped an entry the run's first copy holds:
+    /// the run keeps no copy from then on.
+    /// </summary>
+    [Fact]
+    public async Task ARunKeepsNoCopyOnceAnotherDreamWroteTheCardInBetween()
+    {
+        var w = await ArrangeAsync();
+        var kept = await TellAsync(w, "kept");
+        await DreamAsync(w, Card(null, ("Y-TEXT", kept)));
+        w.Clock.Advance(TimeSpan.FromMinutes(1));
+        var lease = await BeginAsync(w, Omni(w));
+        await CommitAsync(w, lease, Card((await CardAsync(w)).UpdatedAt, ("Y-TEXT", kept), ("A", kept)) with { Phase = DreamPhase.Deduction, Complete = false });
+        w.Clock.Advance(TimeSpan.FromMinutes(1));
+        await w.Store.Dreams.CommitAsync(
+            await BeginAsync(w, Refresh(w, DreamTrigger.Manual)),
+            Refresh(w, DreamTrigger.Manual),
+            Card((await CardAsync(w)).UpdatedAt, ("A", kept)) with { Phase = null },
+            Ct);
+        var before = (await RunsAsync(w)).Single(run => run.CompletedAt is null);
+        before.Card.Before.ShouldNotBeNull().Entries.ShouldContain("Y-TEXT", "until the run changes the card again");
+        w.Clock.Advance(TimeSpan.FromMinutes(1));
+
+        await CommitAsync(w, lease, Card((await CardAsync(w)).UpdatedAt, ("A", kept), ("B", kept)));
+
+        (await RunsAsync(w)).Single(run => run.Id == before.Id).Card
+            .ShouldBe(new DreamCardHistory(null, null, (await CardAsync(w)).UpdatedAt));
     }
 
     // ---------------------------------------------------------------- a deletion's refresh, however it ends
