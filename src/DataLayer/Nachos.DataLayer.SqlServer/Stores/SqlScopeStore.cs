@@ -179,7 +179,8 @@ internal sealed partial class SqlScopeStore(SqlStoreRuntime runtime) : IScopeSto
         var (where, parameters) = SqlFilterCompiler.Compile(filter, ResourceKind.Session, "t");
         await using var db = await runtime.OpenAsync(ct);
         var workspaceId = await Lookups.RequireWorkspaceIdAsync(db, workspaceName, ct);
-        var membership = "NOT EXISTS (SELECT 1 FROM dbo.ScopeSessions AS m WHERE m.WorkspaceId = @workspace AND m.SessionId = t.Id AND m.RemovedAt IS NULL)";
+        // A session being deleted is in no scope to any reader, and it is still listed, so it is one of these.
+        var membership = "(t.LifecycleState = 2 OR NOT EXISTS (SELECT 1 FROM dbo.ScopeSessions AS m WHERE m.WorkspaceId = @workspace AND m.SessionId = t.Id AND m.RemovedAt IS NULL))";
         var scoped = new List<SqlParameter> { SqlParameters.Long("@workspace", workspaceId) };
         if (memberOf is not null)
         {

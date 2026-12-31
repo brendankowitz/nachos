@@ -140,8 +140,9 @@ internal sealed partial class InMemoryScopeStore(InMemoryState state) : IScopeSt
                     IEnumerable<SessionEntry> sessions;
                     if (memberOf is null)
                     {
+                        // A session being deleted is in no scope to any reader, and it is still listed, so it is one of these.
                         var scoped = workspace.Scopes.Values
-                            .SelectMany(scope => scope.Members.Where(member => member.Value.RemovedAt is null).Select(member => member.Key))
+                            .SelectMany(scope => Current(workspace, scope).Select(member => member.Session.Record.Name))
                             .ToHashSet(StringComparer.Ordinal);
                         sessions = workspace.Sessions.Values.Where(session => !scoped.Contains(session.Record.Name));
                     }

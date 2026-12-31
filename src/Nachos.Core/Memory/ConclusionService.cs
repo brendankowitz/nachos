@@ -170,7 +170,7 @@ public sealed partial class ConclusionService(
     }
 
     // A scope's conclusions are copies of what peers already hold, so a read over every observer leaves them out; a read
-    // that names its observers, by equality or a list, gets what it named.
+    // that names its observers, by equality or a list, gets what it named. An OR names them when every branch does.
     private static FilterNode? WithoutScopeCopies(FilterNode? filter)
     {
         if (NamesObservers(filter))
@@ -187,6 +187,7 @@ public sealed partial class ConclusionService(
     {
         FilterNode.Field { Column: FilterColumns.ObserverId, Op: FilterOp.Eq or FilterOp.In } => true,
         FilterNode.And and => and.Children.Any(NamesObservers),
+        FilterNode.Or or => or.Children.Count > 0 && or.Children.All(NamesObservers),
         _ => false,
     };
 

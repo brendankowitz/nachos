@@ -32,13 +32,41 @@ internal sealed partial class SqlScopeStore
     /// <summary>Settles every scope of the workspace, inside the caller's transaction.</summary>
     internal static async Task SettleAllAsync(NachosDbContext db, long workspaceId, CancellationToken ct)
     {
-        await db.Database
-            .SqlQueryRaw<long>(
-                "SELECT t.Id AS [Value] FROM dbo.Scopes AS t WITH (UPDLOCK, ROWLOCK) WHERE t.WorkspaceId = @workspace",
-                SqlParameters.Long("@workspace", workspaceId))
-            .ToListAsync(ct);
+        await LockInIdOrderAsync(db, workspaceId, names: null, ct);
         await db.Database.ExecuteSqlRawAsync(
             Settle + " AND t.WorkspaceId = @workspace", [SqlParameters.Long("@workspace", workspaceId)], ct);
+    }
+
+    /// <summary>
+    /// Update-locks the rows of the named scopes, or of every scope of the workspace, one after another in <c>Id</c>
+    /// order, inside the caller's transaction: every writer that locks several scopes takes them in this order. Each is
+    /// found by name and then read, which locks what a backfill step and a membership change lock.
+    /// </summary>
+    internal static async Task LockInIdOrderAsync(
+        NachosDbContext db, long workspaceId, IReadOnlyCollection<string>? names, CancellationToken ct)
+    {
+        // Without locks: a scope's id and name never change.
+        var scopes = await db.Database
+            .SqlQueryRaw<ScopeName>(
+                """
+                SELECT t.Id, t.Name FROM dbo.Scopes AS t
+                WHERE t.WorkspaceId = @workspace
+                  AND (@names IS NULL OR t.Name IN (SELECT [value] COLLATE Latin1_General_100_BIN2_UTF8 FROM OPENJSON(@names)))
+                """,
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.OptionalLongText("@names", names is null ? null : JsonSerializer.Serialize(names)))
+            .ToListAsync(ct);
+        await db.Database
+            .SqlQueryRaw<long>(
+                """
+                SELECT t.ObserverPeerId AS [Value] FROM OPENJSON(@ordered) AS n
+                INNER LOOP JOIN dbo.Scopes AS t WITH (UPDLOCK, ROWLOCK, FORCESEEK, INDEX(UQ_Scopes_Workspace_Name))
+                    ON t.WorkspaceId = @workspace AND t.Name = n.[value] COLLATE Latin1_General_100_BIN2_UTF8
+                OPTION (FORCE ORDER)
+                """,
+                SqlParameters.LongText("@ordered", JsonSerializer.Serialize(scopes.OrderBy(scope => scope.Id).Select(scope => scope.Name))),
+                SqlParameters.Long("@workspace", workspaceId))
+            .ToListAsync(ct);
     }
 
     private static Task<int> SettleOneAsync(NachosDbContext db, long scopeId, CancellationToken ct) =>
@@ -275,4 +303,6 @@ internal sealed partial class SqlScopeStore
     private sealed record GoneRow(long Id, long CollectionId);
 
     private sealed record DeadRow(string WorkUnitKey, int Generation);
+
+    private sealed record ScopeName(long Id, string Name);
 }

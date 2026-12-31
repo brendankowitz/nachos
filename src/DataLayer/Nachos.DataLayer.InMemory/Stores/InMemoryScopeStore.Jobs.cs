@@ -105,15 +105,19 @@ internal sealed partial class InMemoryScopeStore
             .OrderBy(c => c.Order)
             .Take(batchSize)
             .ToList();
+        // What the scope already holds of the session, read once for the batch; each copy joins it, so equal contents are
+        // copied once.
+        var held = workspace.Conclusions.Values
+            .Where(c => c.IsLive
+                && c.Record.ObserverName == observer
+                && c.Record.SessionName == sessionName
+                && c.Record.Level == ConclusionLevel.Explicit)
+            .Select(c => (c.Record.ObservedName, c.Record.Content))
+            .ToHashSet();
         var copied = 0;
         foreach (var source in batch)
         {
-            if (workspace.Conclusions.Values.Any(c => c.IsLive
-                && c.Record.ObserverName == observer
-                && c.Record.ObservedName == source.Record.ObservedName
-                && c.Record.SessionName == sessionName
-                && c.Record.Level == ConclusionLevel.Explicit
-                && c.Record.Content == source.Record.Content))
+            if (!held.Add((source.Record.ObservedName, source.Record.Content)))
             {
                 continue;
             }

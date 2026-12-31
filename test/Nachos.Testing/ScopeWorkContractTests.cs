@@ -537,6 +537,46 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
     protected abstract Task<(long RemovalRevision, long PurgedRevision)> ReadRevisionsAsync(
         IMemoryStore store, string workspace, string scope);
 
+    /// <summary>
+    /// A derivation planned before the backfill copied the same fact: whichever writes first, the scope holds it once, and
+    /// a commit that finds the copy corroborates it.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADerivationAndTheBackfill_GiveTheScopeAFactOnce(bool backfillFirst)
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        await store.Conclusions.InsertAsync(workspace, [Fact("alice", "alice", session, "a")], Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        await SayAsync(store, workspace, session);
+        var derivation = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        var planned = Fact(Observer, "alice", session, "a") with
+        {
+            InternalMetadata = new JsonObject { ["source_message_ids"] = new JsonArray("msg") },
+        };
+
+        if (backfillFirst)
+        {
+            (await RunAsync(store, WorkTaskType.ScopeBackfill)).ShouldBe(ScopeStep.Done);
+            await CommitAsync(store, derivation, workspace, planned);
+        }
+        else
+        {
+            await CommitAsync(store, derivation, workspace, planned);
+            (await RunAsync(store, WorkTaskType.ScopeBackfill)).ShouldBe(ScopeStep.Done);
+        }
+
+        var all = (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: 100), Ct)).Items;
+        var held = all.Where(conclusion => conclusion.ObserverName == Observer).ShouldHaveSingleItem();
+        if (backfillFirst)
+        {
+            held.TimesDerived.ShouldBe(2);
+            held.InternalMetadata["source_message_ids"]!.AsArray().Select(id => id!.GetValue<string>()).ShouldBe(["msg"]);
+        }
+    }
+
     private static async Task<(string Workspace, string Session)> SeedAsync(IMemoryStore store)
     {
         var (workspace, session) = await NewSessionAsync(store);

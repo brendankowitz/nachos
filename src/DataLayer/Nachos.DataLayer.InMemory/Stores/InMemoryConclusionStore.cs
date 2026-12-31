@@ -197,6 +197,27 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                             replacements.RemoveAll(r => LapsedTarget(r.ConclusionId));
                         }
 
+                        // A scope holds a fact once: a backfill may have copied one that this derivation planned to insert.
+                        foreach (var planned in inserts.Where(c => ScopeRecord.IsObserverName(c.Source.ObserverName)).ToList())
+                        {
+                            if (workspace.Conclusions.Values.FirstOrDefault(c => c.IsLive
+                                && c.InCollection(planned.Source.ObserverName, planned.Source.ObservedName)
+                                && c.InSession(planned.Source.SessionName)
+                                && c.Record.Level == planned.Source.Level
+                                && string.Equals(c.Record.Content, planned.Source.Content, StringComparison.Ordinal)) is not { } held)
+                            {
+                                continue;
+                            }
+
+                            inserts.Remove(planned);
+                            corroborations.Add(held.Record.PublicId);
+                            corroborated.Add(held.Record.PublicId);
+                            if (planned.Source.InternalMetadata?["source_message_ids"] is JsonArray ids)
+                            {
+                                corroborationSources.Add((held.Record.PublicId, [.. ids.Select(id => id!.GetValue<string>())]));
+                            }
+                        }
+
                         RequireReferences(workspace, inserts);
                         RequireReplacementTargets(
                             replacements.Select(r => r.ConclusionId),

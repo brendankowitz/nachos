@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Microsoft.Data.SqlClient;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
@@ -67,6 +68,42 @@ public sealed class SqlScopeWorkContractTests(SqlServerFixture fixture) : ScopeW
         (await Task.WhenAny(step, Task.Delay(TimeSpan.FromSeconds(10)))).ShouldBe(step, "the step waits for no other scope");
         (await step).ShouldBe(ScopeStep.Done);
         await transaction.RollbackAsync();
+    }
+
+    // The row a backfill step holds while it copies: a commit that writes for the scope takes its turn behind it.
+    [Fact]
+    public async Task ACommitThatWritesForAScope_WaitsForTheScopesRow()
+    {
+        var (store, _) = await NewStoreAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, null, Ct);
+        await store.Peers.GetOrCreateAsync(workspace, "alice", null, null, Ct);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        await store.Messages.AppendAsync(workspace, session, [Msg("alice", "hello")], null, [DeriveIntent.Derive], Ct);
+        var lease = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+        var fact = new NewConclusion("scope.team", "alice", session, ConclusionLevel.Explicit, "a", null, [], new JsonObject());
+
+        await using var holder = new SqlConnection(Database.ConnectionString);
+        await holder.OpenAsync();
+        await using var transaction = (SqlTransaction)await holder.BeginTransactionAsync();
+        await using var command = holder.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT t.Id FROM dbo.Scopes AS t WITH (UPDLOCK, ROWLOCK)
+            WHERE t.Name = 'team' AND t.WorkspaceId = (SELECT Id FROM dbo.Workspaces WHERE Name = @workspace)
+            """;
+        command.Parameters.AddWithValue("@workspace", workspace);
+        (await command.ExecuteScalarAsync()).ShouldNotBeNull();
+
+        var commit = store.Conclusions.CommitDerivationAsync(lease, new DerivationChanges(workspace, [fact], [], []), Ct);
+
+        var first = await Task.WhenAny(commit, Task.Delay(TimeSpan.FromSeconds(3)));
+        await transaction.RollbackAsync();
+        await commit;
+        first.ShouldNotBe(commit, "the commit waits for the scope's row");
     }
 
     private async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
