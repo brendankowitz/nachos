@@ -68,6 +68,8 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
         await SayAsync(store, workspace, source, "heron while two are away");
         await store.Sessions.AddPeersAsync(workspace, source, Members("returns"), Ct);
         var cut = await SayAsync(store, workspace, source, "heron last copied");
+        // "late" joins past the message that follows the cut, so its window starts beyond what is copied.
+        await SayAsync(store, workspace, source, "heron after the cut");
         await store.Sessions.AddPeersAsync(workspace, source, Members("late"), Ct);
         await SayAsync(store, workspace, source, "heron after the cut");
         await store.Sessions.RemovePeersAsync(workspace, source, ["goes"], Ct);
