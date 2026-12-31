@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Nachos.Abstractions;
@@ -53,6 +56,147 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
         await transaction.CommitAsync(ct);
         return session.ToRecord(workspaceName);
     }
+
+    public async Task<SessionRecord> CloneAsync(string workspaceName, SessionClone clone, CancellationToken ct)
+    {
+        ReentryGuard.ThrowIfReentered();
+        ArgumentNullException.ThrowIfNull(clone);
+        ColumnLimits.RequireName(clone.CloneName);
+        if (clone.Idempotency is { } given)
+        {
+            ColumnLimits.RequireIdempotency(given.Key, given.RequestHash);
+        }
+
+        await using var db = await runtime.OpenAsync(ct);
+        var now = runtime.Clock.GetUtcNow();
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+
+        // The source row's update lock: appends and membership changes wait, so messages and windows are one cut.
+        var source = await WriteAdmission.AdmitSessionForMembershipAsync(db, workspaceName, clone.SourceName, ct);
+        var idempotency = clone.Idempotency;
+        var keyHash = idempotency is null ? null : SHA256.HashData(Encoding.UTF8.GetBytes(idempotency.Key));
+        if (idempotency is not null)
+        {
+            await SqlMessageStore.ClaimIdempotencyKeyAsync(db, source.WorkspaceId, idempotency.Key, keyHash!, now, ct);
+        }
+
+        var through = await ThroughSeqAsync(db, workspaceName, source, clone, ct);
+        var sequences = await db.Messages.AsNoTracking()
+            .Where(message => message.SessionId == source.SessionId && message.Seq <= through)
+            .OrderBy(message => message.Seq)
+            .Select(message => message.Seq)
+            .Take(clone.MaxMessages + 1)
+            .ToListAsync(ct);
+        if (sequences.Count > clone.MaxMessages)
+        {
+            throw SessionCloneLimit.Exceeded(clone.MaxMessages);
+        }
+
+        var created = await InsertCloneAsync(db, workspaceName, source, clone.CloneName, through, now, ct);
+        var ids = JsonSerializer.Serialize(sequences.Select(seq => new { s = seq, p = PublicId.New() }));
+        await db.Database.ExecuteSqlRawAsync(
+            CopyRows,
+            [
+                SqlParameters.Long("@workspace", source.WorkspaceId),
+                SqlParameters.Long("@source", source.SessionId),
+                SqlParameters.Long("@clone", created.Id),
+                SqlParameters.Long("@through", through),
+                SqlParameters.LongText("@ids", ids),
+            ],
+            ct);
+
+        var record = created.ToRecord(workspaceName);
+        if (idempotency is not null)
+        {
+            var body = ReentryGuard.Invoke(idempotency.SerializeResponse, created.ToRecord(workspaceName));
+            await SqlMessageStore.InsertIdempotencyRecordAsync(
+                db, source.WorkspaceId, idempotency.Key, idempotency.RequestHash, idempotency.ResponseStatus, idempotency.Ttl,
+                keyHash!, body, now, ct);
+        }
+
+        await transaction.CommitAsync(ct);
+        return record;
+    }
+
+    private static async Task<long> ThroughSeqAsync(
+        NachosDbContext db, string workspaceName, SessionKey source, SessionClone clone, CancellationToken ct)
+    {
+        if (clone.ThroughMessageId is not { } messageId)
+        {
+            return (await db.Sessions.AsNoTracking().Where(s => s.Id == source.SessionId).Select(s => s.NextMessageSeq)
+                .SingleAsync(ct)) - 1;
+        }
+
+        return await db.Messages.AsNoTracking().Identified(source.SessionId, messageId)
+            .Select(message => (long?)message.Seq).FirstOrDefaultAsync(ct)
+            ?? throw new NotFoundException(
+                $"Message '{messageId}' not found in session '{clone.SourceName}' of workspace '{workspaceName}'.");
+    }
+
+    /// <remarks>A fence above the cut is lowered to it, so every message the clone later receives is read by its windows.</remarks>
+    private static async Task<SessionEntity> InsertCloneAsync(
+        NachosDbContext db, string workspaceName, SessionKey source, string name, long through, DateTimeOffset now,
+        CancellationToken ct)
+    {
+        try
+        {
+            return (await db.Sessions
+                .FromSqlRaw(
+                    """
+                    INSERT dbo.Sessions (WorkspaceId, Name, LifecycleState, NextMessageSeq, Metadata, InternalMetadata, Configuration, CreatedAt, MembershipFenceSeq)
+                    OUTPUT inserted.*
+                    SELECT WorkspaceId, @name, 0, @through + 1, Metadata, InternalMetadata, Configuration, @now,
+                           CASE WHEN MembershipFenceSeq > @through + 1 THEN @through + 1 ELSE MembershipFenceSeq END
+                    FROM dbo.Sessions WHERE Id = @source
+                    """,
+                    SqlParameters.Text("@name", name),
+                    SqlParameters.Long("@through", through),
+                    SqlParameters.Time("@now", now),
+                    SqlParameters.Long("@source", source.SessionId))
+                .AsNoTracking()
+                .ToListAsync(ct)).Single();
+        }
+        catch (Exception ex) when (SqlErrors.IsUniqueViolation(ex))
+        {
+            throw new ConflictException($"Session '{name}' already exists in workspace '{workspaceName}'.");
+        }
+    }
+
+    /// <summary>
+    /// Copies the source's messages through <c>@through</c> (new public ids from <c>@ids</c>, by <c>Seq</c>), their
+    /// chunks, and its memberships and windows into <c>@clone</c>.
+    /// </summary>
+    private const string CopyRows =
+        """
+        CREATE TABLE #ids (Seq BIGINT NOT NULL PRIMARY KEY, PublicId NVARCHAR(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL);
+        INSERT #ids (Seq, PublicId)
+        SELECT j.s, j.p FROM OPENJSON(@ids) WITH (s BIGINT '$.s', p NVARCHAR(32) '$.p') AS j;
+
+        INSERT dbo.Messages (WorkspaceId, SessionId, PeerId, PublicId, Seq, Content, TokenCount, Metadata, InternalMetadata, CreatedAt)
+        SELECT m.WorkspaceId, @clone, m.PeerId, i.PublicId, m.Seq, m.Content, m.TokenCount, m.Metadata, m.InternalMetadata, m.CreatedAt
+        FROM #ids AS i
+        JOIN dbo.Messages AS m ON m.SessionId = @source AND m.Seq = i.Seq;
+
+        INSERT dbo.MessageEmbeddings (WorkspaceId, MessageId, SessionId, ChunkIndex, Content, Embedding, SyncState, Attempts, CreatedAt)
+        SELECT e.WorkspaceId, c.Id, @clone, e.ChunkIndex, e.Content, e.Embedding, e.SyncState, e.Attempts, e.CreatedAt
+        FROM #ids AS i
+        JOIN dbo.Messages AS m ON m.SessionId = @source AND m.Seq = i.Seq
+        JOIN dbo.MessageEmbeddings AS e ON e.MessageId = m.Id
+        JOIN dbo.Messages AS c ON c.SessionId = @clone AND c.Seq = i.Seq;
+
+        INSERT dbo.SessionPeers (WorkspaceId, SessionId, PeerId, Configuration, JoinedAt, LeftAt, LegacyJoinedAt, LegacyLeftAt)
+        SELECT WorkspaceId, @clone, PeerId, Configuration, JoinedAt, LeftAt, LegacyJoinedAt, LegacyLeftAt
+        FROM dbo.SessionPeers WHERE WorkspaceId = @workspace AND SessionId = @source;
+
+        INSERT dbo.SessionPeerWindows (WorkspaceId, SessionId, PeerId, FromSeq, ToSeq)
+        SELECT WorkspaceId, @clone, PeerId,
+               CASE WHEN FromSeq > @through + 1 THEN @through + 1 ELSE FromSeq END,
+               CASE WHEN ToSeq > @through + 1 THEN @through + 1 ELSE ToSeq END
+        FROM dbo.SessionPeerWindows
+        WHERE WorkspaceId = @workspace AND SessionId = @source AND (ToSeq IS NULL OR FromSeq <= @through);
+
+        DROP TABLE #ids;
+        """;
 
     public async Task<SessionRecord?> GetAsync(string workspaceName, string name, CancellationToken ct)
     {

@@ -176,7 +176,9 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
         if (idempotency is not null)
         {
             var body = ReentryGuard.Invoke(idempotency.SerializeResponse, [.. records.Select(Records.Copy)]);
-            await InsertIdempotencyRecordAsync(db, session.WorkspaceId, idempotency, keyHash!, body, now, ct);
+            await InsertIdempotencyRecordAsync(
+                db, session.WorkspaceId, idempotency.Key, idempotency.RequestHash, idempotency.ResponseStatus, idempotency.Ttl,
+                keyHash!, body, now, ct);
         }
 
         await transaction.CommitAsync(ct);
@@ -434,7 +436,7 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
     /// Deletes an expired record for the key, then reads the key's range under <c>UPDLOCK, HOLDLOCK</c> (held to commit):
     /// a live record means a duplicate; otherwise no concurrent append can claim the key before this one commits.
     /// </summary>
-    private static async Task ClaimIdempotencyKeyAsync(
+    internal static async Task ClaimIdempotencyKeyAsync(
         NachosDbContext db, long workspaceId, string key, byte[] keyHash, DateTimeOffset now, CancellationToken ct)
     {
         var live = await db.Database
@@ -540,10 +542,13 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
         return [.. orderedIds.Select(id => stored[id])];
     }
 
-    private static async Task InsertIdempotencyRecordAsync(
+    internal static async Task InsertIdempotencyRecordAsync(
         NachosDbContext db,
         long workspaceId,
-        IdempotencyWrite idempotency,
+        string key,
+        string requestHash,
+        int status,
+        TimeSpan ttl,
         byte[] keyHash,
         string body,
         DateTimeOffset now,
@@ -559,18 +564,18 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
                 [
                     SqlParameters.Long("@workspace", workspaceId),
                     SqlParameters.Binary("@keyHash", keyHash),
-                    SqlParameters.Text("@key", idempotency.Key),
-                    SqlParameters.Ascii("@requestHash", idempotency.RequestHash),
-                    SqlParameters.Int("@status", idempotency.ResponseStatus),
+                    SqlParameters.Text("@key", key),
+                    SqlParameters.Ascii("@requestHash", requestHash),
+                    SqlParameters.Int("@status", status),
                     SqlParameters.LongText("@body", body),
-                    SqlParameters.Time("@expiresAt", now + idempotency.Ttl),
+                    SqlParameters.Time("@expiresAt", now + ttl),
                 ],
                 ct);
         }
         catch (Exception ex) when (SqlErrors.IsUniqueViolation(ex))
         {
             // Unreachable while the claim's range lock holds; kept so a lost race can only ever surface as a duplicate.
-            throw new IdempotencyDuplicateException(idempotency.Key, ex);
+            throw new IdempotencyDuplicateException(key, ex);
         }
     }
 

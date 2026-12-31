@@ -1,9 +1,7 @@
-using Nachos.Abstractions.Domain;
-
 namespace Nachos.DataLayer.InMemory.Storage;
 
 /// <summary>
-/// Enforces that an <see cref="IdempotencyWrite.SerializeResponse"/> callback is a pure function of the records it is
+/// Enforces that an <see cref="Nachos.Abstractions.Domain.IdempotencyWrite.SerializeResponse"/> callback is a pure function of what it is
 /// given: while it runs, every entry point of the same store rejects calls from the execution context running it.
 /// </summary>
 /// <remarks>
@@ -57,14 +55,14 @@ internal sealed class SerializeResponseGuard
     /// Runs <paramref name="serialize"/> with the guard raised. An exception it throws propagates unchanged; if it
     /// returns after anything tried to re-enter the store, throws <see cref="InvalidOperationException"/>.
     /// </summary>
-    public string Invoke(Func<IReadOnlyList<MessageRecord>, string> serialize, IReadOnlyList<MessageRecord> records)
+    public string Invoke<T>(Func<T, string> serialize, T value)
     {
         var invocation = new Invocation();
         _current.Value = invocation;
         string body;
         try
         {
-            body = serialize(records);
+            body = serialize(value);
         }
         finally
         {

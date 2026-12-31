@@ -29,6 +29,21 @@ internal sealed record Membership(
         ? this
         : this with { ClosedWindows = from < seq ? ClosedWindows.Add((from, seq)) : ClosedWindows, OpenFromSeq = null };
 
+    /// <summary>
+    /// The membership as a session that ends before <paramref name="next"/> holds it: no window reaches past it, and an
+    /// active member whose window opened later is a member from it.
+    /// </summary>
+    public Membership CutAt(long next) => this with
+    {
+        ClosedWindows =
+        [
+            .. ClosedWindows
+                .Where(window => window.FromSeq < next)
+                .Select(window => (window.FromSeq, Math.Min(window.ToSeq, next))),
+        ],
+        OpenFromSeq = OpenFromSeq is { } from ? Math.Min(from, next) : null,
+    };
+
     /// <summary>True when a window holds <paramref name="seq"/>.</summary>
     public bool Covers(long seq) =>
         OpenFromSeq <= seq || ClosedWindows.Exists(window => window.FromSeq <= seq && seq < window.ToSeq);

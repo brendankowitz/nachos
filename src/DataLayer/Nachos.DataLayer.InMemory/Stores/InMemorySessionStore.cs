@@ -47,6 +47,89 @@ internal sealed class InMemorySessionStore(InMemoryState state) : ISessionStore
             },
             ct);
 
+    public Task<SessionRecord> CloneAsync(string workspaceName, SessionClone clone, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(clone);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    var source = workspace.RequireWritableSession(clone.SourceName);
+                    var now = state.Clock.GetUtcNow();
+                    var idempotency = clone.Idempotency;
+                    if (idempotency is not null
+                        && workspace.Idempotency.TryGetValue(idempotency.Key, out var existing)
+                        && existing.ExpiresAt > now)
+                    {
+                        throw new IdempotencyDuplicateException(idempotency.Key);
+                    }
+
+                    var through = clone.ThroughMessageId is not { } messageId
+                        ? source.LastSeq
+                        : source.FindMessage(messageId)?.Seq ?? throw new NotFoundException(
+                            $"Message '{messageId}' not found in session '{clone.SourceName}' of workspace '{workspaceName}'.");
+                    if (through > clone.MaxMessages)
+                    {
+                        throw SessionCloneLimit.Exceeded(clone.MaxMessages);
+                    }
+
+                    if (workspace.Sessions.ContainsKey(clone.CloneName))
+                    {
+                        throw new ConflictException($"Session '{clone.CloneName}' already exists in workspace '{workspaceName}'.");
+                    }
+
+                    var copy = Copy(source, clone.CloneName, through, now);
+                    var record = JsonCopy.Out(copy.Record);
+                    var stored = idempotency is null
+                        ? null
+                        : new IdempotencyRecord(
+                            idempotency.Key,
+                            idempotency.RequestHash,
+                            idempotency.ResponseStatus,
+                            state.SerializeResponseGuard.Invoke(idempotency.SerializeResponse, JsonCopy.Out(copy.Record)),
+                            now + idempotency.Ttl);
+
+                    workspace.Sessions.Add(clone.CloneName, copy);
+                    if (stored is not null)
+                    {
+                        workspace.Idempotency[stored.Key] = stored;
+                    }
+
+                    return record;
+                }
+            },
+            ct);
+
+    /// <summary>A new session holding the source's messages through <paramref name="through"/>, chunks and memberships.</summary>
+    private SessionEntry Copy(SessionEntry source, string name, long through, DateTimeOffset now)
+    {
+        var record = JsonCopy.Out(source.Record) with { Name = name, State = LifecycleState.Active, CreatedAt = now };
+        var copy = new SessionEntry(record, state.NextOrder());
+        var ids = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var message in source.Messages.Take((int)through))
+        {
+            var id = PublicId.New();
+            ids.Add(message.PublicId, id);
+            copy.AppendMessage(JsonCopy.Out(message) with { PublicId = id, SessionName = name }, state.NextOrder());
+        }
+
+        foreach (var chunk in source.Chunks.Values.OrderBy(chunk => chunk.Order))
+        {
+            if (ids.TryGetValue(chunk.MessageId, out var id))
+            {
+                copy.Chunks[(id, chunk.ChunkIndex)] = chunk with { MessageId = id, Order = state.NextOrder() };
+            }
+        }
+
+        foreach (var (peerName, member) in source.Members)
+        {
+            copy.Members[peerName] = member.CutAt(through + 1);
+        }
+
+        return copy;
+    }
+
     public Task<SessionRecord?> GetAsync(string workspaceName, string name, CancellationToken ct) =>
         state.Run(
             () =>

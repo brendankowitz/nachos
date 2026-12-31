@@ -38,6 +38,20 @@ public interface ISessionStore
     /// </summary>
     /// <exception cref="NotFoundException">The session does not exist.</exception>
     /// <exception cref="ConflictException">The workspace or the session is being deleted.</exception>
+    /// <summary>
+    /// Creates <see cref="SessionClone.CloneName"/> as a copy of a session through the named message, in one
+    /// transaction. It copies the session's metadata and configuration; its messages with new public ids and the same
+    /// <c>Seq</c>, date, token count and metadata; their chunks and vectors; and its memberships, with each window cut at
+    /// the last copied message, so no peer reads in the clone what it could not read in the source. A current member who
+    /// joined later is a member of the clone from its next message. Stored rows are copied as they are. It copies no
+    /// conclusion, summary, work item, scope membership or idempotency record, and queues no work.
+    /// </summary>
+    /// <exception cref="NotFoundException">The workspace, the source session or the named message does not exist.</exception>
+    /// <exception cref="ConflictException">The workspace or the source is being deleted, or the clone's name is in use.</exception>
+    /// <exception cref="NachosValidationException">More than <see cref="SessionClone.MaxMessages"/> messages would be copied.</exception>
+    /// <exception cref="IdempotencyDuplicateException">An unexpired record already holds the idempotency key.</exception>
+    Task<SessionRecord> CloneAsync(string workspaceName, SessionClone clone, CancellationToken ct);
+
     Task<SessionRecord> UpdateAsync(
         string workspaceName, string name, JsonObject? metadata, JsonObject? configuration, CancellationToken ct);
 
