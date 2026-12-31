@@ -18,7 +18,7 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 
 internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
 {
-    // 7 parameters per message plus 3 shared stay well under SQL Server's 2,100-parameter limit.
+    // 8 parameters per message plus 3 shared stay well under SQL Server's 2,100-parameter limit.
     private const int InsertChunk = 200;
 
     private const int WorkItemChunk = 400;
@@ -531,18 +531,19 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
 
                 orderedIds.Add(publicId);
                 var message = messages[i];
-                rows.Add($"(@workspace, @session, @p{i}, @id{i}, @seq{i}, @content{i}, @tokens{i}, @metadata{i}, @created{i})");
+                rows.Add($"(@workspace, @session, @p{i}, @id{i}, @seq{i}, @content{i}, @tokens{i}, @metadata{i}, @internal{i}, @created{i})");
                 parameters.Add(SqlParameters.Long($"@p{i}", senders[message.PeerName]));
                 parameters.Add(SqlParameters.Text($"@id{i}", publicId));
                 parameters.Add(SqlParameters.Long($"@seq{i}", firstSeq + i));
                 parameters.Add(SqlParameters.LongText($"@content{i}", message.Content));
                 parameters.Add(SqlParameters.Int($"@tokens{i}", message.TokenCount));
                 parameters.Add(SqlParameters.LongText($"@metadata{i}", storedMetadata[i]));
+                parameters.Add(SqlParameters.LongText($"@internal{i}", message.InternalMetadata?.ToJsonString() ?? "{}"));
                 parameters.Add(SqlParameters.Time($"@created{i}", message.CreatedAt ?? now));
             }
 
             var sql = string.Concat(
-                "INSERT dbo.Messages (WorkspaceId, SessionId, PeerId, PublicId, Seq, Content, TokenCount, Metadata, CreatedAt) OUTPUT inserted.* VALUES ",
+                "INSERT dbo.Messages (WorkspaceId, SessionId, PeerId, PublicId, Seq, Content, TokenCount, Metadata, InternalMetadata, CreatedAt) OUTPUT inserted.* VALUES ",
                 string.Join(", ", rows));
             foreach (var entity in await db.Messages.FromSqlRaw(sql, [.. parameters]).AsNoTracking().ToListAsync(ct))
             {

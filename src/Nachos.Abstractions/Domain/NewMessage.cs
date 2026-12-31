@@ -8,4 +8,8 @@ public sealed record NewMessage(
     string Content,
     int TokenCount,
     JsonObject? Metadata,
-    DateTimeOffset? CreatedAt);
+    DateTimeOffset? CreatedAt)
+{
+    /// <summary>What the service records about the message's origin; no client reads or sets it.</summary>
+    public JsonObject? InternalMetadata { get; init; }
+}

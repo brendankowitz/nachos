@@ -107,9 +107,9 @@ public sealed class RealProducerTests
             "/" + otherConfiguration + "/", StringComparison.Ordinal));
         var counts = compatibility["counts"]!;
         counts["actualOperations"]!.GetValue<int>().ShouldBe(59);
-        counts["declaredImplemented"]!.GetValue<int>().ShouldBe(51);
+        counts["declaredImplemented"]!.GetValue<int>().ShouldBe(52);
         counts["declaredPartial"]!.GetValue<int>().ShouldBe(0);
-        counts["staged501"]!.GetValue<int>().ShouldBe(8);
+        counts["staged501"]!.GetValue<int>().ShouldBe(7);
         counts["missing"]!.GetValue<int>().ShouldBe(1);
         counts["extensions"]!.GetValue<int>().ShouldBe(2);
         foreach (var path in new[] { "/v3/keys", "/v3/admin/grants" })

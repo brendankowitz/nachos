@@ -19,16 +19,16 @@ public sealed class RequestValidator
         _tokenCounter = tokenCounter;
     }
 
-    public void ValidateMessages(IReadOnlyList<MessageCreate> messages)
+    public void ValidateMessages(IReadOnlyList<MessageCreate> messages, int maxMessages = 100)
     {
         if (messages is null)
         {
             throw Invalid(["body", "messages"], "Messages must be an array.", "list_type");
         }
 
-        if (messages.Count is < 1 or > 100)
+        if (messages.Count < 1 || messages.Count > maxMessages)
         {
-            throw Invalid(["body", "messages"], "A batch must contain 1–100 messages.",
+            throw Invalid(["body", "messages"], $"A batch must contain 1–{maxMessages} messages.",
                 messages.Count < 1 ? "too_short" : "too_long");
         }
 

@@ -88,6 +88,7 @@ routes.MapPeerEndpoints();
 routes.MapSessionEndpoints();
 routes.MapScopeEndpoints();
 routes.MapMessageEndpoints();
+routes.MapUploadEndpoints();
 routes.MapConclusionEndpoints();
 routes.MapPeerMemoryEndpoints();
 routes.MapQueueEndpoints();

@@ -399,6 +399,23 @@ public sealed class RoundTripTests
                 await s.Do("summaries of a missing session", c => c.GetSessionSummariesAsync("w", "missing"));
             }),
         new(
+            "upload",
+            [nameof(INachosClient.UploadMessagesAsync)],
+            async s =>
+            {
+                await s.Do("workspace", c => c.GetOrCreateWorkspaceAsync("w"));
+                await s.Do("session", c => c.GetOrCreateSessionAsync("w", "s"));
+                var file = new MessageUpload("one heron"u8.ToArray(), "notes.txt", "text/plain", "alice", """{"a":1}""");
+                await s.Do("upload", async c => (await c.UploadMessagesAsync("w", "s", file, "k"))
+                    .Select(m => new { m.Content, m.PeerId, m.Metadata }).ToArray());
+                await s.Do("the same key again", async c => (await c.UploadMessagesAsync("w", "s", file, "k")).Count);
+                await s.Do("the key with another file", c => c.UploadMessagesAsync("w", "s", file with { PeerId = "bob" }, "k"));
+                await s.Do("a type that is not text", c => c.UploadMessagesAsync("w", "s", file with { ContentType = "image/png" }));
+                await s.Do("a type that does not parse", c => c.UploadMessagesAsync("w", "s", file with { ContentType = "nonsense" }));
+                await s.Do("a missing session", c => c.UploadMessagesAsync("w", "missing", file));
+                await s.Do("one message", async c => (await c.ListMessagesAsync("w", "s", null, FirstPage)).Total);
+            }),
+        new(
             "clone",
             [nameof(INachosClient.CloneSessionAsync)],
             async s =>

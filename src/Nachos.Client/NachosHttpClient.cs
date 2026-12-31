@@ -81,6 +81,7 @@ public sealed class NachosHttpClient : INachosClient
     private const string SessionPeerConfig = SessionPeers + "/{peer_id}/config";
     private const string Messages = S + "/messages";
     private const string MessagesList = Messages + "/list";
+    private const string MessagesUpload = Messages + "/upload";
     private const string MessageById = Messages + "/{message_id}";
     private const string PeerCard = P + "/card";
     private const string PeerContextRoute = P + "/context";
@@ -398,6 +399,42 @@ public sealed class NachosHttpClient : INachosClient
 
         var key = idempotencyKey ?? Guid.NewGuid().ToString("D");
         var json = await SendAsync(HttpMethod.Post, Messages, [workspaceId, sessionId], null, new MessageBatchCreate(Data(messages)), key, ct)
+            .ConfigureAwait(false);
+        var items = RequireArrayOfObjects(WireJson.Parse(json), nameof(Message), MetadataOnly);
+        return Read<Message[]>(items);
+    }
+
+    public async Task<IReadOnlyList<Message>> UploadMessagesAsync(
+        string workspaceId,
+        string sessionId,
+        MessageUpload upload,
+        string? idempotencyKey = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(upload);
+        if (idempotencyKey is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(idempotencyKey);
+        }
+
+        var key = idempotencyKey ?? Guid.NewGuid().ToString("D");
+        var file = new ByteArrayContent(upload.File.ToArray());
+        // Unparsed, so the service refuses a bad type as it does for an in-process caller.
+        file.Headers.TryAddWithoutValidation("Content-Type", upload.ContentType);
+        // Disposed with the request that carries it.
+        var form = new MultipartFormDataContent { { file, "file", string.IsNullOrWhiteSpace(upload.FileName) ? "file" : upload.FileName }, { new StringContent(upload.PeerId), "peer_id" } };
+        foreach (var (name, value) in new[]
+        {
+            ("metadata", upload.Metadata), ("configuration", upload.Configuration), ("created_at", upload.CreatedAt),
+        })
+        {
+            if (value is not null)
+            {
+                form.Add(new StringContent(value), name);
+            }
+        }
+
+        var json = await SendAsync(HttpMethod.Post, MessagesUpload, [workspaceId, sessionId], null, form, key, ct)
             .ConfigureAwait(false);
         var items = RequireArrayOfObjects(WireJson.Parse(json), nameof(Message), MetadataOnly);
         return Read<Message[]>(items);
@@ -915,7 +952,11 @@ public sealed class NachosHttpClient : INachosClient
                 request.Headers.Add(IdempotencyKeyHeader, idempotencyKey);
             }
 
-            if (body is not null)
+            if (body is HttpContent content)
+            {
+                request.Content = content;
+            }
+            else if (body is not null)
             {
                 request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(body, body.GetType(), Json));
                 request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };

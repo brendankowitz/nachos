@@ -52,6 +52,8 @@ public sealed partial class ScopeMatrixTests
         new("PUT", S + "/peers/{peer_id}/config", "{}", "session", 204),
         new("POST", M, """{"messages":[{"content":"new","peer_id":"p1"}]}""", "session", 201),
         new("POST", M + "/list", "{}", "member"),
+        // An upload writes messages, as POST messages does. With no form the allowed answer is the 422 past authorization.
+        new("POST", M + "/upload", null, "session", 422),
         new("GET", M + "/{message_id}", null, "member"),
         new("PUT", M + "/{message_id}", "{}", "session"),
         // M2 memory routes (spec §9.2, Honcho public docs): the peer routes follow "a peer-scoped key acts on its own peer"

@@ -113,7 +113,6 @@ These are specified and, where a route exists, return **501**:
 | Area | Staged surface |
 | --- | --- |
 | Reasoning | workspace chat (`POST /v3/workspaces/{id}/chat`) |
-| Sessions | `messages/upload` |
 | Webhooks | list, create, test, delete |
 | Workspace ops | dream runs (list, get) |
 

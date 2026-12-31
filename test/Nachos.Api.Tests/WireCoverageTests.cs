@@ -44,6 +44,7 @@ public sealed partial class WireCoverageTests : ApiTest
         "POST /v3/workspaces/{workspace_id}/peers/{peer_id}/chat",
         "POST /v3/workspaces/{workspace_id}/schedule_dream",
         "POST /v3/workspaces/{workspace_id}/sessions/{session_id}/clone",
+        "POST /v3/workspaces/{workspace_id}/sessions/{session_id}/messages/upload",
         "POST /v3/workspaces/{workspace_id}/scopes", "POST /v3/workspaces/{workspace_id}/scopes/list",
         "GET /v3/workspaces/{workspace_id}/scopes/{scope_id}",
         "POST /v3/workspaces/{workspace_id}/scopes/{scope_id}/sessions",
@@ -109,13 +110,19 @@ public sealed partial class WireCoverageTests : ApiTest
         ("POST", "/v3/workspaces/{workspace_id}/sessions/{session_id}/clone"),
     ];
 
+    /// <summary>The upload route: exactly this left the 501 list with file upload.</summary>
+    private static readonly (string Method, string Path)[] UploadRoutes =
+    [
+        ("POST", "/v3/workspaces/{workspace_id}/sessions/{session_id}/messages/upload"),
+    ];
+
     [Fact]
-    public void ImplementedSet_IsM1PlusExactlyTheM2M3M4M5ScopeAndClonePairs()
+    public void ImplementedSet_IsM1PlusExactlyTheM2M3M4M5ScopeCloneAndUploadPairs()
     {
         // M1 implemented 22 manifest routes plus the grants extension; every other manifest route must still answer 501
         // (EveryManifestRoute_IsMapped).
-        Implemented.Count.ShouldBe(23 + M2Routes.Length + M3Routes.Length + M4Routes.Length + M5Routes.Length + ScopeRoutes.Length + CloneRoutes.Length);
-        M2Routes.Concat(M3Routes).Concat(M4Routes).Concat(M5Routes).Concat(ScopeRoutes).Concat(CloneRoutes).ShouldAllBe(route => Implemented.Contains(route.Method + " " + route.Path));
+        Implemented.Count.ShouldBe(23 + M2Routes.Length + M3Routes.Length + M4Routes.Length + M5Routes.Length + ScopeRoutes.Length + CloneRoutes.Length + UploadRoutes.Length);
+        M2Routes.Concat(M3Routes).Concat(M4Routes).Concat(M5Routes).Concat(ScopeRoutes).Concat(CloneRoutes).Concat(UploadRoutes).ShouldAllBe(route => Implemented.Contains(route.Method + " " + route.Path));
         var manifest = Routes().Select(route => (string)route[0] + " " + (string)route[1]).ToHashSet(StringComparer.Ordinal);
         Implemented.Where(route => !Extensions.Contains(route)).ShouldAllBe(route => manifest.Contains(route));
         Extensions.ShouldAllBe(route => !manifest.Contains(route));
@@ -124,7 +131,7 @@ public sealed partial class WireCoverageTests : ApiTest
     public static TheoryData<string, string> ImplementedMemoryRouteData()
     {
         var data = new TheoryData<string, string>();
-        foreach (var (method, path) in M2Routes.Concat(M3Routes).Concat(M4Routes).Concat(M5Routes).Concat(ScopeRoutes).Concat(CloneRoutes).Where(route => !Extensions.Contains(route.Method + " " + route.Path)))
+        foreach (var (method, path) in M2Routes.Concat(M3Routes).Concat(M4Routes).Concat(M5Routes).Concat(ScopeRoutes).Concat(CloneRoutes).Concat(UploadRoutes).Where(route => !Extensions.Contains(route.Method + " " + route.Path)))
         {
             data.Add(method, path);
         }

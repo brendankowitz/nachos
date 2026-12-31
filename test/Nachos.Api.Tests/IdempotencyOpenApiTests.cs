@@ -6,7 +6,7 @@ namespace Nachos.Api.Tests;
 public sealed class IdempotencyOpenApiTests : ApiTest
 {
     [Fact]
-    public async Task OptionalLiteralKey_IsDocumentedOnlyOnMessageCreateAndClone()
+    public async Task OptionalLiteralKey_IsDocumentedOnlyOnMessageCreateUploadAndClone()
     {
         var document = await Send(HttpMethod.Get, "/openapi/v1.json");
         var found = new List<string>();
@@ -34,6 +34,6 @@ public sealed class IdempotencyOpenApiTests : ApiTest
             }
         }
         const string session = "/v3/workspaces/{workspace_id}/sessions/{session_id}";
-        found.ShouldBe([session + "/clone", session + "/messages"], ignoreOrder: true);
+        found.ShouldBe([session + "/clone", session + "/messages", session + "/messages/upload"], ignoreOrder: true);
     }
 }

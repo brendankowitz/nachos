@@ -75,6 +75,18 @@ public sealed partial class NachosService
                 ["s.uid"] = ResourceUid.ForSession(workspaceId, sessionId, session.CreatedAt),
             },
             CanonicalJson.Serialize(requestBody));
+        return await AppendMessagesAsync(workspaceId, sessionId, session, messages, hash, idempotencyKey, null, ct)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Appends validated messages in one transaction with their derivation, summary and idempotency records, or replays
+    /// the response the key already holds.
+    /// </summary>
+    private async Task<CapturedResponse> AppendMessagesAsync(string workspaceId, string sessionId, SessionRecord session,
+        IReadOnlyList<MessageCreate> messages, string? hash, string? idempotencyKey,
+        Func<int, JsonObject>? internalMetadata, CancellationToken ct)
+    {
         var workspace = await store.Workspaces.GetAsync(workspaceId, ct).ConfigureAwait(false);
         var inherited = configurationResolver.Resolve(workspace?.Configuration, session.Configuration);
         var derive = ResolveDeriveIntents(inherited, messages);
@@ -91,8 +103,11 @@ public sealed partial class NachosService
                 return replay;
             }
 
-            pending ??= messages.Select(m => new NewMessage(m.PeerId, m.Content, tokenCounter.Count(m.Content, ct),
-                m.Metadata, m.CreatedAt)).ToArray();
+            pending ??= messages.Select((m, i) => new NewMessage(m.PeerId, m.Content, tokenCounter.Count(m.Content, ct),
+                m.Metadata, m.CreatedAt)
+            {
+                InternalMetadata = internalMetadata?.Invoke(i),
+            }).ToArray();
             chunks ??= chunker is null ? null : messages.Select(m => chunker.Chunk(m.Content, ct)).ToArray();
             string? captured = null;
             var write = idempotencyKey is null ? null : new IdempotencyWrite(idempotencyKey, hash!, 201,

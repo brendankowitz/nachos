@@ -41,7 +41,7 @@ internal sealed class RouteRequirements : IAuthorizationRequirement
             or ("POST", P + "/search") or ("POST", P + "/chat") => RouteAccess.Peer,
         ("PUT", S) or ("POST" or "PUT" or "DELETE" or "GET", S + "/peers")
             or ("GET" or "PUT", S + "/peers/{peer_id}/config")
-            or ("POST", S + "/messages") or ("POST", S + "/messages/list")
+            or ("POST", S + "/messages") or ("POST", S + "/messages/list") or ("POST", S + "/messages/upload")
             or ("GET" or "PUT", S + "/messages/{message_id}")
             or ("GET", S + "/context") or ("GET", S + "/summaries") or ("POST", S + "/search") => RouteAccess.Session,
         _ => RouteAccess.Admin,

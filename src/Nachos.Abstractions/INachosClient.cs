@@ -198,6 +198,22 @@ public interface INachosClient
         string? idempotencyKey = null,
         CancellationToken ct = default);
 
+    /// <summary>
+    /// Stores a text or JSON file as messages of the session, split at the message length limit, in one append. With an
+    /// <paramref name="idempotencyKey"/>, a repeat of the same file and fields replays the original response.
+    /// </summary>
+    /// <exception cref="NotFoundException">The session does not exist.</exception>
+    /// <exception cref="NachosValidationException">
+    /// The file is not an accepted text, is too large or needs more than 500 messages.
+    /// </exception>
+    /// <exception cref="IdempotencyKeyReusedException">The key was already used with a different request.</exception>
+    Task<IReadOnlyList<Message>> UploadMessagesAsync(
+        string workspaceId,
+        string sessionId,
+        MessageUpload upload,
+        string? idempotencyKey = null,
+        CancellationToken ct = default);
+
     /// <summary>Lists messages by sequence (reversed when <see cref="PageRequest.Reverse"/>), never by timestamp.</summary>
     /// <exception cref="NotFoundException">The session does not exist.</exception>
     Task<Page<Message>> ListMessagesAsync(

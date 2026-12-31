@@ -49,7 +49,7 @@ public sealed class RequestShapeTests
             .ToArray();
 
         missing.ShouldBeEmpty();
-        typeof(INachosClient).GetMethods().Length.ShouldBe(53);
+        typeof(INachosClient).GetMethods().Length.ShouldBe(54);
     }
 
     private const string Q = W + "/scopes/{scope_id}";
@@ -807,6 +807,27 @@ public sealed class RequestShapeTests
         summaries.ShortSummary.ShouldBeNull();
         summaries.LongSummary!.SummaryType.ShouldBe("long");
         summaries.LongSummary.TokenCount.ShouldBe(40);
+    }
+
+    [Fact]
+    public async Task UploadMessagesAsync_Shape()
+    {
+        var upload = new MessageUpload("héron"u8.ToArray(), "notes.txt", "text/plain; charset=utf-8", "alice", """{"a":1}""");
+
+        var (messages, request) = await Send(
+            c => c.UploadMessagesAsync("w1", "s1", upload, "key-1"), HttpStatusCode.Created, "[]");
+
+        messages.ShouldBeEmpty();
+        request.Method.Method.ShouldBe("POST");
+        request.RouteTemplate.ShouldBe(S + "/messages/upload");
+        WireManifest.Contains(request.Method, request.RouteTemplate!).ShouldBeTrue();
+        request.ContentTypeHeader!.ShouldStartWith("multipart/form-data; boundary=");
+        foreach (var part in new[] { "name=file; filename=notes.txt", "name=peer_id", "name=metadata", "héron", """{"a":1}""" })
+        {
+            request.Body!.ShouldContain(part);
+        }
+
+        request.Body!.ShouldNotContain("name=configuration");
     }
 
     [Fact]

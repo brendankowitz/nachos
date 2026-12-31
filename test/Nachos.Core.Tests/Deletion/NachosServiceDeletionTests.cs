@@ -68,6 +68,21 @@ public sealed class NachosServiceDeletionTests : IDisposable
     }
 
     [Fact]
+    public async Task IdempotentUpload_ReplayedAfterTheSessionIsDeletedAndRecreated_IsAReusedKey()
+    {
+        await _fixture.Seed();
+        var upload = new MessageUpload("hello"u8.ToArray(), "notes.txt", "text/plain", "alice");
+        await _fixture.Service.UploadMessagesAsync("W", "S", upload, "key");
+        await _fixture.Service.DeleteSessionAsync("W", "S");
+        await PurgeAsync(DeletionTarget.Session("W", "S"));
+        _fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        await _fixture.Service.GetOrCreateSessionAsync("W", "S");
+
+        await Should.ThrowAsync<IdempotencyKeyReusedException>(() => _fixture.Service.UploadMessagesAsync("W", "S", upload, "key"));
+        (await _fixture.Service.ListMessagesAsync("W", "S", null, new PageRequest())).Total.ShouldBe(0);
+    }
+
+    [Fact]
     public async Task Missing_NotFound()
     {
         await _fixture.Seed();
