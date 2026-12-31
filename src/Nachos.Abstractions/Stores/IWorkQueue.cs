@@ -4,17 +4,20 @@ using Nachos.Abstractions.Domain;
 namespace Nachos.Abstractions.Stores;
 
 /// <summary>
-/// The fenced work queue. See <see cref="IMemoryStore"/> for the rules shared by all stores. There is no standalone
-/// enqueue: every producer enqueues in the transaction of the write that makes the work due,
-/// <see cref="IMessageStore.AppendAsync(string, string, MessageAppend, CancellationToken)"/> and the
-/// <see cref="IDeletionStore"/> acceptances.
+/// The fenced work queue. See <see cref="IMemoryStore"/> for the rules shared by all stores. This interface
+/// has no enqueue. Each producer enqueues in the transaction of the write that makes the work due:
+/// <see cref="IMessageStore.AppendAsync(string, string, MessageAppend, CancellationToken)"/>, the
+/// <see cref="IDeletionStore"/> acceptances, and the deletions and dream commits that queue a card refresh.
+/// <see cref="IDreamStore.ScheduleAsync"/> enqueues a dream by itself.
 /// </summary>
 /// <remarks>
 /// <para>
 /// <b>Units and leases.</b> Items with the same <see cref="WorkItemRecord.WorkUnitKey"/> form a unit, processed
 /// serially in <see cref="WorkItemRecord.Id"/> order. At most one lease exists per unit. A lease stays held until it is
-/// completed, failed or released, or until it has expired (the store's clock is strictly past its expiry) <i>and</i> another
-/// owner has taken the unit; an expired lease nobody has taken is still held. Each new lease on a unit gets a fencing token greater than every earlier one on it.
+/// completed, failed or released, or a deletion job fences it, or until it has expired (the store's clock is strictly past
+/// its expiry) <i>and</i> another owner has taken the unit. An expired lease nobody has taken is still held, unless the store
+/// dropped it as abandoned long after its expiry (<see cref="PruneSucceededAsync"/>). Each new lease on a unit gets a fencing
+/// token greater than every earlier one on it.
 /// </para>
 /// <para>
 /// <b>Item states.</b> An item is open (pending, or failed and waiting for <c>retryDelay</c>), succeeded, or
