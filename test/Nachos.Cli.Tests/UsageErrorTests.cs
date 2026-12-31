@@ -19,6 +19,7 @@ public sealed class UsageErrorTests
             "--object-id must not start or end with whitespace.",
             "--object-id must be at most 64 characters.",
             "--role must be one of: Nachos.Admin, Nachos.Workspace.",
+            "--server must be an absolute http or https URL without a user name, password, query or fragment.",
             "--workspace must be 1–512 ASCII letters, digits, '_' or '-'.",
             "--workspace applies only to the Nachos.Workspace role; Nachos.Admin is not scoped to a workspace.",
         ]);

@@ -4,6 +4,7 @@ using Nachos.Api.Endpoints;
 using Nachos.Api.Errors;
 using Nachos.Api.Health;
 using Nachos.Api.Json;
+using Nachos.Api.Mcp;
 using Nachos.Api.Providers;
 using Nachos.Core.Configuration;
 using Nachos.Core.Keys;
@@ -41,6 +42,7 @@ builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.MaxDepth = int.MaxValue;
     options.SerializerOptions.TypeInfoResolver = NachosJsonContext.Default;
 });
+builder.Services.AddMcpEndpoint();
 builder.Services.AddExceptionHandler<NachosExceptionHandler>();
 builder.Services.AddHealthChecks().AddCheck<StoreReadinessCheck>("store");
 builder.Services.AddOpenApi(options =>
@@ -58,6 +60,7 @@ if (!authEnabled && !app.Environment.IsDevelopment())
 await SigningKeyVault.LoadAsync(app.Services, app.Lifetime.ApplicationStopping);
 _ = app.Services.GetRequiredService<IKeyIssuer>();
 
+app.UseInProcessPipeline();
 app.UseExceptionHandler(_ => { });
 app.UseStatusCodePages(async context =>
 {
@@ -76,6 +79,7 @@ app.Use(async (context, next) =>
     }
     await next(context);
 });
+app.UseMcpGate(authEnabled);
 app.UseAuthorization();
 app.MapDefaultEndpoints();
 var routes = app.MapGroup("").RequireAuthorization("Nachos");
@@ -95,6 +99,7 @@ routes.MapGrantEndpoints();
 routes.MapChatEndpoints();
 routes.MapDreamEndpoints();
 routes.MapNotImplementedEndpoints();
+app.MapMcpEndpoint();
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
