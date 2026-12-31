@@ -505,6 +505,32 @@ public abstract class ScopeStoreContractTests : M3ContractTestBase
         (await store.Scopes.GetAsync(workspace, scopes[^1], Ct))!.SessionCount.ShouldBe(2);
     }
 
+    [Fact]
+    public async Task OfTwoParallelAddsForASessionsLastPlace_OneWins()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await NewSessionAsync(store);
+        var scopes = Enumerable.Range(0, ScopeRecord.MaxScopesPerSession + 1).Select(i => $"s{i:D3}").ToList();
+        foreach (var scope in scopes)
+        {
+            await store.Scopes.GetOrCreateAsync(workspace, scope, null, Ct);
+        }
+
+        foreach (var scope in scopes[..^2])
+        {
+            await store.Scopes.AddSessionsAsync(workspace, scope, [session], Ct);
+        }
+
+        var adds = scopes[^2..]
+            .Select(scope => Task.Run(() => store.Scopes.AddSessionsAsync(workspace, scope, [session], Ct), Ct))
+            .ToList();
+        await Should.ThrowAsync<NachosValidationException>(() => Task.WhenAll(adds));
+
+        adds.Count(add => add.IsCompletedSuccessfully).ShouldBe(1);
+        var held = await store.Scopes.ListScopeNamesAsync(workspace, [session], Ct);
+        held[session].Count.ShouldBe(ScopeRecord.MaxScopesPerSession);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -126,9 +126,10 @@ public sealed partial class NachosService
     }
 
     // The scopes a new or existing session is to join: created first, so a scope that cannot be made rejects the call
-    // before the session changes.
+    // before the session changes. The cap is checked before that, so a call that would pass it changes nothing; the
+    // store counts again at each join, under the session's lock.
     private async Task<IReadOnlyList<string>> EnsureScopesAsync(
-        string workspaceId, IReadOnlyList<string>? scopes, CancellationToken ct)
+        string workspaceId, string sessionId, IReadOnlyList<string>? scopes, CancellationToken ct)
     {
         if (scopes is null || scopes.Count == 0)
         {
@@ -144,6 +145,13 @@ public sealed partial class NachosService
         foreach (var name in names)
         {
             ValidateScopeId(name, nameof(scopes));
+        }
+
+        var held = await store.Scopes.ListScopeNamesAsync(workspaceId, [sessionId], ct).ConfigureAwait(false);
+        if (held.TryGetValue(sessionId, out var current)
+            && current.Union(names, StringComparer.Ordinal).Count() > ScopeRecord.MaxScopesPerSession)
+        {
+            throw new NachosValidationException($"A session is in at most {ScopeRecord.MaxScopesPerSession} scopes.");
         }
 
         foreach (var name in names)

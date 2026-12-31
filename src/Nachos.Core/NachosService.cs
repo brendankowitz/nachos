@@ -114,7 +114,7 @@ public sealed partial class NachosService(
         var config = ConfigurationJson.Project(configuration);
         validator.ValidateSessionConfiguration(configuration);
         var members = peers is null ? null : ReadMembers(peers);
-        var joined = await EnsureScopesAsync(workspaceId, scopes, ct).ConfigureAwait(false);
+        var joined = await EnsureScopesAsync(workspaceId, id, scopes, ct).ConfigureAwait(false);
         var session = await store.Sessions.GetOrCreateAsync(workspaceId, id, data, config, members, ct).ConfigureAwait(false);
         foreach (var scope in joined)
         {

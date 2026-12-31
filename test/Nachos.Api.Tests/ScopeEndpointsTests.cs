@@ -90,6 +90,20 @@ public sealed class ScopeEndpointsTests : ApiTest
     }
 
     [Fact]
+    public async Task ASessionCreateThatWouldPassTheScopeCap_ChangesNothing()
+    {
+        await SeedSession();
+        var full = Enumerable.Range(0, 100).Select(i => $"s{i:D3}").ToArray();
+        await Post(W + "/sessions", JsonSerializer.Serialize(new { id = "s", scopes = full }), 200);
+
+        await Post(W + "/sessions", """{"id":"s","peers":{"late":{}},"scopes":["extra"]}""", 422);
+
+        Ids(await Post(W + "/scopes/list?size=100")).ShouldBe(full);
+        Ids(await Post(W + "/peers/list")).ShouldNotContain("late");
+        await Post(W + "/sessions", JsonSerializer.Serialize(new { id = "s", scopes = full }), 200);
+    }
+
+    [Fact]
     public async Task AnEmptyScopeName_IsRefusedByTheIdRule()
     {
         await SeedSession();
