@@ -269,6 +269,31 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task Clone_WithOneKeyManyTimesAtOnce_MakesOne_AndAFailedResponseLeavesNothing()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, source) = await NewSessionAsync(store);
+        await SayAsync(store, workspace, source, "one");
+        for (var round = 0; round < 5; round++)
+        {
+            var write = new SessionIdempotencyWrite(Unique("key"), new string('a', 64), 201, s => s.Name, TimeSpan.FromHours(1));
+            var attempts = Enumerable.Range(0, 8).Select(i => Task.Run(() => store.Sessions.CloneAsync(
+                workspace, new SessionClone(source, $"race-{round}-{i}", null, 100) { Idempotency = write }, Ct))).ToArray();
+            await Should.ThrowAsync<IdempotencyDuplicateException>(() => Task.WhenAll(attempts));
+
+            attempts.Count(t => t.IsCompletedSuccessfully).ShouldBe(1);
+            attempts.Where(t => t.IsFaulted).ShouldAllBe(t => t.Exception!.InnerException is IdempotencyDuplicateException);
+        }
+
+        var bad = new SessionIdempotencyWrite(
+            "bad", new string('a', 64), 201, _ => throw new InvalidOperationException("boom"), TimeSpan.FromHours(1));
+        await Should.ThrowAsync<InvalidOperationException>(
+            () => store.Sessions.CloneAsync(workspace, new SessionClone(source, "bad", null, 100) { Idempotency = bad }, Ct));
+        (await store.Sessions.GetAsync(workspace, "bad", Ct)).ShouldBeNull();
+        (await store.Idempotency.TryGetAsync(workspace, "bad", Ct)).ShouldBeNull();
+    }
+
+    [Fact]
     public async Task Clone_AmongAppendsMembershipChangesAndDeletions_NeverFails()
     {
         var (store, _) = await NewStoreAsync();

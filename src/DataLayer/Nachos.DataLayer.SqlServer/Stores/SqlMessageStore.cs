@@ -436,6 +436,17 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
     /// Deletes an expired record for the key, then reads the key's range under <c>UPDLOCK, HOLDLOCK</c> (held to commit):
     /// a live record means a duplicate; otherwise no concurrent append can claim the key before this one commits.
     /// </summary>
+    internal static async Task<bool> IsIdempotencyKeyLiveAsync(
+        NachosDbContext db, long workspaceId, byte[] keyHash, DateTimeOffset now, CancellationToken ct) =>
+        (await db.Database
+            .SqlQueryRaw<int>(
+                "SELECT COUNT(*) AS [Value] FROM dbo.IdempotencyRecords WHERE WorkspaceId = @workspace AND KeyHash = @keyHash AND ExpiresAt > @now",
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Binary("@keyHash", keyHash),
+                SqlParameters.Time("@now", now))
+            .ToListAsync(ct))
+        .Single() > 0;
+
     internal static async Task ClaimIdempotencyKeyAsync(
         NachosDbContext db, long workspaceId, string key, byte[] keyHash, DateTimeOffset now, CancellationToken ct)
     {

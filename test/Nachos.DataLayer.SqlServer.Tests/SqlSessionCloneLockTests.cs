@@ -124,6 +124,32 @@ public sealed class SqlSessionCloneLockTests(SqlServerFixture fixture) : M3Contr
         (await ScalarAsync(CopiedRows, workspace)).ShouldBe("0 0 0");
     }
 
+    [Fact]
+    public async Task ACloneWhoseKeyIsTakenWhileItCopies_IsADuplicate_AndLeavesNothing()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, source) = await SeedAsync(store, 10);
+        var (_, second) = await SeedAsync(store, 10, workspace);
+        var key = Unique("key");
+        using var copied = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var held = Write(key, _ =>
+        {
+            copied.Set();
+            release.Wait(TimeSpan.FromMinutes(1), Ct).ShouldBeTrue();
+            return "{}";
+        });
+
+        var late = Task.Run(() => store.Sessions.CloneAsync(
+            workspace, new SessionClone(source, "copy", null, Limit) { Idempotency = held }, Ct));
+        copied.Wait(TimeSpan.FromMinutes(1), Ct).ShouldBeTrue();
+        await store.Sessions.CloneAsync(workspace, new SessionClone(second, "winner", null, Limit) { Idempotency = Write(key, _ => "{}") }, Ct);
+        release.Set();
+
+        await Should.ThrowAsync<IdempotencyDuplicateException>(() => late);
+        (await store.Sessions.GetAsync(workspace, "copy", Ct)).ShouldBeNull();
+    }
+
     protected override IMemoryStore CreateStore(TimeProvider clock) => Database.CreateStore(clock);
 
     protected override Task ResetQueueAsync(IMemoryStore store) => Database.ResetQueueAsync();

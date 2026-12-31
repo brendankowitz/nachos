@@ -74,10 +74,13 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
         // The source row's update lock: appends and membership changes wait, so messages and windows are one cut.
         var source = await WriteAdmission.AdmitSessionForMembershipAsync(db, workspaceName, clone.SourceName, ct);
         var idempotency = clone.Idempotency;
+        // A plain read, so a repeat does not copy the session to learn it is one. The range lock on the key is taken only
+        // after the copy: the key index is shared by all workspaces, and appends elsewhere must not wait for a clone.
         var keyHash = idempotency is null ? null : SHA256.HashData(Encoding.UTF8.GetBytes(idempotency.Key));
-        if (idempotency is not null)
+        if (idempotency is not null
+            && await SqlMessageStore.IsIdempotencyKeyLiveAsync(db, source.WorkspaceId, keyHash!, now, ct))
         {
-            await SqlMessageStore.ClaimIdempotencyKeyAsync(db, source.WorkspaceId, idempotency.Key, keyHash!, now, ct);
+            throw new IdempotencyDuplicateException(idempotency.Key);
         }
 
         var through = await ThroughSeqAsync(db, workspaceName, source, clone, ct);
@@ -111,6 +114,9 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
         if (idempotency is not null)
         {
             var body = ReentryGuard.Invoke(idempotency.SerializeResponse, created.ToRecord(workspaceName));
+            // The claim holds until commit, so it is the last thing before the record. A request that took the key during
+            // the copy makes this a duplicate, which rolls the copy back.
+            await SqlMessageStore.ClaimIdempotencyKeyAsync(db, source.WorkspaceId, idempotency.Key, keyHash!, now, ct);
             await SqlMessageStore.InsertIdempotencyRecordAsync(
                 db, source.WorkspaceId, idempotency.Key, idempotency.RequestHash, idempotency.ResponseStatus, idempotency.Ttl,
                 keyHash!, body, now, ct);
