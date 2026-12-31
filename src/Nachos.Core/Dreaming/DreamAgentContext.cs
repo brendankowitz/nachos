@@ -60,7 +60,7 @@ public sealed class DreamAgentContext
     /// </summary>
     public bool MayWriteCard { get; init; } = true;
 
-    /// <summary>The run's <see cref="DreamSnapshot.CoversDeletion"/>: its card entries may be dropped without evidence.</summary>
+    /// <summary>The run's <see cref="DreamSnapshot.CoversDeletion"/>: in a card refresh, the entries that lost evidence may then be dropped without evidence.</summary>
     public bool CoversDeletion { get; init; }
 
     /// <summary>The run's <see cref="DreamSnapshot.CardEntriesLostEvidence"/>.</summary>

@@ -101,8 +101,9 @@ The numbered arrows follow these steps:
    items complete.
 
 The same consumer runs the other queued work: the session **summarizer** (see
-[Session context](/nachos/concepts/session-context/)) and **deletion jobs** (see
-[Delete sessions and workspaces](/nachos/guides/delete-data/)). The summarizer reads the
+[Session context](/nachos/concepts/session-context/)), **deletion jobs** (see
+[Delete sessions and workspaces](/nachos/guides/delete-data/)) and **dreams** (see
+[Dreaming](#dreaming)). The summarizer reads the
 previous summary of each kind and the messages after it; when both kinds are due it asks for them
 at the same time, and saves both, with the completion of its items, in one fenced commit.
 
@@ -222,6 +223,13 @@ A semantic read (`conclusions/query`, or a representation or context with `searc
 answers `503` when the host has no embedding generator or the embedding service is
 unavailable; retry it later. While the host starts, until the embedding model has been checked against the database, it
 answers `503` "The embedding model has not yet been checked against the database; retry shortly." with `Retry-After: 5`.
+
+A conclusion you create through the API can hold up to 65,535 characters. That can be more
+than a hosted embedding model accepts. Such a conclusion is stored, but after
+`Reconciler:EmbeddingMaxAttempts` failed attempts (5 by default) the reconciler stops trying to
+embed it. It then has no vector, so a semantic read does not find it. You can still read it by
+its id, with `conclusions/list`, and in a representation without `search_query`. The local
+embedding models do not refuse long text: they embed only its beginning.
 
 ## Where the loops run
 

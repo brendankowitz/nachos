@@ -77,7 +77,10 @@ machine. Proxy environment variables apply, except for a server on your own mach
 Start the API from the [quick start](/nachos/getting-started/quick-start/) and create its
 `demo` workspace. That API runs without authentication, so leave out `headers` or `env`.
 The addresses are `http://127.0.0.1:5080/mcp` for HTTP and `http://127.0.0.1:5080` for
-`--server`. Without a key, `nachos mcp` writes a warning to standard error and starts.
+`--server`. Without authentication, anyone who can reach the API can read and change its data,
+so keep it on your own machine. `/mcp` then also answers only requests whose `Host` header names
+`localhost` or a loopback address. Without a key, `nachos mcp` writes a warning to standard
+error and starts.
 
 ## What each key can use
 
