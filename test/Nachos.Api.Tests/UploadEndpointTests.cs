@@ -1,6 +1,9 @@
+using System.Collections.Concurrent;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Logging;
 using Shouldly;
 
 namespace Nachos.Api.Tests;
@@ -8,6 +11,12 @@ namespace Nachos.Api.Tests;
 public sealed class UploadEndpointTests : ApiTest
 {
     private const string Upload = M + "/upload";
+
+    private readonly Logs _logs = new();
+
+    protected override HttpClient CreateClient() => Factory
+        .WithWebHostBuilder(builder => builder.ConfigureLogging(logging => logging.SetMinimumLevel(LogLevel.Trace).AddProvider(_logs)))
+        .CreateClient();
 
     [Fact]
     public async Task AFileBecomesMessagesOfTheSession_InOrder_WithItsFields()
@@ -33,7 +42,7 @@ public sealed class UploadEndpointTests : ApiTest
     }
 
     [Fact]
-    public async Task WhatIsRecordedAboutTheFileIsInNoAnswer()
+    public async Task WhatIsRecordedAboutTheFileIsInNoAnswerAndNoLog()
     {
         await SeedSession();
         var form = new MultipartFormDataContent { { new StringContent("alice"), "peer_id" } };
@@ -61,6 +70,10 @@ public sealed class UploadEndpointTests : ApiTest
                 text.ShouldNotContain(recorded);
             }
         }
+
+        var logs = _logs.Lines.ToArray();
+        logs.ShouldNotBeEmpty();
+        logs.ShouldNotContain(line => line.Contains("marker", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -108,6 +121,22 @@ public sealed class UploadEndpointTests : ApiTest
         }
 
         await Send(Form("one", ("peer_id", "alice")), key: "posted", status: 422);
+    }
+
+    [Fact]
+    public async Task MetadataOfAtMost8KiBOfUtf8IsAccepted_AndOneByteMoreIsA422ThatNamesTheLimit()
+    {
+        await SeedSession();
+        // {"k":"…"} is 8 bytes around the value; each é is two.
+        var largest = $$"""{"k":"{{new string('é', (8192 - 8) / 2)}}"}""";
+        Encoding.UTF8.GetByteCount(largest).ShouldBe(8192);
+
+        await Send(Form("one", ("peer_id", "alice"), ("metadata", largest)));
+        var problem = await Send(Form("one", ("peer_id", "alice"), ("metadata", largest + " ")), status: 422);
+
+        problem.GetProperty("detail")[0].GetProperty("loc")[1].GetString().ShouldBe("metadata");
+        problem.GetProperty("detail")[0].GetProperty("msg").GetString()!.ShouldContain("8192 bytes");
+        (await Post(M + "/list")).GetProperty("total").GetInt32().ShouldBe(1);
     }
 
     [Theory]
@@ -166,6 +195,28 @@ public sealed class UploadEndpointTests : ApiTest
 
     [Fact]
     public async Task AMissingSessionIs404() => await Send(Form("one", ("peer_id", "alice")), status: 404);
+
+    private sealed class Logs : ILoggerProvider, ILogger
+    {
+        public ConcurrentQueue<string> Lines { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+        {
+            Lines.Enqueue(state.ToString() ?? "");
+            return null;
+        }
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Lines.Enqueue(formatter(state, exception) + exception);
+
+        public void Dispose()
+        {
+        }
+    }
 
     private static MultipartFormDataContent Form(string? file, params (string Name, string Value)[] fields) =>
         Form(file, "text/plain; charset=utf-8", fields);

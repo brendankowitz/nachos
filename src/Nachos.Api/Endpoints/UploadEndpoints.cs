@@ -36,7 +36,8 @@ internal static class UploadEndpoints
             .Produces<Message[]>(201)
             .WithIdempotencyKey()
             .WithDescription("Stores a text/* or application/json file of at most 5 MiB as messages of the session, split at " +
-                "25,000 characters, in one append: at most 5,000,000 characters and 500 messages. PDF files are a 422 for now.");
+                "25,000 characters, in one append: at most 5,000,000 characters and 500 messages. PDF files are a 422 for now. " +
+                "The metadata field, copied onto every message, is at most 8 KiB of UTF-8.");
     }
 
     private static Task DescribeForm(OpenApiOperation operation, OpenApiOperationTransformerContext context, CancellationToken ct)

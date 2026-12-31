@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nachos.Abstractions;
@@ -12,6 +13,9 @@ namespace Nachos.Core;
 
 public sealed partial class NachosService
 {
+    // Every part carries the metadata, so this bounds what one upload stores of it.
+    private const int MaxUploadMetadataBytes = 8 * 1024;
+
     public async Task<IReadOnlyList<Message>> UploadMessagesAsync(string workspaceId, string sessionId, MessageUpload upload,
         string? idempotencyKey = null, CancellationToken ct = default)
     {
@@ -34,6 +38,12 @@ public sealed partial class NachosService
         if (upload.File.Length > MessageUpload.MaxFileBytes)
         {
             throw new NachosValidationException($"A file must not exceed {MessageUpload.MaxFileBytes} bytes.");
+        }
+
+        if (upload.Metadata is not null && Encoding.UTF8.GetByteCount(upload.Metadata) > MaxUploadMetadataBytes)
+        {
+            throw new RequestValidationException([new ValidationError(["body", "metadata"],
+                $"metadata must not exceed {MaxUploadMetadataBytes} bytes of UTF-8 in an upload.", "value_error")]);
         }
 
         var fileName = UploadText.StoredName(upload.FileName);

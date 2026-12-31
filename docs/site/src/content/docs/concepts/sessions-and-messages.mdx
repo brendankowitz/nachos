@@ -34,7 +34,9 @@ of the session and answers `201` with them. In process and in the .NET client it
 `UploadMessagesAsync`. It takes the same keys as posting a message.
 
 Send `multipart/form-data` with a `file` part and a `peer_id`, and optionally `metadata` and
-`configuration` (JSON objects) and `created_at`, which are set on every message.
+`configuration` (JSON objects) and `created_at`, which are set on every message. Because every
+message carries it, `metadata` may be at most 8 KiB of UTF-8 (a `422` otherwise); posting messages
+has no such limit.
 
 - **Types:** `text/*` and `application/json`. PDF files are a `422` for now.
 - **Encodings:** UTF-8 or UTF-16 with a byte order mark, else the `charset` of the part, else UTF-8,
