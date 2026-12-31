@@ -28,7 +28,7 @@ and is claimed under a fenced lease. There are two types:
 | Type | Triggers | What it does |
 | --- | --- | --- |
 | `omni` | `manual`, or when the pair is idle and due (below) | Runs the deduction specialist, then the induction specialist. |
-| `card_refresh` | `manual`, or a deletion that removed conclusions | Re-reads the conclusions and updates the peer card only. When the workspace does not let dreams write cards (below), it ends before any model call and the card is left as it is. |
+| `card_refresh` | `manual`, or a deletion that removed conclusions | Re-reads the conclusions and updates the peer card only. When the workspace does not let dreams write cards (below), it ends before any model call. |
 
 ```mermaid
 flowchart LR
@@ -96,7 +96,8 @@ the dream. The workspace's `peer_card.create` overrides the deployment default; 
 - an `omni` dream still runs both specialists and commits their conclusions as usual, but neither
   specialist is offered `update_peer_card`, so the card is left as it is;
 - a `card_refresh` dream, which does nothing but write the card, runs no model and ends as
-  `cancelled_disabled`, leaving the current card unchanged.
+  `cancelled_disabled`. The card stays as it is, except that a refresh queued by a deletion removes
+  the entries that lost their evidence ([Deleting data](#deleting-data)).
 
 Requests are accepted either way: a manual `schedule_dream` still answers `204` when it is otherwise
 valid, and a deletion still queues its refresh; the switch takes effect when the worker starts the
@@ -172,7 +173,7 @@ Honcho's public page lists only `204` and `422` for this route. The `404` and `4
 Nachos's conventions for every other workspace route, so they are deliberate additions.
 
 :::note
-There is no dream history. `POST /v3/workspaces/{id}/dreams/list` and
+No route reads dream history. `POST /v3/workspaces/{id}/dreams/list` and
 `GET /v3/workspaces/{id}/dreams/{run_id}` answer `501`, and
 `GET /v3/workspaces/{id}/jobs` lists **deletion jobs only**: a dream never appears there.
 The outcome of a dream is visible in telemetry and in the worker's logs, and a delayed or running
@@ -276,6 +277,39 @@ If both specialists of an `omni` dream fail, the item is retried like any other 
 eventually dead-lettered. A phase that already committed is not run again after a retry.
 Contention in the store releases the item without using an attempt.
 
+### What a dream records
+
+A dream that changes something leaves one **run** in the database: its pair, type and trigger, when
+it began, and, once it finishes, when and with which of the first two outcomes above. Both phases
+of an `omni` dream, and a retry after a lost lease, belong to the same run. A dream that is
+cancelled or dead-lettered after its first commit keeps its run, without an end. A dream that
+changes nothing leaves none.
+
+Each conclusion a run created or deleted points at it. A deleted one also says what replaced it and
+why: `outdated` or `superseded` as the specialist gave it, or unsupported when it lost its last
+source to the run's deletions, whichever pair it belongs to.
+
+What a dream deletes is hidden from every read at once and loses its vector, but its row is **kept
+for `Reconciler:DreamHistoryRetention`** (30 days by default) instead of the 24 hours of any other
+tombstone. A conclusion that derives, through any of its sources, from one that is purged or that a
+user deleted is not kept longer. Neither is one with **exactly the same text** as a memory of the
+same pair that a user deletes afterwards; the same memory in other words stays kept. Nothing in the
+API restores or shows a kept row.
+
+A run that changed the peer card keeps a copy of its entries and their sources from before its first
+change and after its latest. It keeps **no copy** when it covers a deletion, when an entry it
+found had lost its evidence, or when someone else wrote the card between two of its changes. The
+copies are also removed later: by a user's deletion that touches the pair, by `PUT .../card`, when the
+card refresh of a deletion ends, when a dream deletes a conclusion of the pair that may not be kept,
+and, for the copies with an entry that rests on it, when a kept conclusion is purged.
+
+Runs are internal: no API route returns them. The reconciler deletes a run once
+`Reconciler:DreamHistoryRetention` has passed since it ended (or since it began, when it never
+ended) and none of the conclusions it deleted is still kept; its marks go with it. With the setting at `0`,
+dreams keep neither the rows they delete nor card copies, and ended runs go at the next
+reconciler tick. [Which deletions end the keeping](/nachos/guides/delete-data/#what-a-deletion-does-to-dream-history)
+is listed in a table.
+
 ## What chat sees
 
 The dialectic's [prefetch](/nachos/concepts/dialectic-chat/) reads the peer's explicit conclusions
@@ -315,24 +349,28 @@ Deletion keeps dreamed conclusions honest.
   entries those are: each must be cited again with live conclusions or left out, without `removed`
   and outside both removal limits. Every other entry follows the ordinary rules, so it may stay
   as it is, and removing or changing it needs evidence.
-- **Entries your application wrote stay.** An entry written with `PUT .../card`, including one the
-  application read, reworded and sent back, has no recorded source, so a deletion does not remove
-  it. Your application must remove such text itself. Cards written before sources were recorded
+- **Entries your application added or changed stay.** An entry that is new in a `PUT .../card`, or
+  whose text it changed, including one the application read, reworded and sent back, has no recorded
+  source, so a deletion does not remove it. Your application must remove such text itself. An entry
+  that the `PUT` sent back with exactly the same text keeps its sources and is removed when it loses
+  its evidence. Cards written before sources were recorded
   count as written by the application. Supersession is followed, but only so far: if a dream
   replaced conclusion A with B and B is later deleted, the entries that rested on A have lost
   their evidence.
-- **Text can stay after a purge in two cases.** A dream replaces conclusion A with B and A's
-  session is purged: the entry now rests on B, so text learned only from A may stay. And a card
-  refresh the deletion caused can finish without its model writing the card at all, which leaves
-  every entry as it was. In both cases, read the card after deleting and remove such text with
-  `PUT .../card`.
-- Deletion does not erase peer card entries by itself; only a refresh that may write the card can
-  change them. The exception is a refresh whose card write is refused four times in a row: the
-  entries that lost evidence are then removed, the others kept, and one fresh refresh queued
-  (`card_cleared`, logged as an error). A refresh that is dead-lettered leaves the card as it was.
-  When the workspace's `peer_card.create` is `false`, the queued refresh ends as
-  `cancelled_disabled`, so an entry learned from deleted content stays until you edit the card with
-  `PUT .../card`, or card creation is enabled again and a later dream updates it.
+- **Text can stay after a purge.** A dream replaces conclusion A with B and A's session is purged:
+  the entry now rests on B, so text learned only from A may stay. Read the card after deleting and
+  remove such text with `PUT .../card`.
+- **Copies of the card go with the deletion.** Deleting a conclusion or a session removes, in the
+  same transaction, the card copies that the [dream runs](#what-a-dream-records) of every pair it
+  touches keep.
+- **The deletion itself does not change the card; its refresh does,** so an entry can stay for at
+  least the five minutes until the refresh runs, and longer while no worker runs or the model is
+  down. When the refresh ends without having replaced every entry that lost its evidence, those
+  entries are removed, the others kept, and one fresh refresh queued. That holds when its model
+  wrote no card, when its card write was refused four times in a row, when it was cancelled because
+  dreams or card creation are off for the workspace, and when it was dead-lettered (the reconciler
+  then cleans the card at its next tick). Each case is logged as an error, without memory text; a
+  refresh that finished reports `card_cleared`.
 - A purge never fails because its workspace is being deleted: it skips the refresh.
 - A **session-scoped** dream that has started is fenced out of its commit when its session or
   workspace is deleted, so it cannot write conclusions for data that is gone. A pending scoped

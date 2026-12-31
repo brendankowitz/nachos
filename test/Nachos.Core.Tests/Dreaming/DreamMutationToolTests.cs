@@ -195,6 +195,8 @@ public sealed class DreamMutationToolTests
             Deletion(old.PublicId, "outdated", newer.PublicId), Deletion(same.PublicId, "superseded", newer.PublicId)));
 
         staged.TombstonedConclusionIds.ShouldBe([old.PublicId, same.PublicId]);
+        staged.ToCommit(phase: null, expectedCardUpdatedAt: null, [], complete: true).Tombstones.Select(t => t.Reason)
+            .ShouldBe([DreamDeleteCause.Outdated, DreamDeleteCause.Superseded]);
     }
 
     [Fact]

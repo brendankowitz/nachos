@@ -145,7 +145,7 @@ public sealed partial class ConclusionService(
     /// <remarks>
     /// The behaviour is the store's and its failures propagate unchanged, so the caller maps them: a
     /// <see cref="ConflictException"/> (HTTP 409) while the workspace is being deleted, and the store's contention
-    /// or lock failure, which is not caught or translated here.
+    /// or lock failure, which is not caught or translated here: the API route answers 503 to a transient one.
     /// </remarks>
     /// <exception cref="ConflictException">The workspace is being deleted.</exception>
     /// <exception cref="NotFoundException">The workspace does not exist.</exception>

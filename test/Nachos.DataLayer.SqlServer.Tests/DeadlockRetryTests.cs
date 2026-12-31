@@ -189,6 +189,16 @@ public sealed class DeadlockRetryTests
         store.IsTransientFailure(new InvalidOperationException("other")).ShouldBeFalse();
     }
 
+    [Theory]
+    [InlineData(1205, true)]
+    [InlineData(1222, true)]
+    [InlineData(1204, true)]
+    [InlineData(-2, true)]
+    [InlineData(2627, false)]
+    [InlineData(40613, false)]
+    public void OnlyAFailureToGetLocksIsLockContention(int number, bool expected) =>
+        SqlErrors.IsLockContention(SqlExceptions.Create(number)).ShouldBe(expected);
+
     /// <summary>
     /// Builds a <see cref="SqlException"/> carrying one error of the given number. SqlClient exposes no public constructor,
     /// so its internal factory is called by reflection; the parameters are matched by name, not position.

@@ -44,7 +44,8 @@ only when an item is classified or reported. They are never stored.
 - The worker does not read the row back to report an outcome. The store returns the outcome with the commit that ended the
   dream. `DreamHandlerTests.OutcomeComesFromTheTerminalCommitResult` covers this.
 - The column is not a dream history. Items with the status `Succeeded` are pruned after the retention period, so a missing item
-  says nothing about whether a dream ran.
+  says nothing about whether a dream ran. A dream that changed memory also has a row in `DreamRuns`, which records what it
+  created and deleted and has a retention of its own ([INV-31](../invariants.md#dream-history)).
 
 ## Consequences
 

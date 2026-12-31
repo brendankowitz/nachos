@@ -176,6 +176,30 @@ public sealed partial class InMemoryMemoryStore
     internal sealed record DreamItemRow(
         string WorkUnitKey, string Payload, int Status, string? Error, DateTimeOffset AvailableAt, string? SessionName);
 
+    /// <summary>Every conclusion the workspace stores, tombstones included, with what no public read shows: for tests.</summary>
+    internal IReadOnlyList<StoredConclusionRow> ReadStoredConclusions(string workspaceName)
+    {
+        RejectSerializeResponseReentry();
+        if (_state.FindWorkspace(workspaceName) is not { } workspace)
+        {
+            return [];
+        }
+
+        lock (workspace.Gate)
+        {
+            return
+            [
+                .. workspace.Conclusions.Values.OrderBy(c => c.Order).Select(c => new StoredConclusionRow(
+                    c.Record.PublicId, c.DeletedAt, c.RestorableUntil, c.Embedding is not null,
+                    c.DreamCreatedRunId is not null || c.DreamDeletion is not null)),
+            ];
+        }
+    }
+
+    /// <summary>A stored conclusion: whether it is a tombstone, until when restorable, and whether it has a vector or a dream's mark.</summary>
+    internal sealed record StoredConclusionRow(
+        string Id, DateTimeOffset? DeletedAt, DateTimeOffset? RestorableUntil, bool HasEmbedding, bool Marked);
+
     private void RejectSerializeResponseReentry()
     {
         if (_state.SerializeResponseGuard.Reject() is { } rejection)

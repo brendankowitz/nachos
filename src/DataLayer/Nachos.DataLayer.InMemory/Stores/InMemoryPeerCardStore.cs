@@ -50,6 +50,7 @@ internal sealed class InMemoryPeerCardStore(InMemoryState state) : IPeerCardStor
                             : CardProvenance.Retain(previous.Entries, previous.EntrySources, owned),
                     };
                     workspace.PeerCards[(observerName, observedName)] = card;
+                    DreamHistory.ForgetCards(workspace, new HashSet<(string, string)> { (observerName, observedName) });
                     return Out(card);
                 }
             },

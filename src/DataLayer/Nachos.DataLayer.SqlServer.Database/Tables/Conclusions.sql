@@ -21,6 +21,14 @@ CREATE TABLE [dbo].[Conclusions]
     [InternalMetadata] NVARCHAR (MAX) NOT NULL CONSTRAINT [DF_Conclusions_InternalMetadata] DEFAULT N'{}',
     [CreatedAt]        DATETIMEOFFSET (7) NOT NULL, -- application clock; no DB default
     [DeletedAt]        DATETIMEOFFSET (7) NULL,     -- tombstone; the reconciler hard-deletes later
+    -- What dreams did to the row. Nullable and last, so adding them is a metadata-only, auto-safe change. No FK and no CHECK:
+    -- a constraint added to an existing table makes the upgrade need review.
+    [DreamCreatedRunId]   BIGINT  NULL, -- the dbo.DreamRuns row whose commit inserted it
+    [DreamDeletedRunId]   BIGINT  NULL, -- the run that tombstoned it, directly or by its support cascade; NULL for any other deletion
+    [DreamReplacedById]   BIGINT  NULL, -- the conclusion the run named as its replacement; NULL for a cascaded one
+    [DreamDeleteCause]    TINYINT NULL, -- 0 = outdated, 1 = superseded, 2 = unsupported (cascade)
+    [RestorableUntil]     DATETIMEOFFSET (7) NULL, -- a tombstone a dream left restorable, until then; NULL for every other row
+    [PinnedAt]            DATETIMEOFFSET (7) NULL, -- reserved; nothing writes it yet
 
     CONSTRAINT [PK_Conclusions] PRIMARY KEY CLUSTERED ([Id]),
     -- JSON columns hold a JSON object; each CHECK is written in the form SQL Server stores
@@ -62,6 +70,28 @@ CREATE NONCLUSTERED INDEX [IX_Conclusions_EmbeddingState]
     ON [dbo].[Conclusions] ([EmbeddingState]);
 GO
 
--- Serves the reconciler's tombstone purge (DeletedAt <= cutoff).
+-- Serves the same scan while tombstones are kept: they are pending too, and there can be far more of them than live ones.
+CREATE NONCLUSTERED INDEX [IX_Conclusions_EmbeddingState_DeletedAt]
+    ON [dbo].[Conclusions] ([EmbeddingState], [DeletedAt]);
+GO
+
+-- Served the tombstone purge before tombstones could be kept. No statement needs it any more; it stays so that the upgrade only
+-- adds to the schema. Older builds are stopped before the upgrade, so none relies on it.
 CREATE NONCLUSTERED INDEX [IX_Conclusions_DeletedAt]
     ON [dbo].[Conclusions] ([DeletedAt]);
+GO
+
+-- Serves the reconciler's two tombstone purges: by age (RestorableUntil IS NULL AND DeletedAt <= cutoff) and by the end of the
+-- restore window (RestorableUntil <= now). Neither reads a row that is still restorable.
+CREATE NONCLUSTERED INDEX [IX_Conclusions_RestorableUntil_DeletedAt]
+    ON [dbo].[Conclusions] ([RestorableUntil], [DeletedAt])
+    INCLUDE ([WorkspaceId], [CollectionId]);
+GO
+
+-- Serve reading what one dream run created and deleted.
+CREATE NONCLUSTERED INDEX [IX_Conclusions_DreamCreatedRunId]
+    ON [dbo].[Conclusions] ([DreamCreatedRunId]);
+GO
+
+CREATE NONCLUSTERED INDEX [IX_Conclusions_DreamDeletedRunId]
+    ON [dbo].[Conclusions] ([DreamDeletedRunId]);

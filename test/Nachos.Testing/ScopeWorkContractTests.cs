@@ -127,7 +127,8 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         var (store, clock) = await NewStoreAsync();
         var (workspace, session) = await SeedAsync(store);
         await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
-        await store.Conclusions.InsertAsync(workspace, [Fact("alice", "alice", session, "own")], Ct);
+        var own = (await store.Conclusions.InsertAsync(
+            workspace, [Fact("alice", "alice", session, "own"), Fact("alice", "alice", session, "newer")], Ct)).Select(c => c.PublicId).ToList();
         var request = new DreamRequest(workspace, DreamType.Omni, "alice", "alice", false, null, DreamTrigger.Manual);
         await store.Dreams.ScheduleAsync(request, clock.GetUtcNow(), Ct);
         var lease = (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull();
@@ -143,7 +144,7 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         {
             var commit = new DreamCommit(
                 [new NewConclusion("alice", "alice", null, ConclusionLevel.Deductive, "dreamed", null, [], null)],
-                [], null, null, DreamPhase.Deduction, [], Complete: true);
+                [new DreamTombstone(own[0], own[1], "own")], ["dreamed"], null, DreamPhase.Deduction, [], Complete: true);
             var result = await store.Dreams.CommitAsync(lease, request, commit, Ct);
             (result.Discarded, result.Created, result.Terminal).ShouldBe((true, 0, DreamOutcome.Cancelled));
         }
@@ -154,7 +155,12 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         }
 
         (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: 100), Ct)).Items
-            .ShouldNotContain(conclusion => conclusion.Content == "dreamed");
+            .Select(conclusion => conclusion.Content).ShouldBe(["own", "newer"], ignoreOrder: true);
+        foreach (var observer in new[] { "alice", Observer })
+        {
+            (await store.PeerCards.GetAsync(workspace, observer, "alice", Ct)).ShouldBeNull();
+            (await store.Dreams.ListRunsAsync(workspace, observer, "alice", new PageRequest(), Ct)).Items.ShouldBeEmpty();
+        }
     }
 
     [Fact]

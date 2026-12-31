@@ -154,6 +154,7 @@ internal sealed partial class InMemoryScopeStore
             .OrderBy(c => c.Order)
             .Take(batchSize)
             .ToList();
+        var twins = batch.SelectMany(c => DreamHistory.Twins(workspace, c)).ToHashSet(StringComparer.Ordinal);
         foreach (var conclusion in batch)
         {
             workspace.Conclusions[conclusion.Record.PublicId] = conclusion with { DeletedAt = now };
@@ -163,6 +164,7 @@ internal sealed partial class InMemoryScopeStore
             state,
             workspace,
             [.. batch.Select(c => c.Record.PublicId)],
+            twins,
             batch.Select(c => (c.Record.ObserverName, c.Record.ObservedName)),
             now);
         return (batch.Count == batchSize, member);

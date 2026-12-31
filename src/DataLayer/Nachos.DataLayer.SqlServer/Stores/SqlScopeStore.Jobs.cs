@@ -236,6 +236,26 @@ internal sealed partial class SqlScopeStore
         return batch.Count == batchSize;
     }
 
+    /// <summary>The next live conclusions a scope's observer holds from the session, by id.</summary>
+    internal const string RemovalBatchSql = """
+        SELECT TOP (@batch) c.Id, c.CollectionId
+        FROM dbo.Conclusions AS c JOIN dbo.Collections AS k ON k.Id = c.CollectionId
+        WHERE c.WorkspaceId = @workspace AND c.SessionId = @session AND c.DeletedAt IS NULL
+          AND k.WorkspaceId = @workspace AND k.ObserverPeerId = @observer
+        ORDER BY c.Id
+        """;
+
+    /// <summary>Tombstones those of <see cref="RemovalBatchSql"/> that are still live.</summary>
+    internal const string RemoveSql = """
+        UPDATE c SET DeletedAt = @now
+        OUTPUT inserted.Id, inserted.CollectionId
+        FROM (SELECT DISTINCT Id FROM OPENJSON(@ids) WITH (Id bigint '$')) AS k
+        JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = k.Id
+        WHERE c.WorkspaceId = @workspace AND c.DeletedAt IS NULL
+        """;
+
+    // A user's deletion of the batch: the locks and the end of restore windows are those of a direct tombstone. Nothing joins
+    // the batch meanwhile: the scope row is locked and the session is no member, so no derivation or backfill writes for it.
     private static async Task<bool> PurgeAsync(
         NachosDbContext db,
         SessionKey session,
@@ -245,27 +265,28 @@ internal sealed partial class SqlScopeStore
         DateTimeOffset now,
         CancellationToken ct)
     {
-        var collections = await db.Database
-            .SqlQueryRaw<long>(
-                "SELECT Id AS [Value] FROM dbo.Collections WHERE WorkspaceId = @workspace AND ObserverPeerId = @observer",
-                SqlParameters.Long("@workspace", session.WorkspaceId),
-                SqlParameters.Long("@observer", scope.ObserverPeerId))
-            .ToListAsync(ct);
-        await SqlConclusionStore.LockSupportAsync(db, collections, ct);
-        var gone = await db.Database
+        var chosen = await db.Database
             .SqlQueryRaw<GoneRow>(
-                """
-                UPDATE TOP (@batch) c SET DeletedAt = @now
-                OUTPUT inserted.Id, inserted.CollectionId
-                FROM dbo.Conclusions AS c
-                WHERE c.WorkspaceId = @workspace AND c.SessionId = @session AND c.DeletedAt IS NULL
-                  AND c.CollectionId IN (SELECT CAST([value] AS bigint) FROM OPENJSON(@collections))
-                """,
+                RemovalBatchSql,
                 SqlParameters.Int("@batch", batchSize),
-                SqlParameters.Time("@now", now),
                 SqlParameters.Long("@workspace", session.WorkspaceId),
                 SqlParameters.Long("@session", session.SessionId),
-                SqlParameters.LongText("@collections", JsonSerializer.Serialize(collections)))
+                SqlParameters.Long("@observer", scope.ObserverPeerId))
+            .ToListAsync(ct);
+        if (chosen.Count == 0)
+        {
+            return false;
+        }
+
+        long[] ids = [.. chosen.Select(row => row.Id)];
+        var twins = await SqlDreamHistory.LockDeletionAsync(
+            db, session.WorkspaceId, ids, [.. chosen.Select(row => row.CollectionId)], ct);
+        var gone = await db.Database
+            .SqlQueryRaw<GoneRow>(
+                RemoveSql,
+                SqlParameters.LongText("@ids", JsonSerializer.Serialize(ids)),
+                SqlParameters.Time("@now", now),
+                SqlParameters.Long("@workspace", session.WorkspaceId))
             .ToListAsync(ct);
         if (gone.Count > 0)
         {
@@ -274,12 +295,14 @@ internal sealed partial class SqlScopeStore
                 session.WorkspaceId,
                 workspaceName,
                 [.. gone.Select(row => row.Id)],
+                twins,
                 gone.Select(row => row.CollectionId),
                 now,
                 ct);
         }
 
-        return gone.Count == batchSize;
+        // Counted by what was chosen: a row another writer tombstoned before the locks were granted does not end the purge early.
+        return chosen.Count == batchSize;
     }
 
     private static async Task<HashSet<(string WorkUnitKey, int Generation)>> DeadLetteredBackfillsAsync(
