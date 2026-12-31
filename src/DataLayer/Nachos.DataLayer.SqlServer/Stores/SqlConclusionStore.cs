@@ -295,11 +295,8 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             return;
         }
 
-        var corroborations = changes.Corroborations.ToList();
-        var corroborationSources = new Dictionary<string, IReadOnlyList<string>>(
-            changes.CorroborationSources ?? new Dictionary<string, IReadOnlyList<string>>(), StringComparer.Ordinal);
-        await CorroborateHeldScopeFactsAsync(db, workspaceId, inserts, corroborations, corroborationSources, ct);
-        var targets = await ResolveTargetsAsync(db, workspaceId, corroborations, corroborationSources, replacements, ct);
+        await LockScopesAsync(db, workspaceId, inserts, ct);
+        var targets = await ResolveTargetsAsync(db, workspaceId, changes.Corroborations, changes.CorroborationSources, replacements, ct);
 
         // A scope that no longer holds the session takes nothing from a derivation of it.
         if (lease.Items is [{ TaskType: WorkTaskType.Representation, SessionName: { } derived }, ..]
@@ -325,6 +322,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         await SqlWorkQueue.CompleteResultItemsAsync(db, lease, now, ct);
 
         var resolved = await ResolveReferencesAsync(db, workspaceId, changes.WorkspaceName, inserts, now, ct);
+        await CorroborateHeldScopeFactsAsync(db, workspaceId, inserts, resolved, targets, ct);
         var counters = new SortedDictionary<long, int>();
         foreach (var (conclusion, reference) in inserts.Zip(resolved))
         {
@@ -344,63 +342,80 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         await transaction.CommitAsync(ct);
     }
 
+    // The update lock of each scope the inserts write for, which a backfill step of that scope holds while it copies:
+    // taken at the scope's place in the lock order.
+    private static Task LockScopesAsync(
+        NachosDbContext db, long workspaceId, List<OwnedConclusion> inserts, CancellationToken ct)
+    {
+        var names = inserts.Where(c => ScopeRecord.IsObserverName(c.Source.ObserverName))
+            .Select(c => c.Source.ObserverName[ScopeRecord.ObserverPrefix.Length..])
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        return names.Count == 0 ? Task.CompletedTask : SqlScopeStore.LockInIdOrderAsync(db, workspaceId, names, ct);
+    }
+
     // A scope holds a fact once: a backfill may have copied one that this derivation planned to insert, so such an insert
-    // corroborates the copy instead. The scope's row lock is the one a backfill step holds, so neither misses the other's.
+    // corroborates the copy instead. The scopes are locked, so the copy is either seen here or sees this insert.
     private static async Task CorroborateHeldScopeFactsAsync(
         NachosDbContext db,
         long workspaceId,
         List<OwnedConclusion> inserts,
-        List<string> corroborations,
-        Dictionary<string, IReadOnlyList<string>> corroborationSources,
+        List<References> resolved,
+        List<Target> targets,
         CancellationToken ct)
     {
-        var scoped = inserts.Where(c => ScopeRecord.IsObserverName(c.Source.ObserverName)).ToList();
-        foreach (var name in scoped.Select(c => c.Source.ObserverName[ScopeRecord.ObserverPrefix.Length..])
-            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+        var planned = Enumerable.Range(0, inserts.Count)
+            .Where(i => ScopeRecord.IsObserverName(inserts[i].Source.ObserverName))
+            .Select(i => new
+            {
+                i,
+                c = resolved[i].CollectionId,
+                s = resolved[i].SessionId,
+                l = (byte)inserts[i].Source.Level,
+                h = Convert.ToHexString(ContentHash.Of(inserts[i].Source.Content)),
+            })
+            .ToList();
+        if (planned.Count == 0)
         {
-            await db.Database
-                .SqlQueryRaw<long>(
-                    "SELECT t.Id AS [Value] FROM dbo.Scopes AS t WITH (UPDLOCK, ROWLOCK) WHERE t.WorkspaceId = @workspace AND t.Name = @name AND DATALENGTH(t.Name) = DATALENGTH(@name)",
-                    SqlParameters.Long("@workspace", workspaceId), SqlParameters.Text("@name", name))
-                .ToListAsync(ct);
+            return;
         }
 
-        foreach (var planned in scoped)
+        // Seeks (CollectionId, Level, ContentHash); the content is then compared ordinally here.
+        var rows = await db.Database
+            .SqlQueryRaw<HeldRow>(
+                """
+                SELECT p.i AS Ordinal, c.PublicId, c.Content
+                FROM OPENJSON(@planned) WITH (i int, c bigint, s bigint, l tinyint, h char(64)) AS p
+                INNER LOOP JOIN dbo.Conclusions AS c ON c.CollectionId = p.c AND c.Level = p.l AND c.ContentHash = CONVERT(binary(32), p.h, 2)
+                    AND c.DeletedAt IS NULL AND (p.s IS NULL OR c.SessionId = p.s)
+                """,
+                SqlParameters.LongText("@planned", JsonSerializer.Serialize(planned)))
+            .ToListAsync(ct);
+        var held = rows
+            .Where(row => string.Equals(row.Content, inserts[row.Ordinal].Source.Content, StringComparison.Ordinal))
+            .DistinctBy(row => row.Ordinal)
+            .OrderByDescending(row => row.Ordinal)
+            .ToList();
+        if (held.Count == 0)
         {
-            var source = planned.Source;
-            if (await FindScopeAsync(db, workspaceId, source.ObserverName, source.ObservedName, source.SessionName, ct) is not { } key)
-            {
-                continue;
-            }
-
-            var held = (await db.Database
-                .SqlQueryRaw<string>(
-                    """
-                    SELECT TOP (1) PublicId AS [Value] FROM dbo.Conclusions
-                    WHERE CollectionId = @collection AND Level = @level AND ContentHash = @hash
-                      AND Content = @content COLLATE Latin1_General_100_BIN2_UTF8 AND DeletedAt IS NULL
-                      AND (@session IS NULL OR SessionId = @session)
-                    """,
-                    SqlParameters.Long("@collection", key.CollectionId),
-                    SqlParameters.Byte("@level", (byte)source.Level),
-                    SqlParameters.Binary("@hash", ContentHash.Of(source.Content)),
-                    SqlParameters.LongText("@content", source.Content),
-                    SqlParameters.OptionalLong("@session", key.SessionId))
-                .ToListAsync(ct))
-                .SingleOrDefault();
-            if (held is null)
-            {
-                continue;
-            }
-
-            inserts.Remove(planned);
-            corroborations.Add(held);
-            if (source.InternalMetadata?["source_message_ids"] is JsonArray ids)
-            {
-                corroborationSources[held] =
-                    [.. corroborationSources.GetValueOrDefault(held, []).Union(ids.Select(id => id!.GetValue<string>()), StringComparer.Ordinal)];
-            }
+            return;
         }
+
+        var sources = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var row in held)
+        {
+            if (inserts[row.Ordinal].Source.InternalMetadata?["source_message_ids"] is JsonArray ids)
+            {
+                sources[row.PublicId] =
+                    [.. ids.Select(id => id!.GetValue<string>()).Union(sources.GetValueOrDefault(row.PublicId, []), StringComparer.Ordinal)];
+            }
+
+            inserts.RemoveAt(row.Ordinal);
+            resolved.RemoveAt(row.Ordinal);
+        }
+
+        targets.AddRange(await ResolveTargetsAsync(db, workspaceId, [.. held.Select(row => row.PublicId)], sources, [], ct));
+        targets.Sort((left, right) => left.Id.CompareTo(right.Id));
     }
 
     public async Task<IReadOnlyList<ConclusionRecord>> InsertAsync(
@@ -1141,6 +1156,8 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     private sealed record Target(long Id, long CollectionId, string ObserverName, int Increment, OwnedReplacement? Replacement, IReadOnlyList<string>? Sources);
 
     private sealed record TombstonedRow(long Id, long CollectionId);
+
+    private sealed record HeldRow(int Ordinal, string PublicId, string Content);
 
     private sealed record PairRow(string ObserverName, string ObservedName);
 
