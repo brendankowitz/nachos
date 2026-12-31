@@ -319,6 +319,26 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
         failures.ShouldBeEmpty();
     }
 
+    [Fact]
+    public async Task Clone_QueuesItsWaitingChunksBehindThoseThatAlreadyWait()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, source) = await NewSessionAsync(store);
+        var (other, session) = await NewSessionAsync(store);
+        await SayAsync(store, workspace, source, "older");
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SayAsync(store, other, session, "waiting");
+        clock.Advance(TimeSpan.FromMinutes(1));
+
+        var clone = (await CloneAsync(store, workspace, source)).Name;
+
+        var copied = (await MessagesAsync(store, workspace, clone)).Single().PublicId;
+        var waiting = (await MessagesAsync(store, other, session)).Single().PublicId;
+        var queue = (await store.Embeddings.ListPendingAsync(100_000, 0, Ct)).Select(item => item.SourceId).ToList();
+        queue.IndexOf(waiting).ShouldBeGreaterThanOrEqualTo(0);
+        queue.IndexOf(waiting).ShouldBeLessThan(queue.IndexOf(copied));
+    }
+
     private static Task<SessionRecord> CloneAsync(IMemoryStore store, string workspace, string source, string? through = null) =>
         store.Sessions.CloneAsync(workspace, new SessionClone(source, Unique("clone"), through, 1000), Ct);
 

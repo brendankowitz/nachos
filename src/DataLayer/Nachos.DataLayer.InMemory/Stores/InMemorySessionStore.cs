@@ -118,7 +118,13 @@ internal sealed class InMemorySessionStore(InMemoryState state) : ISessionStore
         {
             if (ids.TryGetValue(chunk.MessageId, out var id))
             {
-                copy.Chunks[(id, chunk.ChunkIndex)] = chunk with { MessageId = id, Order = state.NextOrder() };
+                // One that still waits for its vector queues behind what was waiting before the clone.
+                copy.Chunks[(id, chunk.ChunkIndex)] = chunk with
+                {
+                    MessageId = id,
+                    CreatedAt = chunk.State == EmbeddingState.Synced ? chunk.CreatedAt : now,
+                    Order = state.NextOrder(),
+                };
             }
         }
 

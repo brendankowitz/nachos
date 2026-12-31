@@ -103,6 +103,7 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
                 SqlParameters.Long("@through", through),
                 SqlParameters.LongText("@ids", ids),
                 SqlParameters.Int("@batch", CopyBatchRows),
+                SqlParameters.Time("@now", now),
             ],
             ct);
 
@@ -171,7 +172,8 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
 
     /// <summary>
     /// Copies the source's messages through <c>@through</c> (new public ids from <c>@ids</c>, by <c>Seq</c>), their
-    /// chunks, and its memberships and windows into <c>@clone</c>, <c>@batch</c> rows a statement.
+    /// chunks, and its memberships and windows into <c>@clone</c>, <c>@batch</c> rows a statement. A chunk that still
+    /// waits for its vector is dated <c>@now</c>, so it queues behind what was waiting before the clone.
     /// </summary>
     /// <remarks>
     /// Keep <c>OPTION (LOOP JOIN)</c>: it makes the foreign key checks seek. Without it they scan, and take page locks
@@ -208,7 +210,8 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
         WHILE @done < @count
         BEGIN
             INSERT dbo.MessageEmbeddings (WorkspaceId, MessageId, SessionId, ChunkIndex, Content, Embedding, SyncState, Attempts, CreatedAt)
-            SELECT e.WorkspaceId, x.MessageId, @clone, e.ChunkIndex, e.Content, e.Embedding, e.SyncState, e.Attempts, e.CreatedAt
+            SELECT e.WorkspaceId, x.MessageId, @clone, e.ChunkIndex, e.Content, e.Embedding, e.SyncState, e.Attempts,
+                   CASE WHEN e.SyncState = 1 THEN e.CreatedAt ELSE @now END
             FROM #chunks AS x
             JOIN dbo.MessageEmbeddings AS e ON e.Id = x.ChunkId
             WHERE x.N > @done AND x.N <= @done + @batch
