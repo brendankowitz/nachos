@@ -107,7 +107,7 @@ each copy:
 - Delete each with `DELETE /v3/workspaces/{id}/conclusions/{id}`. As for any conclusion, one derived
   from it in a scope goes too as soon as any one of its sources is gone.
 - Deleting a session, or removing it from the scope, takes everything the scope holds from that
-  session, and everything derived from it.
+  session, and everything derived from it, unless the session joins the scope again before the removal has run.
 
 A conclusion written directly for a peer is copied into a scope only if it names a member session and already
 exists when that session's backfill runs.
