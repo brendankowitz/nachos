@@ -369,6 +369,9 @@ public abstract class ScopeStoreContractTests : M3ContractTestBase
         var filtered = await store.Scopes.FilterSessionsAsync(workspace, "team", null, new PageRequest(1, 10, false), Ct);
         filtered.Items.ShouldHaveSingleItem().Name.ShouldBe(kept);
         (await store.Scopes.ListScopeNamesAsync(workspace, [session, kept], Ct)).Keys.ShouldBe([kept]);
+        // A plain list still shows the session, with no scope, so it is one of those in none.
+        var unscoped = await store.Scopes.FilterSessionsAsync(workspace, null, null, new PageRequest(1, 10, false), Ct);
+        unscoped.Items.Select(s => s.Name).ShouldBe([session]);
         await Should.ThrowAsync<ConflictException>(() => store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct));
         await Should.ThrowAsync<ConflictException>(() => store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct));
 
