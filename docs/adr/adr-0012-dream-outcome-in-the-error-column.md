@@ -37,8 +37,9 @@ only when an item is classified or reported. They are never stored.
   item.
 - A dream that succeeds writes `NULL`, so the text of an earlier failed attempt does not stay.
   `DreamStoreContractTests.SuccessfulCompletionClearsPriorError` covers this on both providers.
-- Text that has none of these forms means `Unknown`, not success. The one exception is `superseded_by_workspace_deletion`:
-  `Classify` reads it as `Deleted`, although the stores write it only on deletion jobs.
+- `Classify` is more lenient than the stores. It reads any text after `partially_succeeded:` as partially succeeded, without
+  checking the reasons, and `superseded_by_workspace_deletion`, which the stores write only on deletion jobs, as `Deleted`. Any
+  other unlisted text means `Unknown`, not success.
   `DreamOutcomesTests.UnrecognizedSucceededTextIsUnknown` and `DreamOutcomesTests.ClassifiesEveryCanonicalError` cover this.
 - The worker does not read the row back to report an outcome. The store returns the outcome with the commit that ended the
   dream. `DreamHandlerTests.OutcomeComesFromTheTerminalCommitResult` covers this.
