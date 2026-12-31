@@ -58,6 +58,7 @@ public sealed class M2SchemaTests(SqlServerFixture fixture)
             """
             DROP TABLE [dbo].[ConclusionSources];
             DROP TABLE [dbo].[Conclusions];
+            DROP TABLE [dbo].[DreamRuns];
             DROP TABLE [dbo].[Collections];
             DROP TABLE [dbo].[PeerCards];
             DROP TABLE [dbo].[WorkItems];

@@ -1,9 +1,11 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Llm;
 using Nachos.Core.Memory;
+using Nachos.Core.Worker;
 
 namespace Nachos.Core.Dreaming;
 
@@ -38,10 +40,17 @@ public sealed partial class OmniDream : IDreamRun
     private readonly IMemoryStore _store;
     private readonly DeductionSpecialist _deduction;
     private readonly InductionSpecialist _induction;
+    private readonly TimeSpan _historyRetention;
     private readonly ILogger<OmniDream> _logger;
 
-    public OmniDream(IMemoryStore store, DeductionSpecialist deduction, InductionSpecialist induction, ILogger<OmniDream> logger)
+    public OmniDream(
+        IMemoryStore store,
+        DeductionSpecialist deduction,
+        InductionSpecialist induction,
+        IOptions<ReconcilerOptions> options,
+        ILogger<OmniDream> logger)
     {
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(deduction);
         ArgumentNullException.ThrowIfNull(induction);
@@ -49,6 +58,7 @@ public sealed partial class OmniDream : IDreamRun
         _store = store;
         _deduction = deduction;
         _induction = induction;
+        _historyRetention = options.Value.DreamHistoryRetention;
         _logger = logger;
     }
 
@@ -101,7 +111,9 @@ public sealed partial class OmniDream : IDreamRun
 
             var last = phase == pending[^1];
             var result = await _store.Dreams.CommitAsync(
-                lease, request, staged.ToCommit(phase, card?.UpdatedAt, reasons, complete: last), ct).ConfigureAwait(false);
+                lease, request,
+                staged.ToCommit(phase, card?.UpdatedAt, reasons, complete: last) with { HistoryRetention = _historyRetention },
+                ct).ConfigureAwait(false);
             DreamCommitLog.Write(_logger, request, result, staged, card?.UpdatedAt);
             reasons.Clear();
             if (last)

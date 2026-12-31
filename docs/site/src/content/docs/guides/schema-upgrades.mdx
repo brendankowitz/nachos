@@ -95,6 +95,40 @@ can roll as usual: they lease no queued work. The one lease they take, to mainta
 the full-text index, only guards steps that check the catalog first and are safe
 to repeat. With the in-memory provider there is nothing to do.
 
+## Dream runs
+
+A later build adds the `DreamRuns` table with its two indexes, and six nullable columns
+and four indexes to `Conclusions`: `DreamCreatedRunId`, `DreamDeletedRunId`,
+`DreamReplacedById`, `DreamDeleteCause`, `RestorableUntil` and `PinnedAt`. The last
+is not used yet. The change is additive and auto-safe, and no existing row is
+rewritten; building the four indexes reads the whole `Conclusions` table.
+
+What changes with the upgrade:
+
+- Conclusions that dreams delete **from then on** are kept for
+  `Reconciler:DreamHistoryRetention`, 30 days by default instead of 24 hours, without
+  their vector. Set it to `0` before the first start to keep the 24 hours. Rows deleted
+  before the upgrade keep the 24 hours.
+- The database grows by the conclusions dreams delete in that time.
+- The first reconciler tick cleans the cards of deletion refreshes that had been
+  dead-lettered: entries whose evidence is gone are removed, and each cleaned card is
+  logged as an error. Refreshes that had been cancelled are not revisited.
+
+Drain and stop **all** older API and worker revisions first, and do not run them
+beside the new build. Then, before you start any new API or worker, with the **new**
+CLI run `nachos schema report`, review it, and run `nachos schema upgrade`. The new
+hosts refuse a database without the table. A dream that began on an earlier build
+finishes on the new one; its run holds only what the new build committed.
+
+Do not run an older build against an upgraded database, not even to roll back:
+
+- Its workspace purge does not know the `DreamRuns` table and would fail on that
+  table's foreign key, so the workspace's deletion can end up dead-lettered.
+- An older worker that takes over a dream commits its changes without recording
+  them in the run or marking the conclusions.
+- Its reconciler purges every tombstone after 24 hours, and its deletions leave what
+  dreams kept and the card copies in place.
+
 ## Every upgrade
 
 Report and upgrade leave indexes the schema does not define in place, including

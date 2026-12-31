@@ -15,8 +15,19 @@ public sealed class ReconcilerOptions
     /// <summary>How long the singleton lease lasts before another replica may take over; default 2 minutes.</summary>
     public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
 
-    /// <summary>Tombstoned conclusions older than this are deleted; default 24 hours.</summary>
+    /// <summary>
+    /// Tombstoned conclusions older than this are deleted, except those a dream deleted, while
+    /// <see cref="DreamHistoryRetention"/> keeps them; default 24 hours.
+    /// </summary>
     public TimeSpan TombstoneRetention { get; set; } = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// How long the conclusions a dream deletes are kept as restorable, and how long dream runs are kept; default 30 days.
+    /// Zero keeps neither restorable conclusions nor copies of the card in new runs. A deletion by a user ends the keeping of
+    /// everything derived from what it deletes. The window is set when the dream commits, so a changed value applies to later
+    /// dreams; runs are pruned by the value now in force, except one with a conclusion still kept.
+    /// </summary>
+    public TimeSpan DreamHistoryRetention { get; set; } = TimeSpan.FromDays(30);
 
     /// <summary>Succeeded work items completed longer ago than this are deleted; default 7 days.</summary>
     public TimeSpan CompletedRetention { get; set; } = TimeSpan.FromDays(7);

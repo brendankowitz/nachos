@@ -237,6 +237,7 @@ internal sealed class InMemoryDeletionStore(InMemoryState state) : IDeletionStor
         }
 
         steps.Add(() => Each(workspace.Conclusions.Keys, id => workspace.Conclusions.Remove(id)));
+        steps.Add(() => Each(workspace.DreamRuns.Keys, id => workspace.DreamRuns.Remove(id)));
         steps.Add(() => Each(workspace.Collections.Keys, key => workspace.Collections.Remove(key)));
         steps.Add(() => Each(workspace.PeerCards.Keys, key => workspace.PeerCards.Remove(key)));
         steps.Add(() => Each(workspace.Idempotency.Keys, key => workspace.Idempotency.Remove(key)));
@@ -282,10 +283,10 @@ internal sealed class InMemoryDeletionStore(InMemoryState state) : IDeletionStor
                 workspace.Conclusions.Values.Where(c => string.Equals(c.Record.SessionName, name, StringComparison.Ordinal)).Select(c => c.Record.PublicId),
                 id =>
                 {
-                    (string, string)[] pair = workspace.Conclusions.Remove(id, out var removed)
-                        ? [(removed.Record.ObserverName, removed.Record.ObservedName)]
-                        : [];
-                    InMemoryConclusionStore.CascadeAndRefresh(state, workspace, [id], pair, state.Clock.GetUtcNow());
+                    var stored = workspace.Conclusions.Remove(id, out var removed);
+                    (string, string)[] pair = stored ? [(removed!.Record.ObserverName, removed.Record.ObservedName)] : [];
+                    IReadOnlyList<string> twins = stored ? DreamHistory.Twins(workspace, removed!) : [];
+                    InMemoryConclusionStore.CascadeAndRefresh(state, workspace, [id], twins, pair, state.Clock.GetUtcNow());
                 }),
             () => WorkItems(workspace.Name, name, ownWorkUnitKey),
             () => Each(

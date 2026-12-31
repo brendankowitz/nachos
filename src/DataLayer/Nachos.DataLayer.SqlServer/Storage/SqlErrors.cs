@@ -14,6 +14,13 @@ internal static class SqlErrors
         Find(exception) is { } sql && sql.Errors.Cast<SqlError>().Any(error => error.Number == 1205);
 
     /// <summary>
+    /// The statement did not get its locks: a deadlock (1205), a lock timeout (1222), lock resources exhausted (1204), or a
+    /// command timeout (-2), which is how a wait for a row lock ends.
+    /// </summary>
+    public static bool IsLockContention(Exception exception) =>
+        Find(exception) is { } sql && sql.Errors.Cast<SqlError>().Any(error => error.Number is 1205 or 1222 or 1204 or -2);
+
+    /// <summary>
     /// The statement is beyond what SQL Server can compile: an expression-services limit (8632), the query processor
     /// running out of internal resources (8623) or of stack space while optimizing (8621), or nesting too deep (191). For a
     /// filtered list, a property of the filter.

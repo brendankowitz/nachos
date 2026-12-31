@@ -24,10 +24,10 @@ internal static class DreamEnqueue
         "nachos:dream:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(workUnitKey)));
 
     /// <summary>
-    /// Enqueues the successor of a card refresh that ended in <c>card_conflict</c>, inside its commit. The caller holds the
-    /// unit's application lock (<see cref="LockAsync"/>), taken before its item's row lock, as every producer does.
+    /// Enqueues the successor of a card refresh that covered a deletion, inside the transaction that ends or settles it. The
+    /// caller holds the unit's application lock (<see cref="LockAsync"/>), taken before its item's row lock, as every producer does.
     /// </summary>
-    internal static Task RequeueAfterConflictAsync(
+    internal static Task EnqueueSuccessorAsync(
         NachosDbContext db, long workspaceId, DreamRequest request, int requeues, DateTimeOffset availableAt, DateTimeOffset now, CancellationToken ct) =>
         ApplyAsync(db, workspaceId, KeyOf(request), request, sessionId: null, availableAt, now, ct, requeues);
 
@@ -277,7 +277,7 @@ internal static class DreamEnqueue
     /// The dream item payload (spec §10.1), the same fields the in-memory provider writes: <c>dream_type</c>,
     /// <c>observer</c>, <c>observed</c>, <c>rebuild</c>, <c>session_id</c>, <c>trigger</c>, <c>enqueued_at</c> and, once
     /// begun, <c>started_at</c>, <c>snapshot_new_explicit</c>, <c>phase_done</c> and <c>partial_reasons</c>; the persisted
-    /// progress a resumed dream relies on.
+    /// progress a resumed dream relies on. A dead-lettered refresh that covered a deletion also gets <c>card_settled</c>.
     /// </summary>
     internal static class DreamPayload
     {
@@ -337,6 +337,10 @@ internal static class DreamEnqueue
         public static DateTimeOffset EnqueuedAt(JsonObject payload) =>
             DateTimeOffset.Parse((string)payload["enqueued_at"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
 
+        /// <summary>When the dream first started.</summary>
+        public static DateTimeOffset StartedAt(JsonObject payload) =>
+            DateTimeOffset.Parse((string)payload["started_at"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+
         /// <summary>The <c>NewExplicitCount</c> persisted when the dream first started.</summary>
         public static int SnapshotNewExplicit(JsonObject payload) => (int)payload["snapshot_new_explicit"]!;
 
@@ -353,6 +357,11 @@ internal static class DreamEnqueue
 
         /// <summary>True when the item must take a deletion's evidence out of the card: created or joined by one.</summary>
         public static bool CoversDeletion(JsonObject payload) => payload["covers_deletion"] is not null;
+
+        /// <summary>True once the card was cleaned up after this item, which covered a deletion, was dead-lettered.</summary>
+        public static bool IsSettled(JsonObject payload) => payload["card_settled"] is not null;
+
+        public static void MarkSettled(JsonObject payload) => payload["card_settled"] = true;
 
         /// <summary>How often this refresh has been enqueued again after a <c>card_conflict</c>.</summary>
         public static int ConflictRequeues(JsonObject payload) => (int?)payload["conflict_requeues"] ?? 0;

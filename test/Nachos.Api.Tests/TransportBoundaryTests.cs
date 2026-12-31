@@ -188,6 +188,43 @@ public sealed class TransportBoundaryTests : ApiTest
         (await response.Content.ReadAsByteArrayAsync()).ShouldBe(Encoding.UTF8.GetBytes(captured));
     }
 
+    /// <summary>
+    /// Both routes may be repeated, so a failure the store calls transient, such as a lock wait that outlasted its retries, is a
+    /// 503 that says when to come back. Any other failure stays a 500.
+    /// </summary>
+    [Theory]
+    [InlineData("DELETE", W + "/conclusions/c", null, true)]
+    [InlineData("DELETE", W + "/conclusions/c", null, false)]
+    [InlineData("PUT", W + "/peers/p/card", """{"peer_card":["a"]}""", true)]
+    [InlineData("PUT", W + "/peers/p/card", """{"peer_card":["a"]}""", false)]
+    public async Task ATransientStoreFailure_Is503WithRetryAfter(string method, string path, string? body, bool transient)
+    {
+        var failure = new TimeoutException("internal lock name");
+        var conclusions = Substitute.For<IConclusionStore>();
+        conclusions.TombstoneAsync(default!, default!, default).ReturnsForAnyArgs(Task.FromException(failure));
+        var cards = Substitute.For<IPeerCardStore>();
+        cards.SetAsync(default!, default!, default!, default!, default, default)
+            .ReturnsForAnyArgs(Task.FromException<Nachos.Abstractions.Domain.PeerCardRecord>(failure));
+        var store = Substitute.For<IMemoryStore>();
+        store.Conclusions.Returns(conclusions);
+        store.PeerCards.Returns(cards);
+        store.Embeddings.Returns(Factory.Services.GetRequiredService<IMemoryStore>().Embeddings);
+        store.IsTransientFailure(failure).Returns(transient);
+        using var factory = Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services => services.AddSingleton(store)));
+        using var client = factory.CreateClient();
+        using var request = new HttpRequestMessage(new HttpMethod(method), path)
+        {
+            Content = body is null ? null : new StringContent(body, Encoding.UTF8, "application/json"),
+        };
+
+        using var response = await client.SendAsync(request);
+
+        ((int)response.StatusCode).ShouldBe(transient ? 503 : 500);
+        response.Headers.RetryAfter?.Delta.ShouldBe(TimeSpan.FromSeconds(5));
+        (response.Headers.RetryAfter is not null).ShouldBe(transient);
+        (await response.Content.ReadAsStringAsync()).ShouldNotContain(failure.Message);
+    }
+
     [Theory]
     [InlineData("/health", 503)]
     [InlineData("/health/ready", 503)]

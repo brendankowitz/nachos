@@ -80,6 +80,7 @@ public sealed class DreamAgentLoopTests
         var error = await Should.ThrowAsync<DreamSpecialistException>(() => kit.RunAsync());
 
         error.Reason.ShouldBe(DreamPartialReason.ToolRoundCap);
+        FailureReasons.Of(error).ShouldBe(FailureReasons.ToolRoundCap);
         kit.Echoed.Count.ShouldBe(2, "only MaxToolRounds rounds of tool calls run");
         kit.Chat.Requests.Count.ShouldBe(3, "the call after the last round still asked for tools");
     }
@@ -144,6 +145,7 @@ public sealed class DreamAgentLoopTests
 
         error.Reason.ShouldBeNull();
         error.Message.ShouldStartWith(DreamSpecialistException.FinalAnswerIncomplete);
+        FailureReasons.Of(error).ShouldBe(FailureReasons.ContentFiltered);
         kit.Echoed.ShouldBeEmpty();
         kit.Chat.Requests.Count.ShouldBe(1);
     }
@@ -356,6 +358,7 @@ public sealed class DreamAgentLoopTests
         using var tiny = new DreamLoopKit();
         var error = await Should.ThrowAsync<DreamSpecialistException>(() => tiny.RunAsync(budget: new InputBudget(fixedTokens - 1)));
         error.Reason.ShouldBeNull();
+        FailureReasons.Of(error).ShouldBe(FailureReasons.DreamPromptTooLong);
         tiny.Chat.Requests.ShouldBeEmpty();
     }
 
@@ -392,6 +395,7 @@ public sealed class DreamAgentLoopTests
         {
             var error = await Should.ThrowAsync<DreamSpecialistException>(() => kit.RunAsync(), $"attempt {attempt}");
             error.Reason.ShouldBeNull();
+            FailureReasons.Of(error).ShouldBe(FailureReasons.NoFinalAnswer);
         }
 
         kit.Chat.Requests.Count.ShouldBe(3);
@@ -405,8 +409,9 @@ public sealed class DreamAgentLoopTests
         // The round does not fit, so the specialist is asked once more without tools and answers with nothing.
         using var blank = new DreamLoopKit();
         blank.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" }).EnqueueText("  ");
-        (await Should.ThrowAsync<DreamSpecialistException>(() => blank.RunAsync(budget: new InputBudget(fixedTokens + 5))))
-            .Reason.ShouldBeNull();
+        var blankError = await Should.ThrowAsync<DreamSpecialistException>(() => blank.RunAsync(budget: new InputBudget(fixedTokens + 5)));
+        blankError.Reason.ShouldBeNull();
+        FailureReasons.Of(blankError).ShouldBe(FailureReasons.NoFinalAnswer);
         blank.Chat.Requests.Count.ShouldBe(2);
         blank.Chat.Requests[1].Options!.Tools.ShouldBeNull();
 
@@ -414,15 +419,16 @@ public sealed class DreamAgentLoopTests
         using var calling = new DreamLoopKit();
         calling.Model = new ToolCallWithoutToolsClient(calling.Chat);
         calling.Chat.EnqueueToolCall(DreamLoopKit.Echo, new JsonObject { ["query"] = "tea" });
-        (await Should.ThrowAsync<DreamSpecialistException>(() => calling.RunAsync(budget: new InputBudget(fixedTokens + 5))))
-            .Reason.ShouldBeNull();
+        var callingError = await Should.ThrowAsync<DreamSpecialistException>(() => calling.RunAsync(budget: new InputBudget(fixedTokens + 5)));
+        callingError.Reason.ShouldBeNull();
+        FailureReasons.Of(callingError).ShouldBe(FailureReasons.NoFinalAnswer);
         calling.Echoed.ShouldBeEmpty();
     }
 
     [Theory]
-    [InlineData("length")]
-    [InlineData("content_filter")]
-    public async Task TruncatedFinalAnswerFailsTheSpecialist(string finishReason)
+    [InlineData("length", FailureReasons.CutAtProfileLimit)]
+    [InlineData("content_filter", FailureReasons.ContentFiltered)]
+    public async Task TruncatedFinalAnswerFailsTheSpecialist(string finishReason, string code)
     {
         // Text the provider marked as cut short (out of output tokens, or filtered) is an unfinished answer: the specialist
         // fails rather than reporting success, so nothing it staged is committed.
@@ -437,6 +443,7 @@ public sealed class DreamAgentLoopTests
         error.Reason.ShouldBeNull();
         error.Message.ShouldStartWith(DreamSpecialistException.FinalAnswerIncomplete + ":");
         error.Message.ShouldContain($"'{finishReason}'");
+        FailureReasons.Of(error).ShouldBe(code);
         kit.Chat.Requests.Count.ShouldBe(1);
     }
 
@@ -455,6 +462,7 @@ public sealed class DreamAgentLoopTests
 
         error.Reason.ShouldBeNull();
         error.Message.ShouldStartWith(DreamSpecialistException.FinalAnswerIncomplete + ":");
+        FailureReasons.Of(error).ShouldBe(FailureReasons.CutAtProfileLimit);
         kit.Echoed.ShouldBeEmpty();
         kit.Chat.Requests.Count.ShouldBe(2);
         kit.Chat.Requests[1].Options!.Tools.ShouldBeNull();
@@ -499,6 +507,7 @@ public sealed class DreamAgentLoopTests
             kit.RunAsync(tools: [large], budget: new InputBudget(fixedTokens + 200)));
 
         error.Reason.ShouldBeNull();
+        FailureReasons.Of(error).ShouldBe(FailureReasons.DreamToolResultTooLong);
         runs.ShouldBe(1, "the round fit, so its tool ran");
         kit.Chat.Requests.Count.ShouldBe(1, "the result that did not fit was never sent");
     }

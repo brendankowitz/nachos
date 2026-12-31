@@ -23,7 +23,8 @@ namespace Nachos.Core.Dreaming.Tools;
 /// its target, and not staged for deletion in this run (before, or as a target of the same call). A replacement that
 /// is explicit and has no sources is never taken by the commit's support cascade, so the deletion cannot remove the
 /// evidence it rests on. A violation is answered with <see cref="BoundDialecticTool.ErrorResult"/> naming the offending
-/// argument or id, and nothing of the call is staged. The reason is checked, not stored: the tombstone is the change.
+/// argument or id, and nothing of the call is staged. The reason goes with the staged
+/// deletion, and the commit records it.
 /// </para>
 /// <para>
 /// The check proves that the replacement exists, as described, when the deletion is staged; it does not prove that the
@@ -35,7 +36,11 @@ namespace Nachos.Core.Dreaming.Tools;
 /// </remarks>
 public sealed class DeleteConclusionsTool : AIFunction
 {
-    private static readonly string[] Reasons = ["outdated", "superseded"];
+    private static readonly OrderedDictionary<string, DreamDeleteCause> Reasons = new(StringComparer.Ordinal)
+    {
+        ["outdated"] = DreamDeleteCause.Outdated,
+        ["superseded"] = DreamDeleteCause.Superseded,
+    };
 
     private static readonly JsonElement Schema = JsonElement.Parse(
         """
@@ -102,7 +107,7 @@ public sealed class DeleteConclusionsTool : AIFunction
             return BoundDialecticTool.ErrorResult(ex.Message);
         }
 
-        _staged.Tombstone([.. items.Select(item => new DreamTombstone(item.Id, item.ReplacedBy, targets[item.Id].Content))]);
+        _staged.Tombstone([.. items.Select(item => new DreamTombstone(item.Id, item.ReplacedBy, targets[item.Id].Content) { Reason = item.Reason })]);
         return new JsonObject { ["staged"] = ids.Length }.ToJsonString();
     }
 
@@ -132,12 +137,12 @@ public sealed class DeleteConclusionsTool : AIFunction
         ToolArguments.RejectUnknown(item, "id", "reason", "replaced_by");
         var id = RequiredId(item, "id", index);
         if (item["reason"] is not JsonValue reason || reason.GetValueKind() != JsonValueKind.String
-            || !Reasons.Contains(reason.GetValue<string>(), StringComparer.Ordinal))
+            || !Reasons.TryGetValue(reason.GetValue<string>(), out var cause))
         {
-            throw new ToolArgumentException($"items[{index}].reason must be one of {string.Join(", ", Reasons)}.");
+            throw new ToolArgumentException($"items[{index}].reason must be one of {string.Join(", ", Reasons.Keys)}.");
         }
 
-        return new Deletion(id, RequiredId(item, "replaced_by", index));
+        return new Deletion(id, RequiredId(item, "replaced_by", index), cause);
     }
 
     /// <exception cref="ToolArgumentException">The item's <paramref name="name"/> is not a non-empty string.</exception>
@@ -154,7 +159,7 @@ public sealed class DeleteConclusionsTool : AIFunction
         var perReplacement = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var index = 0; index < items.Length; index++)
         {
-            var (id, replacedBy) = items[index];
+            var (id, replacedBy, _) = items[index];
             // A target staged before, or repeated, keeps its first replacement and is counted once.
             if (!counted.Add(id))
             {
@@ -185,7 +190,7 @@ public sealed class DeleteConclusionsTool : AIFunction
             .ToDictionary(c => c.Record.PublicId, c => c.Record.Content, StringComparer.Ordinal);
         for (var index = 0; index < items.Length; index++)
         {
-            var (id, replacedBy) = items[index];
+            var (id, replacedBy, _) = items[index];
             if (_staged.CitedConclusionIds.Contains(id))
             {
                 throw new ToolArgumentException(
@@ -261,5 +266,5 @@ public sealed class DeleteConclusionsTool : AIFunction
         return conclusion;
     }
 
-    private readonly record struct Deletion(string Id, string ReplacedBy);
+    private readonly record struct Deletion(string Id, string ReplacedBy, DreamDeleteCause Reason);
 }

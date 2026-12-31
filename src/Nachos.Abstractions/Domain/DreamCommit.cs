@@ -30,6 +30,25 @@ public sealed record DreamCommit(
     /// card refresh that covers a deletion the ones that lost evidence (<see cref="CardProvenance.Merge"/>).
     /// </summary>
     public IReadOnlyDictionary<string, IReadOnlyList<string>> CardEntrySources { get; init; } = CardProvenance.None;
+
+    /// <summary>
+    /// How long the conclusions this commit deletes stay restorable. Zero, the default, keeps no history: they are purged like
+    /// any other tombstone, and the run keeps no copy of the card.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public TimeSpan HistoryRetention
+    {
+        get;
+        init => field = value >= TimeSpan.Zero
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "The history retention must not be negative.");
+    }
+
+    /// <summary>When a conclusion deleted at <paramref name="now"/> stops being restorable; null when no history is kept.</summary>
+    public DateTimeOffset? RestorableUntil(DateTimeOffset now) =>
+        HistoryRetention == TimeSpan.Zero ? null
+        : HistoryRetention >= DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue
+        : now + HistoryRetention;
 }
 
 /// <summary>
@@ -37,4 +56,17 @@ public sealed record DreamCommit(
 /// live when the commit applies it. <paramref name="ExpectedContent"/> is the target's content when the deletion was staged:
 /// a target whose content has changed since (a derivation enriched it) is kept.
 /// </summary>
-public sealed record DreamTombstone(string ConclusionId, string ReplacedById, string ExpectedContent);
+public sealed record DreamTombstone(string ConclusionId, string ReplacedById, string ExpectedContent)
+{
+    /// <summary>Why the dream deletes it, recorded with the deletion; null when the caller gave no reason.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// The value is not one a dream gives: <see cref="DreamDeleteCause.Unsupported"/> is set only by the support cascade.
+    /// </exception>
+    public DreamDeleteCause? Reason
+    {
+        get;
+        init => field = value is null or DreamDeleteCause.Outdated or DreamDeleteCause.Superseded
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "A dream deletes a conclusion as outdated or superseded.");
+    }
+}

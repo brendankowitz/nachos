@@ -4,9 +4,12 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
+using Nachos.Core.Dialectic;
 using Nachos.Core.Dreaming;
+using Nachos.Core.Tokens;
 using Nachos.Core.Tests.Worker;
 using Nachos.Core.Worker;
 using Nachos.Testing;
@@ -69,6 +72,44 @@ public sealed class OmniHandlerTests
         (await host.CardAsync()).ShouldNotBeNull().Entries.ShouldBe(["IDENTITY: Alice", "ATTRIBUTE: Drinks tea"]);
         host.Item().Error.ShouldBeNull();
         probe.Outcomes.ShouldBe([("omni", "succeeded")]);
+    }
+
+    /// <summary>
+    /// Each specialist has an input budget of its own: a budget that either run fits, but not both together, is enough.
+    /// </summary>
+    [Fact]
+    public async Task EachSpecialistHasAnInputBudgetOfItsOwn()
+    {
+        // What each specialist puts in its transcript, under a budget that does not bind.
+        var (deduction, induction) = await TranscriptTokensAsync(maxInputTokens: 1_000_000);
+        var budget = Math.Max(deduction, induction) * 3 / 2;
+        (deduction + induction).ShouldBeGreaterThan(budget, "one budget for both would not be enough");
+
+        var bounded = await TranscriptTokensAsync(budget);
+
+        // Each run sends what it sent unbounded: nothing was cut. Generated ids shift a count by a few tokens.
+        bounded.Deduction.ShouldBeInRange(deduction - 20, deduction + 20);
+        bounded.Induction.ShouldBeInRange(induction - 20, induction + 20);
+    }
+
+    /// <summary>Runs an omni dream in which each specialist reads once, and counts what each sent last.</summary>
+    private static async Task<(int Deduction, int Induction)> TranscriptTokensAsync(int maxInputTokens)
+    {
+        await using var host = new DreamHost(dream: options => options.MaxInputTokens = maxInputTokens);
+        await ArrangeAsync(host);
+        host.Chat
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, [])
+            .EnqueueText("nothing to deduce")
+            .EnqueueToolCall(DreamToolNames.GetRecentConclusions, [])
+            .EnqueueText("nothing to induce");
+
+        await host.HandleAsync(await host.LeaseAsync());
+
+        host.Item().Error.ShouldBeNull();
+        var counter = host.Services.GetRequiredService<ITokenCounter>();
+        int Tokens(int request) => ModelInputRendering.Count(
+            counter, host.Chat.Requests[request].Messages, host.Chat.Requests[request].Options!.Tools);
+        return (Tokens(1), Tokens(3));
     }
 
     [Fact]
@@ -522,8 +563,24 @@ public sealed class OmniHandlerTests
                 ? Task.FromException<DreamCommitResult>(new StoreContentionException())
                 : inner.Dreams.CommitAsync(lease, request, commit, ct);
 
-        public Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
+        public Task<DreamCancelResult> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
             inner.Dreams.CancelAsync(lease, reason, ct);
+
+        public Task<Page<DreamRunRecord>> ListRunsAsync(
+            string workspaceName, string observerName, string observedName, PageRequest page, CancellationToken ct) =>
+            inner.Dreams.ListRunsAsync(workspaceName, observerName, observedName, page, ct);
+
+        public Task<DreamRunDetail?> GetRunAsync(string workspaceName, string runId, CancellationToken ct) =>
+            inner.Dreams.GetRunAsync(workspaceName, runId, ct);
+
+        public Task<IReadOnlyList<long>> ListDeadLetteredDeletionRefreshesAsync(int limit, CancellationToken ct) =>
+            inner.Dreams.ListDeadLetteredDeletionRefreshesAsync(limit, ct);
+
+        public Task<DreamCardClearing?> SettleDeadLetteredDeletionRefreshAsync(long workItemId, CancellationToken ct) =>
+            inner.Dreams.SettleDeadLetteredDeletionRefreshAsync(workItemId, ct);
+
+        public Task<int> PruneRunsAsync(TimeSpan retention, CancellationToken ct) =>
+            inner.Dreams.PruneRunsAsync(retention, ct);
 
         private bool Contend() => Interlocked.Exchange(ref _contentions, 0) == 1;
     }

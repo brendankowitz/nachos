@@ -20,9 +20,6 @@ internal static class SqlParameters
     /// <summary>Unbounded text, such as stored JSON or an <c>OPENJSON</c> list.</summary>
     public static SqlParameter LongText(string name, string value) => new(name, SqlDbType.NVarChar, -1) { Value = value };
 
-    public static SqlParameter OptionalLongText(string name, string? value) =>
-        new(name, SqlDbType.NVarChar, -1) { Value = value is { } set ? set : DBNull.Value };
-
     public static SqlParameter Ascii(string name, string value) =>
         new(name, SqlDbType.VarChar, value.Length <= 8000 ? 8000 : -1) { Value = value };
 
@@ -45,6 +42,14 @@ internal static class SqlParameters
     /// <summary>A <c>bigint</c> that may be <c>NULL</c>.</summary>
     public static SqlParameter OptionalLong(string name, long? value) =>
         new(name, SqlDbType.BigInt) { Value = value is { } set ? set : DBNull.Value };
+
+    /// <summary>A <c>datetimeoffset(7)</c> that may be <c>NULL</c>.</summary>
+    public static SqlParameter OptionalTime(string name, DateTimeOffset? value) =>
+        new(name, SqlDbType.DateTimeOffset) { Scale = 7, Value = value is { } set ? set : DBNull.Value };
+
+    /// <summary>Unbounded text that may be <c>NULL</c>.</summary>
+    public static SqlParameter OptionalLongText(string name, string? value) =>
+        new(name, SqlDbType.NVarChar, -1) { Value = (object?)value ?? DBNull.Value };
 
     /// <summary>A <c>vector</c>; the caller has checked its length (<see cref="Vectors.Require"/>).</summary>
     public static SqlParameter Vector(string name, ReadOnlyMemory<float> value) =>

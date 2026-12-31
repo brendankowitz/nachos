@@ -38,7 +38,8 @@ namespace Nachos.Core.Dreaming;
 /// tool calls throws <see cref="DreamSpecialistException"/> with <see cref="DreamPartialReason.ToolRoundCap"/>; an answer
 /// that is blank, missing, still calls a tool after the tools were withdrawn, or that the provider marked as cut short
 /// (finish reason <c>length</c> or <c>content_filter</c>, message code
-/// <see cref="DreamSpecialistException.FinalAnswerIncomplete"/>) throws it with no reason. Nothing else
+/// <see cref="DreamSpecialistException.FinalAnswerIncomplete"/>) throws it with no reason. Each names its cause with a
+/// <see cref="FailureReasons"/> code for the logs. Nothing else
 /// is caught: provider failures (transient ones included, so the queue can release without charging an attempt),
 /// <c>LeaseLostException</c> and cancellation propagate unchanged.
 /// </para>
@@ -125,8 +126,9 @@ public sealed class DreamAgentLoop
         ];
         if (!budget.TryCharge(Count(transcript, toolset, ct)))
         {
-            throw new DreamSpecialistException(
-                $"The {agent} prompt, context and tool declarations do not fit Dream:MaxInputTokens.", reason: null);
+            throw FailureReasons.With(
+                new DreamSpecialistException($"The {agent} prompt, context and tool declarations do not fit Dream:MaxInputTokens.", reason: null),
+                FailureReasons.DreamPromptTooLong);
         }
 
         var options = AgentCallTags.CreateOptions(agent, userContext.WorkspaceName, systemPrompt);
@@ -198,14 +200,17 @@ public sealed class DreamAgentLoop
         }
 
         return string.IsNullOrWhiteSpace(reply.Text) || reply.Contents.OfType<FunctionCallContent>().Any()
-            ? throw new DreamSpecialistException($"The {agent} specialist ended without a final answer.", reason: null)
+            ? throw FailureReasons.With(
+                new DreamSpecialistException($"The {agent} specialist ended without a final answer.", reason: null), FailureReasons.NoFinalAnswer)
             : reply.Text;
     }
 
-    private static DreamSpecialistException CutShort(string agent, ChatFinishReason reason) => new(
-        $"{DreamSpecialistException.FinalAnswerIncomplete}: the {agent} specialist's answer stopped with finish reason "
-        + $"'{reason.Value}'.",
-        reason: null);
+    private static DreamSpecialistException CutShort(string agent, ChatFinishReason reason) => FailureReasons.With(
+        new DreamSpecialistException(
+            $"{DreamSpecialistException.FinalAnswerIncomplete}: the {agent} specialist's answer stopped with finish reason "
+            + $"'{reason.Value}'.",
+            reason: null),
+        reason == ChatFinishReason.Length ? FailureReasons.CutAtProfileLimit : FailureReasons.ContentFiltered);
 
     /// <summary>
     /// Answers every call of <paramref name="reply"/> in order, admitting the round whole before any tool runs.
@@ -265,8 +270,9 @@ public sealed class DreamAgentLoop
                     var charged = tool is BoundDialecticTool && !IsError(result);
                     if (!charged && !budget.TryCharge(_tokenCounter.Count(result, ct)))
                     {
-                        throw new DreamSpecialistException(
-                            $"The {call.Name} result did not fit Dream:MaxInputTokens after the tool ran.", reason: null);
+                        throw FailureReasons.With(
+                            new DreamSpecialistException($"The {call.Name} result did not fit Dream:MaxInputTokens after the tool ran.", reason: null),
+                            FailureReasons.DreamToolResultTooLong);
                     }
                 }
 

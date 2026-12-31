@@ -313,8 +313,8 @@ write keeps the sources of the entries it leaves unchanged.
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDeletionStore.cs`: `PurgeBatchAsync`, in the same way
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlConclusionStore.cs`: `TombstoneAsync`, `CascadeAndRefreshAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryConclusionStore.cs`: `TombstoneAsync`, `CascadeAndRefresh`
-  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `RefusedDeletionRefreshAsync`
-  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `RefusedDeletionRefresh`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `EnqueueDeletionRefreshAsync`, `DropLostEntriesAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `EnqueueDeletionRefresh`, `DropLostEntries`
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlPeerCardStore.cs`: `SetAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryPeerCardStore.cs`: `SetAsync`
   - `src/Nachos.Abstractions/Domain/CardProvenance.cs`: `Lost`, `Merge`, `Supersede`, `Retain`
@@ -325,6 +325,44 @@ write keeps the sources of the entries it leaves unchanged.
 - **Providers:** Both for the queued refresh and the refused card write. In-memory for the cancelled refresh.
 - **Limit:** the tests do not check the card right after a session purge or a conclusion delete. No test covers this
   directly.
+
+## Dream history
+
+### INV-31: What a dream deletes is hidden from every read at once, and its row is kept no longer than the dream history retention or, when that is longer, the tombstone retention.
+
+The retention is `Reconciler:DreamHistoryRetention`, 30 days by default. At `0` nothing is kept and no run keeps a card copy.
+No tombstone is purged before `Reconciler:TombstoneRetention` (24 hours by default) has passed, so with a shorter dream history
+retention, or `0`, that ordinary rule decides how long the hidden row stays.
+A run is pruned, with its marks, once it is older than the retention and none of its deletions is still kept. Nothing restores
+a kept row.
+
+- **Enforced by**
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamHistory.cs`: `PurgeExpiredAsync`, `PruneRunsAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryConclusionStore.cs`: `PurgeTombstonesAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `PruneRunsAsync`
+  - `src/Nachos.Core/Worker/ReconcilerService.cs`: the purge and pruning steps
+- **Proved by**
+  - `test/Nachos.Testing/DreamHistoryContractTests.cs`: `WhatADreamDeletesIsRestorableForTheRetentionAndLosesItsEmbedding`, `ARestorableRowIsNotRead`, `ARestorableRowIsPurgedWhenItsWindowEnds`, `AShortWindowDoesNotPurgeBeforeTheTombstoneRetention`, `WithoutARetentionNothingIsRestorableAndTheRunKeepsNoCard`, `ARunIsPrunedWithItsMarksOnceItIsOldEnough`
+- **Providers:** Both.
+
+### INV-32: A user's deletion ends the keeping of everything derived from what it deletes and of every kept conclusion of the same pair with the same text, and removes the card copies of the runs it touches.
+
+"Derived" means through any source, at any distance and in any pair of the workspace. It happens in the deletion's own
+transaction. Removing a session from a scope counts as a deletion of what the scope holds from it, in the transaction of each
+batch of the removal. A purge at the end of a row's keeping does the same for what derives from it, and a dream never starts to keep a row
+that derives from a deleted one. A run's card copy cites only conclusions that are live or kept: when a dream deletes one that may
+not be kept, the copies of its pair go, and the purge of a kept row removes the copies that cite it or a row it ended the keeping of.
+
+- **Enforced by**
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamHistory.cs`: `RevokeAsync`, `KeepAsync`, `ForgetCardsAsync`, `ForgetStaleCardsSql`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/DreamHistory.cs`: `Revoke`, `Keep`, `ForgetCards`, `Purge`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlScopeStore.Jobs.cs`: `PurgeRemovedAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryScopeStore.Jobs.cs`: `PurgeRemovedAsync`
+- **Proved by**
+  - `test/Nachos.Testing/DreamHistoryContractTests.cs`: `AUserDeletionRevokesEverythingDerivedFromItsRow`, `AUserDeletionRevokesTheSameTextOfItsPairAndWhatDerivesFromIt`, `PurgingARestorableRowRevokesWhatDerivesFromIt`, `ADreamCannotMakeRestorableWhatDerivesFromADeletedRow`, `AUserChangeRemovesTheCardCopiesOfEveryRunOfThePair`, `ADreamThatDeletesForGoodRemovesTheCopiesOfThePair`, `ADreamThatDeletesForGoodRemovesTheCopiesOfEachPairItReaches`, `PurgingARowRemovesTheCopiesThatCiteIt`, `PurgingARowRemovesTheCopiesThatCiteWhatDerivesFromIt`, `ADreamAndAUserDeletionAtTheSameTimeLeaveNothingRestorable`
+  - The same file, for a session that leaves a scope: `ACorroboratedScopeCopyKeepsItsPlace_AndItsRemovalRevokesWhatDerivesFromIt`, `ADerivationDoesNotCorroborateARestorableScopeRow_AndARemovalRevokesTheSameText`
+- **Providers:** Both.
+- **Limit:** only the same text is matched. The same memory in other words stays kept until its retention ends.
 
 ## Schema
 
@@ -594,7 +632,7 @@ sources. Deleting a member session counts as a removal.
 
 Neither the idle scan, a direct request, a removal or deletion cascade nor a deletion job queues a dream whose observer is
 a scope's. The idle scan leaves those collections out before it takes a page. An item that exists anyway ends as
-`cancelled_scope`, with no model call.
+`cancelled_scope`, with no model call, and records no dream run.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Storage/DreamEnqueue.cs`: `ApplyAsync`

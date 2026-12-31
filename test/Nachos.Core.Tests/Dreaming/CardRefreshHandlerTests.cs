@@ -4,6 +4,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Abstractions.Work;
@@ -609,8 +610,24 @@ public sealed class CardRefreshHandlerTests
                 : inner.Dreams.CommitAsync(lease, request, commit, ct);
         }
 
-        public Task<DreamOutcome> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
+        public Task<DreamCancelResult> CancelAsync(WorkLease lease, DreamCancelReason reason, CancellationToken ct) =>
             inner.Dreams.CancelAsync(lease, reason, ct);
+
+        public Task<Page<DreamRunRecord>> ListRunsAsync(
+            string workspaceName, string observerName, string observedName, PageRequest page, CancellationToken ct) =>
+            inner.Dreams.ListRunsAsync(workspaceName, observerName, observedName, page, ct);
+
+        public Task<DreamRunDetail?> GetRunAsync(string workspaceName, string runId, CancellationToken ct) =>
+            inner.Dreams.GetRunAsync(workspaceName, runId, ct);
+
+        public Task<IReadOnlyList<long>> ListDeadLetteredDeletionRefreshesAsync(int limit, CancellationToken ct) =>
+            inner.Dreams.ListDeadLetteredDeletionRefreshesAsync(limit, ct);
+
+        public Task<DreamCardClearing?> SettleDeadLetteredDeletionRefreshAsync(long workItemId, CancellationToken ct) =>
+            inner.Dreams.SettleDeadLetteredDeletionRefreshAsync(workItemId, ct);
+
+        public Task<int> PruneRunsAsync(TimeSpan retention, CancellationToken ct) =>
+            inner.Dreams.PruneRunsAsync(retention, ct);
     }
 
     private sealed class StoreContentionException()

@@ -219,12 +219,7 @@ internal sealed class InMemoryEmbeddingStore(InMemoryState state) : IEmbeddingSt
                     {
                         foreach (var (id, conclusion) in workspace.Conclusions.Where(c => c.Value.State != EmbeddingState.Pending || c.Value.Embedding is not null).ToList())
                         {
-                            workspace.Conclusions[id] = conclusion with
-                            {
-                                Record = conclusion.Record with { InternalMetadata = WithoutModel(conclusion.Record.InternalMetadata) },
-                                Embedding = null,
-                                State = EmbeddingState.Pending,
-                            };
+                            workspace.Conclusions[id] = conclusion.WithoutEmbedding();
                             reset++;
                         }
 
@@ -262,12 +257,6 @@ internal sealed class InMemoryEmbeddingStore(InMemoryState state) : IEmbeddingSt
     }
 
     /// <summary>A store-owned copy of <paramref name="metadata"/> without the embedding model.</summary>
-    private static JsonObject WithoutModel(JsonObject metadata)
-    {
-        var copy = JsonNode.Parse(metadata.ToJsonString())!.AsObject();
-        copy.Remove(VectorSpace.ModelMetadataKey);
-        return copy;
-    }
 
     /// <summary>Applies the change only while the conclusion or chunk is still pending with the claimed content.</summary>
     private void Update(

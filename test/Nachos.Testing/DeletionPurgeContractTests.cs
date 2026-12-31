@@ -466,4 +466,44 @@ public abstract class DeletionPurgeContractTests : M3ContractTestBase
         (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(), Ct)).Total.ShouldBe(0);
         (await store.Deletion.ListJobsAsync(workspace, new PageRequest(), Ct)).Items.ShouldBeEmpty();
     }
+
+    /// <summary>
+    /// Dream runs go with their workspace, and with no other. Read after the last batch and before the workspace itself is
+    /// removed, so a run left behind would show.
+    /// </summary>
+    [Fact]
+    public async Task WorkspacePurge_RemovesItsDreamRuns()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, run) = await DreamedAsync();
+        var (other, kept) = await DreamedAsync();
+        (await store.Dreams.GetRunAsync(workspace, run, Ct)).ShouldNotBeNull();
+        await store.Deletion.BeginDeleteWorkspaceAsync(workspace, Ct);
+        var job = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Workspace(workspace);
+        await store.Deletion.CancelOtherWorkAsync(job, target, Ct);
+
+        while (await store.Deletion.PurgeBatchAsync(job, target, 1, Ct))
+        {
+        }
+
+        (await store.Dreams.GetRunAsync(workspace, run, Ct)).ShouldBeNull();
+        await store.Deletion.RemoveAsync(job, target, Ct);
+        (await store.Workspaces.GetAsync(workspace, Ct)).ShouldBeNull();
+        (await store.Dreams.GetRunAsync(other, kept, Ct)).ShouldNotBeNull();
+
+        async Task<(string Workspace, string Run)> DreamedAsync()
+        {
+            var name = await NewWorkspaceAsync(store);
+            await store.Peers.GetOrCreateAsync(name, "alice", null, null, Ct);
+            await store.Peers.GetOrCreateAsync(name, "bob", null, null, Ct);
+            var request = new DreamRequest(name, DreamType.Omni, "alice", "bob", false, null, DreamTrigger.Manual);
+            await store.Dreams.ScheduleAsync(request, Start, Ct);
+            var lease = (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull();
+            await store.Dreams.BeginAsync(lease, new DreamGateThresholds(1, TimeSpan.Zero, TimeSpan.Zero), Ct);
+            await store.Dreams.CommitAsync(
+                lease, request, new DreamCommit([], [], ["likes tea"], null, DreamPhase.Induction, [], Complete: true), Ct);
+            return (name, (await store.Dreams.ListRunsAsync(name, "alice", "bob", new PageRequest(), Ct)).Items.Single().Id);
+        }
+    }
 }

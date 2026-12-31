@@ -13,7 +13,7 @@ public sealed class DreamSpecialistException : NachosException
     /// <summary>
     /// The code that starts the message when the provider marked the final answer as cut short (finish reason
     /// <c>length</c> or <c>content_filter</c>). It is not a <see cref="DreamPartialReason"/>: the failure adds no partial
-    /// reason beyond the failed phase, so callers and logs match it on the message.
+    /// reason beyond the failed phase, so callers match it on the message. Logs name its <see cref="Llm.FailureReasons"/> code.
     /// </summary>
     public const string FinalAnswerIncomplete = "final_answer_incomplete";
 

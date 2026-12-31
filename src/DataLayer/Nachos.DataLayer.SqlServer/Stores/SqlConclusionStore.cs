@@ -451,12 +451,14 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     }
 
     /// <remarks>
-    /// One transaction (D37): the workspace's S admission (<see cref="WriteAdmission.AdmitWorkspaceAsync"/>), the row's
-    /// collection support lock (<see cref="LockSupportAsync"/>), the row's tombstone, then
-    /// <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when no live row matched.
+    /// One transaction (D37): the workspace's S admission (<see cref="WriteAdmission.AdmitWorkspaceAsync"/>), the support
+    /// locks of the row's collection and of those with a row derived from it or from a restorable one with its text (<see cref="SqlDreamHistory.LockDeletionAsync"/>),
+    /// the row's tombstone, then <see cref="CascadeAndRefreshAsync"/> from it. Nothing is enqueued when the row is missing, or
+    /// is a tombstone that is not restorable, whose text no restorable conclusion of the pair has, and that neither the pair's
+    /// card nor a run's copy of it cites (<see cref="SqlDreamHistory.CardsCiteAsync"/>).
     /// <para>
     /// Retried as a dream producer is (<see cref="DeadlockRetry"/>): each attempt is its own transaction, and a tombstone
-    /// of a row already tombstoned writes nothing.
+    /// that the paragraph above calls a no-op writes nothing.
     /// </para>
     /// </remarks>
     public async Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct)
@@ -478,36 +480,55 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         var now = runtime.Clock.GetUtcNow();
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         var workspaceId = await WriteAdmission.AdmitWorkspaceAsync(db, workspaceName, ct);
-        await LockSupportAsync(
-            db,
-            await db.Database
-                .SqlQueryRaw<long>(
-                    """
-                    SELECT CollectionId AS [Value] FROM dbo.Conclusions
-                    WHERE WorkspaceId = @workspace AND PublicId = @publicId AND DATALENGTH(PublicId) = DATALENGTH(@publicId)
-                    """,
-                    SqlParameters.Long("@workspace", workspaceId),
-                    SqlParameters.Text("@publicId", publicId))
-                .ToListAsync(ct),
-            ct);
+        var found = await db.Database
+            .SqlQueryRaw<TombstonedRow>(
+                """
+                SELECT Id, CollectionId FROM dbo.Conclusions
+                WHERE WorkspaceId = @workspace AND PublicId = @publicId AND DATALENGTH(PublicId) = DATALENGTH(@publicId)
+                """,
+                SqlParameters.Long("@workspace", workspaceId),
+                SqlParameters.Text("@publicId", publicId))
+            .ToListAsync(ct);
+        var twins = await SqlDreamHistory.LockDeletionAsync(
+            db, workspaceId, [.. found.Select(row => row.Id)], [.. found.Select(row => row.CollectionId)], ct);
+
+        // A row a dream already deleted keeps its deletion time: only its restore window ends.
         var tombstoned = await db.Database
             .SqlQueryRaw<TombstonedRow>(
                 """
-                UPDATE dbo.Conclusions SET DeletedAt = @now
+                UPDATE dbo.Conclusions SET DeletedAt = COALESCE(DeletedAt, @now), RestorableUntil = NULL
                 OUTPUT inserted.Id, inserted.CollectionId
-                WHERE WorkspaceId = @workspace AND PublicId = @publicId AND DATALENGTH(PublicId) = DATALENGTH(@publicId) AND DeletedAt IS NULL
+                WHERE WorkspaceId = @workspace AND PublicId = @publicId AND DATALENGTH(PublicId) = DATALENGTH(@publicId)
+                  AND (DeletedAt IS NULL OR RestorableUntil IS NOT NULL)
                 """,
                 SqlParameters.Time("@now", now),
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Text("@publicId", publicId))
             .ToListAsync(ct);
+        if (tombstoned.Count == 0 && found is [var dead]
+            && (twins.Count > 0 || await SqlDreamHistory.CardsCiteAsync(db, workspaceId, dead.CollectionId, publicId, ct)))
+        {
+            tombstoned = found;
+        }
+
         if (tombstoned is [var row])
         {
-            await CascadeAndRefreshAsync(db, workspaceId, workspaceName, [row.Id], [row.CollectionId], now, ct);
+            await CascadeAndRefreshAsync(db, workspaceId, workspaceName, [row.Id], twins, [row.CollectionId], now, ct);
         }
 
         await transaction.CommitAsync(ct);
     }
+
+    /// <summary>The live conclusions of the collection that have a source among the given public ids.</summary>
+    internal const string DerivedFromSql = "SELECT TOP (@limit) * FROM (" + SelectRows + """
+         WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL AND EXISTS (
+            SELECT 1 FROM dbo.ConclusionSources AS cs
+            JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId AND src.WorkspaceId = @workspace
+            JOIN OPENJSON(@ids) AS j
+              ON src.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(src.PublicId) = DATALENGTH(j.[value])
+            WHERE cs.DerivedId = c.Id)) AS r
+        ORDER BY r.Id
+        """;
 
     /// <remarks>
     /// One snapshot statement over the collection's live rows, seeking each row's source links; a source matches by exact
@@ -538,18 +559,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
         var rows = await db.Database
             .SqlQueryRaw<ConclusionRow>(
-                string.Concat(
-                    "SELECT TOP (@limit) * FROM (",
-                    SelectRows,
-                    """
-                     WHERE c.CollectionId = @collection AND c.DeletedAt IS NULL AND EXISTS (
-                        SELECT 1 FROM dbo.ConclusionSources AS cs
-                        JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId AND src.WorkspaceId = @workspace
-                        JOIN OPENJSON(@ids) AS j
-                          ON src.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(src.PublicId) = DATALENGTH(j.[value])
-                        WHERE cs.DerivedId = c.Id)) AS r
-                    ORDER BY r.Id
-                    """),
+                DerivedFromSql,
                 SqlParameters.Int("@limit", limit),
                 SqlParameters.Long("@collection", scope.CollectionId),
                 SqlParameters.Long("@workspace", workspaceId),
@@ -560,10 +570,11 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
     /// <summary>
     /// The aftermath of tombstoning or removing conclusions inside the caller's transaction, which holds the workspace's S
-    /// admission (D11, D28, D37): runs the support cascade (<see cref="ConclusionSupportCascade"/>) from
-    /// <paramref name="goneIds"/>, then enqueues one unscoped deletion <see cref="DreamType.CardRefresh"/>, available
+    /// admission and the support locks of a deletion (<see cref="SqlDreamHistory.LockDeletionAsync"/>; D11, D28, D37): runs the
+    /// support cascade (<see cref="ConclusionSupportCascade"/>) from <paramref name="goneIds"/>, ends the restore window of
+    /// everything derived from them, of <paramref name="twinIds"/> and of everything derived from these, and removes the card copies of the touched collections' runs, then enqueues one unscoped deletion <see cref="DreamType.CardRefresh"/>, available
     /// <see cref="DreamDefaults.DeletionRefreshDelay"/> after <paramref name="now"/>, for each collection of
-    /// <paramref name="collectionIds"/> and each collection the cascade tombstoned in, through the already-admitted
+    /// <paramref name="collectionIds"/> and each collection the cascade or the revocation reached, through the already-admitted
     /// <see cref="DreamEnqueue.EnqueueAdmittedAsync"/> (nothing under a workspace being deleted).
     /// </summary>
     /// <remarks>
@@ -577,20 +588,24 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         long workspaceId,
         string workspaceName,
         IReadOnlyCollection<long> goneIds,
+        IReadOnlyCollection<long> twinIds,
         IEnumerable<long> collectionIds,
         DateTimeOffset now,
         CancellationToken ct)
     {
         var collections = new SortedSet<long>(collectionIds);
-        if (await ConclusionSupportCascade.RunAsync(db, workspaceId, goneIds, now, ct) > 0)
+        if ((await ConclusionSupportCascade.RunAsync(db, workspaceId, goneIds, now, ct)).Count > 0)
         {
             collections.UnionWith(await FallenCollectionsAsync(db, workspaceId, goneIds, now, ct));
         }
 
+        collections.UnionWith(await SqlDreamHistory.RevokeAsync(db, workspaceId, [.. goneIds, .. twinIds], ct));
         if (collections.Count == 0)
         {
             return;
         }
+
+        await SqlDreamHistory.ForgetCardsAsync(db, workspaceId, collections, ct);
 
         var pairs = await db.Database
             .SqlQueryRaw<PairRow>(
@@ -619,8 +634,9 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// <summary>
     /// Takes the support lock of each of <paramref name="collectionIds"/>, in ascending id: an exclusive application lock
     /// (<c>nachos:support:</c> and the id) owned by the caller's transaction. Every writer that tombstones or removes
-    /// conclusions and runs the support cascade takes it before its first conclusion lock: a session's purge, a direct
-    /// tombstone, and a dream's begin and commit (<see cref="SqlDreamStore"/>). Two such writers on one collection run one
+    /// conclusions and runs the support cascade takes it before its first conclusion lock: a session's purge, its
+    /// removal from a scope, a direct tombstone, and a dream's begin, commit and cancellation (<see cref="SqlDreamStore"/>). The purge of ended restore windows,
+    /// the settling of a dead-lettered refresh and an API card write take it too. Two such writers on one collection run one
     /// after the other, so neither can hold its own source's delete while its cascade waits for a dependent the other has
     /// locked and the other reads that source.
     /// </summary>
@@ -635,7 +651,8 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// <para>
     /// The lock serializes writers per collection. Every production path keeps a row's sources and dependents in its
     /// collection (D27: a derivation or a dream cites only its own pair's rows), but a direct insert can seed a link across
-    /// collections; such a cascade crosses collections the lock does not cover, and a cycle there is transient (1205).
+    /// collections. A deletion and a dream commit therefore take the locks of every collection they can reach
+    /// (<see cref="SqlDreamHistory"/>, which also says why the order cannot deadlock).
     /// </para>
     /// </remarks>
     /// <exception cref="DreamEnqueueContentionException">A lock timed out or was a deadlock victim (transient).</exception>
@@ -658,6 +675,16 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         }
     }
 
+    /// <summary>What derives from <c>@frontier</c> and was tombstoned at <c>@now</c>.</summary>
+    internal const string FallenSql = """
+        SELECT DISTINCT d.Id, d.CollectionId
+        FROM OPENJSON(@frontier) WITH (Id bigint '$') AS f
+        JOIN dbo.ConclusionSources AS cs WITH (FORCESEEK) ON cs.SourceId = f.Id
+        JOIN dbo.Conclusions AS d WITH (FORCESEEK) ON d.Id = cs.DerivedId
+        WHERE d.WorkspaceId = @workspace AND d.DeletedAt = @now
+        OPTION (FORCE ORDER, LOOP JOIN)
+        """;
+
     /// <summary>The collections of the rows the cascade from <paramref name="goneIds"/> tombstoned at <paramref name="now"/>.</summary>
     private static async Task<HashSet<long>> FallenCollectionsAsync(
         NachosDbContext db, long workspaceId, IReadOnlyCollection<long> goneIds, DateTimeOffset now, CancellationToken ct)
@@ -669,13 +696,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         {
             var fallen = await db.Database
                 .SqlQueryRaw<TombstonedRow>(
-                    """
-                    SELECT DISTINCT d.Id, d.CollectionId
-                    FROM dbo.ConclusionSources AS cs
-                    JOIN OPENJSON(@frontier) WITH (Id bigint '$') AS f ON f.Id = cs.SourceId
-                    JOIN dbo.Conclusions AS d ON d.Id = cs.DerivedId
-                    WHERE d.WorkspaceId = @workspace AND d.DeletedAt = @now
-                    """,
+                    FallenSql,
                     SqlParameters.LongText("@frontier", JsonSerializer.Serialize(frontier)),
                     SqlParameters.Long("@workspace", workspaceId),
                     SqlParameters.Time("@now", now))
@@ -687,16 +708,33 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         return collections;
     }
 
+    /// <summary>
+    /// One batch of the purge by age: the tombstones no dream left restorable. The indexes are named (see
+    /// <see cref="SqlDreamHistory"/>): by <c>DeletedAt</c> alone either statement would read every row still restorable.
+    /// </summary>
+    internal const string PurgeSql = """
+        DECLARE @batch TABLE (Id bigint PRIMARY KEY);
+        INSERT @batch (Id)
+        SELECT TOP (@size) Id FROM dbo.Conclusions WITH (INDEX(IX_Conclusions_RestorableUntil_DeletedAt), FORCESEEK)
+        WHERE RestorableUntil IS NULL AND DeletedAt <= @cutoff ORDER BY DeletedAt, Id;
+        DELETE cs FROM dbo.ConclusionSources AS cs WITH (FORCESEEK) JOIN @batch AS b ON b.Id = cs.DerivedId;
+        DELETE c FROM dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) JOIN @batch AS b ON b.Id = c.Id WHERE c.DeletedAt <= @cutoff;
+        SELECT @@ROWCOUNT AS [Value];
+        """;
+
     /// <remarks>
     /// In batches of <see cref="PurgeBatch"/>, each its own short transaction: the batch's ids come from a snapshot read
     /// (no locks on live rows), then its source rows and the conclusions are deleted by key. A batch stays below lock
     /// escalation, so appends, claims and derivations are never blocked by a table lock. Rows naming a purged conclusion as
-    /// their source stay (no FK); reads leave the purged id out.
+    /// their source stay (no FK); reads leave the purged id out. Conclusions a dream left restorable are purged apart, once
+    /// their window has ended (<see cref="SqlDreamHistory.PurgeExpiredAsync"/>); until then neither statement reads them.
+    /// Nothing derived from a row without a window is restorable, so this part revokes nothing and needs no support lock.
     /// </remarks>
     public async Task<int> PurgeTombstonesAsync(TimeSpan retention, CancellationToken ct)
     {
         ReentryGuard.ThrowIfReentered();
-        var cutoff = Clamp.Subtract(runtime.Clock.GetUtcNow(), retention);
+        var now = runtime.Clock.GetUtcNow();
+        var cutoff = Clamp.Subtract(now, retention);
         await using var db = await runtime.OpenAsync(ct);
         var total = 0;
         while (true)
@@ -704,13 +742,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
             var purged = (await db.Database
                     .SqlQueryRaw<int>(
-                        """
-                        DECLARE @batch TABLE (Id bigint PRIMARY KEY);
-                        INSERT @batch (Id) SELECT TOP (@size) Id FROM dbo.Conclusions WHERE DeletedAt <= @cutoff ORDER BY DeletedAt, Id;
-                        DELETE cs FROM dbo.ConclusionSources AS cs WITH (FORCESEEK) JOIN @batch AS b ON b.Id = cs.DerivedId;
-                        DELETE c FROM dbo.Conclusions AS c WITH (FORCESEEK) JOIN @batch AS b ON b.Id = c.Id WHERE c.DeletedAt <= @cutoff;
-                        SELECT @@ROWCOUNT AS [Value];
-                        """,
+                        PurgeSql,
                         SqlParameters.Int("@size", PurgeBatch),
                         SqlParameters.Time("@cutoff", cutoff))
                     .ToListAsync(ct))
@@ -719,9 +751,11 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             total += purged;
             if (purged < PurgeBatch)
             {
-                return total;
+                break;
             }
         }
+
+        return total + await SqlDreamHistory.PurgeExpiredAsync(runtime, cutoff, now, ct);
     }
 
     /// <summary>A distance bound; the cosine distance is a <c>float</c>.</summary>
@@ -931,6 +965,13 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         return inserted;
     }
 
+    /// <summary>The conclusions of the given public ids, live or tombstoned.</summary>
+    internal const string ResolveSourcesSql = """
+        SELECT c.Id, c.PublicId FROM dbo.Conclusions AS c
+        JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
+        WHERE c.WorkspaceId = @workspace
+        """;
+
     /// <summary>The internal ids of the workspace's conclusions (live or tombstoned) with these public ids.</summary>
     private static async Task<Dictionary<string, long>> ResolveSourcesAsync(
         NachosDbContext db, long workspaceId, IEnumerable<string> publicIds, CancellationToken ct)
@@ -943,16 +984,21 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
         var rows = await db.Database
             .SqlQueryRaw<SourceRow>(
-                """
-                SELECT c.Id, c.PublicId FROM dbo.Conclusions AS c
-                JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
-                WHERE c.WorkspaceId = @workspace
-                """,
+                ResolveSourcesSql,
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(distinct)),
                 SqlParameters.Long("@workspace", workspaceId))
             .ToListAsync(ct);
         return rows.ToDictionary(row => row.PublicId, row => row.Id, StringComparer.Ordinal);
     }
+
+    /// <summary>The live conclusions of the given public ids, with the observer of each one's collection.</summary>
+    internal const string ResolveTargetsSql = """
+        SELECT c.Id, c.PublicId, c.CollectionId, p.Name AS ObserverName FROM dbo.Conclusions AS c
+        JOIN dbo.Collections AS col ON col.Id = c.CollectionId
+        JOIN dbo.Peers AS p ON p.Id = col.ObserverPeerId
+        JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
+        WHERE c.WorkspaceId = @workspace AND c.DeletedAt IS NULL
+        """;
 
     /// <summary>
     /// The live conclusions a derivation corroborates or replaces, in <c>Id</c> order, each with how much it is re-derived
@@ -975,13 +1021,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
         var live = await db.Database
             .SqlQueryRaw<TargetRow>(
-                """
-                SELECT c.Id, c.PublicId, c.CollectionId, p.Name AS ObserverName FROM dbo.Conclusions AS c
-                JOIN dbo.Collections AS col ON col.Id = c.CollectionId
-                JOIN dbo.Peers AS p ON p.Id = col.ObserverPeerId
-                JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
-                WHERE c.WorkspaceId = @workspace AND c.DeletedAt IS NULL
-                """,
+                ResolveTargetsSql,
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(ids)),
                 SqlParameters.Long("@workspace", workspaceId))
             .ToListAsync(ct);
@@ -1121,6 +1161,14 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         return [.. records.Zip(rows).Select(pair => new ConclusionMatch(pair.First, pair.Second.Distance!.Value))];
     }
 
+    /// <summary>The stored sources of the given conclusions.</summary>
+    internal const string SourceLinksSql = """
+        SELECT cs.DerivedId, cs.Position, src.PublicId
+        FROM dbo.ConclusionSources AS cs
+        JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId AND src.WorkspaceId = @workspace
+        WHERE cs.DerivedId IN (SELECT CAST([value] AS bigint) FROM OPENJSON(@ids))
+        """;
+
     /// <summary>The source public ids of each row that has any, in <c>Position</c> order, leaving out purged sources.</summary>
     private static async Task<Dictionary<long, IReadOnlyList<string>>> SourceIdsAsync(
         NachosDbContext db, long workspaceId, List<ConclusionRow> rows, CancellationToken ct)
@@ -1132,12 +1180,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
         var links = await db.Database
             .SqlQueryRaw<SourceLinkRow>(
-                """
-                SELECT cs.DerivedId, cs.Position, src.PublicId
-                FROM dbo.ConclusionSources AS cs
-                JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId AND src.WorkspaceId = @workspace
-                WHERE cs.DerivedId IN (SELECT CAST([value] AS bigint) FROM OPENJSON(@ids))
-                """,
+                SourceLinksSql,
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.LongText("@ids", JsonSerializer.Serialize(rows.Select(row => row.Id))))
             .ToListAsync(ct);

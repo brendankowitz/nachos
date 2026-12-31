@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Nachos.Abstractions.Domain;
 
 namespace Nachos.DataLayer.InMemory.Storage;
@@ -28,6 +29,15 @@ internal sealed record StoredConclusion(
     DateTimeOffset? DeletedAt,
     long Order)
 {
+    /// <summary>The dream run that inserted it, by public id; null for one no dream created.</summary>
+    public string? DreamCreatedRunId { get; init; }
+
+    /// <summary>What a dream run recorded when it tombstoned this; null while live, and for any other deletion.</summary>
+    public DreamDeletionMark? DreamDeletion { get; init; }
+
+    /// <summary>Until when a dream's deletion of this is kept restorable; null for a live row and any other tombstone.</summary>
+    public DateTimeOffset? RestorableUntil { get; init; }
+
     public bool IsLive => DeletedAt is null;
 
     public bool IsSearchable => IsLive && State == EmbeddingState.Synced;
@@ -47,6 +57,14 @@ internal sealed record StoredConclusion(
             Embedding = embedding,
             State = embedding is null ? EmbeddingState.Pending : EmbeddingState.Synced,
         };
+
+    /// <summary>The conclusion without its vector and the model that made it; pending again.</summary>
+    public StoredConclusion WithoutEmbedding()
+    {
+        var metadata = JsonNode.Parse(Record.InternalMetadata.ToJsonString())!.AsObject();
+        metadata.Remove(VectorSpace.ModelMetadataKey);
+        return this with { Record = Record with { InternalMetadata = metadata }, Embedding = null, State = EmbeddingState.Pending };
+    }
 
     /// <summary>True while the conclusion is live, pending, and still has the content that was claimed for embedding.</summary>
     public bool IsPendingWith(string content) =>

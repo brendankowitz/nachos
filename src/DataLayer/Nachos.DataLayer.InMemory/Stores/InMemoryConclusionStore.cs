@@ -288,7 +288,8 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
 
     /// <remarks>
     /// One critical section under the workspace gate (D37): the lifecycle check, the row's tombstone, then
-    /// <see cref="CascadeAndRefresh"/> from it. Nothing is enqueued when no live row matched.
+    /// <see cref="CascadeAndRefresh"/> from it. Nothing is enqueued when the row is missing, or
+    /// is a tombstone that is neither restorable nor cited by the pair's card or a run's copy of it.
     /// </remarks>
     public Task TombstoneAsync(string workspaceName, string publicId, CancellationToken ct) =>
         state.Run(
@@ -299,14 +300,21 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                 lock (workspace.Gate)
                 {
                     workspace.RequireNotDeleting();
-                    if (workspace.Conclusions.GetValueOrDefault(publicId) is not { IsLive: true } stored)
+                    if (workspace.Conclusions.GetValueOrDefault(publicId) is not { } stored)
+                    {
+                        return;
+                    }
+
+                    var pair = (stored.Record.ObserverName, stored.Record.ObservedName);
+                    var twins = DreamHistory.Twins(workspace, stored);
+                    if (!stored.IsLive && stored.RestorableUntil is null && twins.Count == 0 && !DreamHistory.CardsCite(workspace, pair, publicId))
                     {
                         return;
                     }
 
                     var now = state.Clock.GetUtcNow();
-                    workspace.Conclusions[publicId] = stored with { DeletedAt = now };
-                    CascadeAndRefresh(state, workspace, [publicId], [(stored.Record.ObserverName, stored.Record.ObservedName)], now);
+                    workspace.Conclusions[publicId] = stored with { DeletedAt = stored.DeletedAt ?? now };
+                    CascadeAndRefresh(state, workspace, [publicId], twins, [pair], now);
                 }
             },
             ct);
@@ -345,27 +353,31 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
 
     /// <summary>
     /// The aftermath of tombstoning or removing conclusions, under the workspace gate the caller holds (D11, D28, D37):
-    /// runs the support cascade (<see cref="ConclusionSupportCascade"/>) from <paramref name="goneIds"/>, then, unless the
-    /// workspace is being deleted, enqueues one unscoped deletion <see cref="DreamType.CardRefresh"/>, available
+    /// runs the support cascade (<see cref="ConclusionSupportCascade"/>) from <paramref name="goneIds"/>, ends the restore
+    /// window of everything derived from them, of <paramref name="twinIds"/> and of everything derived from these (<see cref="DreamHistory"/>) and removes the card copies of the touched pairs'
+    /// runs, then, unless the workspace is being deleted, enqueues one unscoped deletion <see cref="DreamType.CardRefresh"/>, available
     /// <see cref="DreamDefaults.DeletionRefreshDelay"/> after <paramref name="now"/>, for each pair of
-    /// <paramref name="pairs"/> and each pair the cascade tombstoned in.
+    /// <paramref name="pairs"/> and each pair the cascade or the revocation reached.
     /// </summary>
     internal static void CascadeAndRefresh(
         InMemoryState state,
         WorkspaceEntry workspace,
         IReadOnlyCollection<string> goneIds,
+        IReadOnlyCollection<string> twinIds,
         IEnumerable<(string ObserverName, string ObservedName)> pairs,
         DateTimeOffset now)
     {
         var refreshed = pairs.ToHashSet();
         var live = workspace.Conclusions.Values.Where(c => c.IsLive).ToList();
-        if (ConclusionSupportCascade.Run(workspace, goneIds, now) > 0)
+        if (ConclusionSupportCascade.Run(workspace, goneIds, now).Count > 0)
         {
             refreshed.UnionWith(live
                 .Where(c => !workspace.Conclusions[c.Record.PublicId].IsLive)
                 .Select(c => (c.Record.ObserverName, c.Record.ObservedName)));
         }
 
+        refreshed.UnionWith(DreamHistory.Revoke(workspace, [.. goneIds, .. twinIds]));
+        DreamHistory.ForgetCards(workspace, refreshed);
         if (refreshed.Count == 0 || workspace.IsDeleting)
         {
             return;
@@ -387,17 +399,19 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
         state.Run(
             () =>
             {
-                var cutoff = state.Clock.GetUtcNow() - retention;
+                var now = state.Clock.GetUtcNow();
+                var cutoff = now - retention;
                 var purged = 0;
                 foreach (var workspace in state.AllWorkspaces())
                 {
                     lock (workspace.Gate)
                     {
-                        foreach (var id in workspace.Conclusions.Values.Where(c => c.DeletedAt <= cutoff).Select(c => c.Record.PublicId).ToList())
-                        {
-                            workspace.Conclusions.Remove(id);
-                            purged++;
-                        }
+                        var due = workspace.Conclusions.Values
+                            .Where(c => c.DeletedAt <= cutoff && !(c.RestorableUntil > now))
+                            .Select(c => c.Record.PublicId)
+                            .ToList();
+                        DreamHistory.Purge(workspace, due);
+                        purged += due.Count;
                     }
                 }
 

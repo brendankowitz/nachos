@@ -1,8 +1,10 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Core.Memory;
+using Nachos.Core.Worker;
 
 namespace Nachos.Core.Dreaming;
 
@@ -27,15 +29,19 @@ public sealed partial class CardRefreshDream : IDreamRun
 {
     private readonly IMemoryStore _store;
     private readonly CardRefreshSpecialist _specialist;
+    private readonly TimeSpan _historyRetention;
     private readonly ILogger<CardRefreshDream> _logger;
 
-    public CardRefreshDream(IMemoryStore store, CardRefreshSpecialist specialist, ILogger<CardRefreshDream> logger)
+    public CardRefreshDream(
+        IMemoryStore store, CardRefreshSpecialist specialist, IOptions<ReconcilerOptions> options, ILogger<CardRefreshDream> logger)
     {
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(specialist);
         _store = store;
         _specialist = specialist;
+        _historyRetention = options.Value.DreamHistoryRetention;
         _logger = logger;
     }
 
@@ -60,7 +66,8 @@ public sealed partial class CardRefreshDream : IDreamRun
 
         var result = await _store.Dreams.CommitAsync(
             lease, request,
-            staged.ToCommit(phase: null, card?.UpdatedAt, staged.InputExhausted ? [DreamPartialReason.InputBudget] : [], complete: true),
+            staged.ToCommit(phase: null, card?.UpdatedAt, staged.InputExhausted ? [DreamPartialReason.InputBudget] : [], complete: true)
+                with { HistoryRetention = _historyRetention },
             ct).ConfigureAwait(false);
         DreamCommitLog.Write(_logger, request, result, staged, card?.UpdatedAt);
         return result.Terminal

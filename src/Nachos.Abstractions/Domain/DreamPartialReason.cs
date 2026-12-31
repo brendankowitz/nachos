@@ -16,6 +16,6 @@ public enum DreamPartialReason
     /// <summary>A specialist's input budget ran out, so it stopped reading and changing before it was done.</summary>
     InputBudget,
 
-    /// <summary>A deletion refresh gave up, so the entries that had lost evidence were removed from the card.</summary>
+    /// <summary>A deletion refresh ended without rewriting them, so the entries that had lost evidence were removed from the card.</summary>
     CardCleared,
 }

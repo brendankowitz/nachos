@@ -55,8 +55,8 @@ public interface IDeletionStore
     /// session's rows go in this order: message chunks, summaries, its explicit conclusions (then the support cascade
     /// tombstones, to a fixpoint, every conclusion left with sources none of which is still live, present and not
     /// tombstoned), its work items other than its deletion (which include its pending and started session-scoped dreams),
-    /// memberships, messages. A workspace's rows go children first, ending with collections, peer cards, idempotency
-    /// records, its grants and peers: its sessions' rows (a provider may take them session by session or table by table)
+    /// memberships, messages. A workspace's rows go children first, ending with dream runs, collections, peer cards,
+    /// idempotency records, its grants and peers: its sessions' rows (a provider may take them session by session or table by table)
     /// and all its conclusions, none of them tombstoned, and all its work items, pending card refreshes included, before
     /// the sessions themselves.
     /// </summary>
@@ -72,6 +72,11 @@ public interface IDeletionStore
     /// tombstoned conclusions in, through the dream dedupe (one pending item per pair; a pending manual item is left as it
     /// is). Under a workspace being deleted it enqueues nothing and does not fail. A transient producer-lock failure
     /// propagates for the job to retry.
+    /// </para>
+    /// <para>
+    /// <b>Dream history.</b> Also in the same transaction, every tombstone a dream left restorable that lists a removed or
+    /// tombstoned conclusion as a source, transitively and in any collection, stops being restorable, and the dream runs of
+    /// every collection touched lose their copies of the card. A workspace's dream runs and tombstones are deleted with it.
     /// </para>
     /// </remarks>
     /// <returns>True while rows remain; false once only the target's own row is left.</returns>
