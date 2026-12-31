@@ -518,10 +518,10 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         listed.Select(backfill => backfill.SessionName).ShouldBe(listed.Select(b => b.SessionName).Order(StringComparer.Ordinal));
     }
 
-    /// <summary>The scope's count of removals, and the last whose copies are gone: what no read of the store returns yet.</summary>
     /// <summary>Makes every open dream item name <paramref name="observer"/> in its stored payload.</summary>
     protected abstract Task RetargetOpenDreamItemsAsync(IMemoryStore store, string observer);
 
+    /// <summary>The scope's count of removals, and the last whose copies are gone: what no read of the store returns yet.</summary>
     protected abstract Task<(long RemovalRevision, long PurgedRevision)> ReadRevisionsAsync(
         IMemoryStore store, string workspace, string scope);
 
