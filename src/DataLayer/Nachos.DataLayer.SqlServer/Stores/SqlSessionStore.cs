@@ -93,7 +93,7 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
         }
 
         var created = await InsertCloneAsync(db, workspaceName, source, clone.CloneName, through, now, ct);
-        var ids = JsonSerializer.Serialize(sequences.Select(seq => new { s = seq, p = PublicId.New() }));
+        var ids = JsonSerializer.Serialize(sequences.Select((seq, index) => new { n = index + 1, s = seq, p = PublicId.New() }));
         await db.Database.ExecuteSqlRawAsync(
             CopyRows,
             [
@@ -102,6 +102,7 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
                 SqlParameters.Long("@clone", created.Id),
                 SqlParameters.Long("@through", through),
                 SqlParameters.LongText("@ids", ids),
+                SqlParameters.Int("@batch", CopyBatchRows),
             ],
             ct);
 
@@ -163,39 +164,93 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
     }
 
     /// <summary>
-    /// Copies the source's messages through <c>@through</c> (new public ids from <c>@ids</c>, by <c>Seq</c>), their
-    /// chunks, and its memberships and windows into <c>@clone</c>.
+    /// The most rows one statement of a clone inserts. SQL Server replaces a statement's row locks with a table lock at
+    /// about 5,000, which would block every workspace's writes until the clone commits.
     /// </summary>
+    private const int CopyBatchRows = 1000;
+
+    /// <summary>
+    /// Copies the source's messages through <c>@through</c> (new public ids from <c>@ids</c>, by <c>Seq</c>), their
+    /// chunks, and its memberships and windows into <c>@clone</c>, <c>@batch</c> rows a statement.
+    /// </summary>
+    /// <remarks>
+    /// Keep <c>OPTION (LOOP JOIN)</c>: it makes the foreign key checks seek. Without it they scan, and take page locks
+    /// on <c>dbo.Messages</c> that other workspaces' appends wait for until commit.
+    /// </remarks>
     private const string CopyRows =
         """
-        CREATE TABLE #ids (Seq BIGINT NOT NULL PRIMARY KEY, PublicId NVARCHAR(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL);
-        INSERT #ids (Seq, PublicId)
-        SELECT j.s, j.p FROM OPENJSON(@ids) WITH (s BIGINT '$.s', p NVARCHAR(32) '$.p') AS j;
+        CREATE TABLE #ids (N INT NOT NULL PRIMARY KEY, Seq BIGINT NOT NULL, PublicId NVARCHAR(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL);
+        INSERT #ids (N, Seq, PublicId)
+        SELECT j.n, j.s, j.p FROM OPENJSON(@ids) WITH (n INT '$.n', s BIGINT '$.s', p NVARCHAR(32) '$.p') AS j;
 
-        INSERT dbo.Messages (WorkspaceId, SessionId, PeerId, PublicId, Seq, Content, TokenCount, Metadata, InternalMetadata, CreatedAt)
-        SELECT m.WorkspaceId, @clone, m.PeerId, i.PublicId, m.Seq, m.Content, m.TokenCount, m.Metadata, m.InternalMetadata, m.CreatedAt
-        FROM #ids AS i
-        JOIN dbo.Messages AS m ON m.SessionId = @source AND m.Seq = i.Seq;
+        DECLARE @done INT = 0, @count INT = (SELECT COUNT(*) FROM #ids);
+        WHILE @done < @count
+        BEGIN
+            INSERT dbo.Messages (WorkspaceId, SessionId, PeerId, PublicId, Seq, Content, TokenCount, Metadata, InternalMetadata, CreatedAt)
+            SELECT m.WorkspaceId, @clone, m.PeerId, i.PublicId, m.Seq, m.Content, m.TokenCount, m.Metadata, m.InternalMetadata, m.CreatedAt
+            FROM #ids AS i
+            JOIN dbo.Messages AS m ON m.SessionId = @source AND m.Seq = i.Seq
+            WHERE i.N > @done AND i.N <= @done + @batch
+            OPTION (LOOP JOIN);
+            SET @done += @batch;
+        END;
 
-        INSERT dbo.MessageEmbeddings (WorkspaceId, MessageId, SessionId, ChunkIndex, Content, Embedding, SyncState, Attempts, CreatedAt)
-        SELECT e.WorkspaceId, c.Id, @clone, e.ChunkIndex, e.Content, e.Embedding, e.SyncState, e.Attempts, e.CreatedAt
+        CREATE TABLE #chunks (N INT IDENTITY(1, 1) PRIMARY KEY, ChunkId BIGINT NOT NULL, MessageId BIGINT NOT NULL);
+        INSERT #chunks (ChunkId, MessageId)
+        SELECT e.Id, c.Id
         FROM #ids AS i
         JOIN dbo.Messages AS m ON m.SessionId = @source AND m.Seq = i.Seq
         JOIN dbo.MessageEmbeddings AS e ON e.MessageId = m.Id
-        JOIN dbo.Messages AS c ON c.SessionId = @clone AND c.Seq = i.Seq;
+        JOIN dbo.Messages AS c ON c.SessionId = @clone AND c.Seq = i.Seq
+        ORDER BY i.N, e.ChunkIndex;
 
-        INSERT dbo.SessionPeers (WorkspaceId, SessionId, PeerId, Configuration, JoinedAt, LeftAt, LegacyJoinedAt, LegacyLeftAt)
-        SELECT WorkspaceId, @clone, PeerId, Configuration, JoinedAt, LeftAt, LegacyJoinedAt, LegacyLeftAt
-        FROM dbo.SessionPeers WHERE WorkspaceId = @workspace AND SessionId = @source;
+        SELECT @done = 0, @count = COUNT(*) FROM #chunks;
+        WHILE @done < @count
+        BEGIN
+            INSERT dbo.MessageEmbeddings (WorkspaceId, MessageId, SessionId, ChunkIndex, Content, Embedding, SyncState, Attempts, CreatedAt)
+            SELECT e.WorkspaceId, x.MessageId, @clone, e.ChunkIndex, e.Content, e.Embedding, e.SyncState, e.Attempts, e.CreatedAt
+            FROM #chunks AS x
+            JOIN dbo.MessageEmbeddings AS e ON e.Id = x.ChunkId
+            WHERE x.N > @done AND x.N <= @done + @batch
+            OPTION (LOOP JOIN);
+            SET @done += @batch;
+        END;
 
-        INSERT dbo.SessionPeerWindows (WorkspaceId, SessionId, PeerId, FromSeq, ToSeq)
-        SELECT WorkspaceId, @clone, PeerId,
+        CREATE TABLE #members (N INT IDENTITY(1, 1) PRIMARY KEY, PeerId BIGINT NOT NULL);
+        INSERT #members (PeerId)
+        SELECT PeerId FROM dbo.SessionPeers WHERE WorkspaceId = @workspace AND SessionId = @source ORDER BY PeerId;
+
+        SELECT @done = 0, @count = COUNT(*) FROM #members;
+        WHILE @done < @count
+        BEGIN
+            INSERT dbo.SessionPeers (WorkspaceId, SessionId, PeerId, Configuration, JoinedAt, LeftAt, LegacyJoinedAt, LegacyLeftAt)
+            SELECT s.WorkspaceId, @clone, s.PeerId, s.Configuration, s.JoinedAt, s.LeftAt, s.LegacyJoinedAt, s.LegacyLeftAt
+            FROM #members AS x
+            JOIN dbo.SessionPeers AS s ON s.WorkspaceId = @workspace AND s.SessionId = @source AND s.PeerId = x.PeerId
+            WHERE x.N > @done AND x.N <= @done + @batch
+            OPTION (LOOP JOIN);
+            SET @done += @batch;
+        END;
+
+        CREATE TABLE #windows (N INT IDENTITY(1, 1) PRIMARY KEY, PeerId BIGINT NOT NULL, FromSeq BIGINT NOT NULL, ToSeq BIGINT NULL);
+        INSERT #windows (PeerId, FromSeq, ToSeq)
+        SELECT PeerId,
                CASE WHEN FromSeq > @through + 1 THEN @through + 1 ELSE FromSeq END,
                CASE WHEN ToSeq > @through + 1 THEN @through + 1 ELSE ToSeq END
         FROM dbo.SessionPeerWindows
-        WHERE WorkspaceId = @workspace AND SessionId = @source AND (ToSeq IS NULL OR FromSeq <= @through);
+        WHERE WorkspaceId = @workspace AND SessionId = @source AND (ToSeq IS NULL OR FromSeq <= @through)
+        ORDER BY PeerId, FromSeq;
 
-        DROP TABLE #ids;
+        SELECT @done = 0, @count = COUNT(*) FROM #windows;
+        WHILE @done < @count
+        BEGIN
+            INSERT dbo.SessionPeerWindows (WorkspaceId, SessionId, PeerId, FromSeq, ToSeq)
+            SELECT @workspace, @clone, PeerId, FromSeq, ToSeq FROM #windows WHERE N > @done AND N <= @done + @batch
+            OPTION (LOOP JOIN);
+            SET @done += @batch;
+        END;
+
+        DROP TABLE #ids, #chunks, #members, #windows;
         """;
 
     public async Task<SessionRecord?> GetAsync(string workspaceName, string name, CancellationToken ct)

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
@@ -46,7 +47,7 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
         // The synced vector came along; the pending chunk is still pending, and nothing was queued.
         var request = new MessageSearchRequest(workspace, new MessageSearchScope.Session(clone.Name), null);
         (await store.Search.VectorAsync(request, Vector(0), 10, null, Ct)).Select(hit => hit.Message.Content).ShouldBe(["one"]);
-        (await store.Embeddings.ListPendingAsync(1000, Ct))
+        (await store.Embeddings.ListPendingAsync(100_000, Ct))
             .Count(pending => pending.SourceId == copies[1].PublicId).ShouldBe(1);
         (await AcquireAsync(store, WorkTaskType.Representation)).ShouldBeNull();
 
@@ -188,6 +189,136 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
         }
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public async Task Clone_OfARandomHistory_ShowsTheSameAtEveryCut(int seed)
+    {
+        var random = new Random(seed);
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, source) = await NewSessionAsync(store);
+        string[] peers = ["a", "b", "c", "d"];
+        var said = new List<MessageRecord> { await SayAsync(store, workspace, source, "heron 0") };
+        for (var step = 0; step < 45; step++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(random.Next(0, 3)));
+            var peer = peers[random.Next(peers.Length)];
+            switch (random.Next(4))
+            {
+                case 0:
+                    await store.Sessions.AddPeersAsync(workspace, source, Members(peer), Ct);
+                    break;
+                case 1:
+                    if (await store.Sessions.IsActiveMemberAsync(workspace, source, peer, Ct))
+                    {
+                        await store.Sessions.RemovePeersAsync(workspace, source, [peer], Ct);
+                    }
+
+                    break;
+                case 2:
+                    said.Add(await SayAsync(store, workspace, source, $"heron {said.Count}"));
+                    break;
+                default:
+                    var text = $"heron {said.Count}";
+                    said.Add((await store.Messages.AppendAsync(
+                        workspace, source, new MessageAppend([Msg(peer, text)], Chunks: [[text]]), Ct)).Single());
+                    break;
+            }
+        }
+
+        var bySource = new Dictionary<string, List<string>>();
+        var active = new Dictionary<string, bool>();
+        foreach (var peer in peers)
+        {
+            bySource[peer] = await VisibleAsync(store, workspace, peer, source);
+            active[peer] = await store.Sessions.IsActiveMemberAsync(workspace, source, peer, Ct);
+        }
+
+        for (var cut = 0; cut < said.Count; cut += 1 + random.Next(4))
+        {
+            var clone = (await CloneAsync(store, workspace, source, said[cut].PublicId)).Name;
+            var kept = said.Take(cut + 1).Select(m => m.Content).ToHashSet();
+            await store.Messages.AppendAsync(
+                workspace, clone, new MessageAppend([Msg("bot", "heron new")], Chunks: [["heron new"]]), Ct);
+            foreach (var peer in peers)
+            {
+                var expected = bySource[peer].Where(kept.Contains).ToList();
+                if (active[peer])
+                {
+                    expected.Add("heron new");
+                }
+
+                (await VisibleAsync(store, workspace, peer, clone)).ShouldBe(expected, ignoreOrder: true, $"cut {cut} peer {peer}");
+                (await store.Sessions.IsActiveMemberAsync(workspace, clone, peer, Ct)).ShouldBe(active[peer]);
+            }
+
+            // A clone of a clone, and later membership changes in it, work as in any session.
+            var second = (await CloneAsync(store, workspace, clone)).Name;
+            await store.Sessions.AddPeersAsync(workspace, second, Members(peers), Ct);
+            await store.Sessions.RemovePeersAsync(workspace, second, peers, Ct);
+            foreach (var peer in peers)
+            {
+                (await VisibleAsync(store, workspace, peer, second))
+                    .ShouldBe(await VisibleAsync(store, workspace, peer, clone), ignoreOrder: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Clone_AmongAppendsMembershipChangesAndDeletions_NeverFails()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, source) = await NewSessionAsync(store);
+        await SayAsync(store, workspace, source, "one");
+        var failures = new ConcurrentBag<string>();
+
+        await Task.WhenAll(Enumerable.Range(0, 10).Select(worker => Task.Run(async () =>
+        {
+            var random = new Random(worker);
+            for (var i = 0; i < 30; i++)
+            {
+                var name = $"copy-{worker}-{i}";
+                var peer = $"p{random.Next(6)}";
+                try
+                {
+                    switch (random.Next(5))
+                    {
+                        case 0:
+                            var write = new SessionIdempotencyWrite(name, new string('a', 64), 201, s => s.Name, TimeSpan.FromHours(1));
+                            await store.Sessions.CloneAsync(workspace, new SessionClone(source, name, null, 5000) { Idempotency = write }, Ct);
+                            break;
+                        case 1:
+                            await store.Messages.AppendAsync(workspace, source, [Msg(peer, "x")], null, Ct);
+                            break;
+                        case 2:
+                            await store.Sessions.AddPeersAsync(workspace, source, Members(peer), Ct);
+                            break;
+                        case 3:
+                            await store.Sessions.CloneAsync(workspace, new SessionClone(source, name, null, 5000), Ct);
+                            await store.Deletion.BeginDeleteSessionAsync(workspace, name, Ct);
+                            break;
+                        default:
+                            await store.Sessions.RemovePeersAsync(workspace, source, [peer], Ct);
+                            break;
+                    }
+                }
+                catch (Exception ex) when (ex is ConflictException or NotFoundException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    failures.Add(ex.ToString());
+                }
+            }
+        })));
+
+        failures.ShouldBeEmpty();
+    }
+
     private static Task<SessionRecord> CloneAsync(IMemoryStore store, string workspace, string source, string? through = null) =>
         store.Sessions.CloneAsync(workspace, new SessionClone(source, Unique("clone"), through, 1000), Ct);
 
@@ -200,7 +331,7 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
 
     private static async Task<List<string>> VisibleAsync(IMemoryStore store, string workspace, string peer, string session) =>
         [.. (await store.Search.LexicalAsync(
-                new MessageSearchRequest(workspace, new MessageSearchScope.PeerPerspective(peer), null), ["heron"], 100, Ct))
+                new MessageSearchRequest(workspace, new MessageSearchScope.PeerPerspective(peer), null), ["heron"], 100_000, Ct))
             .Where(hit => hit.Message.SessionName == session)
             .Select(hit => hit.Message.Content)];
 }

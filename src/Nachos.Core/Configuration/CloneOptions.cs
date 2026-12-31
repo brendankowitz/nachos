@@ -4,8 +4,8 @@ namespace Nachos.Core.Configuration;
 public sealed class CloneOptions
 {
     /// <summary>
-    /// The most messages one clone may copy. The clone is one transaction, and appends to the source session wait for
-    /// it, so a higher limit makes that wait longer.
+    /// The most messages one clone may copy. The clone is one transaction, and appends and membership changes on the
+    /// source session wait for it, so a higher limit makes that wait longer.
     /// </summary>
     public int MaxMessages { get; set; } = 10_000;
 

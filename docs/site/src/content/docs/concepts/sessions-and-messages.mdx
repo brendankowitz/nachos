@@ -46,6 +46,7 @@ is `CloneSessionAsync`.
 
 A clone copies at most `Nachos:Clone:MaxMessages` messages (10,000 by default); a longer one is a
 `422`, and naming an earlier `message_id` makes it shorter. The copy is one transaction, and appends
-and membership changes on the source session wait for it. In a test on a local SQL Server container, an
-append waited up to about 3 seconds while a session of 10,000 messages with stored vectors was cloned;
-raising the limit lengthens that wait.
+and membership changes on the source session wait for it; writes to other sessions go on. In a test on
+a local SQL Server container, cloning 10,000 messages with 12,500 stored vectors took about 1.5
+seconds, an append to the source waited that long, and an append in another workspace took at most
+about 0.1 seconds. Raising the limit lengthens the wait on the source.
