@@ -328,9 +328,11 @@ write keeps the sources of the entries it leaves unchanged.
 
 ## Dream history
 
-### INV-31: What a dream deletes is hidden from every read at once, and its row is kept no longer than the dream history retention.
+### INV-31: What a dream deletes is hidden from every read at once, and its row is kept no longer than the dream history retention or, when that is longer, the tombstone retention.
 
 The retention is `Reconciler:DreamHistoryRetention`, 30 days by default. At `0` nothing is kept and no run keeps a card copy.
+No tombstone is purged before `Reconciler:TombstoneRetention` (24 hours by default) has passed, so with a shorter dream history
+retention, or `0`, that ordinary rule decides how long the hidden row stays.
 A run is pruned, with its marks, once it is older than the retention and none of its deletions is still kept. Nothing restores
 a kept row.
 
@@ -340,7 +342,7 @@ a kept row.
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `PruneRunsAsync`
   - `src/Nachos.Core/Worker/ReconcilerService.cs`: the purge and pruning steps
 - **Proved by**
-  - `test/Nachos.Testing/DreamHistoryContractTests.cs`: `WhatADreamDeletesIsRestorableForTheRetentionAndLosesItsEmbedding`, `ARestorableRowIsNotRead`, `ARestorableRowIsPurgedWhenItsWindowEnds`, `WithoutARetentionNothingIsRestorableAndTheRunKeepsNoCard`, `ARunIsPrunedWithItsMarksOnceItIsOldEnough`
+  - `test/Nachos.Testing/DreamHistoryContractTests.cs`: `WhatADreamDeletesIsRestorableForTheRetentionAndLosesItsEmbedding`, `ARestorableRowIsNotRead`, `ARestorableRowIsPurgedWhenItsWindowEnds`, `AShortWindowDoesNotPurgeBeforeTheTombstoneRetention`, `WithoutARetentionNothingIsRestorableAndTheRunKeepsNoCard`, `ARunIsPrunedWithItsMarksOnceItIsOldEnough`
 - **Providers:** Both.
 
 ### INV-32: A user's deletion ends the keeping of everything derived from what it deletes and of every kept conclusion of the same pair with the same text, and removes the card copies of the runs it touches.

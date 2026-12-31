@@ -75,7 +75,8 @@ CREATE NONCLUSTERED INDEX [IX_Conclusions_EmbeddingState_DeletedAt]
     ON [dbo].[Conclusions] ([EmbeddingState], [DeletedAt]);
 GO
 
--- Served the tombstone purge before tombstones could be kept; kept because an earlier build still uses it while both run.
+-- Served the tombstone purge before tombstones could be kept. No statement needs it any more; it stays so that the upgrade only
+-- adds to the schema. Older builds are stopped before the upgrade, so none relies on it.
 CREATE NONCLUSTERED INDEX [IX_Conclusions_DeletedAt]
     ON [dbo].[Conclusions] ([DeletedAt]);
 GO

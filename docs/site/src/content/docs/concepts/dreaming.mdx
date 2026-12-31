@@ -349,9 +349,11 @@ Deletion keeps dreamed conclusions honest.
   entries those are: each must be cited again with live conclusions or left out, without `removed`
   and outside both removal limits. Every other entry follows the ordinary rules, so it may stay
   as it is, and removing or changing it needs evidence.
-- **Entries your application wrote stay.** An entry written with `PUT .../card`, including one the
-  application read, reworded and sent back, has no recorded source, so a deletion does not remove
-  it. Your application must remove such text itself. Cards written before sources were recorded
+- **Entries your application added or changed stay.** An entry that is new in a `PUT .../card`, or
+  whose text it changed, including one the application read, reworded and sent back, has no recorded
+  source, so a deletion does not remove it. Your application must remove such text itself. An entry
+  that the `PUT` sent back with exactly the same text keeps its sources and is removed when it loses
+  its evidence. Cards written before sources were recorded
   count as written by the application. Supersession is followed, but only so far: if a dream
   replaced conclusion A with B and B is later deleted, the entries that rested on A have lost
   their evidence.
