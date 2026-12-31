@@ -505,23 +505,89 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
         (await OpenAsync(w)).ShouldBeEmpty();
     }
 
-    /// <summary>The card has moved on, but copies of earlier dreams still show the entry.</summary>
+    /// <summary>
+    /// The card has moved on, but copies of earlier dreams still show the entry. They go with the conclusion it rests on, which
+    /// falls and is not restorable, so the user's own deletion of it finds nothing left to do.
+    /// </summary>
     [Fact]
-    public async Task DeletingATombstoneOnlyACopyStillRestsOnRemovesTheCopies()
+    public async Task ADreamThatDeletesForGoodRemovesTheCopiesOfThePair()
     {
         var w = await ArrangeAsync();
         var (derived, other, kept) = await EntryOnDerivedAsync(w);
         await DreamAsync(w, Card((await CardAsync(w)).UpdatedAt, ("KEPT", kept)));
-        await DreamAsync(w, Finish() with { Tombstones = [Outdated(other, kept, "other")] });
         (await RunsAsync(w)).ShouldContain(run => run.Card.Before != null);
 
-        await w.Store.Conclusions.TombstoneAsync(w.Name, derived, Ct);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(other, kept, "other")] });
 
+        (await RowAsync(w, derived)).RestorableUntil.ShouldBeNull();
         await ShouldKeepNoCopyAsync(w);
-        (await OpenAsync(w)).ShouldHaveSingleItem();
-        await DrainAsync(w);
         await w.Store.Conclusions.TombstoneAsync(w.Name, derived, Ct);
         (await OpenAsync(w)).ShouldBeEmpty();
+    }
+
+    /// <summary>What a dream deletes for good can fall in another pair, whose copies go then.</summary>
+    [Fact]
+    public async Task ADreamThatDeletesForGoodRemovesTheCopiesOfEachPairItReaches()
+    {
+        var w = await ArrangeAsync();
+        var (old, kept) = (await TellAsync(w, "old"), await TellAsync(w, "kept"));
+        var carols = await TellAsync(w, "carol's", ConclusionLevel.Deductive, Carol, sources: [old]);
+        await CommitCarolsAsync(w, await BeginAsync(w, CarolsOmni(w)), Card(null, ("Y-TEXT", carols)));
+        (await CarolsRunAsync(w)).Card.After.ShouldNotBeNull();
+
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, kept, "old")], HistoryRetention = TimeSpan.Zero });
+
+        (await RowAsync(w, carols)).DeletedAt.ShouldNotBeNull();
+        (await CarolsRunAsync(w)).Card.ShouldBe(new DreamCardHistory(null, null, Start));
+    }
+
+    /// <summary>
+    /// The retention can be raised after a conclusion was deleted under a shorter one, so runs outlive it. The copies that cite it
+    /// go when it is purged, because no later deletion could find them by it; a copy that does not cite it stays.
+    /// </summary>
+    [Fact]
+    public async Task PurgingARowRemovesTheCopiesThatCiteIt()
+    {
+        var w = await ArrangeAsync();
+        var (old, kept) = (await TellAsync(w, "old"), await TellAsync(w, "kept", session: null));
+        await DreamAsync(w, Card(null, ("Y-TEXT", old)));
+        await DreamAsync(w, Card((await CardAsync(w)).UpdatedAt, ("KEPT", kept)));
+        await DreamAsync(w, Card((await CardAsync(w)).UpdatedAt, ("LATER", kept)));
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, kept, "old")], HistoryRetention = TimeSpan.FromDays(7) });
+        w.Clock.Advance(TimeSpan.FromDays(7) - TimeSpan.FromSeconds(1));
+        await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct);
+        (await KeepsACopyAsync()).ShouldBe([true, true, true], "the conclusion is still kept");
+        w.Clock.Advance(TimeSpan.FromSeconds(1));
+
+        await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct);
+
+        (await StoredIdsAsync(w)).ShouldNotContain(old);
+        await ShouldKeepNoCopyAsync(w);
+        (await KeepsACopyAsync()).ShouldBe([false, false, true]);
+
+        // Of the runs that changed the card, which the last one did not.
+        async Task<IEnumerable<bool>> KeepsACopyAsync() =>
+            (await RunsAsync(w)).Where(run => run.Card.AfterUpdatedAt is not null).Select(run => run.Card.After is not null);
+    }
+
+    /// <summary>The same for a conclusion that stops being restorable because one it derives from is purged.</summary>
+    [Fact]
+    public async Task PurgingARowRemovesTheCopiesThatCiteWhatDerivesFromIt()
+    {
+        var w = await ArrangeAsync();
+        var (old, kept) = (await TellAsync(w, "old"), await TellAsync(w, "kept", session: null));
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [old, kept]);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, kept, "old")], HistoryRetention = TimeSpan.FromDays(7) });
+        await DreamAsync(w, Card(null, ("Y-TEXT", derived)));
+        await DreamAsync(w, Card((await CardAsync(w)).UpdatedAt, ("KEPT", kept)) with { Tombstones = [Outdated(derived, kept, "derived")] });
+        (await RestorableAsync(w)).ShouldBe([old, derived], ignoreOrder: true);
+        (await RunsAsync(w)).ShouldContain(run => run.Card.After != null);
+        w.Clock.Advance(TimeSpan.FromDays(7));
+
+        await w.Store.Conclusions.PurgeTombstonesAsync(Day, Ct);
+
+        (await RestorableAsync(w)).ShouldBeEmpty();
+        await ShouldKeepNoCopyAsync(w);
     }
 
     /// <summary>
@@ -950,6 +1016,9 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
 
     private static Task<DreamCommitResult> CommitCarolsAsync(World w, WorkLease lease, DreamCommit commit) =>
         w.Store.Dreams.CommitAsync(lease, CarolsOmni(w), commit, Ct);
+
+    private static async Task<DreamRunRecord> CarolsRunAsync(World w) =>
+        (await w.Store.Dreams.ListRunsAsync(w.Name, Carol, Bob, new PageRequest(), Ct)).Items.ShouldHaveSingleItem();
 
     private static string RefreshKey(World w, string observer) => WorkUnitKeys.Dream(DreamType.CardRefresh, w.Name, observer, Bob);
 

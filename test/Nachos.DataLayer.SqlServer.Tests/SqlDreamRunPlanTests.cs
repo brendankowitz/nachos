@@ -124,7 +124,7 @@ public sealed class SqlDreamRunPlanTests(SqlServerFixture fixture, ITestOutputHe
     /// <summary>
     /// Every other retained tombstone derives from the next one, and the pair has <see cref="LiveConclusions"/> live ones. Among them, what the statements are after: a run <c>own</c> of the
     /// same pair that deleted <c>g1</c> and created <c>x1</c> and <c>x2</c>, which derive from it, as <c>f1</c> did, which fell with
-    /// it; two live conclusions <c>s1</c> and <c>s2</c>; two of a session; and another pair with three runs.
+    /// it; two live conclusions <c>s1</c> and <c>s2</c>; two of a session; and another pair with three runs, two of which keep a card copy.
     /// </summary>
     private static async Task SeedFewAsync(SqlTestDatabase database)
     {
@@ -177,6 +177,14 @@ public sealed class SqlDreamRunPlanTests(SqlServerFixture fixture, ITestOutputHe
             JOIN dbo.Conclusions AS d ON d.PublicId = v.Derived
             JOIN dbo.Conclusions AS s ON s.PublicId = v.Source;
             """);
+        await ExecuteAsync(
+            database.ConnectionString,
+            """
+            UPDATE dbo.DreamRuns SET CardAfterUpdatedAt = CompletedAt,
+                CardAfter = CASE PublicId WHEN N'other1' THEN N'{"entries":["A"],"entry_sources":{"A":["s1","s2"]}}'
+                                          ELSE N'{"entries":["B"],"entry_sources":{"B":["purged"]}}' END
+            WHERE PublicId IN (N'other1', N'other2');
+            """);
     }
 
     private static async Task<IReadOnlyList<Statement>> StatementsAsync(SqlTestDatabase database)
@@ -207,6 +215,7 @@ public sealed class SqlDreamRunPlanTests(SqlServerFixture fixture, ITestOutputHe
                     SqlParameters.Text("@own", "none"),
                 ]),
             new("the card copies a deletion clears", SqlDreamHistory.ForgetCardsSql, [Text("@ids", $"[{other}]"), Workspace()]),
+            new("the stale card copies a purge clears", SqlDreamHistory.ForgetStaleCardsSql, [Text("@ids", $"[{other}]"), Workspace()]),
             new("whether a card copy cites", SqlDreamHistory.CardsCiteSql,
                 [Workspace(), Collection(other), SqlParameters.Text("@cited", "\"g1\"")]),
 

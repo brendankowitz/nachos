@@ -347,13 +347,14 @@ a kept row.
 
 "Derived" means through any source, at any distance and in any pair of the workspace. It happens in the deletion's own
 transaction. A purge at the end of a row's keeping does the same for what derives from it, and a dream never starts to keep a row
-that derives from a deleted one.
+that derives from a deleted one. A run's card copy cites only conclusions that are live or kept: when a dream deletes one that may
+not be kept, the copies of its pair go, and the purge of a kept row removes the copies that cite it or a row it ended the keeping of.
 
 - **Enforced by**
-  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamHistory.cs`: `RevokeAsync`, `ForgetCardsAsync`
-  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/DreamHistory.cs`: `Revoke`, `ForgetCards`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamHistory.cs`: `RevokeAsync`, `KeepAsync`, `ForgetCardsAsync`, `ForgetStaleCardsSql`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/DreamHistory.cs`: `Revoke`, `Keep`, `ForgetCards`, `Purge`
 - **Proved by**
-  - `test/Nachos.Testing/DreamHistoryContractTests.cs`: `AUserDeletionRevokesEverythingDerivedFromItsRow`, `AUserDeletionRevokesTheSameTextOfItsPairAndWhatDerivesFromIt`, `PurgingARestorableRowRevokesWhatDerivesFromIt`, `ADreamCannotMakeRestorableWhatDerivesFromADeletedRow`, `AUserChangeRemovesTheCardCopiesOfEveryRunOfThePair`, `ADreamAndAUserDeletionAtTheSameTimeLeaveNothingRestorable`
+  - `test/Nachos.Testing/DreamHistoryContractTests.cs`: `AUserDeletionRevokesEverythingDerivedFromItsRow`, `AUserDeletionRevokesTheSameTextOfItsPairAndWhatDerivesFromIt`, `PurgingARestorableRowRevokesWhatDerivesFromIt`, `ADreamCannotMakeRestorableWhatDerivesFromADeletedRow`, `AUserChangeRemovesTheCardCopiesOfEveryRunOfThePair`, `ADreamThatDeletesForGoodRemovesTheCopiesOfThePair`, `ADreamThatDeletesForGoodRemovesTheCopiesOfEachPairItReaches`, `PurgingARowRemovesTheCopiesThatCiteIt`, `PurgingARowRemovesTheCopiesThatCiteWhatDerivesFromIt`, `ADreamAndAUserDeletionAtTheSameTimeLeaveNothingRestorable`
 - **Providers:** Both.
 - **Limit:** only the same text is matched. The same memory in other words stays kept until its retention ends.
 

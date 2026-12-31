@@ -12,6 +12,7 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// Which tombstones a dream leaves restorable (<c>RestorableUntil</c>), what ends that, and how the history is purged. The
 /// invariant: a restorable conclusion never derives, through any of its sources and transitively, from one that is purged or
 /// was deleted without being restorable. Nor does one keep the text of a conclusion of its pair that a user deleted after it.
+/// And every conclusion that a run's card copy cites is live or restorable: what ends that for one also removes the copy.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -84,7 +85,7 @@ internal static partial class SqlDreamHistory
         {WalkState}
         DECLARE @lineage {EmptyIds}
         DECLARE @barred {EmptyIds}
-        DECLARE @kept TABLE (Id bigint PRIMARY KEY, RestorableUntil datetimeoffset(7) NULL);
+        DECLARE @kept TABLE (Id bigint PRIMARY KEY, CollectionId bigint NOT NULL, RestorableUntil datetimeoffset(7) NULL);
         INSERT @lineage (Id, Round) SELECT Id, 0 FROM ({GivenIds}) AS s;
         {Walk("@lineage", from: "DerivedId", to: "SourceId")}
         INSERT @barred (Id, Round)
@@ -95,10 +96,10 @@ internal static partial class SqlDreamHistory
         UPDATE c SET Embedding = NULL, EmbeddingState = 0,
                      InternalMetadata = JSON_MODIFY(c.InternalMetadata, '$.{VectorSpace.ModelMetadataKey}', NULL),
                      RestorableUntil = CASE WHEN EXISTS (SELECT 1 FROM @barred AS b WHERE b.Id = c.Id) THEN NULL ELSE @until END
-        OUTPUT inserted.Id, inserted.RestorableUntil INTO @kept (Id, RestorableUntil)
+        OUTPUT inserted.Id, inserted.CollectionId, inserted.RestorableUntil INTO @kept (Id, CollectionId, RestorableUntil)
         FROM @lineage AS l JOIN dbo.Conclusions AS c WITH (INDEX(PK_Conclusions), FORCESEEK) ON c.Id = l.Id
         WHERE l.Round = 0 AND c.WorkspaceId = @workspace;
-        SELECT Id AS [Value] FROM @kept WHERE RestorableUntil IS NULL;
+        SELECT Id, CollectionId FROM @kept WHERE RestorableUntil IS NULL;
         """;
 
     /// <summary>The twins of the listed conclusions: the restorable ones of the same collection with the same text, at any level.</summary>
@@ -210,7 +211,7 @@ internal static partial class SqlDreamHistory
     {
         AllowLongStatements(db);
         var chosen = await db.Database
-            .SqlQueryRaw<ChosenRow>(
+            .SqlQueryRaw<ConclusionKey>(
                 SessionBatchSql,
                 SqlParameters.Int("@size", Math.Min(size, SqlConclusionStore.PurgeBatch)),
                 SqlParameters.Long("@workspace", workspaceId),
@@ -234,20 +235,27 @@ internal static partial class SqlDreamHistory
 
     /// <summary>
     /// Finishes the tombstones one dream commit made: each loses its embedding, and each that the invariant allows is
-    /// restorable until <paramref name="until"/> (null: none is). The caller holds <see cref="LockCommitAsync"/>.
+    /// restorable until <paramref name="until"/> (null: none is). When one is not, the runs of its pair, and of each pair where
+    /// something stops being restorable with it, lose their card copies. The caller holds <see cref="LockCommitAsync"/>.
     /// </summary>
     public static async Task KeepAsync(
         NachosDbContext db, long workspaceId, IReadOnlyCollection<long> tombstonedIds, DateTimeOffset? until, DateTimeOffset now, CancellationToken ct)
     {
         var closed = await db.Database
-            .SqlQueryRaw<long>(
+            .SqlQueryRaw<ConclusionKey>(
                 KeepSql,
                 IdsParameter(tombstonedIds),
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.OptionalTime("@until", until),
                 SqlParameters.Time("@now", now))
             .ToListAsync(ct);
-        await RevokeAsync(db, workspaceId, closed, ct);
+        if (closed.Count == 0)
+        {
+            return;
+        }
+
+        var revoked = await RevokeAsync(db, workspaceId, [.. closed.Select(row => row.Id)], ct);
+        await ForgetCardsAsync(db, workspaceId, [.. closed.Select(row => row.CollectionId).Union(revoked)], ct);
     }
 
     /// <summary>
@@ -280,6 +288,27 @@ internal static partial class SqlDreamHistory
             ForgetCardsSql,
             [IdsParameter(collectionIds), SqlParameters.Long("@workspace", workspaceId)],
             ct);
+
+    /// <summary>
+    /// Clears the card copies of those runs of the given collections that cite a conclusion neither live nor restorable: one
+    /// that is purged, or that stopped being restorable.
+    /// </summary>
+    internal const string ForgetStaleCardsSql = """
+        UPDATE r SET CardBefore = NULL, CardAfter = NULL
+        FROM OPENJSON(@ids) WITH (Id bigint '$') AS k
+        JOIN dbo.DreamRuns AS r WITH (FORCESEEK (IX_DreamRuns_Workspace_Collection_StartedAt (WorkspaceId, CollectionId)))
+          ON r.WorkspaceId = @workspace AND r.CollectionId = k.Id
+        WHERE EXISTS (
+            SELECT 1
+            FROM (VALUES (r.CardBefore), (r.CardAfter)) AS copy (Json)
+            CROSS APPLY OPENJSON(copy.Json, '$.entry_sources') AS entry
+            CROSS APPLY OPENJSON(entry.[value]) WITH (PublicId nvarchar(32) '$') AS cited
+            WHERE NOT EXISTS (
+                SELECT 1 FROM dbo.Conclusions AS c WITH (INDEX(UQ_Conclusions_PublicId), FORCESEEK)
+                WHERE c.PublicId = cited.PublicId COLLATE Latin1_General_100_BIN2_UTF8 AND c.WorkspaceId = @workspace
+                  AND (c.DeletedAt IS NULL OR c.RestorableUntil IS NOT NULL)))
+        OPTION (FORCE ORDER, LOOP JOIN)
+        """;
 
     /// <summary>1 when the pair's card, or a copy one of its runs keeps, holds <c>@cited</c>.</summary>
     internal const string CardsCiteSql = """
@@ -322,7 +351,7 @@ internal static partial class SqlDreamHistory
     /// <remarks>
     /// One transaction per collection and batch, under the support locks of all that derives from the batch: a purged row takes the links to its own
     /// sources with it, so what still derives from it is revoked first, or a later deletion of one of those sources could not
-    /// reach it any more. No user deleted these, so their twins are left. The list is a snapshot, so each row is locked and checked again first.
+    /// reach it any more. For the same reason the card copies that cite a purged or revoked row go too; the others stay. No user deleted these, so their twins are left. The list is a snapshot, so each row is locked and checked again first.
     /// <para>
     /// A collection whose locks are not to be had is tried once per call: its transaction is rolled back, the failure is
     /// logged, no later page lists it, and the next call tries it again. The other collections are purged all the same.
@@ -416,11 +445,15 @@ internal static partial class SqlDreamHistory
         var due = await db.Database
             .SqlQueryRaw<long>(LockExpiredSql, IdsParameter(ids), SqlParameters.Time("@cutoff", cutoff), SqlParameters.Time("@now", now))
             .ToListAsync(ct);
-        await RevokeAsync(db, workspaceId, due, ct);
+        var revoked = await RevokeAsync(db, workspaceId, due, ct);
         var purged = (await db.Database
                 .SqlQueryRaw<int>(DeleteExpiredSql, IdsParameter(due), SqlParameters.Time("@cutoff", cutoff), SqlParameters.Time("@now", now))
                 .ToListAsync(ct))
             .Single();
+        await db.Database.ExecuteSqlRawAsync(
+            ForgetStaleCardsSql,
+            [IdsParameter([.. revoked.Append(collectionId).Distinct()]), SqlParameters.Long("@workspace", workspaceId)],
+            ct);
         await transaction.CommitAsync(ct);
         return purged;
     }
@@ -542,7 +575,7 @@ internal static partial class SqlDreamHistory
     /// <summary>What one purge batch of a session may remove, and the twins whose window ends with it.</summary>
     internal sealed record SessionBatch(SqlParameter Chosen, IReadOnlyList<long> TwinIds);
 
-    private sealed record ChosenRow(long Id, long CollectionId);
+    private sealed record ConclusionKey(long Id, long CollectionId);
 
     private sealed record ExpiredRow(long Id, long WorkspaceId, long CollectionId);
 }

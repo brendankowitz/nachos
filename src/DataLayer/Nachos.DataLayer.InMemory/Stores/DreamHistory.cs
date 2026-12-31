@@ -1,3 +1,4 @@
+using Nachos.Abstractions.Domain;
 using Nachos.DataLayer.InMemory.Storage;
 
 namespace Nachos.DataLayer.InMemory.Stores;
@@ -5,14 +6,16 @@ namespace Nachos.DataLayer.InMemory.Stores;
 /// <summary>
 /// Which tombstones a dream leaves restorable, and what ends that. The invariant: a restorable conclusion never derives,
 /// through any of its sources and transitively, from one that is purged or was deleted without being restorable. Nor does one
-/// keep the text of a conclusion of its pair that a user deleted after it. The caller holds the workspace's gate, so every
+/// keep the text of a conclusion of its pair that a user deleted after it. And every conclusion that a run's card copy cites is
+/// live or restorable: what ends that for one also removes the copy. The caller holds the workspace's gate, so every
 /// method sees and leaves a consistent graph.
 /// </summary>
 internal static class DreamHistory
 {
     /// <summary>
     /// Finishes the tombstones one dream commit made: each loses its embedding, and each that the invariant allows is
-    /// restorable until <paramref name="until"/> (null: none is).
+    /// restorable until <paramref name="until"/> (null: none is). When one is not, the runs of its pair, and of each pair where
+    /// something stops being restorable with it, lose their card copies.
     /// </summary>
     public static void Keep(
         WorkspaceEntry workspace, IReadOnlyCollection<string> tombstonedIds, DateTimeOffset? until, DateTimeOffset now)
@@ -26,7 +29,10 @@ internal static class DreamHistory
             };
         }
 
-        Revoke(workspace, tombstonedIds.Where(barred.Contains));
+        var closed = tombstonedIds.Where(barred.Contains).ToList();
+        var pairs = Revoke(workspace, closed);
+        pairs.UnionWith(PairsOf(workspace, closed));
+        ForgetCards(workspace, pairs);
     }
 
     /// <summary>
@@ -68,6 +74,35 @@ internal static class DreamHistory
             workspace.DreamRuns[item] = run with { Record = run.Record with { Card = run.Record.Card.WithoutText() } };
         }
     }
+
+    /// <summary>
+    /// Purges <paramref name="ids"/>. A purged row takes the links to its own sources with it, so a later deletion of one of
+    /// those sources could not reach what derives from it, or a card copy that cites it: the first is revoked, and of the runs
+    /// the copies that cite a purged or revoked row are removed.
+    /// </summary>
+    public static void Purge(WorkspaceEntry workspace, IReadOnlyCollection<string> ids)
+    {
+        var pairs = Revoke(workspace, ids);
+        pairs.UnionWith(PairsOf(workspace, ids));
+        foreach (var id in ids)
+        {
+            workspace.Conclusions.Remove(id);
+        }
+
+        foreach (var (item, run) in workspace.DreamRuns
+                     .Where(r => pairs.Contains((r.Value.Record.ObserverName, r.Value.Record.ObservedName))
+                         && (IsStale(r.Value.Record.Card.Before) || IsStale(r.Value.Record.Card.After)))
+                     .ToList())
+        {
+            workspace.DreamRuns[item] = run with { Record = run.Record with { Card = run.Record.Card.WithoutText() } };
+        }
+
+        bool IsStale(DreamCardSnapshot? copy) => copy?.EntrySources.Values.SelectMany(sources => sources)
+            .Any(id => workspace.Conclusions.GetValueOrDefault(id) is not { } stored || (!stored.IsLive && stored.RestorableUntil is null)) == true;
+    }
+
+    private static IEnumerable<(string Observer, string Observed)> PairsOf(WorkspaceEntry workspace, IEnumerable<string> ids) =>
+        ids.Select(id => workspace.Conclusions[id].Record).Select(record => (record.ObserverName, record.ObservedName));
 
     /// <summary>Whether an entry of the pair's card, or of a copy one of its runs keeps, rests on <paramref name="id"/>.</summary>
     public static bool CardsCite(WorkspaceEntry workspace, (string Observer, string Observed) pair, string id)

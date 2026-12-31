@@ -370,14 +370,8 @@ internal sealed class InMemoryConclusionStore(InMemoryState state) : IConclusion
                             .Where(c => c.DeletedAt <= cutoff && !(c.RestorableUntil > now))
                             .Select(c => c.Record.PublicId)
                             .ToList();
-                        // A purged row takes the links to its own sources with it, so what derives from it is revoked first:
-                        // a later deletion of one of those sources could not reach it any more.
-                        DreamHistory.Revoke(workspace, due);
-                        foreach (var id in due)
-                        {
-                            workspace.Conclusions.Remove(id);
-                            purged++;
-                        }
+                        DreamHistory.Purge(workspace, due);
+                        purged += due.Count;
                     }
                 }
 

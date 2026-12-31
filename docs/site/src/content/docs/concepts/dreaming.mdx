@@ -299,8 +299,9 @@ API restores or shows a kept row.
 A run that changed the peer card keeps a copy of its entries and their sources from before its first
 change and after its latest. It keeps **no copy** when it covers a deletion, when an entry it
 found had lost its evidence, or when someone else wrote the card between two of its changes. The
-copies are also removed later, by a user's deletion that touches the pair, by `PUT .../card`, and
-when the card refresh of a deletion ends.
+copies are also removed later: by a user's deletion that touches the pair, by `PUT .../card`, when the
+card refresh of a deletion ends, when a dream deletes a conclusion of the pair that may not be kept,
+and, for the copies with an entry that rests on it, when a kept conclusion is purged.
 
 Runs are internal: no API route returns them. The reconciler deletes a run once
 `Reconciler:DreamHistoryRetention` has passed since it ended (or since it began, when it never
