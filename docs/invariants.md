@@ -328,7 +328,7 @@ write keeps the sources of the entries it leaves unchanged.
 
 ## Dream history
 
-### INV-29: What a dream deletes is hidden from every read at once, and its row is kept no longer than the dream history retention.
+### INV-31: What a dream deletes is hidden from every read at once, and its row is kept no longer than the dream history retention.
 
 The retention is `Reconciler:DreamHistoryRetention`, 30 days by default. At `0` nothing is kept and no run keeps a card copy.
 A run is pruned, with its marks, once it is older than the retention and none of its deletions is still kept. Nothing restores
@@ -343,7 +343,7 @@ a kept row.
   - `test/Nachos.Testing/DreamHistoryContractTests.cs`: `WhatADreamDeletesIsRestorableForTheRetentionAndLosesItsEmbedding`, `ARestorableRowIsNotRead`, `ARestorableRowIsPurgedWhenItsWindowEnds`, `WithoutARetentionNothingIsRestorableAndTheRunKeepsNoCard`, `ARunIsPrunedWithItsMarksOnceItIsOldEnough`
 - **Providers:** Both.
 
-### INV-30: A user's deletion ends the keeping of everything derived from what it deletes and of every kept conclusion of the same pair with the same text, and removes the card copies of the runs it touches.
+### INV-32: A user's deletion ends the keeping of everything derived from what it deletes and of every kept conclusion of the same pair with the same text, and removes the card copies of the runs it touches.
 
 "Derived" means through any source, at any distance and in any pair of the workspace. It happens in the deletion's own
 transaction. A purge at the end of a row's keeping does the same for what derives from it, and a dream never starts to keep a row
