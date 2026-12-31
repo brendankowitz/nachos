@@ -37,6 +37,21 @@ internal sealed partial class SqlScopeStore
             Settle + " AND t.WorkspaceId = @workspace", [SqlParameters.Long("@workspace", workspaceId)], ct);
     }
 
+    /// <summary><see cref="LockInIdOrderAsync"/> for the scopes that hold the session.</summary>
+    internal static async Task LockScopesOfSessionAsync(
+        NachosDbContext db, long workspaceId, long sessionId, CancellationToken ct)
+    {
+        var names = await db.Database
+            .SqlQueryRaw<string>(
+                "SELECT t.Name AS [Value] FROM dbo.ScopeSessions AS m JOIN dbo.Scopes AS t ON t.Id = m.ScopeId WHERE m.WorkspaceId = @workspace AND m.SessionId = @session AND m.RemovedAt IS NULL",
+                SqlParameters.Long("@workspace", workspaceId), SqlParameters.Long("@session", sessionId))
+            .ToListAsync(ct);
+        if (names.Count > 0)
+        {
+            await LockInIdOrderAsync(db, workspaceId, names, ct);
+        }
+    }
+
     /// <summary>
     /// Update-locks the rows of the named scopes, or of every scope of the workspace, one after another in <c>Id</c>
     /// order, inside the caller's transaction: every writer that locks several scopes takes them in this order. Each is

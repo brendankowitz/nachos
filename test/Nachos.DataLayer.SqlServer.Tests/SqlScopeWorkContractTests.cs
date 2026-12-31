@@ -106,6 +106,38 @@ public sealed class SqlScopeWorkContractTests(SqlServerFixture fixture) : ScopeW
         first.ShouldNotBe(commit, "the commit waits for the scope's row");
     }
 
+    // Held by name alone, which only a writer that finds the row by name waits for.
+    [Fact]
+    public async Task ADeletionOfASession_TakesItsScopesRowsAsACommitDoes()
+    {
+        var (store, _) = await NewStoreAsync();
+        var workspace = Unique("ws");
+        var session = Unique("sess");
+        await store.Workspaces.GetOrCreateAsync(workspace, null, null, Ct);
+        await store.Sessions.GetOrCreateAsync(workspace, session, null, null, null, Ct);
+        await store.Scopes.GetOrCreateAsync(workspace, "team", null, Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+
+        await using var holder = new SqlConnection(Database.ConnectionString);
+        await holder.OpenAsync();
+        await using var transaction = (SqlTransaction)await holder.BeginTransactionAsync();
+        await using var command = holder.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT t.Id FROM dbo.Scopes AS t WITH (UPDLOCK, ROWLOCK, INDEX(UQ_Scopes_Workspace_Name))
+            WHERE t.Name = 'team' AND t.WorkspaceId = (SELECT Id FROM dbo.Workspaces WHERE Name = @workspace)
+            """;
+        command.Parameters.AddWithValue("@workspace", workspace);
+        (await command.ExecuteScalarAsync()).ShouldNotBeNull();
+
+        var deletion = store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        var first = await Task.WhenAny(deletion, Task.Delay(TimeSpan.FromSeconds(3)));
+        await transaction.RollbackAsync();
+        await deletion;
+        first.ShouldNotBe(deletion, "the deletion waits for the scope's row");
+    }
+
     private async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
     {
         await using var connection = new SqlConnection(Database.ConnectionString);
