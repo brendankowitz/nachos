@@ -158,6 +158,57 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
     }
 
     [Fact]
+    public async Task ASessionBeingDeleted_ShowsNothingInTheScope_AtOnce()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        var kept = await NewSessionInAsync(store, workspace);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session, kept], Ct);
+        await store.Conclusions.InsertAsync(
+            workspace, [Fact(Observer, "alice", session, "leaving"), Fact(Observer, "alice", kept, "staying")], Ct);
+
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        var view = VisibilityPolicy.ForScope("team").Restrict(null);
+        (await store.Conclusions.ListAsync(workspace, view, ConclusionOrder.CreatedAt, new PageRequest(Size: 100), Ct)).Items
+            .Select(conclusion => conclusion.Content).ShouldBe(["staying"]);
+    }
+
+    [Fact]
+    public async Task ARemovalJob_LeavesTheScopeUnsettled_WhileAMemberIsBeingDeleted()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        var other = await NewSessionInAsync(store, workspace);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session, other], Ct);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [other], Ct);
+
+        (await RunAsync(store, WorkTaskType.ScopeRemoval)).ShouldBe(ScopeStep.Done);
+
+        var (removal, purged) = await ReadRevisionsAsync(store, workspace, "team");
+        purged.ShouldBeLessThan(removal);
+    }
+
+    [Fact]
+    public async Task ABackfillOfAnEndedMembership_CopiesNothingForTheNewOne()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        await store.Conclusions.InsertAsync(workspace, [Fact("alice", "alice", session, "mine")], Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        var stale = (await AcquireAsync(store, WorkTaskType.ScopeBackfill)).ShouldNotBeNull();
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+
+        (await store.Scopes.BackfillAsync(stale, 100, Ct)).ShouldBe(ScopeStep.Done);
+
+        (await ScopeFactsAsync(store, workspace)).ShouldBeEmpty();
+        (await store.Scopes.ListBackfillsAsync(workspace, "team", Ct)).ShouldHaveSingleItem()
+            .State.ShouldBe(ScopeBackfillState.Pending);
+    }
+
+    [Fact]
     public async Task NoDreamIsQueuedOrListedForAScope()
     {
         var (store, clock) = await NewStoreAsync();
