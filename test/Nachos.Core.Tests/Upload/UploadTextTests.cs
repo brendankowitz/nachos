@@ -45,6 +45,31 @@ public sealed class UploadTextTests
         UploadText.Decode(Nested(64), "application/json").Length.ShouldBe(128);
     }
 
+    [Theory]
+    [InlineData("notes.txt", "notes.txt")]
+    [InlineData("/home/a/notes.txt", "notes.txt")]
+    [InlineData(@"C:\Users\a\notes.txt", "notes.txt")]
+    [InlineData("no\r\n\ttes\u0085.txt", "notes.txt")]
+    [InlineData("folder/", "file")]
+    [InlineData("..", "file")]
+    [InlineData("", "file")]
+    public void StoredName_KeepsTheLastSegmentWithoutControlCharacters(string given, string stored) =>
+        UploadText.StoredName(given).ShouldBe(stored);
+
+    [Fact]
+    public void StoredName_IsAtMost255Characters_AndNeverCutsASurrogatePair()
+    {
+        UploadText.StoredName(new string('a', 300)).Length.ShouldBe(255);
+        UploadText.StoredName(new string('a', 254) + "😀").ShouldBe(new string('a', 254));
+    }
+
+    [Fact]
+    public void StoredType_IsTheMediaTypeWithoutParameters()
+    {
+        UploadText.StoredType("Text/Markdown; charset=utf-8; x=y").ShouldBe("text/markdown");
+        Refused(() => UploadText.Decode("text"u8, "text/" + new string('a', 251))).ShouldContain("too long");
+    }
+
     [Fact]
     public void Split_KeepsAShortTextWhole() => UploadText.Split(new string('a', 25_000)).ShouldHaveSingleItem();
 

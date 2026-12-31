@@ -33,6 +33,37 @@ public sealed class UploadEndpointTests : ApiTest
     }
 
     [Fact]
+    public async Task WhatIsRecordedAboutTheFileIsInNoAnswer()
+    {
+        await SeedSession();
+        var form = new MultipartFormDataContent { { new StringContent("alice"), "peer_id" } };
+        var file = new ByteArrayContent("a grey heron"u8.ToArray());
+        file.Headers.ContentType = MediaTypeHeaderValue.Parse("text/x-origin-marker");
+        form.Add(file, "file", "name-marker.txt");
+
+        var uploaded = await Send(form, key: "k");
+        var id = uploaded[0].GetProperty("id").GetString();
+
+        JsonElement[] answers =
+        [
+            uploaded,
+            await Post(M + "/list"),
+            await Send(HttpMethod.Get, $"{M}/{id}"),
+            await Post(S + "/search", """{"query":"heron"}"""),
+            await Send(HttpMethod.Get, S + "/context"),
+        ];
+        foreach (var answer in answers)
+        {
+            var text = answer.GetRawText();
+            text.ShouldContain("heron");
+            foreach (var recorded in new[] { "marker", "internal", "file_name", "content_type" })
+            {
+                text.ShouldNotContain(recorded);
+            }
+        }
+    }
+
+    [Fact]
     public async Task ARepeatWithTheSameKeyReplays_AndAnotherFileUnderItIsRefused()
     {
         await SeedSession();

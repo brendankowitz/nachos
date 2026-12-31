@@ -36,10 +36,11 @@ public sealed partial class NachosService
             throw new NachosValidationException($"A file must not exceed {MessageUpload.MaxFileBytes} bytes.");
         }
 
+        var fileName = UploadText.StoredName(upload.FileName);
         var fields = new JsonObject
         {
             ["peer_id"] = upload.PeerId,
-            ["file_name"] = upload.FileName,
+            ["file_name"] = fileName,
             ["content_type"] = upload.ContentType,
             ["metadata"] = upload.Metadata,
             ["configuration"] = upload.Configuration,
@@ -65,6 +66,7 @@ public sealed partial class NachosService
         }
 
         var parts = UploadText.Split(UploadText.Decode(upload.File.Span, upload.ContentType));
+        var contentType = UploadText.StoredType(upload.ContentType);
         var metadata = ParseField(upload.Metadata, "metadata");
         var configuration = ParseField(upload.Configuration, "configuration");
         var items = new JsonArray([.. parts.Select(part => (JsonNode)new JsonObject
@@ -83,8 +85,8 @@ public sealed partial class NachosService
         return await AppendMessagesAsync(workspaceId, sessionId, session, messages, hash, idempotencyKey,
             index => new JsonObject
             {
-                ["file_name"] = upload.FileName,
-                ["content_type"] = upload.ContentType,
+                ["file_name"] = fileName,
+                ["content_type"] = contentType,
                 ["part"] = index + 1,
                 ["parts"] = parts.Count,
             }, ct).ConfigureAwait(false);

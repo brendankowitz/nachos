@@ -18,6 +18,11 @@ internal static class UploadText
 
     private const int MaxJsonDepth = 64;
 
+    private const int MaxNameLength = 255;
+
+    // The longest a type and subtype may be (RFC 6838, 4.2).
+    private const int MaxTypeLength = 255;
+
     // The breaks a part prefers to end after, best first.
     private static readonly string[][] Breaks = [["\n\n"], ["\n"], [". ", "! ", "? "], [" ", "\t"]];
 
@@ -31,6 +36,11 @@ internal static class UploadText
         if (!System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(contentType, out var type) || type.MediaType is not { } media)
         {
             throw Refused("The file needs a content type: text/* or application/json.");
+        }
+
+        if (media.Length > MaxTypeLength)
+        {
+            throw Refused("The content type is too long.");
         }
 
         var json = media.Equals(MediaTypeNames.Application.Json, StringComparison.OrdinalIgnoreCase);
@@ -69,6 +79,38 @@ internal static class UploadText
         }
 
         return text;
+    }
+
+    /// <summary>The media type to record for an accepted file: lower case and without parameters.</summary>
+    public static string StoredType(string contentType) =>
+        System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType).MediaType!.ToLowerInvariant();
+
+    /// <summary>
+    /// The file name to record: the last path segment without control characters, at most 255 characters, and
+    /// <c>file</c> when nothing is left.
+    /// </summary>
+    public static string StoredName(string fileName)
+    {
+        ArgumentNullException.ThrowIfNull(fileName);
+        var segment = fileName[(fileName.AsSpan().LastIndexOfAny('/', '\\') + 1)..];
+        var name = new StringBuilder();
+        // Runes, so a cut never halves a character; a lone surrogate reads as the replacement character.
+        foreach (var rune in segment.EnumerateRunes())
+        {
+            if (Rune.IsControl(rune))
+            {
+                continue;
+            }
+
+            if (name.Length + rune.Utf16SequenceLength > MaxNameLength)
+            {
+                break;
+            }
+
+            name.Append(rune.ToString());
+        }
+
+        return name.ToString() is { Length: > 0 } kept && kept is not ("." or "..") ? kept : "file";
     }
 
     /// <summary>
