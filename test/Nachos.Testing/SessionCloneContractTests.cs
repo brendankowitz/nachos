@@ -62,7 +62,7 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
         var (store, _) = await NewStoreAsync();
         var (workspace, source) = await NewSessionAsync(store);
         await SayAsync(store, workspace, source, "heron before anyone");
-        await store.Sessions.AddPeersAsync(workspace, source, Members("stays", "leaves", "returns"), Ct);
+        await store.Sessions.AddPeersAsync(workspace, source, Members("stays", "leaves", "returns", "goes"), Ct);
         await SayAsync(store, workspace, source, "heron with all three");
         await store.Sessions.RemovePeersAsync(workspace, source, ["leaves", "returns"], Ct);
         await SayAsync(store, workspace, source, "heron while two are away");
@@ -70,10 +70,17 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
         var cut = await SayAsync(store, workspace, source, "heron last copied");
         await store.Sessions.AddPeersAsync(workspace, source, Members("late"), Ct);
         await SayAsync(store, workspace, source, "heron after the cut");
+        await store.Sessions.RemovePeersAsync(workspace, source, ["goes"], Ct);
+        for (var visit = 0; visit < 2; visit++)
+        {
+            await store.Sessions.AddPeersAsync(workspace, source, Members("visits"), Ct);
+            await SayAsync(store, workspace, source, "heron after the cut");
+            await store.Sessions.RemovePeersAsync(workspace, source, ["visits"], Ct);
+        }
 
         var clone = (await CloneAsync(store, workspace, source, cut.PublicId)).Name;
 
-        foreach (var peer in new[] { "stays", "leaves", "returns", "late" })
+        foreach (var peer in new[] { "stays", "leaves", "returns", "late", "goes", "visits" })
         {
             var inSource = await VisibleAsync(store, workspace, peer, source);
             var inClone = await VisibleAsync(store, workspace, peer, clone);
@@ -82,7 +89,7 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
 
         // Membership of the clone's future is the source's current one.
         await store.Messages.AppendAsync(workspace, clone, [Msg("bot", "heron new in the clone")], null, Ct);
-        foreach (var (peer, sees) in new[] { ("stays", true), ("leaves", false), ("returns", true), ("late", true) })
+        foreach (var (peer, sees) in new[] { ("stays", true), ("leaves", false), ("returns", true), ("late", true), ("goes", false), ("visits", false) })
         {
             (await VisibleAsync(store, workspace, peer, clone)).Contains("heron new in the clone").ShouldBe(sees, peer);
         }
