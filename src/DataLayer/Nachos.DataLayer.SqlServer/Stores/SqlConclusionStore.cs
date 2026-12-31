@@ -582,10 +582,11 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// <summary>What derives from <c>@frontier</c> and was tombstoned at <c>@now</c>.</summary>
     internal const string FallenSql = """
         SELECT DISTINCT d.Id, d.CollectionId
-        FROM dbo.ConclusionSources AS cs
-        JOIN OPENJSON(@frontier) WITH (Id bigint '$') AS f ON f.Id = cs.SourceId
-        JOIN dbo.Conclusions AS d ON d.Id = cs.DerivedId
+        FROM OPENJSON(@frontier) WITH (Id bigint '$') AS f
+        JOIN dbo.ConclusionSources AS cs WITH (FORCESEEK) ON cs.SourceId = f.Id
+        JOIN dbo.Conclusions AS d WITH (FORCESEEK) ON d.Id = cs.DerivedId
         WHERE d.WorkspaceId = @workspace AND d.DeletedAt = @now
+        OPTION (FORCE ORDER, LOOP JOIN)
         """;
 
     /// <summary>The collections of the rows the cascade from <paramref name="goneIds"/> tombstoned at <paramref name="now"/>.</summary>

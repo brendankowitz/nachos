@@ -262,8 +262,10 @@ internal static class SqlDreamHistory
     internal const string ForgetCardsSql = """
         UPDATE r SET CardBefore = NULL, CardAfter = NULL
         FROM OPENJSON(@ids) WITH (Id bigint '$') AS k
-        JOIN dbo.DreamRuns AS r WITH (FORCESEEK) ON r.WorkspaceId = @workspace AND r.CollectionId = k.Id
+        JOIN dbo.DreamRuns AS r WITH (FORCESEEK (IX_DreamRuns_Workspace_Collection_StartedAt (WorkspaceId, CollectionId)))
+          ON r.WorkspaceId = @workspace AND r.CollectionId = k.Id
         WHERE r.CardBefore IS NOT NULL OR r.CardAfter IS NOT NULL
+        OPTION (FORCE ORDER, LOOP JOIN)
         """;
 
     /// <summary>Removes the card copies of every run of the collections.</summary>
