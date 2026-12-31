@@ -238,7 +238,7 @@ internal sealed partial class SqlScopeStore(SqlStoreRuntime runtime) : IScopeSto
                 SqlParameters.Long("@scope", scope.Id))
             .ToListAsync(ct);
         var failed = rows.Any(row => row.State == (byte)ScopeBackfillState.Pending)
-            ? await DeadLetteredBackfillsAsync(db, workspaceId, ct)
+            ? await DeadLetteredBackfillsAsync(db, workspaceId, name, ct)
             : [];
         return
         [

@@ -17,15 +17,16 @@ internal sealed partial class SqlScopeStore
     /// <summary>
     /// Records that a scope has no removal outstanding, once no ended membership is still to be purged and no member is
     /// being deleted. A statement of its own, run with the scope rows already update-locked, so that it sees every
-    /// removal that committed before the locks were granted.
+    /// removal that committed before the locks were granted. The caller appends which rows: two statements, so that
+    /// settling one scope never locks another's row.
     /// </summary>
     private const string Settle = """
         UPDATE t SET PurgedRevision = t.RemovalRevision
         FROM dbo.Scopes AS t
-        WHERE t.WorkspaceId = @workspace AND (@scope IS NULL OR t.Id = @scope) AND t.PurgedRevision < t.RemovalRevision
+        WHERE t.PurgedRevision < t.RemovalRevision
           AND NOT EXISTS (
               SELECT 1 FROM dbo.ScopeSessions AS m JOIN dbo.Sessions AS s ON s.Id = m.SessionId
-              WHERE m.ScopeId = t.Id AND ((m.RemovedAt IS NOT NULL AND m.BackfillState <> 1) OR s.LifecycleState = 2));
+              WHERE m.ScopeId = t.Id AND ((m.RemovedAt IS NOT NULL AND m.BackfillState <> 1) OR s.LifecycleState = 2))
         """;
 
     /// <summary>Settles every scope of the workspace, inside the caller's transaction.</summary>
@@ -36,14 +37,12 @@ internal sealed partial class SqlScopeStore
                 "SELECT t.Id AS [Value] FROM dbo.Scopes AS t WITH (UPDLOCK, ROWLOCK) WHERE t.WorkspaceId = @workspace",
                 SqlParameters.Long("@workspace", workspaceId))
             .ToListAsync(ct);
-        await SettleAsync(db, workspaceId, scopeId: null, ct);
+        await db.Database.ExecuteSqlRawAsync(
+            Settle + " AND t.WorkspaceId = @workspace", [SqlParameters.Long("@workspace", workspaceId)], ct);
     }
 
-    private static Task<int> SettleAsync(NachosDbContext db, long workspaceId, long? scopeId, CancellationToken ct) =>
-        db.Database.ExecuteSqlRawAsync(
-            Settle,
-            [SqlParameters.Long("@workspace", workspaceId), SqlParameters.OptionalLong("@scope", scopeId)],
-            ct);
+    private static Task<int> SettleOneAsync(NachosDbContext db, long scopeId, CancellationToken ct) =>
+        db.Database.ExecuteSqlRawAsync(Settle + " AND t.Id = @scope", [SqlParameters.Long("@scope", scopeId)], ct);
 
     public Task<ScopeStep> BackfillAsync(WorkLease lease, int batchSize, CancellationToken ct) =>
         StepAsync(lease, batchSize, removes: false, ct);
@@ -113,7 +112,7 @@ internal sealed partial class SqlScopeStore
 
         if (scope is not null)
         {
-            await SettleAsync(db, session.WorkspaceId, scope.Id, ct);
+            await SettleOneAsync(db, scope.Id, ct);
         }
 
         await SqlWorkQueue.CompleteItemsAsync(db, lease, now, error: null, ct);
@@ -256,10 +255,11 @@ internal sealed partial class SqlScopeStore
     }
 
     private static async Task<HashSet<(string WorkUnitKey, int Generation)>> DeadLetteredBackfillsAsync(
-        NachosDbContext db, long workspaceId, CancellationToken ct) =>
+        NachosDbContext db, long workspaceId, string scopeName, CancellationToken ct) =>
         (await db.Database
             .SqlQueryRaw<DeadRow>(
-                "SELECT WorkUnitKey, CAST(JSON_VALUE(Payload, '$.generation') AS int) AS Generation FROM dbo.WorkItems WHERE WorkspaceId = @workspace AND TaskType = @type AND Status = 3",
+                "SELECT WorkUnitKey, CAST(JSON_VALUE(Payload, '$.generation') AS int) AS Generation FROM dbo.WorkItems WHERE WorkspaceId = @workspace AND TaskType = @type AND Status = 3 AND JSON_VALUE(Payload, '$.scope') COLLATE Latin1_General_100_BIN2_UTF8 = @scope",
+                SqlParameters.Text("@scope", scopeName),
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Byte("@type", (byte)WorkTaskType.ScopeBackfill))
             .ToListAsync(ct))

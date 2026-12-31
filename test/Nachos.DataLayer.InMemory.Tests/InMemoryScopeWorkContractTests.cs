@@ -18,6 +18,12 @@ public sealed class InMemoryScopeWorkContractTests : ScopeWorkContractTests
         return Task.FromResult((entry.RemovalRevision, entry.PurgedRevision));
     }
 
+    protected override Task RetargetOpenDreamItemsAsync(IMemoryStore store, string observer)
+    {
+        ((InMemoryMemoryStore)store).RetargetOpenDreamItems(observer);
+        return Task.CompletedTask;
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_state")]
     private static extern ref InMemoryState State(InMemoryMemoryStore store);
 }

@@ -11,7 +11,8 @@ public interface IDreamStore
     /// <summary>
     /// Enqueues the request, promotes the unit's unstarted item to it, or does nothing, by the dedupe rules (D5, D29), in
     /// one transaction behind the deletion write barrier. A request whose observer is a scope's does nothing: no dream
-    /// runs over a scope, so <see cref="ListCandidatesAsync"/> lists none of its collections either.
+    /// runs over a scope, so <see cref="ListCandidatesAsync"/> lists none of its collections either, and
+    /// <see cref="BeginAsync"/> and <see cref="CommitAsync"/> end an item of one as cancelled, writing no memory.
     /// </summary>
     /// <exception cref="NotFoundException">The workspace or the named session does not exist.</exception>
     /// <exception cref="ConflictException">The workspace or the named session is being deleted.</exception>

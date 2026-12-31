@@ -119,6 +119,95 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         (await AcquireAsync(store, WorkTaskType.Dream)).ShouldBeNull();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ADreamItemOfAScope_EndsAtBeginOrCommit_AndWritesNothing(bool atCommit)
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        await store.Conclusions.InsertAsync(workspace, [Fact("alice", "alice", session, "own")], Ct);
+        var request = new DreamRequest(workspace, DreamType.Omni, "alice", "alice", false, null, DreamTrigger.Manual);
+        await store.Dreams.ScheduleAsync(request, clock.GetUtcNow(), Ct);
+        var lease = (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull();
+        var thresholds = new DreamGateThresholds(1, TimeSpan.Zero, TimeSpan.Zero);
+        if (atCommit)
+        {
+            (await store.Dreams.BeginAsync(lease, thresholds, Ct)).Ended.ShouldBeNull();
+        }
+
+        await RetargetOpenDreamItemsAsync(store, Observer);
+
+        if (atCommit)
+        {
+            var commit = new DreamCommit(
+                [new NewConclusion("alice", "alice", null, ConclusionLevel.Deductive, "dreamed", null, [], null)],
+                [], null, null, DreamPhase.Deduction, [], Complete: true);
+            var result = await store.Dreams.CommitAsync(lease, request, commit, Ct);
+            (result.Discarded, result.Created, result.Terminal).ShouldBe((true, 0, DreamOutcome.Cancelled));
+        }
+        else
+        {
+            var begun = await store.Dreams.BeginAsync(lease, thresholds, Ct);
+            (begun.Snapshot, begun.Ended).ShouldBe((null, DreamOutcome.Cancelled));
+        }
+
+        (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: 100), Ct)).Items
+            .ShouldNotContain(conclusion => conclusion.Content == "dreamed");
+    }
+
+    [Fact]
+    public async Task ASessionBeingDeleted_ShowsNothingInTheScope_AtOnce()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        var kept = await NewSessionInAsync(store, workspace);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session, kept], Ct);
+        await store.Conclusions.InsertAsync(
+            workspace, [Fact(Observer, "alice", session, "leaving"), Fact(Observer, "alice", kept, "staying")], Ct);
+
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+
+        var view = VisibilityPolicy.ForScope("team").Restrict(null);
+        (await store.Conclusions.ListAsync(workspace, view, ConclusionOrder.CreatedAt, new PageRequest(Size: 100), Ct)).Items
+            .Select(conclusion => conclusion.Content).ShouldBe(["staying"]);
+    }
+
+    [Fact]
+    public async Task ARemovalJob_LeavesTheScopeUnsettled_WhileAMemberIsBeingDeleted()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        var other = await NewSessionInAsync(store, workspace);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session, other], Ct);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, session, Ct);
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [other], Ct);
+
+        (await RunAsync(store, WorkTaskType.ScopeRemoval)).ShouldBe(ScopeStep.Done);
+
+        var (removal, purged) = await ReadRevisionsAsync(store, workspace, "team");
+        purged.ShouldBeLessThan(removal);
+    }
+
+    [Fact]
+    public async Task ABackfillOfAnEndedMembership_CopiesNothingForTheNewOne()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        await store.Conclusions.InsertAsync(workspace, [Fact("alice", "alice", session, "mine")], Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        var stale = (await AcquireAsync(store, WorkTaskType.ScopeBackfill)).ShouldNotBeNull();
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+
+        (await store.Scopes.BackfillAsync(stale, 100, Ct)).ShouldBe(ScopeStep.Done);
+
+        (await ScopeFactsAsync(store, workspace)).ShouldBeEmpty();
+        (await store.Scopes.ListBackfillsAsync(workspace, "team", Ct)).ShouldHaveSingleItem()
+            .State.ShouldBe(ScopeBackfillState.Pending);
+    }
+
     [Fact]
     public async Task NoDreamIsQueuedOrListedForAScope()
     {
@@ -126,15 +215,27 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         var (workspace, session) = await SeedAsync(store);
         var kept = await NewSessionInAsync(store, workspace);
         await store.Scopes.AddSessionsAsync(workspace, "team", [session, kept], Ct);
-        // The scope's collection first, so it would head the scan's page.
+        // A collection to start the scan after, then the scope's, so that it would head the next page.
+        await store.Peers.GetOrCreateAsync(workspace, "zed", null, null, Ct);
+        await store.Conclusions.InsertAsync(workspace, [Fact("zed", "alice", session, "first")], Ct);
         var scoped = await store.Conclusions.InsertAsync(
             workspace, [Fact(Observer, "alice", session, "scoped"), Fact(Observer, "alice", kept, "scoped kept")], Ct);
         var mine = await store.Conclusions.InsertAsync(
             workspace, [Fact("alice", "alice", session, "own"), Fact("alice", "alice", kept, "own kept")], Ct);
 
-        var listed = (await store.Dreams.ListCandidatesAsync(0, 0, 100, Ct)).Items;
-        listed.ShouldHaveSingleItem().ObserverName.ShouldBe("alice");
-        (await store.Dreams.ListCandidatesAsync(0, 0, 1, Ct)).Items.ShouldHaveSingleItem().ObserverName.ShouldBe("alice");
+        // The scan covers every workspace, so only this one's candidates are asserted.
+        var listed = new List<DreamCandidate>();
+        for (long? after = 0; after is { } from;)
+        {
+            var page = await store.Dreams.ListCandidatesAsync(0, from, 100, Ct);
+            listed.AddRange(page.Items.Where(candidate => candidate.WorkspaceName == workspace));
+            after = page.NextAfter;
+        }
+
+        listed.Select(candidate => candidate.ObserverName).ShouldBe(["zed", "alice"]);
+        var next = (await store.Dreams.ListCandidatesAsync(0, await CursorAtAsync(store, workspace, "zed"), 1, Ct)).Items;
+        var only = next.ShouldHaveSingleItem();
+        (only.WorkspaceName, only.ObserverName).ShouldBe((workspace, "alice"));
 
         var outstanding = await store.WorkQueue.CountOutstandingAsync(workspace, Ct);
         foreach (var (type, trigger) in new[]
@@ -429,6 +530,9 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         listed.Select(backfill => backfill.SessionName).ShouldBe(listed.Select(b => b.SessionName).Order(StringComparer.Ordinal));
     }
 
+    /// <summary>Makes every open dream item name <paramref name="observer"/> in its stored payload.</summary>
+    protected abstract Task RetargetOpenDreamItemsAsync(IMemoryStore store, string observer);
+
     /// <summary>The scope's count of removals, and the last whose copies are gone: what no read of the store returns yet.</summary>
     protected abstract Task<(long RemovalRevision, long PurgedRevision)> ReadRevisionsAsync(
         IMemoryStore store, string workspace, string scope);
@@ -482,6 +586,29 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         }
 
         return step;
+    }
+
+    /// <summary>The scan's cursor just past the workspace's candidate of <paramref name="observer"/>.</summary>
+    private static async Task<long> CursorAtAsync(IMemoryStore store, string workspace, string observer)
+    {
+        bool Found(DreamCandidate candidate) => candidate.WorkspaceName == workspace && candidate.ObserverName == observer;
+        long after = 0;
+        foreach (var size in new[] { 100, 1 })
+        {
+            while (true)
+            {
+                var page = await store.Dreams.ListCandidatesAsync(0, after, size, Ct);
+                if (page.Items.Any(Found))
+                {
+                    after = size == 1 ? page.NextAfter.ShouldNotBeNull() : after;
+                    break;
+                }
+
+                after = page.NextAfter.ShouldNotBeNull();
+            }
+        }
+
+        return after;
     }
 
     private static async Task<IReadOnlyList<string>> ScopeFactsAsync(IMemoryStore store, string workspace) =>

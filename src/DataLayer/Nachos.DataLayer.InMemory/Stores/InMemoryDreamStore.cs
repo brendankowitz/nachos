@@ -108,6 +108,12 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                             return new DreamBegin(request, Snapshot: null, DreamOutcome.Deleted);
                         }
 
+                        if (ScopeRecord.IsObserverName(request.ObserverName))
+                        {
+                            state.Queue.CompleteWithError(lease, DreamOutcomes.CancelledScope, now);
+                            return new DreamBegin(request, Snapshot: null, DreamOutcome.Cancelled);
+                        }
+
                         var started = DreamPayload.IsStarted(item.Payload);
                         if (!started && request.Trigger == DreamTrigger.Idle && FailedGate(workspace, item, request, thresholds, now) is { } error)
                         {
@@ -166,6 +172,12 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                         {
                             state.Queue.CompleteWithError(lease, DreamOutcomes.ResourceDeleted, now);
                             return new DreamCommitResult(false, 0, 0, 0, Discarded: true, Card: null, DreamOutcome.Deleted);
+                        }
+
+                        if (ScopeRecord.IsObserverName(DreamPayload.RequestOf(workspace.Name, item.Payload).ObserverName))
+                        {
+                            state.Queue.CompleteWithError(lease, DreamOutcomes.CancelledScope, now);
+                            return new DreamCommitResult(false, 0, 0, 0, Discarded: true, Card: null, DreamOutcome.Cancelled);
                         }
 
                         return Apply(workspace, item, lease, request, owned, now);
