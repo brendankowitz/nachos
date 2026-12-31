@@ -119,6 +119,44 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         (await AcquireAsync(store, WorkTaskType.Dream)).ShouldBeNull();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ADreamItemOfAScope_EndsAtBeginOrCommit_AndWritesNothing(bool atCommit)
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct);
+        await store.Conclusions.InsertAsync(workspace, [Fact("alice", "alice", session, "own")], Ct);
+        var request = new DreamRequest(workspace, DreamType.Omni, "alice", "alice", false, null, DreamTrigger.Manual);
+        await store.Dreams.ScheduleAsync(request, clock.GetUtcNow(), Ct);
+        var lease = (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull();
+        var thresholds = new DreamGateThresholds(1, TimeSpan.Zero, TimeSpan.Zero);
+        if (atCommit)
+        {
+            (await store.Dreams.BeginAsync(lease, thresholds, Ct)).Ended.ShouldBeNull();
+        }
+
+        await RetargetOpenDreamItemsAsync(store, Observer);
+
+        if (atCommit)
+        {
+            var commit = new DreamCommit(
+                [new NewConclusion("alice", "alice", null, ConclusionLevel.Deductive, "dreamed", null, [], null)],
+                [], null, null, DreamPhase.Deduction, [], Complete: true);
+            var result = await store.Dreams.CommitAsync(lease, request, commit, Ct);
+            (result.Discarded, result.Created, result.Terminal).ShouldBe((true, 0, DreamOutcome.Cancelled));
+        }
+        else
+        {
+            var begun = await store.Dreams.BeginAsync(lease, thresholds, Ct);
+            (begun.Snapshot, begun.Ended).ShouldBe((null, DreamOutcome.Cancelled));
+        }
+
+        (await store.Conclusions.ListAsync(workspace, null, ConclusionOrder.CreatedAt, new PageRequest(Size: 100), Ct)).Items
+            .ShouldNotContain(conclusion => conclusion.Content == "dreamed");
+    }
+
     [Fact]
     public async Task NoDreamIsQueuedOrListedForAScope()
     {
@@ -430,6 +468,9 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
     }
 
     /// <summary>The scope's count of removals, and the last whose copies are gone: what no read of the store returns yet.</summary>
+    /// <summary>Makes every open dream item name <paramref name="observer"/> in its stored payload.</summary>
+    protected abstract Task RetargetOpenDreamItemsAsync(IMemoryStore store, string observer);
+
     protected abstract Task<(long RemovalRevision, long PurgedRevision)> ReadRevisionsAsync(
         IMemoryStore store, string workspace, string scope);
 

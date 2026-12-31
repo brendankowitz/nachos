@@ -140,6 +140,12 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             return new DreamBegin(request, Snapshot: null, DreamOutcome.Deleted);
         }
 
+        if (ScopeRecord.IsObserverName(request.ObserverName))
+        {
+            await CompleteAsync(db, transaction, lease, item.Id, payload: null, DreamOutcomes.CancelledScope, now, ct);
+            return new DreamBegin(request, Snapshot: null, DreamOutcome.Cancelled);
+        }
+
         var peers = await FindPeersAsync(db, workspaceId, request, ct);
         var started = DreamPayload.IsStarted(payload);
         if (!started && request.Trigger == DreamTrigger.Idle
@@ -205,6 +211,12 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
 
         var payload = SqlJson.FromStorage(item.Payload);
+        if (ScopeRecord.IsObserverName(DreamPayload.RequestOf(workspaceName, payload).ObserverName))
+        {
+            await CompleteAsync(db, transaction, lease, item.Id, payload: null, DreamOutcomes.CancelledScope, now, ct);
+            return new DreamCommitResult(false, 0, 0, 0, Discarded: true, Card: null, DreamOutcome.Cancelled);
+        }
+
         var (observer, observed) = RequirePeers(await FindPeersAsync(db, workspaceId, request, ct), request);
         var collectionId = await EnsureCollectionAsync(db, workspaceId, observer, observed, now, ct);
         var collection = await LockCollectionAsync(db, collectionId, ct);

@@ -1,7 +1,9 @@
 using Microsoft.Data.SqlClient;
+using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Stores;
 using Nachos.Testing;
 using Shouldly;
+using Xunit;
 
 namespace Nachos.DataLayer.SqlServer.Tests;
 
@@ -24,6 +26,26 @@ public sealed class SqlScopeWorkContractTests(SqlServerFixture fixture) : ScopeW
     protected override IMemoryStore CreateStore(TimeProvider clock) => Database.CreateStore(clock);
 
     protected override Task ResetQueueAsync(IMemoryStore store) => Database.ResetQueueAsync();
+
+    protected override Task RetargetOpenDreamItemsAsync(IMemoryStore store, string observer) =>
+        ExecuteAsync(
+            "UPDATE dbo.WorkItems SET Payload = JSON_MODIFY(Payload, '$.observer', @value) WHERE TaskType = @type AND Status IN (0, 1)",
+            ("@value", observer),
+            ("@type", (byte)WorkTaskType.Dream));
+
+    private async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = new SqlConnection(Database.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
+        await command.ExecuteNonQueryAsync();
+    }
 
     protected override async Task<(long RemovalRevision, long PurgedRevision)> ReadRevisionsAsync(
         IMemoryStore store, string workspace, string scope)

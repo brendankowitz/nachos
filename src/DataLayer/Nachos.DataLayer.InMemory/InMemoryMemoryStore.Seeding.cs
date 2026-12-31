@@ -156,6 +156,22 @@ public sealed partial class InMemoryMemoryStore
         }
     }
 
+    /// <summary>
+    /// Makes every open dream item name <paramref name="observerName"/> in its payload, for tests of an item that no
+    /// producer queues.
+    /// </summary>
+    internal void RetargetOpenDreamItems(string observerName)
+    {
+        RejectSerializeResponseReentry();
+        lock (_state.Queue.Gate)
+        {
+            foreach (var item in _state.Queue.DreamItems().Where(item => item.IsOpen))
+            {
+                item.Payload["observer"] = observerName;
+            }
+        }
+    }
+
     /// <summary>A stored dream item: its unit, payload JSON text, status code, error, availability and session.</summary>
     internal sealed record DreamItemRow(
         string WorkUnitKey, string Payload, int Status, string? Error, DateTimeOffset AvailableAt, string? SessionName);
