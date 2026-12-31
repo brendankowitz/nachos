@@ -602,8 +602,10 @@ a scope's. The idle scan leaves those collections out before it takes a page. An
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `ListCandidatesAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `ListCandidatesAsync`
   - `src/Nachos.Core/Dreaming/DreamHandler.cs`: `DreamHandler`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `BeginAsync`, `CommitAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `BeginAsync`, `CommitAsync`
 - **Proved by**
-  - `test/Nachos.Testing/ScopeWorkContractTests.cs`: `NoDreamIsQueuedOrListedForAScope`, `AfterARemoval_TheScopeShowsNothingOfTheSession_AndNothingDerivedAndNoCard`
+  - `test/Nachos.Testing/ScopeWorkContractTests.cs`: `ADreamItemOfAScope_EndsAtBeginOrCommit_AndWritesNothing`, `NoDreamIsQueuedOrListedForAScope`, `AfterARemoval_TheScopeShowsNothingOfTheSession_AndNothingDerivedAndNoCard`
   - `test/Nachos.Core.Tests/Dreaming/DreamHandlerTests.cs`: `ADreamOfAScopeThatExistsAnyway_EndsWithoutAModelCall`
 - **Providers:** Both for the queue. In-memory for the handler.
 
