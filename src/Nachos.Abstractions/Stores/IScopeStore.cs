@@ -86,7 +86,7 @@ public interface IScopeStore
     /// <summary>
     /// One step of the removal <paramref name="lease"/> holds, in one transaction: tombstones up to
     /// <paramref name="batchSize"/> of the scope's conclusions from the session, and every conclusion of the scope derived
-    /// from one of them, and queues the card refreshes. It does nothing for a session that has joined again.
+    /// from one of them. No card refresh is queued for a scope. It does nothing for a session that has joined again.
     /// </summary>
     /// <exception cref="LeaseLostException">The lease is no longer held; nothing was written.</exception>
     Task<ScopeStep> PurgeRemovedAsync(WorkLease lease, int batchSize, CancellationToken ct);

@@ -904,7 +904,7 @@ Anything left out was not read: its rows are not evidence and do not count for t
 - non-LLM reads: representation, peer card, peer context, session context, summaries, search, and conclusion list/query;
 - LLM inputs: prefetch, every tool, cards, session history, summaries, and representation.
 
-Peer cards are cross-session aggregates, so they are **omitted** whenever an allowlist or scope is active and the card cannot be attributed (this fixes an upstream inconsistency). An empty scope fails closed.
+Peer cards are cross-session aggregates, so they are **omitted** whenever an allowlist or scope is active and the card cannot be attributed (this fixes an upstream inconsistency). An empty scope fails closed. Δ (M6) A scope shows copied and extracted facts. It has no peer card and no dream conclusions yet: no dream runs over a scope's collections. Dreams for scopes follow.
 
 **Delivery order:**
 
@@ -1002,7 +1002,7 @@ Prompts are Markdown templates with typed placeholders, stored as embedded resou
 | `DELETE S` | Sets the session to `Deleting` (§13.1), so the wire shows `is_active = false`, and returns 202. A deletion job removes messages, embeddings, summaries, and session-attributed conclusions. Cross-session derived conclusions remain unless they become **unsupported** (all of their sources deleted). Then they are tombstoned, and a `card_refresh` dream is enqueued (from M5; M3 enqueues none, since the dream handler does not exist yet, and in M3 only API-created conclusions can have sources: M3 plan D7). Δ (M5, D11) The cascade runs, and the refresh is enqueued, as described under the table. Δ (M5-14, parent D-43) Whether that refresh can change the card depends on `peer_card.create` (§11.10). |
 | `DELETE W` | Returns 409 while active sessions exist. Otherwise it sets the workspace to `Deleting` (§13.1), returns 202, and a job cascades the delete. |
 | `DELETE C/{id}` | Tombstones the conclusion immediately (hidden from all reads) and returns 204. The reconciler hard-deletes it later. Δ (M5, D37) It first takes the workspace admission (§13.1): a `Deleting` workspace answers `409` and an unknown workspace `404`. A missing or already tombstoned conclusion remains a no-op `204` that enqueues no refresh. Dependents that lose their last live source are tombstoned too, and the pair's card is refreshed (below). |
-| Scope session removal | Tombstones the copied explicit facts and dependent derived conclusions, then enqueues a card rebuild and a reconsolidation dream. Δ (M5, D11) Scopes are M6: nothing in M5 implements this row. |
+| Scope session removal | Tombstones the copied explicit facts and dependent derived conclusions, then enqueues a card rebuild and a reconsolidation dream. Δ (M5, D11) Scopes are M6: nothing in M5 implements this row. Δ (M6) The tombstones are built. No dream runs over a scope yet, so neither the card rebuild nor the reconsolidation dream is queued. |
 
 Δ (M5, D11, D26, D28, D37, D38, D42) **Unsupported conclusions, as built.**
 

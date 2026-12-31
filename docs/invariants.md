@@ -576,20 +576,36 @@ its member sessions, and what the scope's observer derived from them. A scope wi
 
 ### INV-29: A session removed from a scope leaves the scope's view at once, and the scope's derived conclusions that cite it are tombstoned.
 
-Until the purge is done, the view hides every derived conclusion and the peer card of the scope. The purge tombstones the
+Until the purge is done, the view hides every derived conclusion of the scope. The purge tombstones the
 scope's conclusions from the session and every conclusion of the scope derived from one of them, even when it has other
-sources. It queues a card refresh, as INV-13 describes. Deleting a member session counts as a removal.
+sources. Deleting a member session counts as a removal.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlScopeStore.Jobs.cs`: `PurgeRemovedAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryScopeStore.Jobs.cs`: `PurgeRemovedAsync`
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/ConclusionSupportCascade.cs`: `ConclusionSupportCascade`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/ConclusionSupportCascade.cs`: `ConclusionSupportCascade`
-  - `src/Nachos.Core/Memory/PeerContextService.cs`: `GetCardAsync`
 - **Proved by**
   - `test/Nachos.Testing/ScopeViewContractTests.cs`: `DuringARemoval_DerivedConclusionsAndTheCardAreHidden_AndTheRemovedSessionIsGone`
   - `test/Nachos.Testing/ScopeWorkContractTests.cs`: `Removal_TakesWhatCameFromTheSession_AndEverythingDerivedFromIt`, `ARemovalStaysOutstanding_WhileAnotherIsUnfinished`, `RemovedMidBatch_EndsWithNothing`, `DeletingAMember_IsAnOutstandingRemovalUntilItsPurge`
 - **Providers:** Both.
+
+### INV-30: No dream runs over a scope's collections, so a scope has no peer card and no dream conclusions.
+
+Neither the idle scan, a direct request, a removal or deletion cascade nor a deletion job queues a dream whose observer is
+a scope's. The idle scan leaves those collections out before it takes a page. An item that exists anyway ends as
+`cancelled_scope`, with no model call.
+
+- **Enforced by**
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Storage/DreamEnqueue.cs`: `ApplyAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Storage/WorkQueueState.cs`: `EnqueueDream`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `ListCandidatesAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `ListCandidatesAsync`
+  - `src/Nachos.Core/Dreaming/DreamHandler.cs`: `DreamHandler`
+- **Proved by**
+  - `test/Nachos.Testing/ScopeWorkContractTests.cs`: `NoDreamIsQueuedOrListedForAScope`, `AfterARemoval_TheScopeShowsNothingOfTheSession_AndNothingDerivedAndNoCard`
+  - `test/Nachos.Core.Tests/Dreaming/DreamHandlerTests.cs`: `ADreamOfAScopeThatExistsAnyway_EndsWithoutAModelCall`
+- **Providers:** Both for the queue. In-memory for the handler.
 
 ### INV-22: A host checks at startup that its embedding model is the one the database records, and does not keep running after a mismatch.
 

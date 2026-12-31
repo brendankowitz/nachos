@@ -29,8 +29,8 @@ With a session allowlist, the policy shows only:
 Peer cards are left out, because a card combines all sessions and cannot be attributed to the allowed ones.
 
 A scope's view (`ForScope`) holds the messages and explicit conclusions of the scope's member sessions and what the scope's
-observer derived from them. The store applies it, in the statement that reads the row. The scope's peer card is shown only
-while no removal is outstanding.
+observer derived from them. The store applies it, in the statement that reads the row. A scope has no peer card yet,
+because no dream runs over a scope.
 
 ## What must stay true
 

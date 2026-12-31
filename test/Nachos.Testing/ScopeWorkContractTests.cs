@@ -5,7 +5,9 @@ using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Filtering;
 using Nachos.Abstractions.Stores;
+using Nachos.Abstractions.Work;
 using Nachos.Core.Configuration;
+using Nachos.Core.Memory;
 using Nachos.Core.Scopes;
 using Shouldly;
 using Xunit;
@@ -112,9 +114,97 @@ public abstract class ScopeWorkContractTests : M3ContractTestBase
         (await ScopeFactsAsync(store, workspace)).ShouldBe(["from kept"]);
         (await store.Conclusions.GetAsync(workspace, mine[0].PublicId, Ct)).ShouldNotBeNull();
         (await ReadRevisionsAsync(store, workspace, "team")).ShouldBe((removals, removals));
-        // The card refresh of the collection that lost conclusions, once it is due.
+        // No card refresh for the scope's collection, however long one would have waited.
         clock.Advance(TimeSpan.FromDays(1));
-        (await AcquireAsync(store, WorkTaskType.Dream)).ShouldNotBeNull().Items.ShouldHaveSingleItem();
+        (await AcquireAsync(store, WorkTaskType.Dream)).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task NoDreamIsQueuedOrListedForAScope()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        var kept = await NewSessionInAsync(store, workspace);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session, kept], Ct);
+        // The scope's collection first, so it would head the scan's page.
+        var scoped = await store.Conclusions.InsertAsync(
+            workspace, [Fact(Observer, "alice", session, "scoped"), Fact(Observer, "alice", kept, "scoped kept")], Ct);
+        var mine = await store.Conclusions.InsertAsync(
+            workspace, [Fact("alice", "alice", session, "own"), Fact("alice", "alice", kept, "own kept")], Ct);
+
+        var listed = (await store.Dreams.ListCandidatesAsync(0, 0, 100, Ct)).Items;
+        listed.ShouldHaveSingleItem().ObserverName.ShouldBe("alice");
+        (await store.Dreams.ListCandidatesAsync(0, 0, 1, Ct)).Items.ShouldHaveSingleItem().ObserverName.ShouldBe("alice");
+
+        var outstanding = await store.WorkQueue.CountOutstandingAsync(workspace, Ct);
+        foreach (var (type, trigger) in new[]
+                 {
+                     (DreamType.Omni, DreamTrigger.Idle), (DreamType.Omni, DreamTrigger.Manual),
+                     (DreamType.CardRefresh, DreamTrigger.Manual), (DreamType.CardRefresh, DreamTrigger.Deletion),
+                 })
+        {
+            var request = new DreamRequest(workspace, type, Observer, "alice", false, null, trigger);
+            (await store.Dreams.ScheduleAsync(request, clock.GetUtcNow(), Ct)).ShouldBe(DreamScheduleResult.NoOp);
+        }
+
+        (await store.WorkQueue.CountOutstandingAsync(workspace, Ct)).ShouldBe(outstanding);
+
+        // A removal from the scope, a user's deletions, and a session's deletion job; each cascade also reaches alice's own.
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+        (await RunAsync(store, WorkTaskType.ScopeRemoval)).ShouldBe(ScopeStep.Done);
+        await store.Conclusions.TombstoneAsync(workspace, scoped[1].PublicId, Ct);
+        await store.Conclusions.TombstoneAsync(workspace, mine[1].PublicId, Ct);
+        await store.Conclusions.InsertAsync(workspace, [Fact(Observer, "alice", kept, "scoped again")], Ct);
+        await store.Deletion.BeginDeleteSessionAsync(workspace, kept, Ct);
+        var deletion = (await AcquireAsync(store, WorkTaskType.Deletion)).ShouldNotBeNull();
+        var target = DeletionTarget.Session(workspace, kept);
+        await store.Deletion.CancelOtherWorkAsync(deletion, target, Ct);
+        while (await store.Deletion.PurgeBatchAsync(deletion, target, 100, Ct))
+        {
+        }
+
+        clock.Advance(TimeSpan.FromDays(1));
+        var units = new List<string>();
+        while (await AcquireAsync(store, WorkTaskType.Dream) is { } dream)
+        {
+            units.Add(dream.WorkUnitKey);
+        }
+
+        units.ShouldHaveSingleItem().ShouldBe(WorkUnitKeys.Dream(DreamType.CardRefresh, workspace, "alice", "alice"));
+    }
+
+    [Fact]
+    public async Task AfterARemoval_TheScopeShowsNothingOfTheSession_AndNothingDerivedAndNoCard()
+    {
+        var (store, clock) = await NewStoreAsync();
+        var (workspace, session) = await SeedAsync(store);
+        var kept = await NewSessionInAsync(store, workspace);
+        await store.Scopes.AddSessionsAsync(workspace, "team", [session, kept], Ct);
+        foreach (var (from, content) in new[] { (session, "from left"), (kept, "from kept") })
+        {
+            await SayAsync(store, workspace, from);
+            var lease = (await AcquireAsync(store, WorkTaskType.Representation)).ShouldNotBeNull();
+            await CommitAsync(store, lease, workspace, Fact("alice", "alice", from, content));
+        }
+
+        await store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct);
+        while (await RunAsync(store, WorkTaskType.ScopeBackfill) is not null)
+        {
+        }
+
+        (await RunAsync(store, WorkTaskType.ScopeRemoval)).ShouldBe(ScopeStep.Done);
+        clock.Advance(TimeSpan.FromDays(1));
+        while (await AcquireAsync(store, WorkTaskType.Dream) is { } dream)
+        {
+            dream.WorkUnitKey.ShouldNotContain(Observer);
+        }
+
+        var view = VisibilityPolicy.ForScope("team");
+        var shown = (await store.Conclusions.ListAsync(
+            workspace, view.Restrict(null), ConclusionOrder.CreatedAt, new PageRequest(Size: 100), Ct)).Items;
+        var only = shown.ShouldHaveSingleItem();
+        (only.Content, only.Level).ShouldBe(("from kept", ConclusionLevel.Explicit));
+        (await store.PeerCards.GetAsync(workspace, Observer, "alice", Ct)).ShouldBeNull();
     }
 
     [Fact]

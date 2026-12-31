@@ -72,7 +72,8 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                             foreach (var collection in workspace.Collections.Values.OrderBy(c => c.CreatedAt).ToList())
                             {
                                 var id = CandidateId(workspace, collection);
-                                if (id > after && collection.NewExplicitCount >= minNewExplicit)
+                                if (id > after && collection.NewExplicitCount >= minNewExplicit
+                                    && !ScopeRecord.IsObserverName(collection.ObserverName))
                                 {
                                     candidates.Add((id, ToCandidate(collection)));
                                 }
@@ -180,6 +181,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                 var error = reason switch
                 {
                     DreamCancelReason.Disabled => DreamOutcomes.CancelledDisabled,
+                    DreamCancelReason.ScopeCollection => DreamOutcomes.CancelledScope,
                     _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, "Unknown cancel reason."),
                 };
                 var workspace = RequireWorkspaceOf(lease);
