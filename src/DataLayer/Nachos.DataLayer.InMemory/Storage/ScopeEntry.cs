@@ -1,0 +1,36 @@
+using System.Text.Json.Nodes;
+using Nachos.Abstractions.Domain;
+
+namespace Nachos.DataLayer.InMemory.Storage;
+
+/// <summary>A stored scope with its memberships by session name. Guarded by its workspace's gate.</summary>
+internal sealed class ScopeEntry(string name, JsonObject metadata, DateTimeOffset createdAt, long order)
+{
+    public string Name { get; } = name;
+
+    public JsonObject Metadata { get; set; } = metadata;
+
+    public DateTimeOffset CreatedAt { get; } = createdAt;
+
+    public long Order { get; } = order;
+
+    /// <summary>Membership changes, those that removed a session, and the last of those whose copies are gone.</summary>
+    public long Revision { get; set; }
+
+    public long RemovalRevision { get; set; }
+
+    public long PurgedRevision { get; set; }
+
+    public Dictionary<string, ScopeMembership> Members { get; } = new(StringComparer.Ordinal);
+}
+
+/// <summary>A session's membership of a scope. A removed one is kept, so its generation goes on counting.</summary>
+internal sealed record ScopeMembership(
+    int Generation,
+    long JoinSeq,
+    DateTimeOffset AddedAt,
+    DateTimeOffset? RemovedAt,
+    ScopeBackfillState Backfill,
+    long BackfillCursor,
+    int DocsCopied,
+    DateTimeOffset BackfillUpdatedAt);

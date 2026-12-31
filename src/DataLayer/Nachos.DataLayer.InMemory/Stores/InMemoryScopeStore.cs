@@ -1,0 +1,220 @@
+using System.Text.Json.Nodes;
+using Nachos.Abstractions;
+using Nachos.Abstractions.Contracts;
+using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Filtering;
+using Nachos.Abstractions.Stores;
+using Nachos.Abstractions.Work;
+using Nachos.DataLayer.InMemory.Storage;
+
+namespace Nachos.DataLayer.InMemory.Stores;
+
+internal sealed class InMemoryScopeStore(InMemoryState state) : IScopeStore
+{
+    public Task<(ScopeRecord Scope, bool Created)> GetOrCreateAsync(
+        string workspaceName, string name, JsonObject? metadata, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(name);
+                if (name.Length > ScopeRecord.MaxNameLength)
+                {
+                    throw new NachosValidationException($"A scope name has at most {ScopeRecord.MaxNameLength} characters.");
+                }
+
+                var owned = JsonCopy.OwnOptional(metadata, "metadata");
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    workspace.RequireNotDeleting();
+                    if (workspace.Scopes.TryGetValue(name, out var scope))
+                    {
+                        scope.Metadata = owned ?? scope.Metadata;
+                        return (Record(workspace, scope), false);
+                    }
+
+                    var now = state.Clock.GetUtcNow();
+                    var observerName = ScopeRecord.ObserverName(name);
+                    if (!workspace.Peers.TryGetValue(observerName, out var observer))
+                    {
+                        observer = new PeerEntry(
+                            new PeerRecord(workspaceName, observerName, new JsonObject(), new JsonObject(), IsInternal: true, now),
+                            state.NextOrder());
+                        workspace.Peers.Add(observerName, observer);
+                    }
+                    else if (!observer.Record.IsInternal)
+                    {
+                        throw new ConflictException("a peer already has the scope's observer name");
+                    }
+
+                    scope = new ScopeEntry(name, owned ?? new JsonObject(), now, state.NextOrder());
+                    workspace.Scopes.Add(name, scope);
+                    return (Record(workspace, scope), true);
+                }
+            },
+            ct);
+
+    public Task<ScopeRecord?> GetAsync(string workspaceName, string name, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(name);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    return workspace.Scopes.TryGetValue(name, out var scope) ? Record(workspace, scope) : null;
+                }
+            },
+            ct);
+
+    public Task<Page<ScopeRecord>> ListAsync(
+        string workspaceName, FilterNode? filter, PageRequest page, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                var workspace = state.RequireWorkspace(workspaceName);
+                var prepared = InMemoryFilterEvaluator.Prepare(filter);
+                lock (workspace.Gate)
+                {
+                    // A scope has a peer's filterable fields: name, metadata and creation time.
+                    var rows = workspace.Scopes.Values
+                        .Where(scope => InMemoryFilterEvaluator.Matches(
+                            prepared,
+                            new PeerRecord(workspaceName, scope.Name, scope.Metadata, new JsonObject(), IsInternal: true, scope.CreatedAt)))
+                        .OrderBy(scope => scope.CreatedAt)
+                        .ThenBy(scope => scope.Order);
+                    return Paging.ToPage(rows, page, scope => Record(workspace, scope));
+                }
+            },
+            ct);
+
+    public Task AddSessionsAsync(
+        string workspaceName, string name, IReadOnlyCollection<string> sessionNames, CancellationToken ct) =>
+        ChangeAsync(workspaceName, name, sessionNames, removes: false, ct);
+
+    public Task RemoveSessionsAsync(
+        string workspaceName, string name, IReadOnlyCollection<string> sessionNames, CancellationToken ct) =>
+        ChangeAsync(workspaceName, name, sessionNames, removes: true, ct);
+
+    public Task<Page<SessionRecord>> ListSessionsAsync(
+        string workspaceName, string name, PageRequest page, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(name);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    var rows = Current(workspace, Require(workspace, name))
+                        .OrderBy(member => member.Membership.AddedAt)
+                        .ThenBy(member => member.Session.Order)
+                        .Select(member => member.Session);
+                    return Paging.ToPage(rows, page, session => JsonCopy.Out(session.Record));
+                }
+            },
+            ct);
+
+    public Task<IReadOnlyList<ScopeBackfillStatus>> ListBackfillsAsync(
+        string workspaceName, string name, CancellationToken ct) =>
+        state.Run<IReadOnlyList<ScopeBackfillStatus>>(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(name);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    return
+                    [
+                        .. Current(workspace, Require(workspace, name))
+                            .OrderBy(member => member.Session.Record.Name, StringComparer.Ordinal)
+                            .Select(member => new ScopeBackfillStatus(
+                                member.Session.Record.Name, member.Membership.Backfill, member.Membership.BackfillUpdatedAt, member.Membership.DocsCopied)),
+                    ];
+                }
+            },
+            ct);
+
+    private static ScopeEntry Require(WorkspaceEntry workspace, string name) =>
+        workspace.Scopes.GetValueOrDefault(name)
+        ?? throw new NotFoundException($"Scope '{name}' not found in workspace '{workspace.Name}'.");
+
+    // A session being deleted is no longer a member to any reader, whatever its membership still says.
+    private static IEnumerable<(SessionEntry Session, ScopeMembership Membership)> Current(
+        WorkspaceEntry workspace, ScopeEntry scope) =>
+        scope.Members
+            .Where(member => member.Value.RemovedAt is null)
+            .Select(member => (Session: workspace.Sessions[member.Key], Membership: member.Value))
+            .Where(member => !member.Session.IsDeleting);
+
+    private static ScopeRecord Record(WorkspaceEntry workspace, ScopeEntry scope) =>
+        new(workspace.Name, scope.Name, (JsonObject)scope.Metadata.DeepClone(), scope.CreatedAt, Current(workspace, scope).Count());
+
+    private Task ChangeAsync(
+        string workspaceName, string name, IReadOnlyCollection<string> sessionNames, bool removes, CancellationToken ct) =>
+        state.Run(
+            () =>
+            {
+                ArgumentNullException.ThrowIfNull(name);
+                ArgumentNullException.ThrowIfNull(sessionNames);
+                var workspace = state.RequireWorkspace(workspaceName);
+                lock (workspace.Gate)
+                {
+                    workspace.RequireNotDeleting();
+
+                    // Every session is checked before the first change: all or none.
+                    var sessions = sessionNames.Distinct(StringComparer.Ordinal)
+                        .Select(workspace.RequireWritableSession)
+                        .OrderBy(session => session.Order)
+                        .ToList();
+                    var scope = Require(workspace, name);
+                    var now = state.Clock.GetUtcNow();
+                    var changed = false;
+                    foreach (var session in sessions)
+                    {
+                        var sessionName = session.Record.Name;
+                        var existing = scope.Members.GetValueOrDefault(sessionName);
+                        var member = existing is { RemovedAt: null };
+                        if (member != removes)
+                        {
+                            continue;
+                        }
+
+                        var generation = removes ? existing!.Generation : (existing?.Generation ?? 0) + 1;
+                        scope.Members[sessionName] = removes
+                            ? existing! with { RemovedAt = now }
+                            : new ScopeMembership(generation, session.LastSeq + 1, now, null, ScopeBackfillState.Pending, 0, 0, now);
+                        changed = true;
+                        Enqueue(workspaceName, name, sessionName, generation, removes, now);
+                    }
+
+                    if (changed)
+                    {
+                        scope.Revision++;
+                        scope.RemovalRevision += removes ? 1 : 0;
+                    }
+                }
+            },
+            ct);
+
+    private void Enqueue(
+        string workspaceName, string scopeName, string sessionName, int generation, bool removes, DateTimeOffset now)
+    {
+        lock (state.Queue.Gate)
+        {
+            state.Queue.Enqueue(id => new QueuedItem(
+                id,
+                workspaceName,
+                removes ? WorkTaskType.ScopeRemoval : WorkTaskType.ScopeBackfill,
+                removes
+                    ? WorkUnitKeys.ScopeRemoval(workspaceName, scopeName, sessionName)
+                    : WorkUnitKeys.ScopeBackfill(workspaceName, scopeName, sessionName),
+                ScopePayload.Create(scopeName, sessionName, generation),
+                0,
+                sessionName,
+                messageId: null,
+                senderName: null,
+                observers: [],
+                now));
+        }
+    }
+}

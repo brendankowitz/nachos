@@ -43,6 +43,9 @@ public interface IMemoryStore
     /// <summary>Session and membership storage.</summary>
     ISessionStore Sessions { get; }
 
+    /// <summary>Scopes and their member sessions.</summary>
+    IScopeStore Scopes { get; }
+
     /// <summary>Message storage, including atomic idempotency-record writes.</summary>
     IMessageStore Messages { get; }
 

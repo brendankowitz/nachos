@@ -54,6 +54,7 @@ public sealed class SqlMemoryStore : IMemoryStore
         var runtime = new SqlStoreRuntime(options, schemaGate, clock, logger);
         Workspaces = new SqlWorkspaceStore(runtime);
         Peers = new SqlPeerStore(runtime);
+        Scopes = new SqlScopeStore(runtime);
         Sessions = new SqlSessionStore(runtime);
         Messages = new SqlMessageStore(runtime);
         Grants = new SqlGrantStore(runtime);
@@ -71,6 +72,8 @@ public sealed class SqlMemoryStore : IMemoryStore
     public IWorkspaceStore Workspaces { get; }
 
     public IPeerStore Peers { get; }
+
+    public IScopeStore Scopes { get; }
 
     public ISessionStore Sessions { get; }
 

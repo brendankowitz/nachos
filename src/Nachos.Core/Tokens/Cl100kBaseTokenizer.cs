@@ -94,14 +94,19 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
         var source = text is null ? textSpan : text.AsSpan();
         var tokens = new List<EncodedToken>();
         Encode(source, settings.ConsiderPreTokenization, tokens, new TokenizerWork());
-        return new EncodeResults<EncodedToken> { Tokens = tokens, NormalizedText = null, CharsConsumed = source.Length };
+        var consumed = source.Length;
+        if (tokens.Count > settings.MaxTokenCount)
+        {
+            (consumed, var count) = Cut(tokens, settings.MaxTokenCount, fromEnd: false, source.Length);
+            tokens.RemoveRange(count, tokens.Count - count);
+        }
+
+        return new EncodeResults<EncodedToken> { Tokens = tokens, NormalizedText = null, CharsConsumed = consumed };
     }
 
     protected override int CountTokens(string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings) =>
         Encode(text is null ? textSpan : text.AsSpan(), settings.ConsiderPreTokenization, tokens: null, new TokenizerWork());
 
-    // The longest run of tokens, from one end, that is within the limit and splits no character. The package also answers
-    // with a cut inside a character in some texts; the chunker asks only for the count of a whole text.
     protected override int GetIndexByTokenCount(
         string? text, ReadOnlySpan<char> textSpan, EncodeSettings settings, bool fromEnd, out string? normalizedText,
         out int tokenCount)
@@ -110,9 +115,17 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
         var tokens = new List<EncodedToken>();
         Encode(source, settings.ConsiderPreTokenization, tokens, new TokenizerWork());
         normalizedText = null;
-        var index = fromEnd ? source.Length : 0;
-        tokenCount = 0;
-        for (var taken = 1; taken <= Math.Min(settings.MaxTokenCount, tokens.Count); taken++)
+        (var index, tokenCount) = Cut(tokens, settings.MaxTokenCount, fromEnd, source.Length);
+        return index;
+    }
+
+    // The longest run of tokens, from one end, that is within the limit and splits no character, and where it ends in the
+    // text: the longest such prefix (or suffix) of the full token list. The package usually cuts there too, but not when
+    // one token spans the end of a character and the start of the next, or around a lone surrogate.
+    private static (int Index, int Count) Cut(List<EncodedToken> tokens, int limit, bool fromEnd, int length)
+    {
+        var (index, count) = (fromEnd ? length : 0, 0);
+        for (var taken = 1; taken <= Math.Min(limit, tokens.Count); taken++)
         {
             var at = fromEnd ? tokens.Count - taken : taken - 1;
             var neighbour = fromEnd ? at - 1 : at + 1;
@@ -122,11 +135,11 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
                 : tokens[neighbour].Offset.Start.Value < offset.End.Value);
             if (!splits)
             {
-                (index, tokenCount) = (fromEnd ? offset.Start.Value : offset.End.Value, taken);
+                (index, count) = (fromEnd ? offset.Start.Value : offset.End.Value, taken);
             }
         }
 
-        return index;
+        return (index, count);
     }
 
     public override OperationStatus Decode(IEnumerable<int> ids, Span<char> destination, out int idsConsumed, out int charsWritten) =>
@@ -137,22 +150,27 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
     {
         work.ThrowIfCancelled();
         var merger = new BytePairMerger(_ranks, work);
+        var count = 0;
         if (!considerPreTokenization)
         {
-            return text.IsEmpty ? 0 : EncodePiece(text, 0, merger, tokens);
+            count = text.IsEmpty ? 0 : EncodePiece(text, 0, merger, tokens, work);
         }
-
-        var count = 0;
-        foreach (var piece in _pieces.EnumerateMatches(text))
+        else
         {
-            work.Step();
-            count += EncodePiece(text.Slice(piece.Index, piece.Length), piece.Index, merger, tokens);
+            foreach (var piece in _pieces.EnumerateMatches(text))
+            {
+                work.Step();
+                count += EncodePiece(text.Slice(piece.Index, piece.Length), piece.Index, merger, tokens, work);
+            }
         }
 
+        // Cancelled during the last stretch is cancelled too.
+        work.ThrowIfCancelled();
         return count;
     }
 
-    private int EncodePiece(ReadOnlySpan<char> piece, int start, BytePairMerger merger, List<EncodedToken>? tokens)
+    private int EncodePiece(
+        ReadOnlySpan<char> piece, int start, BytePairMerger merger, List<EncodedToken>? tokens, TokenizerWork work)
     {
         var bytes = ArrayPool<byte>.Shared.Rent(piece.Length * 3);
         // For each byte, the first and the last-but-one index of the character it belongs to.
@@ -163,6 +181,7 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
             var length = 0;
             for (var i = 0; i < piece.Length;)
             {
+                work.Step();
                 int written;
                 if (Rune.DecodeFromUtf16(piece[i..], out var rune, out var chars) == OperationStatus.Done)
                 {
@@ -199,6 +218,7 @@ internal sealed class Cl100kBaseTokenizer : Tokenizer
             var at = 0;
             foreach (var id in ids)
             {
+                work.Step();
                 var end = at + _ranks.Length(id);
                 var range = new Range(from![at], to![end - 1]);
                 tokens.Add(new EncodedToken(id, piece[(range.Start.Value - start)..(range.End.Value - start)].ToString(), range));

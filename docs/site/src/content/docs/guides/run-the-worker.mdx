@@ -161,6 +161,8 @@ which is written but commented out until a run proves it works with the managed 
   from the `Nachos.Worker`, `Nachos.Llm` and `Nachos.Dream` meters, through the same OpenTelemetry
   settings as the API. A dream is one `nachos.dream` span (tags `type` and `trigger`) and
   one count of `nachos.dream.outcome` (tags `type` and `outcome`).
+  Nachos exports its own sources, not that of the MCP SDK: if you also subscribe the API to
+  `Experimental.ModelContextProtocol`, limit what you keep, because its span names follow what callers send.
   The backlog gauges `nachos.queue.eligible_units`, `nachos.queue.oldest_age` (seconds),
   `nachos.conclusions.embedding_pending` and `nachos.messages.embedding_pending` (message chunks
   waiting for a vector) are refreshed once per reconciler tick and reported

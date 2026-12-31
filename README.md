@@ -26,7 +26,7 @@
 
 The same `INachosClient` surface is implemented in-process and over HTTP. Storage is either a non-durable in-memory provider or SQL Server, with the schema owned by a database project. Authentication fails closed unless you explicitly disable it for local development.
 
-A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. Workspace chat, webhooks, scopes and MCP answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
+A background worker turns messages into conclusions, peer representations and rolling session summaries. Messages can be searched (vector and full-text, fused), a session context is assembled within a hard token budget, and sessions and workspaces are deleted by background jobs. A peer can also be asked a question: dialectic chat answers from what Nachos knows about that peer, as JSON or as server-sent events, at a chosen reasoning level. An experimental background dream can reason over stored conclusions to draw deductions and inductions and refresh peer cards where the workspace allows it. MCP clients can use the same memory through tools, at `/mcp` on the API or through `nachos mcp`. Workspace chat, webhooks and scopes answer `501 Not Implemented`. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) describes that later end state. The [documentation site](https://brendankowitz.github.io/nachos/) is built from [`docs/site`](docs/site).
 
 ## ✨ What works today
 
@@ -44,7 +44,7 @@ A background worker turns messages into conclusions, peer representations and ro
 - **Where the worker runs.** With SQL Server, `Nachos.Worker` is its own host; replicas share the queue through leases. With the in-memory provider the API runs the loops itself, because another process cannot see in-memory state.
 - **Azure OpenAI or fake AI.** Set `AzureOpenAI:Endpoint` to use your own Azure OpenAI resource with managed identity or `az login` (`DefaultAzureCredential`; never a key). Without an endpoint every local (Development) host runs the **fake AI**, which copies each message into a conclusion with a deterministic embedding. It exercises the pipeline offline and is **not a memory-quality mode**. Outside Development a host without an endpoint refuses to start unless `Nachos:Ai:Mode=Fake` asks for the fake AI explicitly.
 - **Local embeddings.** `Nachos:Ai:Embeddings=Local` embeds in-process on the CPU with a small ONNX model (`bge-small-en-v1.5` by default, or `all-minilm-l6-v2`), fetched once with `nachos models fetch`, so embeddings need no paid service; chat still needs Azure OpenAI or the fake AI. A database is stamped with one embedding model and hosts refuse another until `nachos embeddings reset` re-embeds it. See the [local embeddings guide](https://brendankowitz.github.io/nachos/guides/local-embeddings/).
-- **SQL Server needs the M5 schema.** For an existing pre-release database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` with the M5 CLI before starting any M5 host. Besides M4's changes it adds the column `PeerCards.EntrySources`, which M5 hosts require, and the index `IX_Collections_DreamDue`, both additive and auto-safe. Follow [Upgrade to M5](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#upgrade-to-m5).
+- **SQL Server needs the M5 schema.** For an existing pre-release database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` with the M5 CLI before starting any M5 host. Besides M4's changes it adds the column `PeerCards.EntrySources`, which M5 hosts require, the index `IX_Collections_DreamDue` and the table `FencingTokens`, which the API and worker also require. All three are additive and auto-safe. Follow [Upgrade to M5](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#upgrade-to-m5) and [Lease tokens](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#lease-tokens).
 
 See [Memory formation](https://brendankowitz.github.io/nachos/concepts/memory-formation/) and [Run the worker](https://brendankowitz.github.io/nachos/guides/run-the-worker/).
 
@@ -71,10 +71,17 @@ See [Dialectic chat and reasoning levels](https://brendankowitz.github.io/nachos
 
 - **Background reasoning.** A scheduler in the worker finds observer and observed pairs that are due, and an omni dream asks a chat model to draw deductions and inductions from stored conclusions. The workspace's `peer_card.create` overrides the deployment default: when it resolves to `false`, omni dreams cannot write the card and card-only refreshes are cancelled. The separate `dream.enabled` and `reasoning.enabled` switches enable or disable both dream types. A pair is due only when all three gates pass: enough new explicit conclusions (`Dream:MinNewExplicit`, 50 by default), enough idle time (`Dream:IdleMinutes`, 60) and enough time since the last dream (`Dream:MinIntervalHours`, 8). The count is the persisted `NewExplicitCount` of the pair's collection, not a fresh count of conclusions. Before the gates, a pair with a derivation still pending is not due.
 - **`schedule_dream`.** `POST /v3/workspaces/{id}/schedule_dream` queues a dream now (`omni` or `card_refresh`, optionally scoped to a session). A repeated request is deduplicated, a manual request promotes a dream that has not started, and the answer is `204`. The statuses are `422` for a bad body, `404` for an unknown workspace, `422` when dreaming is switched off, `409` when the workspace or session is being deleted, then `404` for an unknown peer or session. Under heavy contention the answer is a generic `500`, not a `409`.
-- **Deletion stays honest.** Deleting a conclusion or session tombstones what was built on it, with no round limit, and queues one delayed (five-minute) card refresh per affected pair. Deletion itself never erases card entries. The queued refresh counts as `Pending`; when `peer_card.create` is `false`, it ends without a model call and leaves the card unchanged. `W/jobs` lists deletion jobs only; a dream never appears there, and the dream-run routes (`dreams/list`, `dreams/{run_id}`) answer `501`.
+- **Deletion stays honest.** Deleting a conclusion or session tombstones what was built on it, with no round limit, and queues one delayed (five-minute) card refresh per affected pair. Deletion itself never erases card entries; the refresh rewrites the card later. If the card write of that refresh keeps being refused, for example because the card changed meanwhile, the last attempt removes only the entries whose recorded evidence was deleted. The queued refresh counts as `Pending`; when `peer_card.create` is `false`, it ends without a model call and leaves the card unchanged. `W/jobs` lists deletion jobs only; a dream never appears there, and the dream-run routes (`dreams/list`, `dreams/{run_id}`) answer `501`.
 - **Evidence.** The offline eval comparison is wiring evidence only: it measures no model quality and does not compare with M4. The live M4-versus-M5 comparison is **outstanding** and is a release prerequisite: a controlled comparison on matched scenarios with the same models and settings, which the current harness and the default live workflow and settings do not produce (a default live run does not schedule a dream) and which needs an owner-decided scenario set and procedure outside M5. Nothing here claims that dreaming improves answers.
 
 See [Dreaming](https://brendankowitz.github.io/nachos/concepts/dreaming/).
+
+### 🔧 MCP server
+
+- **Memory as tools.** An MCP client can use the same memory at `/mcp` on the API, or through `nachos mcp` on your machine. The API authorizes every call with the caller's own key.
+- **Deletes and dreams are off** until you turn them on.
+
+See [Connect an MCP client](https://brendankowitz.github.io/nachos/guides/mcp/).
 
 ### 🧩 Embeddable .NET library
 
@@ -127,10 +134,10 @@ The conclusion filter field `times_derived` is a Nachos extension: Honcho's publ
 
 ```bash
 dotnet build Nachos.slnx -c Release
-dotnet test Nachos.slnx -c Release
+NACHOS_DOCSGEN_TEST_ROOT="$PWD" dotnet test Nachos.slnx -c Release
 ```
 
-SQL Server tests start containers, so Docker must be running. Infrastructure tests that compile Bicep need a Bicep CLI of 0.48.1 or later on `PATH`.
+The full test run needs `NACHOS_DOCSGEN_TEST_ROOT` set to the repository root. In PowerShell, set `$env:NACHOS_DOCSGEN_TEST_ROOT = $PWD.Path` first and run `dotnet test` without the prefix. SQL Server tests start containers, so Docker must be running. Infrastructure tests that compile Bicep need a Bicep CLI of 0.48.1 or later on `PATH`.
 
 ### Run the memory evals
 
@@ -256,7 +263,7 @@ Register this **instead of** in-process `AddNachos`. Do not embed a key in sourc
 
 ## Command line
 
-The `nachos` CLI is bootstrap tooling. It is run from source (it is not packaged as a .NET tool yet):
+The `nachos` CLI holds the bootstrap tooling and an MCP server for the user's machine. It is run from source (it is not packaged as a .NET tool yet):
 
 ```bash
 dotnet run --project src/Nachos.Cli -- --help
@@ -271,6 +278,11 @@ dotnet run --project src/Nachos.Cli -- --help
 | `grants add --connection <cs> --object-id <id> --role <Nachos.Admin\|Nachos.Workspace> [--workspace <id>]` | Grants a role (idempotent). |
 | `grants remove` (same options as `add`) | Removes a grant (idempotent). |
 | `grants list --connection <cs> [--object-id <id>]` | Prints grants as JSON. |
+| `embeddings reset --connection <cs> --model <id> [--batch-size <n>]` | Records another embedding model for the database and clears the stored vectors, so that the reconciler embeds again. Stop every API and worker first. |
+| `models fetch <model> [--dir <directory>]` | Downloads a local embedding model and checks its files against pinned hashes. |
+| `mcp --server <url> [--enable-deletes] [--enable-dreams]` | Runs an MCP server over standard input and output, for an MCP client to start. Takes the key from `NACHOS_API_KEY`. Logs go to standard error, at `Warning` unless `Logging__LogLevel__Default` names another level. |
+
+To connect an MCP client, through `nachos mcp` or to `/mcp` on the API, see [Connect an MCP client](https://brendankowitz.github.io/nachos/guides/mcp/).
 
 Run `--help` on any command for the full options. The API accepts a minted token when its signing ring contains the same key id and secret.
 
@@ -284,7 +296,7 @@ flowchart LR
   end
   Api[Nachos.Api<br/>REST /v3 and auth]
   Core[Nachos.Core<br/>services, validation, config]
-  Worker[Nachos.Worker<br/>queue consumer and reconciler]
+  Worker[Nachos.Worker<br/>queue consumer, dream scheduler and reconciler]
   Store{{IMemoryStore}}
   Mem[(InMemory)]
   Sql[(SQL Server)]
@@ -305,15 +317,16 @@ The [Architecture](https://brendankowitz.github.io/nachos/architecture/) page ha
 | Project | Role |
 | --- | --- |
 | [`Nachos.Abstractions`](src/Nachos.Abstractions) | Domain records, request and response contracts, `INachosClient`, store interfaces, filters. |
-| [`Nachos.Core`](src/Nachos.Core) | In-process `INachosClient`, validation, configuration resolution, key issuing, token counting, the LLM layer, the Deriver, the dialectic (chat) and the worker loops. |
+| [`Nachos.Core`](src/Nachos.Core) | In-process `INachosClient`, validation, configuration resolution, key issuing, token counting, the LLM layer, the Deriver, the dialectic (chat), dreaming and the worker loops. |
 | [`Nachos.Hosting`](src/Nachos.Hosting) | `AddNachos(...)`, the provider builder, and the AI and worker builders (`UseAzureOpenAI`, `UseFakeAI`, `AddNachosWorker`). |
 | [`Nachos.DataLayer.InMemory`](src/DataLayer/Nachos.DataLayer.InMemory) | Non-durable provider for tests and development. |
 | [`Nachos.DataLayer.SqlServer`](src/DataLayer/Nachos.DataLayer.SqlServer) | SQL Server provider and the `SchemaDeployer`. |
 | [`Nachos.DataLayer.SqlServer.Database`](src/DataLayer/Nachos.DataLayer.SqlServer.Database) and [`.Sql2025`](src/DataLayer/Nachos.DataLayer.SqlServer.Database.Sql2025) | Database projects that own the DDL and produce the embedded dacpacs. |
-| [`Nachos.Api`](src/Nachos.Api) | ASP.NET Core minimal API for `/v3`, authentication and idempotency. |
+| [`Nachos.Api`](src/Nachos.Api) | ASP.NET Core minimal API for `/v3`, the MCP endpoint `/mcp`, authentication and idempotency. |
+| [`Nachos.Mcp`](src/Nachos.Mcp) | The MCP tools, served by the API at `/mcp` and by the CLI over stdio. |
 | [`Nachos.Client`](src/Nachos.Client) | HTTP implementation of `INachosClient`. |
-| [`Nachos.Cli`](src/Nachos.Cli) | The `nachos` bootstrap command line. |
-| [`Nachos.Worker`](src/Nachos.Worker) | Background host for the queue consumer (Deriver, summarizer, deletion jobs) and the reconciler; SQL Server only. |
+| [`Nachos.Cli`](src/Nachos.Cli) | The `nachos` command line: bootstrap tooling and the stdio MCP server. |
+| [`Nachos.Worker`](src/Nachos.Worker) | Background host for the queue consumer (Deriver, summarizer, dreams, deletion jobs), the dream scheduler and the reconciler; SQL Server only. |
 | [`Nachos.AppHost`](src/Nachos.AppHost) | Aspire local-development host (SQL Server 2025, the API and the worker). |
 | [`Nachos.ServiceDefaults`](src/Nachos.ServiceDefaults) | OpenTelemetry, health checks, shared service defaults. |
 | [`infra/`](infra), [`azure.yaml`](azure.yaml) | Bicep and `azd` definitions for Azure Container Apps and Azure SQL. |
@@ -326,13 +339,13 @@ A minimal smoke suite drives the upstream Python (`honcho-ai` 2.5.1) and TypeScr
 
 | Limit | What you will see |
 | --- | --- |
-| Tokenizer | `token_count` uses an interim `Microsoft.ML.Tokenizers` o200k counter in ordinary-text mode. Special-token spellings such as `<\|endoftext\|>` count as ordinary text. The embedded vocabulary is checked against a pinned SHA-256 and fails closed if it is missing or altered. Quadratic work per pre-token segment, ignored cancellation, and supplementary-Unicode parity remain a release gate: [#10](https://github.com/brendankowitz/nachos/issues/10). |
+| Tokenizer | `token_count` counts `o200k_base` tokens as tiktoken 0.14.0 does, with Nachos's own managed counter. It is computed when the message or summary is written and is not recomputed, so rows from earlier builds keep their old counts. Special-token spellings such as `<\|endoftext\|>` count as ordinary text. The embedded vocabulary is checked against a pinned SHA-256 and fails closed if it is missing or altered. The release gate for the tokenizer is tracked in [#10](https://github.com/brendankowitz/nachos/issues/10). |
 | SQL filters | A metadata key longer than 4000 UTF-16 code units, or a single filter with more than 2000 SQL parameters, is rejected with `422`. A pathological unmergeable filter, or a long `contains` / `icontains` operand over repetitive text, can hit the 30 second command timeout and surface as `500` rather than `422`: [#18](https://github.com/brendankowitz/nachos/issues/18). |
 | Pre-release schema | The version stays `1` until the first release. For an existing database, drain and stop old API and worker revisions, review `nachos schema report`, then run `nachos schema upgrade` with the M5 CLI before starting any M5 host. See [Upgrade to M5](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#upgrade-to-m5), and the [M4 rollout guide](https://brendankowitz.github.io/nachos/guides/schema-upgrades/#roll-out-m4-to-an-existing-sql-database) for older changes that also require `--approve-reviewed`. |
 
 ## Third-party licenses
 
-[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime and `Microsoft.SqlServer.Types`. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) records the notices for `Microsoft.SqlServer.DacFx`, the SqlClient SNI runtime, `Microsoft.SqlServer.Types`, the tokenizer and its Unicode 16.0.0 data, and the MCP C# SDK with its license text, among others. Dependencies are expected to use Microsoft or permissive open-source licenses; see section 3 of the design spec. The tokenizer above is a production-release gate ([#10](https://github.com/brendankowitz/nachos/issues/10)).
 
 ## Roadmap
 

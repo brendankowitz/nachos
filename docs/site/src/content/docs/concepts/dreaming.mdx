@@ -233,8 +233,9 @@ phase's one commit applies them, so a failure never leaves half a phase behind.
   conclusions that contradict or supersede it, and an `omni` specialist cannot empty a card that
   has entries. A rebuild starts from no card, so none of these limits hold it. The stored card is
   still a list of strings, and `PUT .../card` is unchanged. A dream
-  writes the card only if its last-update time still matches, so a concurrent write is normally
-  detected (a write in the very same clock tick cannot be told apart).
+  writes the card only if its last-update time still matches. Every card write moves that time
+  forward, even within one clock tick, so a dream never overwrites a card that changed after the
+  dream read it.
 - **What each entry rests on** is stored beside the card: the conclusions a dream cited for the
   entry, matched by its exact text. An entry whose text does not change keeps them exactly,
   whatever a later run sends; `PUT .../card` keeps them for unchanged text and records none for
@@ -267,8 +268,9 @@ canonical text and in telemetry.
 | Outcome | Meaning |
 | --- | --- |
 | `succeeded` | The dream finished without a partial reason (two specialists for `omni`, one for `card_refresh`). |
-| `partially_succeeded` | One specialist failed, a commit dropped a row, or a specialist ran out of `Dream:MaxInputTokens` (logged as a warning). The reasons are `card_conflict`, `card_cleared`, `deduction_failed`, `induction_failed`, `input_budget`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
-| `deleted` | The resource was deleted first (`resource_deleted`, `superseded_by_workspace_deletion`). |
+| `partially_succeeded` | One specialist failed, a commit dropped a row or could not write the card, or a specialist ran out of `Dream:MaxInputTokens` (logged as a warning). The reasons are `card_conflict`, `card_cleared`, `deduction_failed`, `induction_failed`, `input_budget`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
+| `cancelled` | A gate stopped holding (`cancelled_not_due`, `cancelled_new_activity`), or dreaming or reasoning was switched off, or a `card_refresh` may not write the card because `peer_card.create` is `false` (all `cancelled_disabled`). Cancelling does not reduce the count of new conclusions, and work that a phase committed earlier stays. |
+| `deleted` | The workspace or session was being deleted (`resource_deleted`). |
 | `failed` | Dead-lettered after repeated failures. |
 
 If both specialists of an `omni` dream fail, the item is retried like any other work and

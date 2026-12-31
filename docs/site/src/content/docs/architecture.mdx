@@ -22,7 +22,7 @@ flowchart TB
     direction LR
     sdk["Honcho Python and TypeScript SDKs"]
     net["Nachos.Client (.NET)"]
-    mcpc["MCP clients (planned, M7)"]:::planned
+    mcpc["MCP clients, at /mcp or through nachos mcp"]
     lib["Your .NET app, in-process"]
   end
   subgraph api["Nachos.Api"]
@@ -37,7 +37,7 @@ flowchart TB
   mem[("In-memory provider")]
   sdk --> auth
   net --> auth
-  mcpc -.-> auth
+  mcpc --> auth
   lib --> core
   gate --> core
   core ~~~ worker
@@ -206,8 +206,9 @@ takes an existing endpoint.
 | `Nachos.DataLayer.InMemory` | The in-memory provider, with the same lease and fencing semantics. |
 | `Nachos.Api` | HTTP hosting, authentication and authorization, idempotency and error shapes. Runs the worker loops itself with the in-memory provider. |
 | `Nachos.Worker` | The worker host for SQL Server: queue consumer, dream scheduler and reconciler. |
+| `Nachos.Mcp` | The MCP tools that the API serves at `/mcp` and the CLI over stdio. |
 | `Nachos.Client` | The .NET HTTP client. |
-| `Nachos.Cli` | The `nachos` tool: schema, keys, grants, embeddings and model downloads. |
+| `Nachos.Cli` | The `nachos` tool: schema, keys, grants, embeddings, model downloads and the MCP server over stdio. |
 | `Nachos.AppHost`, `Nachos.ServiceDefaults` | Local orchestration with Aspire; OpenTelemetry, health checks and resilience defaults. |
 
 ## What's built today
@@ -215,11 +216,12 @@ takes an existing endpoint.
 | Built (M1 to M5) | Planned |
 | --- | --- |
 | Workspaces, peers, sessions, memberships, messages | Scopes, workspace chat, webhooks, upload (M6) |
-| Transactional queue, fenced leases, worker host, reconciler | MCP endpoint, approximate vector search, packaging (M7) |
+| Transactional queue, fenced leases, worker host, reconciler | Approximate vector search, packaging (M7) |
 | Deriver, deduplication, conclusions, representation, peer cards set by you | |
 | Summaries, hybrid search, session context, deletion jobs and `W/jobs` | |
 | [Dialectic chat](/nachos/concepts/dialectic-chat/), `P/chat`: reasoning levels, tools, streaming, structured output, evidence | |
 | [Dreaming](/nachos/concepts/dreaming/) (experimental): scheduler, deduction, induction, card refresh, `schedule_dream` | |
+| [MCP tools](/nachos/guides/mcp/) (M7): the `/mcp` endpoint, and `nachos mcp` over stdio | |
 
 ## Design sources
 
