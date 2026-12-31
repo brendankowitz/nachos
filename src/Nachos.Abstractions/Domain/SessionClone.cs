@@ -23,4 +23,12 @@ public sealed record SessionIdempotencyWrite(
     string RequestHash,
     int ResponseStatus,
     Func<SessionRecord, string> SerializeResponse,
-    TimeSpan Ttl);
+    TimeSpan Ttl)
+{
+    /// <summary>
+    /// The <c>CreatedAt</c> of the source incarnation <see cref="RequestHash"/> is bound to, or null when it is not bound
+    /// to one. When set, the clone checks it inside its transaction and throws <see cref="NotFoundException"/> if the
+    /// source was deleted and recreated since.
+    /// </summary>
+    public DateTimeOffset? SessionCreatedAt { get; init; }
+}

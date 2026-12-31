@@ -364,6 +364,22 @@ public abstract class SessionCloneContractTests : M3ContractTestBase
         queue.IndexOf(waiting).ShouldBeLessThan(queue.IndexOf(copied));
     }
 
+    [Fact]
+    public async Task Clone_BoundToAnEarlierSourceOfTheSameName_IsRefused()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, source) = await NewSessionAsync(store);
+        var created = (await store.Sessions.GetAsync(workspace, source, Ct))!.CreatedAt;
+        var write = new SessionIdempotencyWrite(Unique("key"), new string('a', 64), 201, s => s.Name, TimeSpan.FromHours(1))
+        {
+            SessionCreatedAt = created.AddTicks(-1),
+        };
+
+        await Should.ThrowAsync<NotFoundException>(
+            () => store.Sessions.CloneAsync(workspace, new SessionClone(source, "copy", null, 10) { Idempotency = write }, Ct));
+        (await store.Sessions.GetAsync(workspace, "copy", Ct)).ShouldBeNull();
+    }
+
     private static Task<SessionRecord> CloneAsync(IMemoryStore store, string workspace, string source, string? through = null) =>
         store.Sessions.CloneAsync(workspace, new SessionClone(source, Unique("clone"), through, 1000), Ct);
 

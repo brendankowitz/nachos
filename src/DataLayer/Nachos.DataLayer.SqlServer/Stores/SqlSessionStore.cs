@@ -74,6 +74,13 @@ internal sealed class SqlSessionStore(SqlStoreRuntime runtime) : ISessionStore
         // The source row's update lock: appends and membership changes wait, so messages and windows are one cut.
         var source = await WriteAdmission.AdmitSessionForMembershipAsync(db, workspaceName, clone.SourceName, ct);
         var idempotency = clone.Idempotency;
+        if (idempotency?.SessionCreatedAt is { } incarnation
+            && incarnation != await db.Sessions.AsNoTracking().Where(s => s.Id == source.SessionId).Select(s => s.CreatedAt)
+                .SingleAsync(ct))
+        {
+            throw Lookups.SessionNotFound(workspaceName, clone.SourceName);
+        }
+
         // A plain read, so a repeat does not copy the session to learn it is one. The range lock on the key is taken only
         // after the copy: the key index is shared by all workspaces, and appends elsewhere must not wait for a clone.
         var keyHash = idempotency is null ? null : SHA256.HashData(Encoding.UTF8.GetBytes(idempotency.Key));

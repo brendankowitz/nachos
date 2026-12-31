@@ -58,6 +58,11 @@ internal sealed class InMemorySessionStore(InMemoryState state) : ISessionStore
                     var source = workspace.RequireWritableSession(clone.SourceName);
                     var now = state.Clock.GetUtcNow();
                     var idempotency = clone.Idempotency;
+                    if (idempotency?.SessionCreatedAt is { } incarnation && incarnation != source.Record.CreatedAt)
+                    {
+                        throw new NotFoundException($"Session '{clone.SourceName}' not found in workspace '{workspaceName}'.");
+                    }
+
                     if (idempotency is not null
                         && workspace.Idempotency.TryGetValue(idempotency.Key, out var existing)
                         && existing.ExpiresAt > now)

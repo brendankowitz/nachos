@@ -55,7 +55,10 @@ public sealed partial class NachosService
             var clone = new SessionClone(sessionId, PublicId.New(), messageId, options.Value.Clone.MaxMessages)
             {
                 Idempotency = idempotencyKey is null ? null : new SessionIdempotencyWrite(idempotencyKey, hash!, 201,
-                    row => captured = SerializeSession(row), TimeSpan.FromHours(24)),
+                    row => captured = SerializeSession(row), TimeSpan.FromHours(24))
+                {
+                    SessionCreatedAt = source.CreatedAt,
+                },
             };
             try
             {
