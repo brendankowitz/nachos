@@ -255,10 +255,11 @@ internal sealed partial class SqlScopeStore
     }
 
     private static async Task<HashSet<(string WorkUnitKey, int Generation)>> DeadLetteredBackfillsAsync(
-        NachosDbContext db, long workspaceId, CancellationToken ct) =>
+        NachosDbContext db, long workspaceId, string scopeName, CancellationToken ct) =>
         (await db.Database
             .SqlQueryRaw<DeadRow>(
-                "SELECT WorkUnitKey, CAST(JSON_VALUE(Payload, '$.generation') AS int) AS Generation FROM dbo.WorkItems WHERE WorkspaceId = @workspace AND TaskType = @type AND Status = 3",
+                "SELECT WorkUnitKey, CAST(JSON_VALUE(Payload, '$.generation') AS int) AS Generation FROM dbo.WorkItems WHERE WorkspaceId = @workspace AND TaskType = @type AND Status = 3 AND JSON_VALUE(Payload, '$.scope') COLLATE Latin1_General_100_BIN2_UTF8 = @scope",
+                SqlParameters.Text("@scope", scopeName),
                 SqlParameters.Long("@workspace", workspaceId),
                 SqlParameters.Byte("@type", (byte)WorkTaskType.ScopeBackfill))
             .ToListAsync(ct))
