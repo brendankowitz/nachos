@@ -79,9 +79,9 @@ public sealed class NachosOptions
             errors.Add("Search.MaxVectorCandidates must be at least 1, or empty to compare every chunk.");
         }
 
-        if (Clone is null || Clone.MaxMessages < 1)
+        if (Clone is null || Clone.MaxMessages < 1 || Clone.MaxMessages > CloneOptions.MaxMessagesCeiling)
         {
-            errors.Add("Clone.MaxMessages must be at least 1.");
+            errors.Add($"Clone.MaxMessages must be from 1 to {CloneOptions.MaxMessagesCeiling}.");
         }
 
         if (Deriver is null)

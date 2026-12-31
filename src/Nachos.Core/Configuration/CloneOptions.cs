@@ -8,4 +8,7 @@ public sealed class CloneOptions
     /// it, so a higher limit makes that wait longer.
     /// </summary>
     public int MaxMessages { get; set; } = 10_000;
+
+    /// <summary>The highest <see cref="MaxMessages"/> that is accepted.</summary>
+    public const int MaxMessagesCeiling = 1_000_000;
 }

@@ -18,6 +18,7 @@ public sealed class NachosOptionsTests
     [InlineData("custom_tokens", 0)]
     [InlineData("vector_candidates", 0)]
     [InlineData("clone_messages", 0)]
+    [InlineData("clone_messages", 1_000_001)]
     public void Resolver_RejectsInvalidDeploymentLimits(string field, int value)
     {
         var options = new NachosOptions();
