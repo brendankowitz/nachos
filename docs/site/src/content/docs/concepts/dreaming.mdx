@@ -268,7 +268,7 @@ canonical text and in telemetry.
 | --- | --- |
 | `succeeded` | The dream finished without a partial reason (two specialists for `omni`, one for `card_refresh`). |
 | `partially_succeeded` | One specialist failed, a commit dropped a row or could not write the card, or a specialist ran out of `Dream:MaxInputTokens` (logged as a warning). The reasons are `card_conflict`, `card_cleared`, `deduction_failed`, `induction_failed`, `input_budget`, `tool_round_cap` and `invalid_reference`. The other phase's work stays. |
-| `cancelled` | A gate stopped holding (`cancelled_not_due`, `cancelled_new_activity`), or dreaming or reasoning was switched off, or a `card_refresh` may not write the card because `peer_card.create` is `false` (all `cancelled_disabled`). Cancelling does not reduce the count of new conclusions, and work that a phase committed earlier stays. |
+| `cancelled` | A gate stopped holding (`cancelled_not_due`, `cancelled_new_activity`), or dreaming or reasoning was switched off, or a `card_refresh` may not write the card because `peer_card.create` is `false` (all `cancelled_disabled`), or the observer is a scope's (`cancelled_scope`; Nachos queues no dream for a scope). Cancelling does not reduce the count of new conclusions, and work that a phase committed earlier stays. |
 | `deleted` | The workspace or session was being deleted (`resource_deleted`). |
 | `failed` | Dead-lettered after repeated failures. |
 

@@ -16,6 +16,9 @@ public static class DreamOutcomes
     /// <summary>A dream cancelled because dreaming or reasoning is disabled for it.</summary>
     public const string CancelledDisabled = "cancelled_disabled";
 
+    /// <summary>A dream cancelled because its observer is a scope's; no dream runs over a scope.</summary>
+    public const string CancelledScope = "cancelled_scope";
+
     /// <summary>A dream whose workspace, session or peer is being deleted.</summary>
     public const string ResourceDeleted = "resource_deleted";
 
@@ -33,7 +36,7 @@ public static class DreamOutcomes
         JobStatus.Completed => error switch
         {
             null => DreamOutcome.Succeeded,
-            CancelledNewActivity or CancelledNotDue or CancelledDisabled => DreamOutcome.Cancelled,
+            CancelledNewActivity or CancelledNotDue or CancelledDisabled or CancelledScope => DreamOutcome.Cancelled,
             ResourceDeleted or SupersededByWorkspaceDeletion => DreamOutcome.Deleted,
             _ when error.StartsWith(PartialPrefix, StringComparison.Ordinal) && error.Length > PartialPrefix.Length =>
                 DreamOutcome.PartiallySucceeded,

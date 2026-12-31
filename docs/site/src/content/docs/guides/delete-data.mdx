@@ -89,6 +89,29 @@ conclusion that does not exist, or that is already tombstoned, is not an error: 
 worker's queue status from the moment it is queued until a worker leases its unit, even after its due
 time has passed.
 
+## What survives can repeat the deleted fact
+
+This holds for every deletion: of a conclusion, a session or a scope copy. A conclusion that another
+live source still supports stays, and it can still state the deleted fact. After deleting, list the
+conclusions again and delete those that do.
+
+## Scope copies
+
+A [scope](/nachos/concepts/observation-model/#scopes) holds its own copies of conclusions, kept by
+the observer `scope.<name>`. Deleting a peer's conclusion does not delete a copy of it, so delete
+each copy:
+
+- List them with a workspace or admin key:
+  `POST /v3/workspaces/{id}/conclusions/list` with `{"filters": {"observer_id": "scope.<name>"}}`.
+  A list that does not name the observer leaves scope copies out.
+- Delete each with `DELETE /v3/workspaces/{id}/conclusions/{id}`. As for any conclusion, one derived
+  from it in a scope goes too as soon as any one of its sources is gone.
+- Deleting a session, or removing it from the scope, takes everything the scope holds from that
+  session, and everything derived from it, unless the session joins the scope again before the removal has run.
+
+A conclusion written directly for a peer is copied into a scope only if it names a member session and already
+exists when that session's backfill runs.
+
 ## What the job does
 
 ```mermaid

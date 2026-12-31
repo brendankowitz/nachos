@@ -41,6 +41,21 @@ public static class ObserverRule
         return Observers(sender, members.Where(member => member.IsActiveAt(at)).Select(member => (member.PeerName, member.ObserveOthers)));
     }
 
+    /// <summary>
+    /// A message's observers with the observers of the scopes that hold its session, ordinal-sorted and distinct. A scope
+    /// is no member, so no window applies to it: it observes each message a peer observes, and none that none does.
+    /// </summary>
+    /// <param name="observers">What <see cref="Resolve(PeerObservation, IReadOnlyList{MemberWindow}, long)"/> gave.</param>
+    /// <param name="scopeObservers">The observer of each scope that holds the session.</param>
+    public static IReadOnlyList<string> WithScopes(IReadOnlyList<string> observers, IReadOnlyCollection<string> scopeObservers)
+    {
+        ArgumentNullException.ThrowIfNull(observers);
+        ArgumentNullException.ThrowIfNull(scopeObservers);
+        return observers.Count == 0 || scopeObservers.Count == 0
+            ? observers
+            : [.. observers.Union(scopeObservers, StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+    }
+
     private static IReadOnlyList<string> Observers(PeerObservation sender, IEnumerable<(string PeerName, bool? ObserveOthers)> activeMembers)
     {
         if (sender.PeerObserveMe == false || sender.SessionObserveMe == false)

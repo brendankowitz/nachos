@@ -74,7 +74,7 @@ public sealed class GetConclusionContextTool(ConclusionService conclusions, Hybr
             return [];
         }
 
-        var perspective = new MessageSearchScope.PeerPerspective(context.ObserverName);
+        var perspective = context.Policy.MessageScope(context.ObserverName);
         var cited = new FilterNode.Field(FilterColumns.PublicId, FilterOp.In, new JsonArray([.. sourceIds.Select(s => JsonValue.Create(s))]));
         var sources = await search.ListAsync(new MessageSearchRequest(context.WorkspaceName, perspective, cited),
             new MessageWindow.Time(null, null, NewestFirst: false), MaxSources, context.Policy, ct).ConfigureAwait(false);

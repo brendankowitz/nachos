@@ -105,7 +105,7 @@ internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearc
             .Where(candidate => string.Equals(candidate.Session.Record.Name, window.SessionName, StringComparison.Ordinal))
             .SelectMany(candidate => candidate.Session.Messages
                 .Where(m => m.Seq >= window.FromSeq && m.Seq <= window.ToSeq)
-                .Where(m => candidate.Visible(m) && InMemoryFilterEvaluator.Matches(filter, m)));
+                .Where(m => candidate.Visible(m) && Matches(workspace, filter, m)));
         return window.NewestFirst ? inWindow.OrderByDescending(m => m.Seq) : inWindow.OrderBy(m => m.Seq);
     }
 
@@ -155,9 +155,12 @@ internal sealed class InMemoryMessageSearch(InMemoryState state) : IMessageSearc
         WorkspaceEntry workspace, MessageSearchScope scope, PreparedFilter? filter) =>
     [
         .. Candidates(workspace, scope).SelectMany(candidate => candidate.Session.Messages
-            .Where(m => candidate.Visible(m) && InMemoryFilterEvaluator.Matches(filter, m))
+            .Where(m => candidate.Visible(m) && Matches(workspace, filter, m))
             .Select(m => (candidate.Session, m))),
     ];
+
+    private static bool Matches(WorkspaceEntry workspace, PreparedFilter? filter, MessageRecord message) =>
+        InMemoryFilterEvaluator.Matches(filter, message, scope => ScopeEntry.Sees(workspace, scope, message));
 
     /// <summary>The sessions in scope, each with the test of which of its messages are in scope.</summary>
     /// <remarks>A workspace or session being deleted has no candidates.</remarks>

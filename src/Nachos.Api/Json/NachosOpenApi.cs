@@ -65,7 +65,7 @@ internal static class NachosOpenApi
                     break;
                 case "scope":
                     DescribeMemoryBounds(schema, "scope");
-                    schema.Description = "Until M6, omit this field or send null. A non-null value returns HTTP 422.";
+                    schema.Description = "A scope id or a list of 1-100 of them. It needs a workspace or admin key.";
                     break;
             }
         }
@@ -152,7 +152,7 @@ internal static class NachosOpenApi
                 schema.Maximum = "1";
                 break;
             case "scope":
-                // A scope id or a list of 1-100 of them; any value is a 422 until scopes land (M6).
+                // A scope id or a list of 1-100 of them.
                 schema.Type = JsonSchemaType.String | JsonSchemaType.Array | JsonSchemaType.Null;
                 schema.Items = new OpenApiSchema { Type = JsonSchemaType.String };
                 schema.MinItems = 1;

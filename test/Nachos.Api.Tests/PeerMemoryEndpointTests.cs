@@ -82,12 +82,11 @@ public sealed class PeerMemoryEndpointTests : MemoryApiTest
     [Theory]
     [InlineData("\"named\"")]
     [InlineData("[\"a\",\"b\"]")]
-    public async Task Representation_AnyScope_FailsClosed(string scope)
+    public async Task Representation_ScopeThatDoesNotExist_Is404(string scope)
     {
         await SeedPeers();
-        var body = await Post(Alice + "/representation", $$"""{"scope":{{scope}}}""", 422);
-        Problem(body, 422, JsonValueKind.String);
-        body.GetProperty("detail").GetString().ShouldBe("scope is not supported in this Nachos version");
+        var body = await Post(Alice + "/representation", $$"""{"scope":{{scope}}}""", 404);
+        Problem(body, 404, JsonValueKind.String);
     }
 
     [Fact]

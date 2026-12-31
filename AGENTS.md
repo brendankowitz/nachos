@@ -2,7 +2,7 @@
 
 Nachos is an MIT-licensed .NET 10 memory service for stateful agents. It stores workspaces, peers, sessions and messages, and forms conclusions from them in the background. It runs in process (`INachosClient`) or as an HTTP API that follows the Honcho v3 API shape, on an in-memory or SQL Server store.
 
-It is pre-release and publishes no packages or images. Routes that are not built (workspace chat, webhooks, scopes, session clone, message upload, dream runs) answer `501`; the list is in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs). See the [README](README.md) for what works today and its limits. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) also describes work that does not exist yet.
+It is pre-release and publishes no packages or images. Routes that are not built (workspace chat, webhooks, session clone, message upload, dream runs) answer `501`; the list is in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs). See the [README](README.md) for what works today and its limits. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) also describes work that does not exist yet.
 
 ## Project map
 
@@ -95,7 +95,7 @@ dotnet test test/Nachos.Cli.Tests -c Release --filter 'FullyQualifiedName!~.Gran
 - [`Directory.Build.props`](Directory.Build.props): `net10.0`, nullable, warnings as errors, latest recommended analyzers.
 - Package versions live only in [`Directory.Packages.props`](Directory.Packages.props), with transitive pinning. A `Version` on a `PackageReference` fails restore (`NU1008`). There are no NuGet lock files; npm and Python use lock files.
 - The dacpac is the only source of table DDL; the full-text index is created at runtime ([ADR-0001](docs/adr/adr-0001-database-project-owns-the-schema.md)). `NoEfMigrationsTests` rejects EF migrations and schema-creating calls in the SQL Server provider.
-- Tests read the wire manifest: every route in it is mapped, routes that are not built answer `501`, and contract shapes are compared with it. A request option whose feature is not built yet answers `422` on a built route (`501` for `scopes` on session creation); some accept their default value. This does not cover stored configuration: some keys, for example `peer_card.use` and `dream.custom_instructions`, are accepted and stored but not used.
+- Tests read the wire manifest: every route in it is mapped, routes that are not built answer `501`, and contract shapes are compared with it. A request option whose feature is not built yet answers `422` on a built route; some accept their default value. This does not cover stored configuration: some keys, for example `peer_card.use` and `dream.custom_instructions`, are accepted and stored but not used.
 - The CLI and API outputs must carry `THIRD-PARTY-NOTICES.md` and the vendor license files byte for byte (`NoticeTests`). Updating one of those packages means updating the paths too.
 - Workflow guards in `eng/ci` and `Nachos.Infra.Tests` check workflow shape and reject unattended Azure commands.
 

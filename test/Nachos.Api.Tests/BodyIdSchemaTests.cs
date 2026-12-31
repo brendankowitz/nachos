@@ -203,19 +203,12 @@ public sealed class BodyIdSchemaTests : ApiTest
 
     [Theory]
     [MemberData(nameof(SessionDeferredIds))]
-    public async Task SessionScopes_ValidIdRemainsDeferredBeforeSessionOrPeerMutation(string id, int scopeCount)
+    public async Task SessionScopes_ValidIdJoinsTheNamedScope(string id, int scopeCount)
     {
         await SeedSession();
-        var before = await SessionScopeState();
-        var error = await Post(W + "/sessions", JsonSerializer.Serialize(new
-        {
-            id,
-            scopes = Enumerable.Repeat("x", scopeCount),
-            metadata = new { state = "not-stored" },
-            peers = new Dictionary<string, object> { ["not-stored"] = new { } },
-        }), 501);
-        Problem(error, 501, JsonValueKind.String);
-        (await SessionScopeState()).ShouldBe(before);
+        await Post(W + "/sessions", JsonSerializer.Serialize(new { id, scopes = Enumerable.Repeat("x", scopeCount) }));
+
+        Ids(await Post(W + "/scopes/x/sessions/list")).ShouldBe([id]);
     }
 
     public static TheoryData<string, string, int?> SessionInvalidScopes() => new()

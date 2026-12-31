@@ -11,5 +11,7 @@ namespace Nachos.Core.Context;
 /// or null for no narrowing. Any narrowing hides the card. It applies to the representation and card only, never to the
 /// session's own messages and summary.
 /// </param>
+/// <param name="Policy">What the representation and card may see in place of the caller's access: a scope's view.</param>
 public sealed record ContextRepresentation(
-    string ObserverName, string ObservedName, RepresentationQuery Query, IReadOnlyCollection<string>? Sessions = null);
+    string ObserverName, string ObservedName, RepresentationQuery Query, IReadOnlyCollection<string>? Sessions = null,
+    VisibilityPolicy? Policy = null);

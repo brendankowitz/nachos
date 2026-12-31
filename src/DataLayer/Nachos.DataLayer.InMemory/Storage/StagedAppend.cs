@@ -99,7 +99,11 @@ internal sealed class StagedAppend
         var senderPeer = _newPeers.GetValueOrDefault(sender) ?? _workspace.Peers[sender];
         var observation = PeerObservation.From(sender, senderPeer.Record.Configuration, memberships[sender].Config);
         var windows = memberships.SelectMany(pair => pair.Value.Windows(pair.Key)).ToList();
-        return ObserverRule.Resolve(observation, windows, message.Seq);
+        var scopes = _workspace.Scopes.Values
+            .Where(scope => scope.Holds(_session.Record.Name))
+            .Select(scope => ScopeRecord.ObserverName(scope.Name))
+            .ToList();
+        return ObserverRule.WithScopes(ObserverRule.Resolve(observation, windows, message.Seq), scopes);
     }
 
     /// <summary>

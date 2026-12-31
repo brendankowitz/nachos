@@ -471,7 +471,7 @@ public sealed class DreamSchedulerTests
     }
 
     /// <summary>The in-memory store with its dream store replaced.</summary>
-    private sealed class DreamingStore(IMemoryStore inner, IDreamStore dreams) : IMemoryStore
+    internal sealed class DreamingStore(IMemoryStore inner, IDreamStore dreams) : IMemoryStore
     {
         public IWorkspaceStore Workspaces => inner.Workspaces;
         public IPeerStore Peers => inner.Peers;

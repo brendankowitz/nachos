@@ -78,8 +78,8 @@ public sealed class RetryClassifierTests
     [InlineData("POST", W + "/schedule_dream", RetryCategory.Never)]
     [InlineData("POST", H, RetryCategory.Never)]
     [InlineData("POST", "/v3/admin/grants", RetryCategory.Never)]
-    [InlineData("POST", W + "/scopes/{scope_id}/sessions", RetryCategory.Never)]
-    [InlineData("POST", W + "/scopes/{scope_id}/sessions/remove", RetryCategory.Never)]
+    [InlineData("POST", W + "/scopes/{scope_id}/sessions", RetryCategory.Retryable)]
+    [InlineData("POST", W + "/scopes/{scope_id}/sessions/remove", RetryCategory.Retryable)]
     [InlineData("POST", W + "/dreams/list", RetryCategory.Retryable)]
     [InlineData("GET", W + "/dreams/{run_id}", RetryCategory.Retryable)]
     // No Idempotency-Key support on conclusion create in M2 (spec §9.1).
@@ -114,7 +114,7 @@ public sealed class RetryClassifierTests
     [InlineData("POST", S + "/clone", true, true)]
     [InlineData("POST", "/v3/keys", true, false)]
     [InlineData("POST", "/v3/admin/grants", true, false)]
-    [InlineData("POST", W + "/scopes/{scope_id}/sessions", true, false)]
+    [InlineData("POST", W + "/scopes/{scope_id}/sessions", true, true)]
     [InlineData("POST", W + "/schedule_dream", true, false)]
     public void IsRetryable_FollowsSpec16(string method, string template, bool hasKey, bool expected)
     {

@@ -107,14 +107,21 @@ public sealed partial class NachosService(
 
     public async Task<Session> GetOrCreateSessionAsync(string workspaceId, string id, JsonObject? metadata = null,
         SessionConfiguration? configuration = null, IReadOnlyDictionary<string, SessionPeerConfig>? peers = null,
-        CancellationToken ct = default)
+        IReadOnlyList<string>? scopes = null, CancellationToken ct = default)
     {
         Validate(ct, (workspaceId, "workspace_id"), (id, "id"));
         var data = Canonical(metadata);
         var config = ConfigurationJson.Project(configuration);
         validator.ValidateSessionConfiguration(configuration);
         var members = peers is null ? null : ReadMembers(peers);
-        return Map(await store.Sessions.GetOrCreateAsync(workspaceId, id, data, config, members, ct).ConfigureAwait(false));
+        var joined = await EnsureScopesAsync(workspaceId, id, scopes, ct).ConfigureAwait(false);
+        var session = await store.Sessions.GetOrCreateAsync(workspaceId, id, data, config, members, ct).ConfigureAwait(false);
+        foreach (var scope in joined)
+        {
+            await store.Scopes.AddSessionsAsync(workspaceId, scope, [id], ct).ConfigureAwait(false);
+        }
+
+        return Map(session);
     }
 
     public async Task<Page<Session>> ListSessionsAsync(string workspaceId, JsonObject? filters, PageRequest page,

@@ -35,6 +35,18 @@ public sealed class StrictDataTests
         ["UpdatePeer.metadata"] = ((c, v) => c.UpdatePeerAsync("w1", "alice", v), PeerJson, b => b["metadata"]),
         ["UpdatePeer.configuration"] = ((c, v) => c.UpdatePeerAsync("w1", "alice", configuration: v), PeerJson, b => b["configuration"]),
         ["GetOrCreateSession.metadata"] = ((c, v) => c.GetOrCreateSessionAsync("w1", "s1", v), SessionJson, b => b["metadata"]),
+        ["ListSessionsByScope.filters"] = (
+            (c, v) => c.ListSessionsByScopeAsync("w1", v, new SessionScopeOptions(), new PageRequest()),
+            """{"items":[],"total":0,"page":1,"size":50,"pages":0}""",
+            b => b["filters"]),
+        ["GetOrCreateScope.metadata"] = (
+            (c, v) => c.GetOrCreateScopeAsync("w1", "team", v),
+            """{"id":"team","created_at":"2026-10-08T12:00:00Z","metadata":{}}""",
+            b => b["metadata"]),
+        ["ListScopes.filters"] = (
+            (c, v) => c.ListScopesAsync("w1", v, false, new PageRequest()),
+            """{"items":[],"total":0,"page":1,"size":50,"pages":0}""",
+            b => b["filters"]),
         ["UpdateSession.metadata"] = ((c, v) => c.UpdateSessionAsync("w1", "s1", v), SessionJson, b => b["metadata"]),
         ["UpdateMessage.metadata"] = ((c, v) => c.UpdateMessageAsync("w1", "s1", "m1", v), MessageJson, b => b["metadata"]),
         ["CreateMessages.metadata"] = (

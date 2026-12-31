@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -66,6 +67,14 @@ public sealed class NachosHttpClient : INachosClient
     private const string PeerSessions = P + "/sessions";
     private const string Sessions = W + "/sessions";
     private const string SessionsList = Sessions + "/list";
+    private const string Scopes = W + "/scopes";
+    private const string ScopesList = Scopes + "/list";
+    private const string Q = Scopes + "/{scope_id}";
+    private const string ScopeSessionsRoute = Q + "/sessions";
+    private const string ScopeSessionsList = ScopeSessionsRoute + "/list";
+    private const string ScopeSessionsRemoveRoute = ScopeSessionsRoute + "/remove";
+    private const string ScopeSession = ScopeSessionsRoute + "/{session_id}";
+    private const string ScopeStatusRoute = Q + "/status";
     private const string S = Sessions + "/{session_id}";
     private const string SessionPeers = S + "/peers";
     private const string SessionPeerConfig = SessionPeers + "/{peer_id}/config";
@@ -229,9 +238,10 @@ public sealed class NachosHttpClient : INachosClient
         JsonObject? metadata = null,
         SessionConfiguration? configuration = null,
         IReadOnlyDictionary<string, SessionPeerConfig>? peers = null,
+        IReadOnlyList<string>? scopes = null,
         CancellationToken ct = default)
     {
-        var body = new SessionCreate(id, Data(metadata), configuration, peers);
+        var body = new SessionCreate(id, Data(metadata), configuration, peers, scopes);
         var json = await SendAsync(HttpMethod.Post, Sessions, [workspaceId], null, body, null, ct).ConfigureAwait(false);
         return ReadEntity<Session>(json, MetadataAndConfiguration);
     }
@@ -242,6 +252,76 @@ public sealed class NachosHttpClient : INachosClient
         var json = await SendAsync(HttpMethod.Post, SessionsList, [workspaceId], ListQuery(page), new FilterBody(Data(filters)), null, ct)
             .ConfigureAwait(false);
         return ReadPage<Session>(json, MetadataAndConfiguration);
+    }
+
+    public async Task<Page<Session>> ListSessionsByScopeAsync(
+        string workspaceId, JsonObject? filters, SessionScopeOptions options, PageRequest page, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var query = ListQuery(page) + (options.IncludeScopes ? "&include_scopes=true" : string.Empty);
+        var body = new SessionListBody(Data(filters), options.Scope, options.InNoScope ? true : null);
+        var json = await SendAsync(HttpMethod.Post, SessionsList, [workspaceId], query, body, null, ct).ConfigureAwait(false);
+        return ReadPage<Session>(json, MetadataAndConfiguration);
+    }
+
+    public async Task<ScopeCreation> GetOrCreateScopeAsync(
+        string workspaceId, string id, JsonObject? metadata = null, CancellationToken ct = default)
+    {
+        var (json, status) = await SendForStatusAsync(
+            HttpMethod.Post, Scopes, [workspaceId], null, new ScopeCreate(id, Data(metadata)), null, ct).ConfigureAwait(false);
+        return new ScopeCreation(ReadEntity<Scope>(json, MetadataOnly), status == HttpStatusCode.Created);
+    }
+
+    public async Task<Scope> GetScopeAsync(string workspaceId, string id, CancellationToken ct = default)
+    {
+        var json = await SendAsync(HttpMethod.Get, Q, [workspaceId, id], null, null, null, ct).ConfigureAwait(false);
+        return ReadEntity<Scope>(json, MetadataOnly);
+    }
+
+    public async Task<Page<Scope>> ListScopesAsync(
+        string workspaceId, JsonObject? filters, bool includeSessionCount, PageRequest page, CancellationToken ct = default)
+    {
+        var query = ListQuery(page) + (includeSessionCount ? "&include_session_count=true" : string.Empty);
+        var json = await SendAsync(HttpMethod.Post, ScopesList, [workspaceId], query, new FilterBody(Data(filters)), null, ct)
+            .ConfigureAwait(false);
+        return ReadPage<Scope>(json, MetadataOnly);
+    }
+
+    public async Task AddScopeSessionsAsync(
+        string workspaceId, string scopeId, IReadOnlyList<string> sessionIds, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(sessionIds);
+        await SendAsync(HttpMethod.Post, ScopeSessionsRoute, [workspaceId, scopeId], null, new ScopeSessionsAdd(sessionIds), null, ct)
+            .ConfigureAwait(false);
+    }
+
+    public async Task RemoveScopeSessionsAsync(
+        string workspaceId, string scopeId, IReadOnlyList<string> sessionIds, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(sessionIds);
+        await SendAsync(
+            HttpMethod.Post, ScopeSessionsRemoveRoute, [workspaceId, scopeId], null, new ScopeSessionsRemove(sessionIds), null, ct)
+            .ConfigureAwait(false);
+    }
+
+    public async Task RemoveScopeSessionAsync(
+        string workspaceId, string scopeId, string sessionId, CancellationToken ct = default) =>
+        await SendAsync(HttpMethod.Delete, ScopeSession, [workspaceId, scopeId, sessionId], null, null, null, ct)
+            .ConfigureAwait(false);
+
+    public async Task<Page<Session>> ListScopeSessionsAsync(
+        string workspaceId, string scopeId, PageRequest page, CancellationToken ct = default)
+    {
+        var json = await SendAsync(HttpMethod.Post, ScopeSessionsList, [workspaceId, scopeId], ListQuery(page), null, null, ct)
+            .ConfigureAwait(false);
+        return ReadPage<Session>(json, MetadataAndConfiguration);
+    }
+
+    public async Task<ScopeStatus> GetScopeStatusAsync(string workspaceId, string scopeId, CancellationToken ct = default)
+    {
+        var json = await SendAsync(HttpMethod.Get, ScopeStatusRoute, [workspaceId, scopeId], null, null, null, ct)
+            .ConfigureAwait(false);
+        return ReadEntity<ScopeStatus>(json, []);
     }
 
     public async Task<Session> UpdateSessionAsync(
@@ -741,6 +821,16 @@ public sealed class NachosHttpClient : INachosClient
         string? query,
         object? body,
         string? idempotencyKey,
+        CancellationToken ct) =>
+        (await SendForStatusAsync(method, template, routeValues, query, body, idempotencyKey, ct).ConfigureAwait(false)).Text;
+
+    private async Task<(string Text, HttpStatusCode Status)> SendForStatusAsync(
+        HttpMethod method,
+        string template,
+        string[] routeValues,
+        string? query,
+        object? body,
+        string? idempotencyKey,
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -777,7 +867,7 @@ public sealed class NachosHttpClient : INachosClient
         using (response)
         {
             return response.IsSuccessStatusCode
-                ? text
+                ? (text, response.StatusCode)
                 : throw ErrorMapper.Map(response, text, $"{method} {template}", RedactionSecrets.Of(bearer), _timeProvider);
         }
     }

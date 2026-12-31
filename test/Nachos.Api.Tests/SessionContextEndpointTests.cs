@@ -81,12 +81,11 @@ public sealed class SessionContextEndpointTests : MemoryApiTest
     }
 
     [Fact]
-    public async Task Context_ScopeWithATarget_Is422()
+    public async Task Context_ScopeThatDoesNotExist_Is404()
     {
         await SeedMessages();
 
-        // The older detail-only form, kept until M6 (spec §9.4 entry 16).
-        Problem(await Send(HttpMethod.Get, Context + "?peer_target=alice&scope=named", status: 422), 422, JsonValueKind.String);
+        Problem(await Send(HttpMethod.Get, Context + "?peer_target=alice&scope=named", status: 404), 404, JsonValueKind.String);
     }
 
     [Fact]
@@ -191,10 +190,10 @@ public sealed class SessionContextEndpointTests : MemoryApiTest
     {
         using var host = await ScopedHost();
 
-        // Honcho's OpenAPI: scope "requires a workspace- or admin-level key". A workspace key reaches the 422 instead.
+        // Honcho's OpenAPI: scope "requires a workspace- or admin-level key". A workspace key is told that there is none of that name.
         await host.Send("GET", ScopedContext + "?peer_target=p1&scope=named", null, AuthHost.Key("peer"), 401);
         await host.Send("GET", ScopedContext + "?peer_target=p1&scope=named", null, AuthHost.Key("session"), 401);
-        await host.Send("GET", ScopedContext + "?peer_target=p1&scope=named", null, AuthHost.Key("workspace"), 422);
+        await host.Send("GET", ScopedContext + "?peer_target=p1&scope=named", null, AuthHost.Key("workspace"), 404);
     }
 
     [Fact]

@@ -363,6 +363,8 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
             .Select(w => new MemberWindow(w.PeerName, configs[w.PeerName].ObserveOthers, w.FromSeq, w.ToSeq))
             .ToList();
 
+        var scopes = await ScopeObservers.OfSessionAsync(db, session.WorkspaceId, session.SessionId, ct);
+
         var work = new List<PendingWork>();
         for (var i = 0; i < records.Count; i++)
         {
@@ -374,7 +376,7 @@ internal sealed class SqlMessageStore(SqlStoreRuntime runtime) : IMessageStore
 
             var sender = PeerObservation.From(
                 message.PeerName, SqlJson.FromStorage(senderPeers[message.PeerName].Configuration), configs[message.PeerName]);
-            var observers = ObserverRule.Resolve(sender, windows, message.Seq);
+            var observers = ObserverRule.WithScopes(ObserverRule.Resolve(sender, windows, message.Seq), scopes);
             if (observers.Count > 0)
             {
                 work.Add(new PendingWork(

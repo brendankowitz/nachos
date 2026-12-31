@@ -6,14 +6,29 @@ namespace Nachos.Api.Tests;
 public sealed class SessionEndpointsTests : ApiTest
 {
     [Fact]
-    public async Task Create_WithScopes_IsExplicitlyDeferredWithoutMutation()
+    public async Task Create_WithScopes_MakesThemAndJoinsTheSession()
     {
         await Post("/v3/workspaces", """{"id":"w"}""");
-        var error = await Post(W + "/sessions", """{"id":"s","scopes":["scope"]}""", 501);
-        error.GetProperty("detail").GetString().ShouldBe("Not implemented in this Nachos version");
+
+        var session = await Post(W + "/sessions", """{"id":"s","scopes":["team","other","team"]}""");
+
+        session.GetProperty("scopes").ValueKind.ShouldBe(JsonValueKind.Null);
+        Ids(await Post(W + "/scopes/list")).ShouldBe(["team", "other"]);
+        Ids(await Post(W + "/scopes/team/sessions/list")).ShouldBe(["s"]);
+        Ids(await Post(W + "/scopes/other/sessions/list")).ShouldBe(["s"]);
+    }
+
+    [Theory]
+    [InlineData("\"a.b\"")]
+    [InlineData("\"\"")]
+    public async Task Create_WithABadScopeName_ChangesNothing(string name)
+    {
+        await Post("/v3/workspaces", """{"id":"w"}""");
+
+        await Post(W + "/sessions", "{\"id\":\"s\",\"scopes\":[\"team\"," + name + "]}", 422);
+
         Ids(await Post(W + "/sessions/list")).ShouldBeEmpty();
-        await Post(W + "/sessions", """{"id":"s","scopes":[]}""");
-        Ids(await Post(W + "/sessions/list")).ShouldBe(["s"]);
+        Ids(await Post(W + "/scopes/list")).ShouldBeEmpty();
     }
 
     [Theory]

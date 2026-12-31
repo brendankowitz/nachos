@@ -398,7 +398,7 @@ public sealed class SessionHistoryTests
 
     /// <summary>bob asking about alice, restricted to <paramref name="session"/> as a request naming it is.</summary>
     private static DialecticRequest Request(string? session) => new(MemoryFixture.W, "bob", "alice", "q", ReasoningLevel.Low, session,
-        IncludeEvidence: true, ResponseFormat: null, session is null ? VisibilityPolicy.Unrestricted : VisibilityPolicy.Create([session], null));
+        IncludeEvidence: true, ResponseFormat: null, session is null ? VisibilityPolicy.Unrestricted : VisibilityPolicy.Create([session]));
 
     private static string Row(MessageRecord message) => ToolProjection.Message(message).ToJsonString(DialecticPrompts.ModelText);
 

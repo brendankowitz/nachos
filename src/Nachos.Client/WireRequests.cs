@@ -39,7 +39,14 @@ internal sealed record SessionCreate(
     [property: JsonPropertyName("id")] string Id,
     [property: JsonPropertyName("metadata")] JsonObject? Metadata,
     [property: JsonPropertyName("configuration")] SessionConfiguration? Configuration,
-    [property: JsonPropertyName("peers")] IReadOnlyDictionary<string, SessionPeerConfig>? Peers);
+    [property: JsonPropertyName("peers")] IReadOnlyDictionary<string, SessionPeerConfig>? Peers,
+    [property: JsonPropertyName("scopes")] IReadOnlyList<string>? Scopes);
+
+/// <summary><c>WorkspaceSessionGet</c>.</summary>
+internal sealed record SessionListBody(
+    [property: JsonPropertyName("filters")] JsonObject? Filters,
+    [property: JsonPropertyName("scope")] string? Scope,
+    [property: JsonPropertyName("in_no_scope")] bool? InNoScope);
 
 /// <summary><c>SessionUpdate</c>.</summary>
 internal sealed record SessionUpdate(

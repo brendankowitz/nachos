@@ -33,7 +33,7 @@ public sealed class DerivedChainVisibilityTests
         var behindHidden = await fixture.InsertAsync("behind hidden", [otherSession.PublicId, deduced.PublicId],
             level: ConclusionLevel.Explicit, session: "S1");
         var mixed = await fixture.InsertAsync("mixed", [allowed.PublicId, otherSession.PublicId], level: ConclusionLevel.Explicit, session: "S1");
-        var onlyS1 = VisibilityPolicy.Create(["S1"], null);
+        var onlyS1 = VisibilityPolicy.Create(["S1"]);
         string[] hidden = [otherSession.PublicId, deduced.PublicId, behindHidden.PublicId];
 
         foreach (var direction in new[] { "derived", "both" })
@@ -48,9 +48,9 @@ public sealed class DerivedChainVisibilityTests
 
         // With no explicit conclusion visible the root itself is a missing conclusion, and no reverse link leaks.
         var nothing = await Should.ThrowAsync<ToolArgumentException>(
-            () => DerivedAsync(fixture.Conclusions, root.PublicId, VisibilityPolicy.Create(["S2"], null)));
+            () => DerivedAsync(fixture.Conclusions, root.PublicId, VisibilityPolicy.Create(["S2"])));
         hidden.ShouldAllBe(id => !nothing.Message.Contains(id, StringComparison.Ordinal));
-        Ids(await DerivedAsync(fixture.Conclusions, root.PublicId, VisibilityPolicy.Create(["S1", "S2"], null)))
+        Ids(await DerivedAsync(fixture.Conclusions, root.PublicId, VisibilityPolicy.Create(["S1", "S2"])))
             .ShouldBe([root.PublicId, allowed.PublicId, otherSession.PublicId, behindHidden.PublicId, mixed.PublicId],
                 "the conclusions the policy hides are exactly the ones the narrower policy left out");
     }

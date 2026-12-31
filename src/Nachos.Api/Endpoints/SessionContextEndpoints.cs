@@ -21,8 +21,8 @@ internal static class SessionContextEndpoints
             new("sessions", JsonSchemaType.Array, Items: JsonSchemaType.String, MaxItems: MaxSessions), new("limit_to_session", JsonSchemaType.Boolean),
             new("search_top_k", JsonSchemaType.Integer, "1", "100"), new("search_max_distance", JsonSchemaType.Number, "0", "1"),
             new("include_most_frequent", JsonSchemaType.Boolean), new("max_conclusions", JsonSchemaType.Integer, "1", "100"))
-            .WithDescription("The context never exceeds tokens content tokens (1 to 100,000; 100,000 when absent). Any scope " +
-                $"value is a 422 until scopes land (M6). sessions names at most {MaxSessions} sessions. Under a peer-scoped " +
+            .WithDescription("The context never exceeds tokens content tokens (1 to 100,000; 100,000 when absent). A scope reads the " +
+                $"representation from that scope, which has no peer card. sessions names at most {MaxSessions} sessions. Under a peer-scoped " +
                 "key, the key's peer must be an active member of this session and of every session named in sessions, and " +
                 "peer_perspective (else peer_target) must be that peer. A session-scoped key may name only its own session " +
                 "in sessions, and may pass peer_target or peer_perspective only with limit_to_session=true or sessions " +

@@ -72,7 +72,8 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                             foreach (var collection in workspace.Collections.Values.OrderBy(c => c.CreatedAt).ToList())
                             {
                                 var id = CandidateId(workspace, collection);
-                                if (id > after && collection.NewExplicitCount >= minNewExplicit)
+                                if (id > after && collection.NewExplicitCount >= minNewExplicit
+                                    && !ScopeRecord.IsObserverName(collection.ObserverName))
                                 {
                                     candidates.Add((id, ToCandidate(collection)));
                                 }
@@ -105,6 +106,12 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                         {
                             state.Queue.CompleteWithError(lease, DreamOutcomes.ResourceDeleted, now);
                             return new DreamBegin(request, Snapshot: null, DreamOutcome.Deleted);
+                        }
+
+                        if (ScopeRecord.IsObserverName(request.ObserverName))
+                        {
+                            state.Queue.CompleteWithError(lease, DreamOutcomes.CancelledScope, now);
+                            return new DreamBegin(request, Snapshot: null, DreamOutcome.Cancelled);
                         }
 
                         var started = DreamPayload.IsStarted(item.Payload);
@@ -167,6 +174,12 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                             return new DreamCommitResult(false, 0, 0, 0, Discarded: true, Card: null, DreamOutcome.Deleted);
                         }
 
+                        if (ScopeRecord.IsObserverName(DreamPayload.RequestOf(workspace.Name, item.Payload).ObserverName))
+                        {
+                            state.Queue.CompleteWithError(lease, DreamOutcomes.CancelledScope, now);
+                            return new DreamCommitResult(false, 0, 0, 0, Discarded: true, Card: null, DreamOutcome.Cancelled);
+                        }
+
                         return Apply(workspace, item, lease, request, owned, now);
                     }
                 }
@@ -180,6 +193,7 @@ internal sealed class InMemoryDreamStore(InMemoryState state) : IDreamStore
                 var error = reason switch
                 {
                     DreamCancelReason.Disabled => DreamOutcomes.CancelledDisabled,
+                    DreamCancelReason.ScopeCollection => DreamOutcomes.CancelledScope,
                     _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, "Unknown cancel reason."),
                 };
                 var workspace = RequireWorkspaceOf(lease);

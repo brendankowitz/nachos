@@ -222,17 +222,14 @@ public sealed class ChatEndpointTests : ChatApiTest
     }
 
     [Theory]
-    [InlineData("\"s\"")]
-    [InlineData("[\"s\"]")]
-    [InlineData("[]")]
-    public async Task Scope_NonNull_422NotSupported(string scope)
+    [InlineData("\"s\"", 404)]
+    [InlineData("[\"s\"]", 404)]
+    [InlineData("[]", 422)]
+    public async Task Scope_ThatDoesNotExist_404_AndAnEmptyList_422(string scope, int status)
     {
         await SeedPeers();
 
-        var error = await Post(Chat, $$"""{"query":"q","scope":{{scope}}}""", 422);
-
-        Problem(error, 422, JsonValueKind.String);
-        error.GetProperty("detail").GetString().ShouldBe(VisibilityPolicy.ScopeNotSupported);
+        await Post(Chat, $$"""{"query":"q","scope":{{scope}}}""", status);
     }
 
     [Theory]

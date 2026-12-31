@@ -11,7 +11,7 @@ public static class DialecticRequestReader
 {
     private const int MaxQueryCharacters = 10_000;
 
-    /// <exception cref="NachosValidationException">An id is malformed, or <c>scope</c> is set (scopes are not supported yet).</exception>
+    /// <exception cref="NachosValidationException">An id is malformed.</exception>
     /// <exception cref="RequestValidationException">A field is invalid; the location names it.</exception>
     internal static DialecticRequest Read(string workspaceId, string peerId, DialecticOptions options) =>
         Read(workspaceId, peerId, options, out _);
@@ -47,10 +47,18 @@ public static class DialecticRequestReader
             ?? throw Invalid(["body", "reasoning_level"], "Input should be 'minimal', 'low', 'medium', 'high' or 'max'", "enum");
         allowlist = SessionAllowlist.Parse(options.Filters);
         var effective = Effective(options.SessionId, allowlist);
-        // Any scope is rejected by the policy, so which ids it named does not matter.
-        var policy = VisibilityPolicy.Create(effective, options.Scope is null ? null : []);
+        var policy = VisibilityPolicy.Create(effective);
+        var scope = ScopeSelection.Parse(options.Scope);
+        if (scope is not null)
+        {
+            ScopeSelection.Excludes(options.SessionId is not null, "body", "session_id");
+            ScopeSelection.Excludes(options.Filters is not null, "body", "filters");
+            // Shows nothing until the scope is resolved, before the chat reads anything.
+            policy = VisibilityPolicy.Create([]);
+        }
+
         return new(workspaceId, peerId, options.Target ?? peerId, options.Query, level, options.SessionId,
-            options.IncludeEvidence, options.ResponseFormat, policy);
+            options.IncludeEvidence, options.ResponseFormat, policy, scope);
     }
 
     private static void CheckQuery(string? query)

@@ -1,5 +1,6 @@
 using Nachos.Abstractions;
 using Nachos.Abstractions.Domain;
+using Nachos.Abstractions.Filtering;
 using Nachos.Core.Context;
 using Nachos.Core.Memory;
 using Nachos.Core.Tests.Context;
@@ -15,8 +16,8 @@ public sealed class VisibilityNegativeTests
 {
     private const string W = MemoryFixture.W;
 
-    private static readonly VisibilityPolicy OnlyS1 = VisibilityPolicy.Create(["S1"], null);
-    private static readonly VisibilityPolicy Nothing = VisibilityPolicy.Create([], null);
+    private static readonly VisibilityPolicy OnlyS1 = VisibilityPolicy.Create(["S1"]);
+    private static readonly VisibilityPolicy Nothing = VisibilityPolicy.Create([]);
 
     /// <summary>
     /// bob's memory of alice: one visible explicit S1 fact; an S2 fact, an unattributed fact, an unattributed deduction
@@ -170,12 +171,16 @@ public sealed class VisibilityNegativeTests
     }
 
     [Fact]
-    public void Policy_AnyScope_FailsClosed()
+    public void Policy_ForScope_AsksTheStore_AndShowsNoSessionAsAWhole()
     {
-        Should.Throw<NachosValidationException>(() => VisibilityPolicy.Create(null, ["q1"]))
-            .Detail.ShouldBe(VisibilityPolicy.ScopeNotSupported);
-        Should.Throw<NachosValidationException>(() => VisibilityPolicy.Create(["S1"], []));
-        VisibilityPolicy.Create(null, null).ShouldBeSameAs(VisibilityPolicy.Unrestricted);
+        var view = VisibilityPolicy.ForScope("team");
+
+        view.Restrict(null).ShouldBe(new FilterNode.ScopeView("team"));
+        view.RestrictMessages(null).ShouldBe(new FilterNode.ScopeView("team"));
+        view.AllowsSession("S1").ShouldBeFalse();
+        view.MessageScope("scope.team").ShouldBe(new MessageSearchScope.Workspace());
+        VisibilityPolicy.Unrestricted.MessageScope("bob").ShouldBe(new MessageSearchScope.PeerPerspective("bob"));
+        VisibilityPolicy.Create(null).ShouldBeSameAs(VisibilityPolicy.Unrestricted);
         OnlyS1.IncludesPeerCard.ShouldBeFalse();
         VisibilityPolicy.Unrestricted.IncludesPeerCard.ShouldBeTrue();
     }
@@ -197,7 +202,7 @@ public sealed class VisibilityNegativeTests
 
         (await f.SessionContext.GetSummariesAsync(W, "S1", VisibilityPolicy.Unrestricted, default)).Count.ShouldBe(2);
         (await f.SessionContext.GetSummariesAsync(W, "S1", OnlyS1, default)).Count.ShouldBe(2);
-        (await f.SessionContext.GetSummariesAsync(W, "S1", VisibilityPolicy.Create(["S2"], null), default)).ShouldBeEmpty();
+        (await f.SessionContext.GetSummariesAsync(W, "S1", VisibilityPolicy.Create(["S2"]), default)).ShouldBeEmpty();
         (await f.SessionContext.GetSummariesAsync(W, "S1", Nothing, default)).ShouldBeEmpty();
     }
 
@@ -220,7 +225,7 @@ public sealed class VisibilityNegativeTests
     {
         using var f = await SessionContextSeededAsync();
 
-        var context = await f.SessionContext.GetContextAsync(W, "S1", EverythingInContext, VisibilityPolicy.Create(["S2"], null), default);
+        var context = await f.SessionContext.GetContextAsync(W, "S1", EverythingInContext, VisibilityPolicy.Create(["S2"]), default);
 
         context.Messages.ShouldBeEmpty();
         context.Summary.ShouldBeNull();

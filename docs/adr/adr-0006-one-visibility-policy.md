@@ -28,6 +28,10 @@ With a session allowlist, the policy shows only:
 
 Peer cards are left out, because a card combines all sessions and cannot be attributed to the allowed ones.
 
+A scope's view (`ForScope`) holds the messages and explicit conclusions of the scope's member sessions and what the scope's
+observer derived from them. The store applies it, in the statement that reads the row. A scope has no peer card yet,
+because no dream runs over a scope.
+
 ## What must stay true
 
 - An empty allowlist shows nothing. It never means "no restriction".
@@ -35,7 +39,7 @@ Peer cards are left out, because a card combines all sessions and cannot be attr
 - Conclusion lists and queries, and message searches, apply the policy twice: the store query is narrowed (`Restrict`,
   `RestrictMessages`), and each returned row is checked again (`Allows`). Narrowing in the store keeps their totals and page sizes
   correct. A lookup by id or by source checks the returned rows.
-- A request that names a scope is rejected, not read without its restriction. Scopes are planned for milestone M6.
+- A request that names a scope reads that scope's view, or is refused. It is never read without its restriction.
 - A method that reads the conclusion, peer card, message search or summary store takes a `VisibilityPolicy`.
   `ArchitectureTests.MemoryReads_RequireVisibilityPolicy` checks the compiled code, with a short list of exemptions for the
   deriver's deduplication and the summarizer.
@@ -54,5 +58,6 @@ exemption list in the architecture test changes this decision, so it needs the s
   [`ConclusionService`](../../src/Nachos.Core/Memory/ConclusionService.cs).
 - Tests: [`ArchitectureTests`](../../test/Nachos.Architecture.Tests/ArchitectureTests.cs),
   [`VisibilityNegativeTests`](../../test/Nachos.Core.Tests/Memory/VisibilityNegativeTests.cs),
+  [`ScopeViewContractTests`](../../test/Nachos.Testing/ScopeViewContractTests.cs),
   [`SearchVisibilityNegativeTests`](../../test/Nachos.Core.Tests/Search/SearchVisibilityNegativeTests.cs),
   [`DialecticVisibilityNegativeTests`](../../test/Nachos.Core.Tests/Dialectic/DialecticVisibilityNegativeTests.cs).

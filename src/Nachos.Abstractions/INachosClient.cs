@@ -79,7 +79,52 @@ public interface INachosClient
         JsonObject? metadata = null,
         SessionConfiguration? configuration = null,
         IReadOnlyDictionary<string, SessionPeerConfig>? peers = null,
+        IReadOnlyList<string>? scopes = null,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists the workspace's sessions as <see cref="ListSessionsAsync"/> does, narrowed or annotated by scope membership.
+    /// </summary>
+    /// <exception cref="NotFoundException">The named scope does not exist.</exception>
+    Task<Page<Session>> ListSessionsByScopeAsync(
+        string workspaceId, JsonObject? filters, SessionScopeOptions options, PageRequest page, CancellationToken ct = default);
+
+    /// <summary>
+    /// Returns the scope, creating it if missing. <paramref name="metadata"/> replaces an existing scope's metadata only
+    /// when given.
+    /// </summary>
+    /// <exception cref="ConflictException">A peer already has the scope's reserved name.</exception>
+    Task<ScopeCreation> GetOrCreateScopeAsync(
+        string workspaceId, string id, JsonObject? metadata = null, CancellationToken ct = default);
+
+    /// <exception cref="NotFoundException">The scope does not exist.</exception>
+    Task<Scope> GetScopeAsync(string workspaceId, string id, CancellationToken ct = default);
+
+    /// <summary>Lists scopes in creation order (reversed when <see cref="PageRequest.Reverse"/>).</summary>
+    Task<Page<Scope>> ListScopesAsync(
+        string workspaceId, JsonObject? filters, bool includeSessionCount, PageRequest page, CancellationToken ct = default);
+
+    /// <summary>Makes up to 100 existing sessions members, all or none. A current member is left as it is.</summary>
+    /// <exception cref="NotFoundException">The scope or a session does not exist.</exception>
+    Task AddScopeSessionsAsync(
+        string workspaceId, string scopeId, IReadOnlyList<string> sessionIds, CancellationToken ct = default);
+
+    /// <summary>Ends up to 100 memberships, all or none. A session that is not a member is ignored.</summary>
+    /// <exception cref="NotFoundException">The scope or a session does not exist.</exception>
+    Task RemoveScopeSessionsAsync(
+        string workspaceId, string scopeId, IReadOnlyList<string> sessionIds, CancellationToken ct = default);
+
+    /// <summary>Ends one session's membership; a session that is not a member is ignored.</summary>
+    /// <exception cref="NotFoundException">The scope or the session does not exist.</exception>
+    Task RemoveScopeSessionAsync(string workspaceId, string scopeId, string sessionId, CancellationToken ct = default);
+
+    /// <summary>Lists the member sessions, the longest-standing member first (the newest when reversed).</summary>
+    /// <exception cref="NotFoundException">The scope does not exist.</exception>
+    Task<Page<Session>> ListScopeSessionsAsync(
+        string workspaceId, string scopeId, PageRequest page, CancellationToken ct = default);
+
+    /// <exception cref="NotFoundException">The scope does not exist.</exception>
+    Task<ScopeStatus> GetScopeStatusAsync(string workspaceId, string scopeId, CancellationToken ct = default);
 
     /// <summary>Lists the workspace's sessions in creation order (reversed when <see cref="PageRequest.Reverse"/>).</summary>
     Task<Page<Session>> ListSessionsAsync(
@@ -250,7 +295,7 @@ public interface INachosClient
     /// optionally semantically matched conclusions, as Markdown sections by level. No model is called.
     /// </summary>
     /// <exception cref="RequestValidationException">A bound is violated.</exception>
-    /// <exception cref="NachosValidationException"><c>scope</c> is set; scopes are not supported in this version.</exception>
+    /// <exception cref="NotFoundException">A named scope does not exist.</exception>
     Task<RepresentationResponse> GetRepresentationAsync(
         string workspaceId, string peerId, PeerRepresentationGet request, CancellationToken ct = default);
 
@@ -264,7 +309,7 @@ public interface INachosClient
     /// best first. A blank query finds nothing.
     /// </summary>
     /// <exception cref="RequestValidationException"><c>limit</c> is out of bounds or a filter is invalid.</exception>
-    /// <exception cref="NachosValidationException"><c>scope</c> is set; scopes are not supported in this version.</exception>
+    /// <exception cref="NotFoundException">A named scope does not exist.</exception>
     /// <exception cref="NotFoundException">The workspace does not exist.</exception>
     Task<IReadOnlyList<Message>> SearchWorkspaceAsync(
         string workspaceId, WorkspaceMessageSearchOptions options, CancellationToken ct = default);
@@ -289,7 +334,7 @@ public interface INachosClient
     /// representation and card, never more than <see cref="SessionContextQuery.Tokens"/> content tokens.
     /// </summary>
     /// <exception cref="RequestValidationException">A bound is exceeded or the parameters do not combine.</exception>
-    /// <exception cref="NachosValidationException">An id is invalid, or <c>scope</c> is set; scopes are not supported in this version.</exception>
+    /// <exception cref="NachosValidationException">An id is invalid.</exception>
     /// <exception cref="NotFoundException">The workspace or the session does not exist.</exception>
     Task<SessionContext> GetSessionContextAsync(
         string workspaceId, string sessionId, SessionContextQuery query, CancellationToken ct = default);
@@ -340,7 +385,7 @@ public interface INachosClient
     /// content is null when nothing was read; the evidence is present only when it was asked for. Never retried.
     /// </summary>
     /// <exception cref="RequestValidationException">The request or its <c>response_format</c> is invalid, or the query or schema does not fit the model input budget; no model was called.</exception>
-    /// <exception cref="NachosValidationException">A scope was named, or the model's answer did not match <c>response_format</c>.</exception>
+    /// <exception cref="NachosValidationException">The model's answer did not match <c>response_format</c>.</exception>
     /// <exception cref="NotFoundException">The workspace or the named session does not exist.</exception>
     /// <exception cref="ServiceUnavailableException">In process: the host has no chat model, or a semantic read could not embed the query.</exception>
     /// <exception cref="HttpRequestException">Over HTTP, bodies over 2 MiB return 413 and those failures return 503. If the response includes a

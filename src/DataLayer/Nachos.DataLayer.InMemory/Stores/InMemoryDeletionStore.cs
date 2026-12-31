@@ -38,6 +38,13 @@ internal sealed class InMemoryDeletionStore(InMemoryState state) : IDeletionStor
 
                     var jobId = Enqueue(DeletionTarget.Session(workspaceName, sessionName));
                     session.MarkDeleting(jobId);
+                    // Its scopes have lost it, and hold what they took from it until the purge is done.
+                    foreach (var scope in workspace.Scopes.Values.Where(scope => scope.Holds(sessionName)))
+                    {
+                        scope.Revision++;
+                        scope.RemovalRevision++;
+                    }
+
                     return new DeletionAcceptance(jobId, AlreadyDeleting: false);
                 }
             },
@@ -97,6 +104,11 @@ internal sealed class InMemoryDeletionStore(InMemoryState state) : IDeletionStor
                 if (target.SessionName is { } sessionName)
                 {
                     workspace.Sessions.Remove(sessionName);
+                    foreach (var scope in workspace.Scopes.Values)
+                    {
+                        scope.Settle(workspace);
+                    }
+
                     return;
                 }
 
