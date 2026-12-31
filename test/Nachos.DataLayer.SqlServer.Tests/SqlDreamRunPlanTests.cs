@@ -58,9 +58,8 @@ public sealed class SqlDreamRunPlanTests(SqlServerFixture fixture, ITestOutputHe
             """);
         await RefreshStatisticsAsync(database, stale);
 
-        var plan = await StatementPlan.MeasureAsync(
-            database.ConnectionString, SqlDreamHistory.PruneRunsSql,
-            SqlParameters.Int("@size", 50), SqlParameters.Time("@cutoff", Now.AddDays(-30)));
+        // A budget that covers every mark, so that one batch does all the work and its reads can be counted.
+        var plan = await MeasureAsync((2 * MarkedEachWay) + 1);
 
         var reads = plan.Accesses.Where(access => !access.IsWrite).ToList();
         var total = reads.Sum(access => access.Rows);
@@ -76,11 +75,20 @@ public sealed class SqlDreamRunPlanTests(SqlServerFixture fixture, ITestOutputHe
         reads.ShouldAllBe(access => access.Rows <= MarkedEachWay + MostRowsRead);
         total.ShouldBeInRange(2 * MarkedEachWay, (3 * 2 * MarkedEachWay) + MostRowsRead);
 
+        // And one production batch, which stops at its own budget.
+        var batch = await MeasureAsync(SqlDreamHistory.MarkBatch);
+        batch.Accesses.ShouldAllBe(access => !access.IsScan);
+        batch.Accesses.ShouldAllBe(access => access.Rows <= MarkedEachWay + MostRowsRead);
+
         (await database.CreateStore(new FakeTimeProvider(Now)).Dreams.PruneRunsAsync(TimeSpan.FromDays(30), default))
             .ShouldBe(5, "the run with many marks and the four other old ones");
         (await ScalarAsync<int>(
             database.ConnectionString,
             "SELECT COUNT(*) FROM dbo.Conclusions WHERE DreamCreatedRunId IS NOT NULL OR DreamDeleteCause IS NOT NULL")).ShouldBe(0);
+
+        Task<StatementPlan> MeasureAsync(int marks) => StatementPlan.MeasureAsync(
+            database.ConnectionString, SqlDreamHistory.PruneRunsSql,
+            SqlParameters.Int("@size", SqlDreamHistory.RunBatch), SqlParameters.Int("@marks", marks), SqlParameters.Time("@cutoff", Now.AddDays(-30)));
     }
 
     /// <summary>Every statement is measured before any fails the test, so that one run names all that read too much.</summary>

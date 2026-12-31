@@ -73,7 +73,9 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
 
         await ShouldSeekAsync(
             database, "run pruning", SqlDreamHistory.PruneRunsSql,
-            SqlParameters.Int("@size", 50), SqlParameters.Time("@cutoff", Now.AddDays(-30)));
+            SqlParameters.Int("@size", SqlDreamHistory.RunBatch),
+            SqlParameters.Int("@marks", SqlDreamHistory.MarkBatch),
+            SqlParameters.Time("@cutoff", Now.AddDays(-30)));
     }
 
     /// <summary>The same through the store: only what is due goes.</summary>

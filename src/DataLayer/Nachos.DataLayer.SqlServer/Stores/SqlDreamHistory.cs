@@ -36,11 +36,15 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// </remarks>
 internal static partial class SqlDreamHistory
 {
+    /// <summary>Runs pruned per transaction, at most.</summary>
+    internal const int RunBatch = 50;
+
     /// <summary>
-    /// Runs pruned per transaction. Each may have marked some hundred conclusions, whose rows are updated with it, so this
-    /// stays far below lock escalation.
+    /// Conclusions whose marks one pruning transaction clears, at most, whatever the number of its runs: a run marks everything
+    /// that falls with what it deletes, so there is no limit on what one marks. Each row is locked in the table and twice in the
+    /// index of its mark, and this keeps a statement below lock escalation (about 5000 locks).
     /// </summary>
-    private const int RunBatch = 50;
+    internal const int MarkBatch = 2_000;
 
     /// <summary>
     /// What a statement of a session's purge may take: a batch removes up to 4,000 rows with their vectors, and must not fail
@@ -142,11 +146,13 @@ internal static partial class SqlDreamHistory
 
     /// <summary>
     /// One batch of <see cref="PruneRunsAsync"/>. Two seeks by age, one for completed runs and one for those that never
-    /// completed, so the runs still kept are not read. The updates are driven from the batch: left to choose, stale statistics
+    /// completed, so the runs still kept are not read. It clears at most <c>@marks</c> marks; when that is not all, it deletes no
+    /// run and returns -1, and a later batch goes on with those left. The updates are driven from the batch: left to choose, stale statistics
     /// make SQL Server read every marked conclusion instead.
     /// </summary>
     internal const string PruneRunsSql = """
         DECLARE @runs TABLE (Id bigint PRIMARY KEY);
+        DECLARE @cleared int, @deleted int = -1;
         INSERT @runs (Id)
         SELECT TOP (@size) r.Id
         FROM (
@@ -157,14 +163,20 @@ internal static partial class SqlDreamHistory
           AND NOT EXISTS (
               SELECT 1 FROM dbo.Conclusions AS c WITH (INDEX(IX_Conclusions_DreamDeletedRunId), FORCESEEK)
               WHERE c.DreamDeletedRunId = r.Id AND c.RestorableUntil IS NOT NULL);
-        UPDATE c SET DreamCreatedRunId = NULL
+        UPDATE TOP (@marks) c SET DreamCreatedRunId = NULL
         FROM @runs AS r JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.DreamCreatedRunId = r.Id
         OPTION (FORCE ORDER, LOOP JOIN);
-        UPDATE c SET DreamDeletedRunId = NULL, DreamReplacedById = NULL, DreamDeleteCause = NULL
+        SET @cleared = @@ROWCOUNT;
+        UPDATE TOP (@marks - @cleared) c SET DreamDeletedRunId = NULL, DreamReplacedById = NULL, DreamDeleteCause = NULL
         FROM @runs AS r JOIN dbo.Conclusions AS c WITH (FORCESEEK) ON c.DreamDeletedRunId = r.Id
         OPTION (FORCE ORDER, LOOP JOIN);
-        DELETE d FROM dbo.DreamRuns AS d WITH (FORCESEEK) JOIN @runs AS r ON r.Id = d.Id;
-        SELECT @@ROWCOUNT AS [Value];
+        SET @cleared += @@ROWCOUNT;
+        IF @cleared < @marks
+        BEGIN
+            DELETE d FROM dbo.DreamRuns AS d WITH (FORCESEEK) JOIN @runs AS r ON r.Id = d.Id;
+            SET @deleted = @@ROWCOUNT;
+        END;
+        SELECT @deleted AS [Value];
         """;
 
     /// <summary>
@@ -404,7 +416,8 @@ internal static partial class SqlDreamHistory
     /// </summary>
     /// <remarks>
     /// It takes no support lock: a run it deletes has no commit left to write it, and like a deletion it locks conclusions
-    /// before runs. Two writers that meet on the marks in different orders end as a deadlock victim, which is retried.
+    /// before runs. A batch that only clears marks commits them: its runs are past keeping, and stay until a later batch, or
+    /// the next call, has cleared the rest. Two writers that meet on the marks in different orders end as a deadlock victim, which is retried.
     /// </remarks>
     public static async Task<int> PruneRunsAsync(SqlStoreRuntime runtime, DateTimeOffset cutoff, CancellationToken ct)
     {
@@ -417,13 +430,22 @@ internal static partial class SqlDreamHistory
                     await using var db = await runtime.OpenAsync(attempt);
                     await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, attempt);
                     var count = (await db.Database
-                            .SqlQueryRaw<int>(PruneRunsSql, SqlParameters.Int("@size", RunBatch), SqlParameters.Time("@cutoff", cutoff))
+                            .SqlQueryRaw<int>(
+                                PruneRunsSql,
+                                SqlParameters.Int("@size", RunBatch),
+                                SqlParameters.Int("@marks", MarkBatch),
+                                SqlParameters.Time("@cutoff", cutoff))
                             .ToListAsync(attempt))
                         .Single();
                     await transaction.CommitAsync(attempt);
                     return count;
                 },
                 ct);
+            if (pruned < 0)
+            {
+                continue;
+            }
+
             total += pruned;
             if (pruned < RunBatch)
             {

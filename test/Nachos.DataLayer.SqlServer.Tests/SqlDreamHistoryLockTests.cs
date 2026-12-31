@@ -3,6 +3,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Work;
+using Nachos.DataLayer.SqlServer.Storage;
 using Nachos.DataLayer.SqlServer.Stores;
 using Nachos.Testing;
 using Shouldly;
@@ -94,6 +95,75 @@ public sealed class SqlDreamHistoryLockTests(SqlServerFixture fixture)
         await transaction.RollbackAsync();
         (await store.Conclusions.PurgeTombstonesAsync(TimeSpan.FromHours(24), Ct)).ShouldBe(SqlConclusionStore.PurgeBatch);
         (await RestorableCountAsync(database, "b-%")).ShouldBe(0);
+    }
+
+    /// <summary>
+    /// A full batch of runs that each marked 100 conclusions, and one run that marked more than a batch may clear: no batch holds a
+    /// lock on the whole table, each clears no more than its budget, and together they leave neither a run nor a mark.
+    /// </summary>
+    [Fact]
+    public async Task PruningRunsWithManyMarksNeverLocksTheTable()
+    {
+        const int MarksOfARun = 100;
+        const int MarksOfTheLast = SqlDreamHistory.MarkBatch + 500;
+        const int Marks = (SqlDreamHistory.RunBatch * MarksOfARun) + MarksOfTheLast;
+        const string Left = "SELECT COUNT(*) FROM dbo.Conclusions WHERE DreamCreatedRunId IS NOT NULL OR DreamDeletedRunId IS NOT NULL";
+        var database = await SqlTestDatabase.CreateAsync(fixture);
+        var store = database.CreateStore(new FakeTimeProvider(Now));
+        await ArrangeAsync(store, "w");
+        await ExecuteAsync(
+            database.ConnectionString,
+            $"""
+            INSERT dbo.DreamRuns (PublicId, WorkspaceId, CollectionId, WorkItemId, Type, [Trigger], StartedAt, CompletedAt, Outcome)
+            SELECT CONCAT(N'r', n.value), c.WorkspaceId, c.CollectionId, -n.value, 0, 0, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 0
+            FROM GENERATE_SERIES(1, {SqlDreamHistory.RunBatch + 1}) AS n CROSS JOIN dbo.Conclusions AS c WHERE c.Content = N'source';
+            INSERT dbo.Conclusions
+                (WorkspaceId, PublicId, CollectionId, Level, Content, ContentHash, EmbeddingState, CreatedAt, DeletedAt, DreamCreatedRunId, DreamDeletedRunId, DreamDeleteCause)
+            SELECT r.WorkspaceId, CONCAT(N'm-', n.value), r.CollectionId, 1, t.Content, HASHBYTES('SHA2_256', t.Content), 0, r.StartedAt,
+                   CASE WHEN n.value % 2 = 0 THEN r.StartedAt END, CASE WHEN n.value % 2 = 1 THEN r.Id END,
+                   CASE WHEN n.value % 2 = 0 THEN r.Id END, CASE WHEN n.value % 2 = 0 THEN 2 END
+            FROM GENERATE_SERIES(1, {Marks}) AS n
+            CROSS APPLY (SELECT CONCAT(N'm ', n.value) AS Content) AS t
+            JOIN dbo.DreamRuns AS r ON r.PublicId = CONCAT(N'r', CASE WHEN n.value <= {MarksOfTheLast} THEN {SqlDreamHistory.RunBatch + 1}
+                                                                      ELSE (n.value - {MarksOfTheLast} - 1) / {MarksOfARun} + 1 END);
+            """);
+
+        var left = Marks;
+        while (left > 0)
+        {
+            await using var connection = new SqlConnection(database.ConnectionString);
+            await connection.OpenAsync();
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+            await using (var prune = new SqlCommand(SqlDreamHistory.PruneRunsSql, connection, transaction))
+            {
+                prune.Parameters.AddRange(
+                [
+                    SqlParameters.Int("@size", SqlDreamHistory.RunBatch),
+                    SqlParameters.Int("@marks", SqlDreamHistory.MarkBatch),
+                    SqlParameters.Time("@cutoff", Now.AddDays(-30)),
+                ]);
+                await prune.ExecuteScalarAsync();
+            }
+
+            await using (var held = new SqlCommand(
+                """
+                SELECT COUNT(*) FROM sys.dm_tran_locks
+                WHERE request_session_id = @@SPID AND resource_type = 'OBJECT' AND request_mode = 'X' AND resource_database_id = DB_ID()
+                  AND resource_associated_entity_id = OBJECT_ID(N'dbo.Conclusions')
+                """,
+                connection, transaction))
+            {
+                (await held.ExecuteScalarAsync()).ShouldBe(0, $"{left} marks left");
+            }
+
+            await transaction.CommitAsync();
+            var now = await ScalarAsync<int>(database.ConnectionString, Left);
+            (left - now).ShouldBeInRange(1, SqlDreamHistory.MarkBatch);
+            left = now;
+        }
+
+        await store.Dreams.PruneRunsAsync(TimeSpan.FromDays(30), Ct);
+        (await ScalarAsync<int>(database.ConnectionString, "SELECT COUNT(*) FROM dbo.DreamRuns")).ShouldBe(0);
     }
 
     /// <summary>
