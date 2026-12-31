@@ -33,12 +33,6 @@ public interface ISessionStore
     Task<SessionRecord?> GetAsync(string workspaceName, string name, CancellationToken ct);
 
     /// <summary>
-    /// <b>Replaces</b> metadata and/or configuration wholesale when the argument is non-null; a null argument leaves
-    /// that field unchanged.
-    /// </summary>
-    /// <exception cref="NotFoundException">The session does not exist.</exception>
-    /// <exception cref="ConflictException">The workspace or the session is being deleted.</exception>
-    /// <summary>
     /// Creates <see cref="SessionClone.CloneName"/> as a copy of a session through the named message, in one
     /// transaction. It copies the session's metadata and configuration; its messages with new public ids and the same
     /// <c>Seq</c>, date, token count and metadata; their chunks and vectors; and its memberships, with each window cut at
@@ -52,6 +46,12 @@ public interface ISessionStore
     /// <exception cref="IdempotencyDuplicateException">An unexpired record already holds the idempotency key.</exception>
     Task<SessionRecord> CloneAsync(string workspaceName, SessionClone clone, CancellationToken ct);
 
+    /// <summary>
+    /// <b>Replaces</b> metadata and/or configuration wholesale when the argument is non-null; a null argument leaves
+    /// that field unchanged.
+    /// </summary>
+    /// <exception cref="NotFoundException">The session does not exist.</exception>
+    /// <exception cref="ConflictException">The workspace or the session is being deleted.</exception>
     Task<SessionRecord> UpdateAsync(
         string workspaceName, string name, JsonObject? metadata, JsonObject? configuration, CancellationToken ct);
 
