@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
@@ -79,12 +80,24 @@ public sealed class DialecticRequestReaderTests
     }
 
     [Theory]
-    [InlineData("\"s\"")]
-    [InlineData("[\"s\"]")]
-    [InlineData("[]")]
-    public void Scope_NonNull_422NotSupported(string scope) =>
-        Should.Throw<NachosValidationException>(() => Read(new("q", Scope: JsonNode.Parse(scope))))
-            .Detail.ShouldBe(VisibilityPolicy.ScopeNotSupported);
+    [InlineData("\"s\"", false)]
+    [InlineData("[\"s\"]", true)]
+    public void Scope_IsKeptToResolve_AndShowsNothingUntilThen(string scope, bool isList)
+    {
+        var request = Read(new("q", Scope: JsonNode.Parse(scope)));
+
+        request.Scope.ShouldNotBeNull().IsList.ShouldBe(isList);
+        request.Scope.Names.ShouldBe(["s"]);
+        request.Policy.SessionAllowlist.ShouldNotBeNull().ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("""{"query":"q","scope":[]}""")]
+    [InlineData("""{"query":"q","scope":"s","session_id":"s1"}""")]
+    [InlineData("""{"query":"q","scope":"s","filters":{"session_id":["s1"]}}""")]
+    public void Scope_Empty_OrBesideAnotherRestriction_422(string body) =>
+        Should.Throw<RequestValidationException>(() => Read(JsonSerializer.Deserialize<DialecticOptions>(body)!))
+            .Errors.ShouldHaveSingleItem().Loc.ShouldBe(["body", "scope"]);
 
     [Fact]
     public void SessionIdOutsideAllowlist_422() =>

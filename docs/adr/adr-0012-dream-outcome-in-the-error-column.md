@@ -21,7 +21,7 @@ A finished dream is stored with the status `Succeeded`. The item's `Error` colum
 |---|---|
 | `NULL` | Succeeded |
 | `partially_succeeded:` and a sorted, comma-separated list of reasons | Partially succeeded |
-| `cancelled_new_activity`, `cancelled_not_due`, `cancelled_disabled` | Cancelled |
+| `cancelled_new_activity`, `cancelled_not_due`, `cancelled_disabled`, `cancelled_scope` | Cancelled |
 | `resource_deleted` | Deleted |
 
 A dream that fails until its attempts are used up is dead-lettered, like any other work. The outcomes `Failed` and `Unknown` exist

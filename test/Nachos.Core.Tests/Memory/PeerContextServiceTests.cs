@@ -144,16 +144,26 @@ public sealed class PeerContextServiceTests
     [Theory]
     [InlineData("\"q1\"")]
     [InlineData("[\"q1\",\"q2\"]")]
-    [InlineData("[]")]
-    public async Task Scope_Is422_NotSupported(string scope)
+    public async Task Scope_ThatDoesNotExist_IsNotFound(string scope)
     {
         using var f = await new MemoryFixture().SeedAsync();
         await f.AddAsync("alice likes tea");
 
-        var error = await Should.ThrowAsync<NachosValidationException>(() =>
+        await Should.ThrowAsync<NotFoundException>(() =>
             f.Service.GetRepresentationAsync(W, "bob", new(Target: "alice", Scope: JsonNode.Parse(scope))));
+    }
 
-        error.Detail.ShouldBe(VisibilityPolicy.ScopeNotSupported);
-        error.Detail.ShouldBe("scope is not supported in this Nachos version");
+    [Theory]
+    [InlineData("[]", "value_error")]
+    [InlineData("1", "string_type")]
+    [InlineData("[1]", "string_type")]
+    public async Task Scope_ThatIsNoScopeOption_Is422(string scope, string type)
+    {
+        using var f = await new MemoryFixture().SeedAsync();
+
+        var error = await Should.ThrowAsync<RequestValidationException>(() =>
+            f.Service.GetRepresentationAsync(W, "bob", new(Scope: JsonNode.Parse(scope))));
+
+        error.Errors.ShouldHaveSingleItem().Type.ShouldBe(type);
     }
 }

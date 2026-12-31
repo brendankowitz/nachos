@@ -7,7 +7,7 @@ namespace Nachos.Abstractions.Contracts;
 /// <param name="Query">The text to search for; blank finds nothing.</param>
 /// <param name="Limit">How many messages to return at most, 1 to 100.</param>
 /// <param name="Filters">A message filter, as in <see cref="MessageSearchOptions.Filters"/>.</param>
-/// <param name="Scope">A scope id. Scopes are not supported yet, so any value is a 422.</param>
+/// <param name="Scope">A scope id: only its sessions' messages are searched.</param>
 public sealed record WorkspaceMessageSearchOptions(
     [property: JsonPropertyName("query")] string Query,
     [property: JsonPropertyName("limit")] int Limit = MessageSearchOptions.DefaultLimit,

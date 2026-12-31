@@ -73,7 +73,7 @@ public abstract class DreamIsolationContractTests : M3ContractTestBase
         Ids(await CallAsync(scoped.Single(t => t.Name == DreamToolNames.GetRecentConclusions), []), "conclusions")
             .ShouldBe([world.InS1.PublicId]);
 
-        var restricted = Context(world, policy: VisibilityPolicy.Create([world.S1], null));
+        var restricted = Context(world, policy: VisibilityPolicy.Create([world.S1]));
         var tools = Toolset(world.Store).For(DreamAgentLoop.DeductionAgent, restricted, new InputBudget(1_000_000), []);
         foreach (var read in new[] { DreamToolNames.GetRecentConclusions, DreamToolNames.SearchConclusions })
         {

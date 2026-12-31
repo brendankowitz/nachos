@@ -217,12 +217,41 @@ internal sealed class FilterWriter(ResourceKind kind, string table, int digestHe
         FilterNode.Not not => not.Children.Count == 0 ? True : $"(NOT {Join(Alternatives(not.Children), " OR ")})",
         FilterNode.MatchAll => True,
         FilterNode.MatchNone => False,
+        FilterNode.ScopeView view => WriteScopeView(view),
         FilterNode.Field field => WriteField(field),
         FilterNode.MetadataPath path => WriteMetadata(path),
         _ => throw new ArgumentOutOfRangeException(nameof(node), node, "Unknown filter node."),
     };
 
     private static string Join(IEnumerable<string> parts, string separator) => $"({string.Join(separator, parts)})";
+
+    // The row, its scope and the membership are read by one statement, so a committed removal is never missed.
+    private string WriteScopeView(FilterNode.ScopeView view)
+    {
+        if (kind is not (ResourceKind.Conclusion or ResourceKind.Message))
+        {
+            throw new NotSupportedException("A scope view filters only conclusions and messages.");
+        }
+
+        var name = Text(view.ScopeName);
+        var scope = Alias();
+        var member = Alias();
+        var session = Alias();
+        var held =
+            $"EXISTS (SELECT 1 FROM dbo.ScopeSessions AS {member} JOIN dbo.Sessions AS {session} ON {session}.Id = {member}.SessionId " +
+            $"WHERE {member}.ScopeId = {scope}.Id AND {member}.SessionId = {table}.SessionId AND {member}.RemovedAt IS NULL AND {session}.LifecycleState <> 2)";
+        var shown = held;
+        if (kind == ResourceKind.Conclusion)
+        {
+            var collection = Alias();
+            shown =
+                $"EXISTS (SELECT 1 FROM dbo.Collections AS {collection} WHERE {collection}.Id = {table}.CollectionId AND {collection}.ObserverPeerId = {scope}.ObserverPeerId) " +
+                $"AND (({table}.Level = 0 AND {held}) OR ({table}.Level <> 0 AND {scope}.PurgedRevision >= {scope}.RemovalRevision))";
+        }
+
+        return $"EXISTS (SELECT 1 FROM dbo.Scopes AS {scope} WHERE {scope}.WorkspaceId = {table}.WorkspaceId " +
+            $"AND {scope}.Name = {name} AND DATALENGTH({scope}.Name) = DATALENGTH({name}) AND {shown})";
+    }
 
     /// <summary>The metadata operators that are a positive condition on the value at their path (no <c>NOT</c> around it).</summary>
     private static bool IsPositive(FilterOp op) => op is not (FilterOp.Ne or FilterOp.IsNull);

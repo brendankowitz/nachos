@@ -11,7 +11,7 @@ namespace Nachos.Abstractions.Contracts;
 /// <param name="SearchQuery">Adds the conclusions nearest to this text to the representation.</param>
 /// <param name="PeerTarget">The observed peer. The representation and card are included only when it is set.</param>
 /// <param name="PeerPerspective">The observer; <paramref name="PeerTarget"/> itself when absent. Requires <paramref name="PeerTarget"/>.</param>
-/// <param name="Scope">A scope id. Scopes are not supported yet, so any value is a 422.</param>
+/// <param name="Scope">A scope id to read the representation and card from; requires <c>peer_target</c>.</param>
 /// <param name="Sessions">Sessions added to the visibility allowlist.</param>
 /// <param name="LimitToSession">Adds this session to the visibility allowlist.</param>
 /// <param name="SearchTopK">How many semantic matches of <paramref name="SearchQuery"/> to add, 1 to 100.</param>

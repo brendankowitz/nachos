@@ -59,13 +59,15 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
                 JOIN dbo.Workspaces AS w ON w.Id = c.WorkspaceId
                 JOIN dbo.Peers AS o ON o.Id = c.ObserverPeerId
                 JOIN dbo.Peers AS d ON d.Id = c.ObservedPeerId
-                WHERE c.Id > @after AND c.NewExplicitCount >= @min AND w.LifecycleState <> @deleting
+                WHERE c.Id > @after AND c.NewExplicitCount >= @min AND w.LifecycleState <> @deleting AND o.Name NOT LIKE @scopes
                 ORDER BY c.Id
                 """,
                 SqlParameters.Int("@take", limit + 1),
                 SqlParameters.Long("@after", after),
                 SqlParameters.Int("@min", minNewExplicit),
-                SqlParameters.Byte("@deleting", WriteAdmission.Deleting))
+                SqlParameters.Byte("@deleting", WriteAdmission.Deleting),
+                // Left out here, not after the page, so scope collections never crowd out pairs that can dream.
+                SqlParameters.Text("@scopes", ScopeRecord.ObserverPrefix + "%"))
             .ToListAsync(ct);
         var page = rows.Take(limit).ToList();
         if (page.Count == 0)
@@ -140,6 +142,12 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
             return new DreamBegin(request, Snapshot: null, DreamOutcome.Deleted);
         }
 
+        if (ScopeRecord.IsObserverName(request.ObserverName))
+        {
+            await CompleteAsync(db, transaction, lease, item.Id, payload: null, DreamOutcomes.CancelledScope, now, ct);
+            return new DreamBegin(request, Snapshot: null, DreamOutcome.Cancelled);
+        }
+
         var peers = await FindPeersAsync(db, workspaceId, request, ct);
         var started = DreamPayload.IsStarted(payload);
         if (!started && request.Trigger == DreamTrigger.Idle
@@ -207,6 +215,12 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         }
 
         var payload = SqlJson.FromStorage(item.Payload);
+        if (ScopeRecord.IsObserverName(DreamPayload.RequestOf(workspaceName, payload).ObserverName))
+        {
+            await CompleteAsync(db, transaction, lease, item.Id, payload: null, DreamOutcomes.CancelledScope, now, ct);
+            return new DreamCommitResult(false, 0, 0, 0, Discarded: true, Card: null, DreamOutcome.Cancelled);
+        }
+
         var (observer, observed) = RequirePeers(await FindPeersAsync(db, workspaceId, request, ct), request);
         var collectionId = await EnsureCollectionAsync(db, workspaceId, observer, observed, now, ct);
         var collection = await LockCollectionAsync(db, collectionId, ct);
@@ -324,6 +338,7 @@ internal sealed class SqlDreamStore(SqlStoreRuntime runtime) : IDreamStore
         var error = reason switch
         {
             DreamCancelReason.Disabled => DreamOutcomes.CancelledDisabled,
+            DreamCancelReason.ScopeCollection => DreamOutcomes.CancelledScope,
             _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, "Unknown cancel reason."),
         };
         var workspaceName = RequireDreamLease(lease);

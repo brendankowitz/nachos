@@ -15,14 +15,20 @@ public sealed partial class NachosService
 {
     /// <summary>Searches every session of the workspace.</summary>
     /// <exception cref="RequestValidationException"><c>query</c> is missing or <c>limit</c> is out of bounds.</exception>
-    /// <exception cref="NachosValidationException"><c>scope</c> is set; scopes are not supported in this version.</exception>
+    /// <exception cref="NotFoundException">The named scope does not exist.</exception>
     public async Task<IReadOnlyList<Message>> SearchWorkspaceAsync(
         string workspaceId, WorkspaceMessageSearchOptions options, CancellationToken ct = default)
     {
         Validate(ct, (workspaceId, "workspace_id"));
         ArgumentNullException.ThrowIfNull(options);
-        // Any scope is rejected by the policy, so which id it named does not matter.
-        var policy = VisibilityPolicy.Create(null, options.Scope is null ? null : []);
+        var policy = VisibilityPolicy.Unrestricted;
+        if (options.Scope is { } named)
+        {
+            var selection = ScopeSelection.One(named);
+            ScopeSelection.Excludes(options.Filters is not null, "body", "filters");
+            policy = (await ScopeViewResolver.ResolveAsync(store, workspaceId, selection, ct).ConfigureAwait(false)).Policy;
+        }
+
         return await SearchAsync(workspaceId, new MessageSearchScope.Workspace(), options.Query, options.Limit, options.Filters,
             policy, ct).ConfigureAwait(false);
     }
@@ -35,7 +41,7 @@ public sealed partial class NachosService
         Validate(ct, (workspaceId, "workspace_id"), (sessionId, "session_id"));
         ArgumentNullException.ThrowIfNull(options);
         return await SearchAsync(workspaceId, new MessageSearchScope.Session(sessionId), options.Query, options.Limit,
-            options.Filters, VisibilityPolicy.Create([sessionId], null), ct).ConfigureAwait(false);
+            options.Filters, VisibilityPolicy.Create([sessionId]), ct).ConfigureAwait(false);
     }
 
     /// <summary>

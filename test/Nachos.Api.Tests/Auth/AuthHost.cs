@@ -89,5 +89,6 @@ internal sealed class AuthHost : NachosApiFactory
         {
             ["p1"] = new(),
         });
+        await client.GetOrCreateScopeAsync("A", "team");
     }
 }

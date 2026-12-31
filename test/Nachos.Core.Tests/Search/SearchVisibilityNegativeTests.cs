@@ -92,7 +92,7 @@ public sealed class SearchVisibilityNegativeTests
     public async Task EmptyAllowlist_FailsClosed()
     {
         using var f = await TeaInBothSessionsAsync();
-        var nothing = VisibilityPolicy.Create([], null);
+        var nothing = VisibilityPolicy.Create([]);
         var everywhere = new MessageSearchRequest(W, new MessageSearchScope.Workspace(), null);
         var lying = LyingStore(Message("S1", "tea in S1"));
 
@@ -107,7 +107,7 @@ public sealed class SearchVisibilityNegativeTests
     public async Task Allowlist_NarrowsWorkspaceSearch()
     {
         using var f = await TeaInBothSessionsAsync();
-        var onlyS1 = VisibilityPolicy.Create(["S1"], null);
+        var onlyS1 = VisibilityPolicy.Create(["S1"]);
         var everywhere = new MessageSearchRequest(W, new MessageSearchScope.Workspace(), null);
 
         var found = await f.Search.SearchAsync(everywhere, "tea", 10, onlyS1, default);
@@ -127,7 +127,7 @@ public sealed class SearchVisibilityNegativeTests
         var byAlice = new FilterNode.Field(FilterColumns.PeerId, FilterOp.Eq, JsonValue.Create("alice"));
         var request = new MessageSearchRequest(W, new MessageSearchScope.Workspace(), byAlice);
 
-        var found = await f.Search.SearchAsync(request, "tea", 10, VisibilityPolicy.Create(["S1"], null), default);
+        var found = await f.Search.SearchAsync(request, "tea", 10, VisibilityPolicy.Create(["S1"]), default);
 
         found.Select(m => m.Content).ShouldBe(["tea in S1"]);
     }

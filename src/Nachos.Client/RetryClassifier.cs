@@ -46,11 +46,9 @@ public static class RetryClassifier
         // Membership add: repeating one leaves the same members.
         (Split("v3/workspaces/{}/sessions/{}/peers"), RetryCategory.Retryable),
 
-        // Adding sessions to a scope enqueues a scope_backfill (spec §14); a replay may enqueue a second one.
-        // Spec §16: never auto-retried until the backfill enqueue is shown to be idempotent; revisit at M6.
-        (Split("v3/workspaces/{}/scopes/{}/sessions"), RetryCategory.Never),
-        // Removal is classified with the add until M6 defines what a scope membership change enqueues.
-        (Split("v3/workspaces/{}/scopes/{}/sessions/remove"), RetryCategory.Never),
+        // Scope membership: adding a member or removing a non-member changes and queues nothing, so a replay is safe.
+        (Split("v3/workspaces/{}/scopes/{}/sessions"), RetryCategory.Retryable),
+        (Split("v3/workspaces/{}/scopes/{}/sessions/remove"), RetryCategory.Retryable),
 
         // Non-idempotent and without Idempotency-Key support: each call mints a key, enqueues a dream, or
         // registers an endpoint.

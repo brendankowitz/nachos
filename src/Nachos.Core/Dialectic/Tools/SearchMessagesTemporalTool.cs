@@ -52,7 +52,7 @@ public sealed class SearchMessagesTemporalTool(HybridSearchService search) : IDi
             window.Add(new FilterNode.Field(FilterColumns.CreatedAt, FilterOp.Lt, JsonValue.Create(until)));
         }
 
-        var request = new MessageSearchRequest(context.WorkspaceName, new MessageSearchScope.PeerPerspective(context.ObserverName),
+        var request = new MessageSearchRequest(context.WorkspaceName, context.Policy.MessageScope(context.ObserverName),
             window is [var single] ? single : new FilterNode.And(window));
         return new ToolResult([], await search.SearchAsync(request, query, limit, context.Policy, ct).ConfigureAwait(false));
     }

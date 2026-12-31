@@ -256,7 +256,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// One transaction in the lock order of <see cref="SqlWorkQueue"/>: the fence (the lease row, update-locked to commit),
     /// the deletion barrier's S locks (<see cref="WriteAdmission.AdmitWorkerAsync"/>: under a workspace or session being
     /// deleted, or a lease session that is gone, the result is discarded and the items complete as
-    /// <see cref="SqlWorkQueue.ResourceDeleted"/>), the lease's work items (succeeded), the collections (created for
+    /// <see cref="SqlWorkQueue.ResourceDeleted"/>), the update locks of the scope rows the inserts write for, the lease's work items (succeeded), the collections (created for
     /// inserts; then the dream counters, in <c>Id</c> order), the conclusions (inserts; then one update per corroborated or replaced row, in <c>Id</c> order), and last the
     /// lease release. Corroboration and replacement targets are read first, from the snapshot: a corroboration target
     /// tombstoned after that read still has its collection's <c>LastActivityAt</c> bumped, but its row is not changed, and a
@@ -295,7 +295,26 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
             return;
         }
 
+        await LockScopesAsync(db, workspaceId, inserts, ct);
         var targets = await ResolveTargetsAsync(db, workspaceId, changes.Corroborations, changes.CorroborationSources, replacements, ct);
+
+        // A scope that no longer holds the session takes nothing from a derivation of it.
+        if (lease.Items is [{ TaskType: WorkTaskType.Representation, SessionName: { } derived }, ..]
+            && (inserts.Any(c => ScopeRecord.IsObserverName(c.Source.ObserverName))
+                || targets.Any(t => ScopeRecord.IsObserverName(t.ObserverName))))
+        {
+            var session = await Lookups.RequireSessionAsync(db, changes.WorkspaceName, derived, ct);
+            var held = await ScopeObservers.OfSessionAsync(db, session.WorkspaceId, session.SessionId, ct);
+            bool Lapsed(string observer) => ScopeRecord.IsObserverName(observer) && !held.Contains(observer);
+
+            var dropped = targets.Where(t => Lapsed(t.ObserverName) && t.Replacement is not null)
+                .Select(t => t.Replacement!.ConclusionId)
+                .ToHashSet(StringComparer.Ordinal);
+            inserts.RemoveAll(c => Lapsed(c.Source.ObserverName));
+            targets.RemoveAll(t => Lapsed(t.ObserverName));
+            replacements.RemoveAll(r => dropped.Contains(r.ConclusionId));
+        }
+
         // A tombstone is never undone, so a target already gone here stays gone; one that goes later is caught by its update.
         var found = targets.Where(t => t.Replacement is not null).Select(t => t.Replacement!.ConclusionId).ToHashSet(StringComparer.Ordinal);
         RequireReplaced([.. replacements.Select(r => r.ConclusionId).Where(id => !found.Contains(id))]);
@@ -303,6 +322,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         await SqlWorkQueue.CompleteResultItemsAsync(db, lease, now, ct);
 
         var resolved = await ResolveReferencesAsync(db, workspaceId, changes.WorkspaceName, inserts, now, ct);
+        await CorroborateHeldScopeFactsAsync(db, workspaceId, inserts, resolved, targets, ct);
         var counters = new SortedDictionary<long, int>();
         foreach (var (conclusion, reference) in inserts.Zip(resolved))
         {
@@ -320,6 +340,82 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         await RederiveAsync(db, targets, ct);
         await SqlWorkQueue.FreeLeaseAsync(db, lease, ct);
         await transaction.CommitAsync(ct);
+    }
+
+    // The update lock of each scope the inserts write for, which a backfill step of that scope holds while it copies:
+    // taken at the scope's place in the lock order.
+    private static Task LockScopesAsync(
+        NachosDbContext db, long workspaceId, List<OwnedConclusion> inserts, CancellationToken ct)
+    {
+        var names = inserts.Where(c => ScopeRecord.IsObserverName(c.Source.ObserverName))
+            .Select(c => c.Source.ObserverName[ScopeRecord.ObserverPrefix.Length..])
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        return names.Count == 0 ? Task.CompletedTask : SqlScopeStore.LockInIdOrderAsync(db, workspaceId, names, ct);
+    }
+
+    // A scope holds a fact once: a backfill may have copied one that this derivation planned to insert, so such an insert
+    // corroborates the copy instead. The scopes are locked, so the copy is either seen here or sees this insert.
+    private static async Task CorroborateHeldScopeFactsAsync(
+        NachosDbContext db,
+        long workspaceId,
+        List<OwnedConclusion> inserts,
+        List<References> resolved,
+        List<Target> targets,
+        CancellationToken ct)
+    {
+        var planned = Enumerable.Range(0, inserts.Count)
+            .Where(i => ScopeRecord.IsObserverName(inserts[i].Source.ObserverName))
+            .Select(i => new
+            {
+                i,
+                c = resolved[i].CollectionId,
+                s = resolved[i].SessionId,
+                l = (byte)inserts[i].Source.Level,
+                h = Convert.ToHexString(ContentHash.Of(inserts[i].Source.Content)),
+            })
+            .ToList();
+        if (planned.Count == 0)
+        {
+            return;
+        }
+
+        // Seeks (CollectionId, Level, ContentHash); the content is then compared ordinally here.
+        var rows = await db.Database
+            .SqlQueryRaw<HeldRow>(
+                """
+                SELECT p.i AS Ordinal, c.PublicId, c.Content
+                FROM OPENJSON(@planned) WITH (i int, c bigint, s bigint, l tinyint, h char(64)) AS p
+                INNER LOOP JOIN dbo.Conclusions AS c ON c.CollectionId = p.c AND c.Level = p.l AND c.ContentHash = CONVERT(binary(32), p.h, 2)
+                    AND c.DeletedAt IS NULL AND (p.s IS NULL OR c.SessionId = p.s)
+                """,
+                SqlParameters.LongText("@planned", JsonSerializer.Serialize(planned)))
+            .ToListAsync(ct);
+        var held = rows
+            .Where(row => string.Equals(row.Content, inserts[row.Ordinal].Source.Content, StringComparison.Ordinal))
+            .DistinctBy(row => row.Ordinal)
+            .OrderByDescending(row => row.Ordinal)
+            .ToList();
+        if (held.Count == 0)
+        {
+            return;
+        }
+
+        var sources = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var row in held)
+        {
+            if (inserts[row.Ordinal].Source.InternalMetadata?["source_message_ids"] is JsonArray ids)
+            {
+                sources[row.PublicId] =
+                    [.. ids.Select(id => id!.GetValue<string>()).Union(sources.GetValueOrDefault(row.PublicId, []), StringComparer.Ordinal)];
+            }
+
+            inserts.RemoveAt(row.Ordinal);
+            resolved.RemoveAt(row.Ordinal);
+        }
+
+        targets.AddRange(await ResolveTargetsAsync(db, workspaceId, [.. held.Select(row => row.PublicId)], sources, [], ct));
+        targets.Sort((left, right) => left.Id.CompareTo(right.Id));
     }
 
     public async Task<IReadOnlyList<ConclusionRecord>> InsertAsync(
@@ -538,8 +634,8 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
     /// <summary>
     /// Takes the support lock of each of <paramref name="collectionIds"/>, in ascending id: an exclusive application lock
     /// (<c>nachos:support:</c> and the id) owned by the caller's transaction. Every writer that tombstones or removes
-    /// conclusions and runs the support cascade takes it before its first conclusion lock: a session's purge, a direct
-    /// tombstone, and a dream's begin, commit and cancellation (<see cref="SqlDreamStore"/>). The purge of ended restore windows,
+    /// conclusions and runs the support cascade takes it before its first conclusion lock: a session's purge, its
+    /// removal from a scope, a direct tombstone, and a dream's begin, commit and cancellation (<see cref="SqlDreamStore"/>). The purge of ended restore windows,
     /// the settling of a dead-lettered refresh and an API card write take it too. Two such writers on one collection run one
     /// after the other, so neither can hold its own source's delete while its cascade waits for a dependent the other has
     /// locked and the other reads that source.
@@ -766,7 +862,7 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         ];
     }
 
-    private static async Task<long> EnsureCollectionAsync(
+    internal static async Task<long> EnsureCollectionAsync(
         NachosDbContext db, long workspaceId, long observer, long observed, DateTimeOffset now, CancellationToken ct)
     {
         if (await FindCollectionIdAsync(db, workspaceId, observer, observed, ct) is { } existing)
@@ -895,9 +991,11 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
         return rows.ToDictionary(row => row.PublicId, row => row.Id, StringComparer.Ordinal);
     }
 
-    /// <summary>The live conclusions of the given public ids.</summary>
+    /// <summary>The live conclusions of the given public ids, with the observer of each one's collection.</summary>
     internal const string ResolveTargetsSql = """
-        SELECT c.Id, c.PublicId, c.CollectionId FROM dbo.Conclusions AS c
+        SELECT c.Id, c.PublicId, c.CollectionId, p.Name AS ObserverName FROM dbo.Conclusions AS c
+        JOIN dbo.Collections AS col ON col.Id = c.CollectionId
+        JOIN dbo.Peers AS p ON p.Id = col.ObserverPeerId
         JOIN OPENJSON(@ids) AS j ON c.PublicId = j.[value] COLLATE Latin1_General_100_BIN2_UTF8 AND DATALENGTH(c.PublicId) = DATALENGTH(j.[value])
         WHERE c.WorkspaceId = @workspace AND c.DeletedAt IS NULL
         """;
@@ -937,13 +1035,13 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
                 var increment = corroborated.TryGetValue(row.PublicId, out var count) ? count : replacementCount;
                 var replacement = replacements.LastOrDefault(r => string.Equals(r.ConclusionId, row.PublicId, StringComparison.Ordinal));
                 var sources = corroborated.ContainsKey(row.PublicId) ? corroborationSources?.GetValueOrDefault(row.PublicId) : null;
-                return new Target(row.Id, row.CollectionId, increment, replacement, sources);
+                return new Target(row.Id, row.CollectionId, row.ObserverName, increment, replacement, sources);
             }),
         ];
     }
 
     /// <summary>Adds explicit inserts to <c>NewExplicitCount</c> and sets <c>LastActivityAt</c>, one collection at a time in <c>Id</c> order.</summary>
-    private static async Task UpdateCountersAsync(NachosDbContext db, SortedDictionary<long, int> counters, DateTimeOffset now, CancellationToken ct)
+    internal static async Task UpdateCountersAsync(NachosDbContext db, SortedDictionary<long, int> counters, DateTimeOffset now, CancellationToken ct)
     {
         foreach (var (collectionId, explicitInserts) in counters)
         {
@@ -1098,15 +1196,17 @@ internal sealed class SqlConclusionStore(SqlStoreRuntime runtime) : IConclusionS
 
     private sealed record References(long CollectionId, long? SessionId);
 
-    private sealed record Target(long Id, long CollectionId, int Increment, OwnedReplacement? Replacement, IReadOnlyList<string>? Sources);
+    private sealed record Target(long Id, long CollectionId, string ObserverName, int Increment, OwnedReplacement? Replacement, IReadOnlyList<string>? Sources);
 
     private sealed record TombstonedRow(long Id, long CollectionId);
+
+    private sealed record HeldRow(int Ordinal, string PublicId, string Content);
 
     private sealed record PairRow(string ObserverName, string ObservedName);
 
     private sealed record CollectionRow(int NewExplicitCount, DateTimeOffset? LastActivityAt, DateTimeOffset? LastDreamAt, DateTimeOffset CreatedAt);
 
-    private sealed record TargetRow(long Id, string PublicId, long CollectionId);
+    private sealed record TargetRow(long Id, string PublicId, long CollectionId, string ObserverName);
 
     private sealed record SourceRow(long Id, string PublicId);
 

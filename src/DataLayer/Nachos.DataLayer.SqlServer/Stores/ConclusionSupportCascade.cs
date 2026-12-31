@@ -29,9 +29,12 @@ internal static class ConclusionSupportCascade
                      DreamDeleteCause = CASE WHEN @dreamRun IS NULL THEN NULL ELSE @unsupported END
         OUTPUT inserted.Id AS [Value]
         FROM dbo.Conclusions AS d WITH (FORCESEEK) JOIN @dependents AS x ON x.Id = d.Id
-        WHERE d.WorkspaceId = @workspace AND d.DeletedAt IS NULL AND NOT EXISTS (
-            SELECT 1 FROM dbo.ConclusionSources AS cs JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId
-            WHERE cs.DerivedId = d.Id AND src.WorkspaceId = d.WorkspaceId AND src.DeletedAt IS NULL);
+        WHERE d.WorkspaceId = @workspace AND d.DeletedAt IS NULL AND (
+            -- A scope is a boundary: what it derived from anything it lost goes, whatever else supports it.
+            EXISTS (SELECT 1 FROM dbo.Collections AS k JOIN dbo.Scopes AS t ON t.ObserverPeerId = k.ObserverPeerId WHERE k.Id = d.CollectionId)
+            OR NOT EXISTS (
+                SELECT 1 FROM dbo.ConclusionSources AS cs JOIN dbo.Conclusions AS src ON src.Id = cs.SourceId
+                WHERE cs.DerivedId = d.Id AND src.WorkspaceId = d.WorkspaceId AND src.DeletedAt IS NULL));
         """;
 
     /// <summary>

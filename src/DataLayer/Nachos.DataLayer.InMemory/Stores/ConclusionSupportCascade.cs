@@ -30,7 +30,9 @@ internal static class ConclusionSupportCascade
                 .Where(c => c.IsLive
                     && c.Record.SourceIds.Count > 0
                     && c.Record.SourceIds.Any(frontier.Contains)
-                    && c.Record.SourceIds.All(id => workspace.Conclusions.GetValueOrDefault(id) is not { IsLive: true }))
+                    // A scope is a boundary: what it derived from anything it lost goes, whatever else supports it.
+                    && (ScopeRecord.IsObserverName(c.Record.ObserverName)
+                        || c.Record.SourceIds.All(id => workspace.Conclusions.GetValueOrDefault(id) is not { IsLive: true })))
                 .ToList();
             foreach (var conclusion in unsupported)
             {

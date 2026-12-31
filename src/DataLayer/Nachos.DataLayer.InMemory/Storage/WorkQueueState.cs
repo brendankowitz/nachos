@@ -89,6 +89,12 @@ internal sealed class WorkQueueState
     public DreamScheduleResult EnqueueDream(
         DreamRequest request, DateTimeOffset availableAt, DateTimeOffset now, int conflictRequeues = 0)
     {
+        // No dream runs over a scope's collections yet, whichever producer asks.
+        if (ScopeRecord.IsObserverName(request.ObserverName))
+        {
+            return DreamScheduleResult.NoOp;
+        }
+
         var key = WorkUnitKeys.Dream(request.Type, request.WorkspaceName, request.ObserverName, request.ObservedName);
         var open = _items.Where(item => item.IsOpen && string.Equals(item.WorkUnitKey, key, StringComparison.Ordinal)).ToList();
         var unstarted = open.Find(item => !DreamPayload.IsStarted(item.Payload));

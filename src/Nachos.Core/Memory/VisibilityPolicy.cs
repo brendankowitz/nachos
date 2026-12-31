@@ -16,18 +16,24 @@ namespace Nachos.Core.Memory;
 /// session are visible, and peer cards are not: a card aggregates every session, so it cannot be attributed to the
 /// allowed ones. An empty allowlist fails closed and shows nothing.
 /// </para>
-/// <para>Scopes arrive in M6. Until then a request naming one is rejected rather than read without its restriction.</para>
+/// <para>
+/// A request naming one scope reads that scope's view (<see cref="ForScope"/>), which the store decides as it reads each
+/// row; its messages are those of the scope's member sessions, whoever is asked. A request naming a list of scopes is an
+/// allowlist of their member sessions.
+/// </para>
 /// </remarks>
 public sealed class VisibilityPolicy
 {
-    public const string ScopeNotSupported = "scope is not supported in this Nachos version";
-
     private readonly FrozenSet<string>? _sessions;
 
-    private VisibilityPolicy(FrozenSet<string>? sessions)
+    private VisibilityPolicy(FrozenSet<string>? sessions, string? scope = null)
     {
         _sessions = sessions;
+        ScopeName = scope;
     }
+
+    /// <summary>The scope whose view this is, or null.</summary>
+    public string? ScopeName { get; }
 
     /// <summary>No restriction: everything the request's target holds is visible.</summary>
     public static VisibilityPolicy Unrestricted { get; } = new(null);
@@ -41,17 +47,23 @@ public sealed class VisibilityPolicy
     public bool IncludesPeerCard => _sessions is null;
 
     /// <param name="sessionAllowlist">The sessions to restrict to, or null for no restriction. Empty shows nothing.</param>
-    /// <param name="scopes">The scopes the request names, or null. Any scope is rejected in this version.</param>
-    /// <exception cref="NachosValidationException"><paramref name="scopes"/> is not null.</exception>
-    public static VisibilityPolicy Create(IReadOnlyCollection<string>? sessionAllowlist, IReadOnlyCollection<string>? scopes)
-    {
-        if (scopes is not null)
-        {
-            throw new NachosValidationException(ScopeNotSupported);
-        }
+    public static VisibilityPolicy Create(IReadOnlyCollection<string>? sessionAllowlist) =>
+        sessionAllowlist is null ? Unrestricted : new(sessionAllowlist.ToFrozenSet(StringComparer.Ordinal));
 
-        return sessionAllowlist is null ? Unrestricted : new(sessionAllowlist.ToFrozenSet(StringComparer.Ordinal));
+    /// <summary>The view of one scope (<see cref="FilterNode.ScopeView"/>), read with the scope's observer.</summary>
+    public static VisibilityPolicy ForScope(string scopeName)
+    {
+        ArgumentNullException.ThrowIfNull(scopeName);
+        return new(null, scopeName);
     }
+
+    /// <summary>
+    /// The messages a reader of <paramref name="observerName"/> searches under this policy: the peer's perspective, or in
+    /// a scope's view every message, which <see cref="RestrictMessages"/> narrows to the member sessions.
+    /// </summary>
+    public MessageSearchScope MessageScope(string observerName) => ScopeName is null
+        ? new MessageSearchScope.PeerPerspective(observerName)
+        : new MessageSearchScope.Workspace();
 
     /// <summary>
     /// This policy further restricted to <paramref name="sessions"/>: what both show. Null leaves it unchanged. A
@@ -65,7 +77,7 @@ public sealed class VisibilityPolicy
         }
 
         var allowed = _sessions is null ? sessions : sessions.Where(_sessions.Contains);
-        return new(allowed.ToFrozenSet(StringComparer.Ordinal));
+        return new(allowed.ToFrozenSet(StringComparer.Ordinal), ScopeName);
     }
 
     /// <summary>
@@ -74,6 +86,7 @@ public sealed class VisibilityPolicy
     /// </summary>
     public FilterNode? Restrict(FilterNode? filter)
     {
+        filter = InScope(filter);
         if (_sessions is null)
         {
             return filter;
@@ -95,6 +108,7 @@ public sealed class VisibilityPolicy
     /// </summary>
     public FilterNode? RestrictMessages(FilterNode? filter)
     {
+        filter = InScope(filter);
         if (_sessions is null)
         {
             return filter;
@@ -109,11 +123,14 @@ public sealed class VisibilityPolicy
         return filter is null ? allowlisted : new FilterNode.And([filter, allowlisted]);
     }
 
-    /// <summary>Whether <paramref name="message"/> is visible under this policy.</summary>
+    /// <summary>
+    /// Whether <paramref name="message"/> is visible under this policy. Membership of a scope is the store's to decide
+    /// (<see cref="RestrictMessages"/>): this check adds nothing to it.
+    /// </summary>
     public bool Allows(MessageRecord message)
     {
         ArgumentNullException.ThrowIfNull(message);
-        return AllowsSession(message.SessionName);
+        return _sessions is null || _sessions.Contains(message.SessionName);
     }
 
     /// <summary>
@@ -122,17 +139,37 @@ public sealed class VisibilityPolicy
     public bool AllowsSession(string sessionName)
     {
         ArgumentNullException.ThrowIfNull(sessionName);
-        return _sessions is null || _sessions.Contains(sessionName);
+        // A scope's view does not say what it holds of a session as a whole, so it shows none that way.
+        return ScopeName is null && (_sessions is null || _sessions.Contains(sessionName));
     }
 
-    /// <summary>Whether <paramref name="conclusion"/> is visible under this policy.</summary>
+    /// <summary>
+    /// Whether <paramref name="conclusion"/> is visible under this policy. In a scope's view this checks only whose it is:
+    /// the rest is the store's to decide (<see cref="Restrict"/>), so a row read by id is read again through that filter.
+    /// </summary>
     public bool Allows(ConclusionRecord conclusion)
     {
         ArgumentNullException.ThrowIfNull(conclusion);
+        if (ScopeName is not null && !string.Equals(conclusion.ObserverName, ScopeRecord.ObserverName(ScopeName), StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         return _sessions is null
             || (conclusion.Level == ConclusionLevel.Explicit
                 && conclusion.SessionName is not null
                 && _sessions.Contains(conclusion.SessionName));
+    }
+
+    private FilterNode? InScope(FilterNode? filter)
+    {
+        if (ScopeName is null)
+        {
+            return filter;
+        }
+
+        var view = new FilterNode.ScopeView(ScopeName);
+        return filter is null ? view : new FilterNode.And([filter, view]);
     }
 
     private static FilterNode.Field InAllowlistedSession(FrozenSet<string> sessions) =>

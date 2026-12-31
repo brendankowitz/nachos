@@ -184,6 +184,90 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
         (await StoredIdsAsync(w)).ShouldBe([kept, live, unrelated], ignoreOrder: true);
     }
 
+    // ---------------------------------------------------------------- a scope's copies
+
+    /// <summary>
+    /// A derivation that finds its fact in the scope corroborates that row, so what derives from it is still reached from it
+    /// when the session leaves the scope.
+    /// </summary>
+    [Fact]
+    public async Task ACorroboratedScopeCopyKeepsItsPlace_AndItsRemovalRevokesWhatDerivesFromIt()
+    {
+        var w = await ArrangeScopeAsync();
+        var copy = await TellAsync(w, "fact", observer: ScopeObserver);
+        var kept = await TellAsync(w, "kept", session: null);
+        var derived = await TellAsync(w, "derived", ConclusionLevel.Deductive, sources: [copy, kept]);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(derived, kept, "derived")] });
+
+        await DeriveForScopeAsync(w, "fact");
+
+        var held = (await LiveAsync(w)).Where(c => c.ObserverName == ScopeObserver).ShouldHaveSingleItem();
+        (held.PublicId, held.TimesDerived).ShouldBe((copy, 2));
+        (await RowAsync(w, copy)).Marked.ShouldBeFalse();
+        (await RestorableAsync(w)).ShouldBe([derived]);
+
+        await LeaveScopeAsync(w);
+
+        (await RestorableAsync(w)).ShouldBeEmpty();
+        (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([kept]);
+    }
+
+    /// <summary>
+    /// A row that a dream's cascade left restorable in the scope is not a fact the scope holds: the derivation inserts its own,
+    /// without a dream's mark. The removal of that one ends the keeping of the other, which has its text.
+    /// </summary>
+    [Fact]
+    public async Task ADerivationDoesNotCorroborateARestorableScopeRow_AndARemovalRevokesTheSameText()
+    {
+        var w = await ArrangeScopeAsync();
+        var (old, replacement) = (await TellAsync(w, "old"), await TellAsync(w, "new"));
+        var fallen = await TellAsync(w, "fact", observer: ScopeObserver, sources: [old]);
+        await DreamAsync(w, Finish() with { Tombstones = [Outdated(old, replacement, "old")] });
+        var before = await RowAsync(w, fallen);
+        (before.RestorableUntil is not null, before.Marked).ShouldBe((true, true));
+
+        await DeriveForScopeAsync(w, "fact");
+
+        var inserted = (await LiveAsync(w)).Where(c => c.ObserverName == ScopeObserver).ShouldHaveSingleItem();
+        inserted.PublicId.ShouldNotBe(fallen);
+        inserted.TimesDerived.ShouldBe(1);
+        var row = await RowAsync(w, inserted.PublicId);
+        (row.RestorableUntil, row.Marked).ShouldBe((null, false));
+        (await RowAsync(w, fallen)).ShouldBe(before);
+
+        await LeaveScopeAsync(w);
+
+        (await RestorableAsync(w)).ShouldBe([old]);
+        (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([replacement]);
+    }
+
+    private const string ScopeObserver = "scope.team";
+
+    /// <summary>The world, with its session in the scope that <see cref="ScopeObserver"/> observes for.</summary>
+    private async Task<World> ArrangeScopeAsync()
+    {
+        var w = await ArrangeAsync();
+        await w.Store.Scopes.GetOrCreateAsync(w.Name, "team", null, Ct);
+        await w.Store.Scopes.AddSessionsAsync(w.Name, "team", [w.Session], Ct);
+        return w;
+    }
+
+    /// <summary>Commits a derivation of the session that plans to insert the fact for the scope.</summary>
+    private static async Task DeriveForScopeAsync(World w, string content)
+    {
+        await w.Store.Messages.AppendAsync(w.Name, w.Session, [Msg(Bob, "hello")], null, [DeriveIntent.Derive], Ct);
+        var lease = (await AcquireAsync(w.Store, WorkTaskType.Representation)).ShouldNotBeNull();
+        var fact = new NewConclusion(ScopeObserver, Bob, w.Session, ConclusionLevel.Explicit, content, null, [], null);
+        await w.Store.Conclusions.CommitDerivationAsync(lease, new DerivationChanges(w.Name, [fact], [], []), Ct);
+    }
+
+    private static async Task LeaveScopeAsync(World w)
+    {
+        await w.Store.Scopes.RemoveSessionsAsync(w.Name, "team", [w.Session], Ct);
+        var lease = (await AcquireAsync(w.Store, WorkTaskType.ScopeRemoval)).ShouldNotBeNull();
+        (await w.Store.Scopes.PurgeRemovedAsync(lease, 500, Ct)).ShouldBe(ScopeStep.Done);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

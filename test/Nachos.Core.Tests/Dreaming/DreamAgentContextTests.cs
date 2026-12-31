@@ -25,7 +25,7 @@ public sealed class DreamAgentContextTests
             .ShouldBe(["IDENTITY: goes by Ally", "INSTRUCTION: keep answers short"]);
 
         // A card aggregates every session, so a session allowlist hides it (§11.8) and the context leaves it out.
-        var restricted = DreamToolKit.Context(card: Card(), policy: VisibilityPolicy.Create(["S1"], null));
+        var restricted = DreamToolKit.Context(card: Card(), policy: VisibilityPolicy.Create(["S1"]));
         restricted.CardEntries.ShouldBeNull();
         var document = restricted.ToUserMessage();
         JsonNode.Parse(document)!["peer_card"].ShouldBeNull();

@@ -270,7 +270,7 @@ When the workspace is marked, the results of every dream are discarded.
 
 ### INV-11: When a deletion tombstones or removes a conclusion, it also tombstones every derived conclusion that has no live source left, at any depth.
 
-No read returns a tombstoned conclusion. Its id can stay in the `source_ids` of a live conclusion until it is purged.
+In a scope's collection, one lost source is enough (INV-29). No read returns a tombstoned conclusion. Its id can stay in the `source_ids` of a live conclusion until it is purged.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/ConclusionSupportCascade.cs`: `ConclusionSupportCascade`
@@ -313,8 +313,8 @@ write keeps the sources of the entries it leaves unchanged.
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDeletionStore.cs`: `PurgeBatchAsync`, in the same way
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlConclusionStore.cs`: `TombstoneAsync`, `CascadeAndRefreshAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryConclusionStore.cs`: `TombstoneAsync`, `CascadeAndRefresh`
-  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `RefusedDeletionRefreshAsync`
-  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `RefusedDeletionRefresh`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `EnqueueDeletionRefreshAsync`, `DropLostEntriesAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `EnqueueDeletionRefresh`, `DropLostEntries`
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlPeerCardStore.cs`: `SetAsync`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryPeerCardStore.cs`: `SetAsync`
   - `src/Nachos.Abstractions/Domain/CardProvenance.cs`: `Lost`, `Merge`, `Supersede`, `Retain`
@@ -348,15 +348,19 @@ a kept row.
 ### INV-32: A user's deletion ends the keeping of everything derived from what it deletes and of every kept conclusion of the same pair with the same text, and removes the card copies of the runs it touches.
 
 "Derived" means through any source, at any distance and in any pair of the workspace. It happens in the deletion's own
-transaction. A purge at the end of a row's keeping does the same for what derives from it, and a dream never starts to keep a row
+transaction. Removing a session from a scope counts as a deletion of what the scope holds from it, in the transaction of each
+batch of the removal. A purge at the end of a row's keeping does the same for what derives from it, and a dream never starts to keep a row
 that derives from a deleted one. A run's card copy cites only conclusions that are live or kept: when a dream deletes one that may
 not be kept, the copies of its pair go, and the purge of a kept row removes the copies that cite it or a row it ended the keeping of.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamHistory.cs`: `RevokeAsync`, `KeepAsync`, `ForgetCardsAsync`, `ForgetStaleCardsSql`
   - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/DreamHistory.cs`: `Revoke`, `Keep`, `ForgetCards`, `Purge`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlScopeStore.Jobs.cs`: `PurgeRemovedAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryScopeStore.Jobs.cs`: `PurgeRemovedAsync`
 - **Proved by**
   - `test/Nachos.Testing/DreamHistoryContractTests.cs`: `AUserDeletionRevokesEverythingDerivedFromItsRow`, `AUserDeletionRevokesTheSameTextOfItsPairAndWhatDerivesFromIt`, `PurgingARestorableRowRevokesWhatDerivesFromIt`, `ADreamCannotMakeRestorableWhatDerivesFromADeletedRow`, `AUserChangeRemovesTheCardCopiesOfEveryRunOfThePair`, `ADreamThatDeletesForGoodRemovesTheCopiesOfThePair`, `ADreamThatDeletesForGoodRemovesTheCopiesOfEachPairItReaches`, `PurgingARowRemovesTheCopiesThatCiteIt`, `PurgingARowRemovesTheCopiesThatCiteWhatDerivesFromIt`, `ADreamAndAUserDeletionAtTheSameTimeLeaveNothingRestorable`
+  - The same file, for a session that leaves a scope: `ACorroboratedScopeCopyKeepsItsPlace_AndItsRemovalRevokesWhatDerivesFromIt`, `ADerivationDoesNotCorroborateARestorableScopeRow_AndARemovalRevokesTheSameText`
 - **Providers:** Both.
 - **Limit:** only the same text is matched. The same memory in other words stays kept until its retention ends.
 
@@ -588,21 +592,60 @@ chat model is unreachable (503) or gives no usable answer (502), the response do
   - `test/Nachos.Cli.Tests/ConnectionStringDisclosureTests.cs`: `ConnectionStringTokens_AreRedactedFromAnyRuntimeMessage_AnyCase`, `PasswordWithUnescapedSemicolon_IsNotEchoed_RealProcess`, `UnreachableWellFormedConnection_GivesAUsefulNetworkError_WithoutTheStringsContents_RealProcess`
 - **Providers:** In-memory for the job and chat tests. None for the others.
 
-## Unsupported scopes and embedding models
+## Scopes and embedding models
 
-### INV-21: A memory read that names a scope is refused, never answered as if no scope was given.
+### INV-21: A memory read that names a scope shows only that scope's view, and is refused rather than answered without it.
 
-Scopes are not built yet. This covers representations, workspace search, session context and chat.
+This covers representations, workspace search, session context, chat and the session list. Only a workspace or admin key may
+name a scope, and a scope that does not exist is not found. A scope's view holds the messages and explicit conclusions of
+its member sessions, and what the scope's observer derived from them. A scope with no sessions shows nothing.
 
 - **Enforced by**
-  - `src/Nachos.Core/Memory/VisibilityPolicy.cs`: `Create`
+  - `src/Nachos.Core/Memory/ScopeViewResolver.cs`: `ResolveAsync`
+  - `src/Nachos.Core/Memory/VisibilityPolicy.cs`: `ForScope`, `Restrict`, `RestrictMessages`, `Allows`
+  - `src/Nachos.Api/Auth/NachosAuthorizationHandler.cs`: `NachosAuthorizationHandler`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Filtering/FilterWriter.cs`: `WriteScopeView`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Storage/ScopeEntry.cs`: `ScopeEntry`
 - **Proved by**
-  - `test/Nachos.Core.Tests/Memory/VisibilityNegativeTests.cs`: `Policy_AnyScope_FailsClosed`
-  - `test/Nachos.Core.Tests/Search/HybridSearchTests.cs`: `WorkspaceScope_422`
-  - `test/Nachos.Core.Tests/Context/SessionContextValidationTests.cs`: `Scope_422NotSupported`
-  - `test/Nachos.Core.Tests/Dialectic/DialecticRequestReaderTests.cs`: `Scope_NonNull_422NotSupported`
-  - `test/Nachos.Core.Tests/Memory/PeerContextServiceTests.cs`: `Scope_Is422_NotSupported`
-- **Providers:** In-memory.
+  - `test/Nachos.Testing/ScopeViewContractTests.cs`: `OneScope_ShowsWhatItsObserverHoldsOfItsSessions_ToEveryConclusionReader`, `OneScope_ShowsOnlyItsSessionsMessages`, `AScopeWithNoSessions_ShowsNothing`, `AScopeThatDoesNotExist_IsNotFound`
+  - `test/Nachos.Api.Tests/Auth/ScopeReadTests.cs`: `OnlyAWorkspaceOrAdminKeyMayNameAScope`, `NoOtherKeyLearnsWhetherAScopeExists`, `EachReaderShowsTheScopesSessions_AndNoOther`
+  - `test/Nachos.Core.Tests/Memory/VisibilityNegativeTests.cs`: `Policy_ForScope_AsksTheStore_AndShowsNoSessionAsAWhole`
+- **Providers:** Both for the view. In-memory for the others.
+
+### INV-29: A session removed from a scope leaves the scope's view at once, and the scope's derived conclusions that cite it are tombstoned.
+
+Until the purge is done, the view hides every derived conclusion of the scope. The purge tombstones the
+scope's conclusions from the session and every conclusion of the scope derived from one of them, even when it has other
+sources. Deleting a member session counts as a removal.
+
+- **Enforced by**
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlScopeStore.Jobs.cs`: `PurgeRemovedAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryScopeStore.Jobs.cs`: `PurgeRemovedAsync`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/ConclusionSupportCascade.cs`: `ConclusionSupportCascade`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/ConclusionSupportCascade.cs`: `ConclusionSupportCascade`
+- **Proved by**
+  - `test/Nachos.Testing/ScopeViewContractTests.cs`: `DuringARemoval_DerivedConclusionsAndTheCardAreHidden_AndTheRemovedSessionIsGone`
+  - `test/Nachos.Testing/ScopeWorkContractTests.cs`: `Removal_TakesWhatCameFromTheSession_AndEverythingDerivedFromIt`, `ARemovalStaysOutstanding_WhileAnotherIsUnfinished`, `RemovedMidBatch_EndsWithNothing`, `DeletingAMember_IsAnOutstandingRemovalUntilItsPurge`
+- **Providers:** Both.
+
+### INV-30: No dream runs over a scope's collections, so a scope has no peer card and no dream conclusions.
+
+Neither the idle scan, a direct request, a removal or deletion cascade nor a deletion job queues a dream whose observer is
+a scope's. The idle scan leaves those collections out before it takes a page. An item that exists anyway ends as
+`cancelled_scope`, with no model call, and records no dream run.
+
+- **Enforced by**
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Storage/DreamEnqueue.cs`: `ApplyAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Storage/WorkQueueState.cs`: `EnqueueDream`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `ListCandidatesAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `ListCandidatesAsync`
+  - `src/Nachos.Core/Dreaming/DreamHandler.cs`: `DreamHandler`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlDreamStore.cs`: `BeginAsync`, `CommitAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryDreamStore.cs`: `BeginAsync`, `CommitAsync`
+- **Proved by**
+  - `test/Nachos.Testing/ScopeWorkContractTests.cs`: `ADreamItemOfAScope_EndsAtBeginOrCommit_AndWritesNothing`, `NoDreamIsQueuedOrListedForAScope`, `AfterARemoval_TheScopeShowsNothingOfTheSession_AndNothingDerivedAndNoCard`
+  - `test/Nachos.Core.Tests/Dreaming/DreamHandlerTests.cs`: `ADreamOfAScopeThatExistsAnyway_EndsWithoutAModelCall`
+- **Providers:** Both for the queue. In-memory for the handler.
 
 ### INV-22: A host checks at startup that its embedding model is the one the database records, and does not keep running after a mismatch.
 

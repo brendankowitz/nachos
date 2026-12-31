@@ -58,7 +58,7 @@ public sealed class ToolProjectionTests
             [kept.PublicId, otherCollection.PublicId, otherSession.PublicId], level: ConclusionLevel.Explicit);
         string[] excluded = [otherCollection.PublicId, otherSession.PublicId];
         top.SourceIds.Count.ShouldBe(3, "the store kept every premise, so only the projection can leave them out");
-        var allowlist = VisibilityPolicy.Create(["S1"], null);
+        var allowlist = VisibilityPolicy.Create(["S1"]);
 
         // The prompt rows.
         var prompt = await ToolProjection.ProjectAsync(fixture.Conclusions, ToolKit.Context(allowlist), [top], CancellationToken.None);

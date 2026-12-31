@@ -49,7 +49,139 @@ public sealed class RequestShapeTests
             .ToArray();
 
         missing.ShouldBeEmpty();
-        typeof(INachosClient).GetMethods().Length.ShouldBe(43);
+        typeof(INachosClient).GetMethods().Length.ShouldBe(52);
+    }
+
+    private const string Q = W + "/scopes/{scope_id}";
+
+    private const string ScopeJson = """{"id":"team","created_at":"2026-10-08T12:00:00Z","metadata":{"a":1}}""";
+
+    [Fact]
+    public async Task ListSessionsByScopeAsync_Shape()
+    {
+        var (page, request) = await Send(
+            c => c.ListSessionsByScopeAsync("w1", null, new SessionScopeOptions("team", IncludeScopes: true), new PageRequest()),
+            HttpStatusCode.OK,
+            PageOf(SessionJson, page: 1, size: 50));
+
+        AssertRequest(request, "POST", W + "/sessions/list",
+            "/v3/workspaces/w1/sessions/list?page=1&size=50&reverse=false&include_scopes=true", """{"scope":"team"}""");
+        page.Items.Single().Id.ShouldBe("s1");
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Created, true)]
+    [InlineData(HttpStatusCode.OK, false)]
+    public async Task GetOrCreateScopeAsync_ReportsWhetherItMadeTheScope(HttpStatusCode status, bool created)
+    {
+        var (result, _) = await Send(c => c.GetOrCreateScopeAsync("w1", "team"), status, ScopeJson);
+
+        result.Created.ShouldBe(created);
+    }
+
+    [Fact]
+    public async Task GetOrCreateScopeAsync_Shape()
+    {
+        var (result, request) = await Send(
+            c => c.GetOrCreateScopeAsync("w1", "team", new JsonObject { ["a"] = 1 }), HttpStatusCode.Created, ScopeJson);
+
+        AssertRequest(request, "POST", W + "/scopes", "/v3/workspaces/w1/scopes", """{"id":"team","metadata":{"a":1}}""");
+        result.Scope.Id.ShouldBe("team");
+        result.Scope.SessionCount.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task GetScopeAsync_Shape()
+    {
+        var (scope, request) = await Send(c => c.GetScopeAsync("w1", "team"), HttpStatusCode.OK, ScopeJson);
+
+        AssertRequest(request, "GET", Q, "/v3/workspaces/w1/scopes/team", null);
+        scope.Metadata["a"]!.GetValue<int>().ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task ListScopesAsync_Shape()
+    {
+        var (page, request) = await Send(
+            c => c.ListScopesAsync("w1", null, includeSessionCount: true, new PageRequest()),
+            HttpStatusCode.OK,
+            PageOf(ScopeJson[..^1] + ",\"session_count\":2}", page: 1, size: 50));
+
+        AssertRequest(request, "POST", W + "/scopes/list",
+            "/v3/workspaces/w1/scopes/list?page=1&size=50&reverse=false&include_session_count=true", "{}");
+        page.Items.Single().SessionCount.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task AddScopeSessionsAsync_Shape()
+    {
+        var (_, request) = await Send(
+            async c =>
+            {
+                await c.AddScopeSessionsAsync("w1", "team", ["s1", "s2"]);
+                return true;
+            },
+            HttpStatusCode.NoContent,
+            null);
+
+        AssertRequest(request, "POST", Q + "/sessions", "/v3/workspaces/w1/scopes/team/sessions", """{"session_ids":["s1","s2"]}""");
+    }
+
+    [Fact]
+    public async Task RemoveScopeSessionsAsync_Shape()
+    {
+        var (_, request) = await Send(
+            async c =>
+            {
+                await c.RemoveScopeSessionsAsync("w1", "team", ["s1"]);
+                return true;
+            },
+            HttpStatusCode.NoContent,
+            null);
+
+        AssertRequest(request, "POST", Q + "/sessions/remove", "/v3/workspaces/w1/scopes/team/sessions/remove",
+            """{"session_ids":["s1"]}""");
+    }
+
+    [Fact]
+    public async Task RemoveScopeSessionAsync_Shape()
+    {
+        var (_, request) = await Send(
+            async c =>
+            {
+                await c.RemoveScopeSessionAsync("w1", "team", "s1");
+                return true;
+            },
+            HttpStatusCode.NoContent,
+            null);
+
+        AssertRequest(request, "DELETE", Q + "/sessions/{session_id}", "/v3/workspaces/w1/scopes/team/sessions/s1", null);
+    }
+
+    [Fact]
+    public async Task ListScopeSessionsAsync_Shape()
+    {
+        var (page, request) = await Send(
+            c => c.ListScopeSessionsAsync("w1", "team", new PageRequest(Reverse: true)),
+            HttpStatusCode.OK,
+            PageOf(SessionJson, page: 1, size: 50));
+
+        AssertRequest(request, "POST", Q + "/sessions/list",
+            "/v3/workspaces/w1/scopes/team/sessions/list?page=1&size=50&reverse=true", null);
+        page.Items.Single().Id.ShouldBe("s1");
+    }
+
+    [Fact]
+    public async Task GetScopeStatusAsync_Shape()
+    {
+        var (status, request) = await Send(
+            c => c.GetScopeStatusAsync("w1", "team"),
+            HttpStatusCode.OK,
+            """{"backfill_status":{"s1":{"state":"completed","updated_at":"2026-10-08T12:00:00Z","docs_copied":3},"s2":{"state":"pending","updated_at":"2026-10-08T12:00:00Z"}}}""");
+
+        AssertRequest(request, "GET", Q + "/status", "/v3/workspaces/w1/scopes/team/status", null);
+        status.BackfillStatus["s1"].DocsCopied.ShouldBe(3);
+        status.BackfillStatus["s2"].DocsCopied.ShouldBeNull();
     }
 
     [Fact]

@@ -25,6 +25,7 @@ namespace Nachos.Core.Dreaming;
 /// it is false a card refresh, of any trigger, is cancelled the same way, since writing the card is all it does (cancelling one
 /// that covers a deletion still removes the card's entries that lost their evidence, which is logged as an error), and an omni
 /// dream runs with <see cref="DreamRunContext.MayWriteCard"/> false, so neither specialist is offered <c>update_peer_card</c>.
+/// A dream whose observer is a scope's is cancelled before that: no dream runs over a scope.
 /// Otherwise the run keyed by the begun request's type runs it. The trigger, the rebuild flag and the
 /// session scope come from that request, never from the leased payload, which a promotion may have changed since (D5, D29).
 /// </para>
@@ -158,6 +159,12 @@ public sealed partial class DreamHandler : IWorkHandler
 
         var snapshot = begin.Snapshot ?? throw new InvalidOperationException("The dream store began a dream without a snapshot.");
         var request = begin.Request;
+        // Nothing queues such an item; one that exists anyway ends here, with no model call and no memory written.
+        if (ScopeRecord.IsObserverName(request.ObserverName))
+        {
+            return (await _store.Dreams.CancelAsync(lease, DreamCancelReason.ScopeCollection, ct).ConfigureAwait(false)).Outcome;
+        }
+
         var configuration = await ResolveAsync(request.WorkspaceName, ct).ConfigureAwait(false);
         var enabled = (configuration.Dream.Enabled.Value ?? true) && (configuration.Reasoning.Enabled.Value ?? true);
         var mayWriteCard = configuration.PeerCard.Create.Value ?? true;

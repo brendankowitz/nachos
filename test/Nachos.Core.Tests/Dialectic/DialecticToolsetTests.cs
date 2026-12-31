@@ -38,7 +38,7 @@ public sealed class DialecticToolsetTests
     {
         var toolset = new DialecticToolset(AllStubs(), Counter, new FlakyEmbeddingGenerator());
 
-        Names(toolset.For(DialecticToolNames.All, ToolKit.Context(VisibilityPolicy.Create(["S1"], null))))
+        Names(toolset.For(DialecticToolNames.All, ToolKit.Context(VisibilityPolicy.Create(["S1"]))))
             .ShouldBe(DialecticToolNames.All.Where(n => n != DialecticToolNames.GetReasoningChain));
         Names(toolset.For(DialecticToolNames.All, ToolKit.Context())).ShouldContain(DialecticToolNames.GetReasoningChain);
     }
@@ -59,7 +59,7 @@ public sealed class DialecticToolsetTests
         var withEmbeddings = new DialecticToolset(AllStubs(), Counter, new FlakyEmbeddingGenerator());
 
         withoutEmbeddings.For([DialecticToolNames.SearchConclusions], ToolKit.Context()).ShouldBeEmpty();
-        withEmbeddings.For([DialecticToolNames.GetReasoningChain], ToolKit.Context(VisibilityPolicy.Create(["S1"], null)))
+        withEmbeddings.For([DialecticToolNames.GetReasoningChain], ToolKit.Context(VisibilityPolicy.Create(["S1"])))
             .ShouldBeEmpty();
         withEmbeddings.For([], ToolKit.Context()).ShouldBeEmpty();
     }

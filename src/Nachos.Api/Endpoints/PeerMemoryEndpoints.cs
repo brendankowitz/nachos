@@ -10,6 +10,25 @@ namespace Nachos.Api.Endpoints;
 /// <summary>The peer card, working representation and peer context routes.</summary>
 internal static class PeerMemoryEndpoints
 {
+    private static readonly object RepresentationKey = new();
+
+    /// <summary>
+    /// The representation body as the route binds it, parsed once per request: authorization reads it through this same
+    /// method, so what it checks is what the route acts on.
+    /// </summary>
+    public static async Task<PeerRepresentationGet> ReadRepresentationAsync(HttpContext http)
+    {
+        if (http.Items.TryGetValue(RepresentationKey, out var read))
+        {
+            return (PeerRepresentationGet)read!;
+        }
+
+        using var body = await RequestBody.ReadAsync(http.Request, allowEmpty: true);
+        var bound = body.As(NachosJsonContext.Default.PeerRepresentationGet);
+        http.Items[RepresentationKey] = bound;
+        return bound;
+    }
+
     public static void MapPeerMemoryEndpoints(this IEndpointRouteBuilder endpoints)
     {
         var group = endpoints.MapGroup("/v3/workspaces/{workspace_id}/peers/{peer_id}");
@@ -30,11 +49,12 @@ internal static class PeerMemoryEndpoints
             .WithDescription("Answers 503 with Retry-After when the store is busy or briefly unavailable; the call can be repeated.");
         group.MapPost("/representation", async (string workspace_id, string peer_id, HttpContext http, INachosClient client) =>
         {
-            using var body = await RequestBody.ReadAsync(http.Request, allowEmpty: true);
             return TypedResults.Ok(await client.GetRepresentationAsync(workspace_id, peer_id,
-                body.As(NachosJsonContext.Default.PeerRepresentationGet), http.RequestAborted));
+                await ReadRepresentationAsync(http), http.RequestAborted));
         }).Accepts<PeerRepresentationGet>("application/json").Produces<RepresentationResponse>()
-            .WithDescription("Any scope value is a 422 until scopes land (M6). A search_query answers 503 when the embedding service is unavailable.");
+            .WithDescription("scope is a scope id, read with that scope's memory, or a list of up to 100, which keeps this " +
+                "peer's explicit conclusions from their sessions; it needs a workspace or admin key and cannot be combined " +
+                "with session_id or filters. A search_query answers 503 when the embedding service is unavailable.");
         group.MapGet("/context", async (string workspace_id, string peer_id, HttpContext http, INachosClient client) =>
         {
             var request = http.Request;

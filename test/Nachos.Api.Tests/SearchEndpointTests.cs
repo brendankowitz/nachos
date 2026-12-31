@@ -110,12 +110,11 @@ public sealed class SearchEndpointTests : MemoryApiTest
     }
 
     [Fact]
-    public async Task WorkspaceSearch_Scope_Is422()
+    public async Task WorkspaceSearch_ScopeThatDoesNotExist_Is404()
     {
         await SeedMessages();
 
-        // The older detail-only form, kept until M6 (spec §9.4 entry 16).
-        Problem(await Post(W + "/search", """{"query":"tea","scope":"named"}""", 422), 422, JsonValueKind.String);
+        Problem(await Post(W + "/search", """{"query":"tea","scope":"named"}""", 404), 404, JsonValueKind.String);
     }
 
     [Fact]

@@ -153,6 +153,12 @@ internal static class DreamEnqueue
         CancellationToken ct,
         int conflictRequeues = 0)
     {
+        // No dream runs over a scope's collections yet, whichever producer asks.
+        if (ScopeRecord.IsObserverName(request.ObserverName))
+        {
+            return DreamScheduleResult.NoOp;
+        }
+
         var candidates = await db.Database
             .SqlQueryRaw<long>(
                 "SELECT i.Id AS [Value] FROM dbo.WorkItems AS i WITH (FORCESEEK) WHERE i.WorkUnitKey = @key AND i.Status IN (0, 1) ORDER BY i.Id",
