@@ -10,7 +10,8 @@ namespace Nachos.Core.Llm;
 /// sent.
 /// </summary>
 /// <remarks>
-/// A log entry that a model provider's exception can reach uses this. One that only ever sees a store's exception logs that.
+/// A log entry that a model provider's exception can reach uses this, and so does every failed step of a reconciler tick. Another
+/// one that only ever sees a store's exception logs that.
 /// </remarks>
 internal static class FailureTypes
 {

@@ -280,7 +280,7 @@ public sealed partial class ReconcilerService : BackgroundService
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            LogSettlingFailed(ex);
+            LogSettlingFailed(FailureTypes.Describe(ex));
             return 0;
         }
 
@@ -299,7 +299,7 @@ public sealed partial class ReconcilerService : BackgroundService
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                LogSettlingItemFailed(ex, item);
+                LogSettlingItemFailed(item, FailureTypes.Describe(ex));
             }
         }
 
@@ -653,11 +653,11 @@ public sealed partial class ReconcilerService : BackgroundService
     [LoggerMessage(Level = LogLevel.Error, Message = "The card refresh {WorkItemId} after a deletion in {Workspace} ({Observer}, {Observed}) was dead-lettered: {Entries} card entries that lost evidence were dropped and one fresh refresh queued.")]
     private partial void LogDeadLetterCleared(long workItemId, string workspace, string observer, string observed, int entries);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Reading the dead-lettered card refreshes failed; retried next tick.")]
-    private partial void LogSettlingFailed(Exception exception);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Reading the dead-lettered card refreshes failed; retried next tick. Failure: {Failure}")]
+    private partial void LogSettlingFailed(string failure);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Cleaning the card after the dead-lettered card refresh {WorkItemId} failed; it may still hold entries that lost evidence. Retried next tick.")]
-    private partial void LogSettlingItemFailed(Exception exception, long workItemId);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Cleaning the card after the dead-lettered card refresh {WorkItemId} failed; it may still hold entries that lost evidence. Retried next tick. Failure: {Failure}")]
+    private partial void LogSettlingItemFailed(long workItemId, string failure);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Reconciler tick: embedded {Embedded}, {Failed} embedding failures ({MarkedFailed} marked failed), chunked {Backfilled} unchunked messages, purged {Tombstones} tombstones, pruned {Runs} dream runs, {Items} work items and {Idempotency} idempotency records, settled {Settled} dead-lettered card refreshes.")]
     private partial void LogTick(int embedded, int failed, int markedFailed, int backfilled, int tombstones, int runs, int items, int idempotency, int settled);

@@ -175,6 +175,26 @@ public sealed class ProviderFailureLogTests : IDisposable
         entry.HasException.ShouldBeFalse();
     }
 
+    [Theory]
+    [InlineData(true, "Reading the dead-lettered card refreshes failed")]
+    [InlineData(false, "Cleaning the card after the dead-lettered card refresh 7 failed")]
+    public async Task TheReconciler_NamesTheTypeOfAFailureToSettleACardRefresh(bool reading, string expected)
+    {
+        await using var fixture = new WorkerFixture(handlerType: null, configure: Capture);
+        await fixture.SeedAsync();
+        fixture.Store.DreamsOverride = reading
+            ? FailingCall<IDreamStore>.Create(
+                fixture.Inner.Dreams, nameof(IDreamStore.ListDeadLetteredDeletionRefreshesAsync), new InvalidOperationException("poisoned"))
+            : DreamHistoryTests.PoisonedDreams.Create(fixture.Inner.Dreams, poisoned: 7, real: 8);
+
+        await RunReconcilerAsync(fixture, () => _logs.Entries.Any(entry => entry.Text.Contains(expected)));
+
+        var entry = _logs.Entries.First(entry => entry.Text.Contains(expected));
+        entry.Text.ShouldContain($"Failure: {typeof(InvalidOperationException).FullName}; provider status: none; SQL error: none");
+        entry.Text.ShouldNotContain("poisoned");
+        entry.HasException.ShouldBeFalse();
+    }
+
     /// <summary>The specialist's failure is thrown by the model client here, so its text and data are what a provider wrote.</summary>
     [Theory]
     [InlineData(null, Marker, "none")]

@@ -84,7 +84,9 @@ curl -s -X DELETE http://127.0.0.1:5080/v3/workspaces/demo -w "%{http_code}\n"
 
 `DELETE /v3/workspaces/{id}/conclusions/{id}` is different: it tombstones one conclusion at once
 and answers `204`, then queues a delayed card refresh for its pair like the session job does. It
-answers `404` for an unknown workspace and `409` while the workspace is being deleted. A
+answers `404` for an unknown workspace and `409` while the workspace is being deleted. When another
+transaction keeps the memory locked for longer than the store waits, the answer is `503` with
+`Retry-After`; so is that of `PUT .../card`. Both calls can be repeated safely. A
 conclusion that does not exist, or that is already tombstoned, is not an error: the answer is
 `204` and nothing changes, so no refresh is queued. The exception is a conclusion a dream deleted
 that is [still kept](#what-a-deletion-does-to-dream-history), or one that an entry of the peer card

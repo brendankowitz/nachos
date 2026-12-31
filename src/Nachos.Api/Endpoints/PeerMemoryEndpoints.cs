@@ -1,6 +1,7 @@
 using Microsoft.OpenApi;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Api.Errors;
 using Nachos.Api.Json;
 using Nachos.Core.Validation;
 
@@ -24,7 +25,9 @@ internal static class PeerMemoryEndpoints
                 ?? throw RequestBody.Invalid(["body", "peer_card"], "Input should be a valid list.", "list_type");
             return TypedResults.Ok(await client.SetPeerCardAsync(workspace_id, peer_id, card,
                 QueryParameters.Text(http.Request, "target"), http.RequestAborted));
-        }).Accepts<PeerCardSet>("application/json").Produces<PeerCardResponse>().WithQuery(new QueryParameter("target", JsonSchemaType.String));
+        }).Accepts<PeerCardSet>("application/json").Produces<PeerCardResponse>().WithQuery(new QueryParameter("target", JsonSchemaType.String))
+            .AddEndpointFilter<TransientStoreFailureFilter>()
+            .WithDescription("Answers 503 with Retry-After when the store is busy or briefly unavailable; the call can be repeated.");
         group.MapPost("/representation", async (string workspace_id, string peer_id, HttpContext http, INachosClient client) =>
         {
             using var body = await RequestBody.ReadAsync(http.Request, allowEmpty: true);

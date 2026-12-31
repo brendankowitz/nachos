@@ -1,5 +1,6 @@
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Api.Errors;
 using Nachos.Api.Json;
 using Nachos.Api.Paging;
 
@@ -42,6 +43,7 @@ internal static class ConclusionEndpoints
         {
             await client.DeleteConclusionAsync(workspace_id, conclusion_id, http.RequestAborted);
             return TypedResults.NoContent();
-        }).Produces(204);
+        }).Produces(204).AddEndpointFilter<TransientStoreFailureFilter>()
+            .WithDescription("Answers 503 with Retry-After when the store is busy or briefly unavailable; the call can be repeated.");
     }
 }
