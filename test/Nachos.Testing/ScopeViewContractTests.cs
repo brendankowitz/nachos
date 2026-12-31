@@ -123,6 +123,33 @@ public abstract class ScopeViewContractTests : M3ContractTestBase
         named.Items.Select(c => c.Content).Order(StringComparer.Ordinal).ShouldBe(["from both", "inside", "outside"]);
     }
 
+    [Theory]
+    [InlineData("every branch names one", true)]
+    [InlineData("one branch names none", false)]
+    [InlineData("nested", true)]
+    [InlineData("empty", false)]
+    public async Task AnOr_NamesItsObserversOnlyWhenEveryBranchDoes(string shape, bool named)
+    {
+        var world = await WorldAsync();
+        static FilterNode Field(string column, string value) =>
+            new FilterNode.Field(column, FilterOp.Eq, System.Text.Json.Nodes.JsonValue.Create(value));
+        var scope = Field(FilterColumns.ObserverId, Observer);
+        var own = Field(FilterColumns.ObserverId, "alice");
+        var observed = Field(FilterColumns.ObservedId, "alice");
+        FilterNode filter = shape switch
+        {
+            "every branch names one" => new FilterNode.Or([scope, own]),
+            "one branch names none" => new FilterNode.Or([own, observed]),
+            "nested" => new FilterNode.Or([new FilterNode.And([observed, scope]), new FilterNode.Or([own])]),
+            _ => new FilterNode.And([new FilterNode.Or([]), own]),
+        };
+
+        var listed = await new ConclusionService(world.Store).ListAsync(
+            world.Workspace, VisibilityPolicy.Unrestricted, filter, All, Ct);
+
+        listed.Items.Any(c => c.ObserverName == Observer).ShouldBe(named);
+    }
+
     private sealed record World(
         IMemoryStore Store, string Workspace, string Member, string Other, string Mine, string Inside, string Outside);
 
