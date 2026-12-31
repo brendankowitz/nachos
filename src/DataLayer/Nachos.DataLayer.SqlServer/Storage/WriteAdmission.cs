@@ -47,6 +47,8 @@ internal static class WriteAdmission
 
     private const string UpdateLock = "UPDLOCK, ROWLOCK";
 
+    private const string ExclusiveLock = "XLOCK, ROWLOCK";
+
     private const string WorkspacesTable = "dbo.Workspaces";
 
     private const string SessionsTable = "dbo.Sessions";
@@ -85,11 +87,16 @@ internal static class WriteAdmission
     /// <exception cref="NotFoundException">A session does not exist.</exception>
     /// <exception cref="ConflictException">A session is being deleted.</exception>
     /// <exception cref="InvalidOperationException">No transaction is open on <paramref name="db"/>.</exception>
-    public static async Task<IReadOnlyDictionary<string, long>> AdmitSessionsAsync(
-        NachosDbContext db, string workspaceName, long workspaceId, IEnumerable<string> sessionNames, CancellationToken ct)
+    public static Task<IReadOnlyDictionary<string, long>> AdmitSessionsAsync(
+        NachosDbContext db, string workspaceName, long workspaceId, IEnumerable<string> sessionNames, CancellationToken ct) =>
+        AdmitSessionsAsync(db, workspaceName, workspaceId, sessionNames, SharedLock, ct);
+
+    private static async Task<IReadOnlyDictionary<string, long>> AdmitSessionsAsync(
+        NachosDbContext db, string workspaceName, long workspaceId, IEnumerable<string> sessionNames, string hints,
+        CancellationToken ct)
     {
         var ids = new Dictionary<string, long>(StringComparer.Ordinal);
-        foreach (var session in await LockSessionsAsync(db, workspaceId, sessionNames, ct))
+        foreach (var session in await LockSessionsAsync(db, workspaceId, sessionNames, hints, ct))
         {
             if (session is not { Id: { } id, State: { } state })
             {
@@ -124,6 +131,17 @@ internal static class WriteAdmission
         await LockSessionAsync(db, workspaceName, sessionName, sessionId, ct);
         return new SessionKey(workspaceId, sessionId);
     }
+
+    /// <summary>
+    /// Takes the exclusive lock on each named session's row, in <c>Id</c> order, and returns their ids by name: the
+    /// admission of a scope's membership changes, which must wait for the session's appends and worker commits and hold
+    /// them out. The caller has admitted the workspace in the same transaction.
+    /// </summary>
+    /// <exception cref="NotFoundException">A session does not exist.</exception>
+    /// <exception cref="ConflictException">A session is being deleted.</exception>
+    public static Task<IReadOnlyDictionary<string, long>> AdmitSessionsExclusivelyAsync(
+        NachosDbContext db, string workspaceName, long workspaceId, IEnumerable<string> sessionNames, CancellationToken ct) =>
+        AdmitSessionsAsync(db, workspaceName, workspaceId, sessionNames, ExclusiveLock, ct);
 
     /// <summary>Holds the session row's update lock until the transaction ends, once it is shown not to be deleting.</summary>
     /// <exception cref="NotFoundException">The session no longer exists.</exception>
@@ -161,7 +179,7 @@ internal static class WriteAdmission
         }
 
         var own = ownSessions.ToHashSet(StringComparer.Ordinal);
-        var sessions = await LockSessionsAsync(db, workspace.Id, ownSessions.Concat(namedSessions), ct);
+        var sessions = await LockSessionsAsync(db, workspace.Id, ownSessions.Concat(namedSessions), SharedLock, ct);
         return sessions.All(session => session.State is null ? !own.Contains(session.Name) : session.State != Deleting);
     }
 
@@ -303,7 +321,7 @@ internal static class WriteAdmission
     /// neither). Resolving every name before the first lock keeps the order whatever order the names come in.
     /// </summary>
     private static async Task<List<LockedSession>> LockSessionsAsync(
-        NachosDbContext db, long workspaceId, IEnumerable<string> sessionNames, CancellationToken ct)
+        NachosDbContext db, long workspaceId, IEnumerable<string> sessionNames, string hints, CancellationToken ct)
     {
         RequireTransaction(db);
         var sessions = new List<LockedSession>();
@@ -317,7 +335,7 @@ internal static class WriteAdmission
         {
             if (sessions[i].Id is { } id)
             {
-                sessions[i] = sessions[i] with { State = await SessionStateAsync(db, id, SharedLock, ct) };
+                sessions[i] = sessions[i] with { State = await SessionStateAsync(db, id, hints, ct) };
             }
         }
 

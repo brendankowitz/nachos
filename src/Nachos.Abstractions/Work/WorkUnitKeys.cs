@@ -75,6 +75,22 @@ public static class WorkUnitKeys
         return $"dream:{typeName}:{Component(workspaceName)}:{Component(observerName)}:{Component(observedName)}";
     }
 
+    /// <summary><c>scope_backfill:{workspace}:{scope}:{session}</c>, the unit of one membership's backfills.</summary>
+    public static string ScopeBackfill(string workspaceName, string scopeName, string sessionName) =>
+        Scope("scope_backfill", workspaceName, scopeName, sessionName);
+
+    /// <summary><c>scope_removal:{workspace}:{scope}:{session}</c>, the unit of one membership's removals.</summary>
+    public static string ScopeRemoval(string workspaceName, string scopeName, string sessionName) =>
+        Scope("scope_removal", workspaceName, scopeName, sessionName);
+
+    private static string Scope(string kind, string workspaceName, string scopeName, string sessionName)
+    {
+        ArgumentNullException.ThrowIfNull(workspaceName);
+        ArgumentNullException.ThrowIfNull(scopeName);
+        ArgumentNullException.ThrowIfNull(sessionName);
+        return $"{kind}:{Component(workspaceName)}:{Component(scopeName)}:{Component(sessionName)}";
+    }
+
     private static string Component(string name) =>
         name.Length is > 0 and <= MaxComponentLength && name.All(IsVerbatim)
             ? name
