@@ -2,6 +2,7 @@ using System.Data;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Nachos.Abstractions.Domain;
 using Nachos.DataLayer.SqlServer.Storage;
 
@@ -32,7 +33,7 @@ namespace Nachos.DataLayer.SqlServer.Stores;
 /// other workspaces' included.
 /// </para>
 /// </remarks>
-internal static class SqlDreamHistory
+internal static partial class SqlDreamHistory
 {
     /// <summary>
     /// Runs pruned per transaction. Each may have marked some hundred conclusions, whose rows are updated with it, so this
@@ -106,11 +107,15 @@ internal static class SqlDreamHistory
     /// <summary><see cref="TwinsSql"/>, and the listed conclusions stay locked, so that their text cannot change before they are deleted.</summary>
     internal static readonly string LockTwinsSql = Twins(locks: "UPDLOCK, ROWLOCK, ");
 
-    /// <summary>The conclusions whose restore window has ended, oldest window first. Seeks past every row still restorable.</summary>
+    /// <summary>
+    /// The conclusions whose restore window has ended, oldest window first, without those of the <c>@busy</c> collections, a JSON
+    /// array of ids. Seeks past every row still restorable.
+    /// </summary>
     internal const string ExpiredSql = """
         SELECT TOP (@size) Id, WorkspaceId, CollectionId
         FROM dbo.Conclusions WITH (INDEX(IX_Conclusions_RestorableUntil_DeletedAt), FORCESEEK)
         WHERE RestorableUntil <= @now AND DeletedAt <= @cutoff
+          AND CollectionId NOT IN (SELECT Id FROM OPENJSON(@busy) WITH (Id bigint '$') WHERE Id IS NOT NULL)
         ORDER BY RestorableUntil, DeletedAt, Id
         """;
 
@@ -318,10 +323,15 @@ internal static class SqlDreamHistory
     /// One transaction per collection and batch, under the support locks of all that derives from the batch: a purged row takes the links to its own
     /// sources with it, so what still derives from it is revoked first, or a later deletion of one of those sources could not
     /// reach it any more. No user deleted these, so their twins are left. The list is a snapshot, so each row is locked and checked again first.
+    /// <para>
+    /// A collection whose locks are not to be had is tried once per call: its transaction is rolled back, the failure is
+    /// logged, no later page lists it, and the next call tries it again. The other collections are purged all the same.
+    /// </para>
     /// </remarks>
     public static async Task<int> PurgeExpiredAsync(SqlStoreRuntime runtime, DateTimeOffset cutoff, DateTimeOffset now, CancellationToken ct)
     {
         var total = 0;
+        var busy = new HashSet<long>();
         while (true)
         {
             List<ExpiredRow> expired;
@@ -332,7 +342,8 @@ internal static class SqlDreamHistory
                         ExpiredSql,
                         SqlParameters.Int("@size", SqlConclusionStore.PurgeBatch),
                         SqlParameters.Time("@now", now),
-                        SqlParameters.Time("@cutoff", cutoff))
+                        SqlParameters.Time("@cutoff", cutoff),
+                        SqlParameters.LongText("@busy", JsonSerializer.Serialize(busy)))
                     .ToListAsync(ct);
             }
 
@@ -340,7 +351,15 @@ internal static class SqlDreamHistory
             {
                 var (workspaceId, collectionId) = collection.Key;
                 long[] ids = [.. collection.Select(row => row.Id)];
-                total += await DeadlockRetry.RunAsync(attempt => PurgeAsync(runtime, workspaceId, collectionId, ids, cutoff, now, attempt), ct);
+                try
+                {
+                    total += await PurgeAsync(runtime, workspaceId, collectionId, ids, cutoff, now, ct);
+                }
+                catch (Exception ex) when (IsContention(ex) && !ct.IsCancellationRequested)
+                {
+                    busy.Add(collectionId);
+                    LogPurgePostponed(runtime.Logger, collectionId, ex);
+                }
             }
 
             if (expired.Count < SqlConclusionStore.PurgeBatch)
@@ -383,6 +402,10 @@ internal static class SqlDreamHistory
             }
         }
     }
+
+    /// <summary>The transaction waited too long for what another one holds, or was chosen as a deadlock victim.</summary>
+    private static bool IsContention(Exception exception) =>
+        exception is DreamEnqueueContentionException || SqlErrors.IsLockContention(exception);
 
     private static async Task<int> PurgeAsync(
         SqlStoreRuntime runtime, long workspaceId, long collectionId, long[] ids, DateTimeOffset cutoff, DateTimeOffset now, CancellationToken ct)
@@ -509,6 +532,9 @@ internal static class SqlDreamHistory
             db.Database.SetCommandTimeout(LongStatementSeconds);
         }
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The conclusions of collection {CollectionId} whose keeping has ended were not purged: another transaction holds a lock they need. The next purge tries them again.")]
+    private static partial void LogPurgePostponed(ILogger logger, long collectionId, Exception exception);
 
     private static SqlParameter IdsParameter(IReadOnlyCollection<long> ids) =>
         SqlParameters.LongText("@ids", JsonSerializer.Serialize(ids.Order()));

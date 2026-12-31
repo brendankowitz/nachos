@@ -23,7 +23,7 @@ internal sealed class ObservedStore(IMemoryStore inner) : IMemoryStore, IWorkQue
     public IMessageStore Messages => inner.Messages;
     public IGrantStore Grants => inner.Grants;
     public IIdempotencyStore Idempotency => this;
-    public IConclusionStore Conclusions => inner.Conclusions;
+    public IConclusionStore Conclusions => ConclusionsOverride ?? inner.Conclusions;
     public IPeerCardStore PeerCards => inner.PeerCards;
     public IWorkQueue WorkQueue => this;
     public IEmbeddingStore Embeddings => this;
@@ -31,6 +31,9 @@ internal sealed class ObservedStore(IMemoryStore inner) : IMemoryStore, IWorkQue
     public IMessageSearch Search => inner.Search;
     public IDeletionStore Deletion => this;
     public IDreamStore Dreams => DreamsOverride ?? inner.Dreams;
+
+    /// <summary>Replaces the conclusion store when set.</summary>
+    public IConclusionStore? ConclusionsOverride { get; set; }
 
     /// <summary>Replaces the dream store when set.</summary>
     public IDreamStore? DreamsOverride { get; set; }

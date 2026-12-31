@@ -60,7 +60,8 @@ public sealed class SqlDreamHistoryPlanTests(SqlServerFixture fixture)
             database, "ended windows", SqlDreamHistory.ExpiredSql,
             SqlParameters.Int("@size", SqlConclusionStore.PurgeBatch),
             SqlParameters.Time("@now", Now),
-            SqlParameters.Time("@cutoff", Now.AddDays(-1)));
+            SqlParameters.Time("@cutoff", Now.AddDays(-1)),
+            SqlParameters.LongText("@busy", "[-1]"));
         foreach (var sql in new[] { SqlDreamHistory.LockExpiredSql, SqlDreamHistory.DeleteExpiredSql })
         {
             await ShouldSeekAsync(

@@ -704,6 +704,8 @@ public abstract class DreamHistoryContractTests : DreamRunTestBase
                 () => RetriedAsync(w, () => w.Store.Conclusions.TombstoneAsync(w.Name, carols, Ct)),
                 () => RetriedAsync(w, () => SetCardAsync(w, "IDENTITY: the user's")),
                 () => RetriedAsync(w, () => w.Store.Conclusions.PurgeTombstonesAsync(TimeSpan.Zero, Ct)));
+            // A purge leaves a pair whose locks it does not get to the next one.
+            await w.Store.Conclusions.PurgeTombstonesAsync(TimeSpan.Zero, Ct);
 
             (await LiveAsync(w)).Select(c => c.PublicId).ShouldBe([aliceKept, carolKept], ignoreOrder: true, $"round {round}");
             (await RestorableAsync(w)).ShouldBe([unrelated], $"round {round}");

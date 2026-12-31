@@ -139,6 +139,9 @@ which is written but commented out until a run proves it works with the managed 
   when entries resting on deleted content had to be removed from the card. For a dead-lettered one
   the reconciler does this and names the work item's id; the remaining card is refreshed again, but
   fix what dead-lettered the first refresh.
+- The steps of a reconciler tick are independent: when one fails it is logged as an error that names the
+  step, the others still run, and the next tick is delayed. A pair whose locks another transaction
+  holds is left out of the purge of what dreams kept, with a warning, and tried again at the next tick.
 - When embedding fails with nothing embedded for `Reconciler:FailedEmbeddingTicksBeforeError`
   (20) reconciler ticks in a row, each further such tick is logged as an error.
 - The log entries for a failed work unit and for failed embedding name the exception types, the model

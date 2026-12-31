@@ -478,6 +478,44 @@ public sealed class ReconcilerTests
         await Pump.UntilAsync(fixture.Clock, () => Gauge(fixture.Metrics, "nachos.queue.eligible_units").Count == 1, Interval);
     }
 
+    /// <summary>The steps after the failed one run in the same tick, the failure is logged by its step, and the next tick is delayed.</summary>
+    [Theory]
+    [InlineData("tombstone purge")]
+    [InlineData("dream run pruning")]
+    public async Task AStepThatFails_DoesNotStopTheLaterOnes(string step)
+    {
+        await using var fixture = new WorkerFixture();
+        await fixture.SeedAsync();
+        await fixture.SayAsync("done");
+        await fixture.Store.WorkQueue.CompleteAsync((await fixture.CompeteAsync()).ShouldNotBeNull(), Ct);
+        fixture.Clock.Advance(TimeSpan.FromDays(8));
+        await fixture.SayAsync("waiting");
+        var failure = new InvalidOperationException("The rows are locked.");
+        if (step == "tombstone purge")
+        {
+            fixture.Store.ConclusionsOverride = FailingCall<IConclusionStore>.Create(
+                fixture.Inner.Conclusions, nameof(IConclusionStore.PurgeTombstonesAsync), failure);
+        }
+        else
+        {
+            fixture.Store.DreamsOverride = FailingCall<IDreamStore>.Create(
+                fixture.Inner.Dreams, nameof(IDreamStore.PruneRunsAsync), failure);
+        }
+
+        await using var reconciler = await StartAsync(fixture, fixture.Store, generator: null);
+        await Pump.UntilAsync(fixture.Clock, () => fixture.Store.Ticks >= 1, TimeSpan.Zero);
+
+        (await fixture.QueueAsync()).Completed.ShouldBe(0, "the completed item was pruned");
+        Gauge(fixture.Metrics, "nachos.queue.eligible_units").ShouldBe([1]);
+        var logged = fixture.Logs.At(LogLevel.Error).ShouldHaveSingleItem();
+        logged.ShouldContain($"failed in its {step} step");
+        logged.ShouldNotContain(failure.Message);
+
+        fixture.Clock.Advance(Interval);
+        await Task.Delay(100);
+        fixture.Store.Ticks.ShouldBe(1, "the next tick is delayed");
+    }
+
     [Fact]
     public async Task DrainsTheBacklogInFullBatches()
     {

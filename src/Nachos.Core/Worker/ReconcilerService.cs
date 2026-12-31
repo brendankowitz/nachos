@@ -45,8 +45,9 @@ namespace Nachos.Core.Worker;
 /// and the other steps still run.
 /// </para>
 /// <para>
-/// A tick whose step throws (the store is unavailable) delays the next one exponentially, up to
-/// <see cref="ReconcilerOptions.MaxInterval"/>; embedding failures of single conclusions do not.
+/// The steps are isolated: one that throws is logged and the others still run. A tick with such a step (the store is
+/// unavailable) delays the next one exponentially, up to <see cref="ReconcilerOptions.MaxInterval"/>; embedding failures of
+/// single conclusions do not.
 /// </para>
 /// </remarks>
 public sealed partial class ReconcilerService : BackgroundService
@@ -210,36 +211,58 @@ public sealed partial class ReconcilerService : BackgroundService
     {
         try
         {
-            await TickAsync(policies, keeper.Token).ConfigureAwait(false);
-            return true;
+            return await TickAsync(policies, keeper.Token).ConfigureAwait(false);
         }
         catch (Exception) when (keeper.IsLost && !ct.IsCancellationRequested)
         {
             _metrics.ClearBacklog();
             return true;
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
+    }
+
+    /// <returns>False when a step threw.</returns>
+    private async Task<bool> TickAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> policies, CancellationToken ct)
+    {
+        var succeeded = true;
+
+        // First: a card must not keep a deleted fact because another step is slow.
+        var settled = await TrySettleDeadLettersAsync(ct).ConfigureAwait(false);
+        var embedding = await StepAsync(
+            "embedding",
+            () => _embeddings is null ? Task.FromResult(new EmbeddingOutcome(0, 0, 0)) : EmbedPendingAsync(_embeddings, ct)).ConfigureAwait(false)
+            ?? new EmbeddingOutcome(0, 0, 0);
+        var tombstones = await StepAsync(
+            "tombstone purge", () => _store.Conclusions.PurgeTombstonesAsync(_options.TombstoneRetention, ct)).ConfigureAwait(false);
+        // After the purge: a run whose last restorable conclusion just went can go in the same tick.
+        var runs = await StepAsync(
+            "dream run pruning", () => _store.Dreams.PruneRunsAsync(_options.DreamHistoryRetention, ct)).ConfigureAwait(false);
+        var items = await StepAsync(
+            "work item pruning", () => _store.WorkQueue.PruneSucceededAsync(_options.CompletedRetention, ct)).ConfigureAwait(false);
+        if (!await StepAsync("backlog", () => RefreshBacklogAsync(policies, ct)).ConfigureAwait(false))
         {
             // The gauges would otherwise keep reporting the last good tick's values while the store is failing.
             _metrics.ClearBacklog();
-            LogTickFailed(FailureTypes.Describe(ex));
-            return false;
         }
-    }
 
-    private async Task TickAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> policies, CancellationToken ct)
-    {
-        // First and isolated: a card must not keep a deleted fact because another step is slow or failing.
-        var settled = await TrySettleDeadLettersAsync(ct).ConfigureAwait(false);
-        var embedding = _embeddings is null ? new EmbeddingOutcome(0, 0, 0) : await EmbedPendingAsync(_embeddings, ct).ConfigureAwait(false);
-        var tombstones = await _store.Conclusions.PurgeTombstonesAsync(_options.TombstoneRetention, ct).ConfigureAwait(false);
-        // After the purge: a run whose last restorable conclusion just went can go in the same tick.
-        var runs = await _store.Dreams.PruneRunsAsync(_options.DreamHistoryRetention, ct).ConfigureAwait(false);
-        var items = await _store.WorkQueue.PruneSucceededAsync(_options.CompletedRetention, ct).ConfigureAwait(false);
-        await RefreshBacklogAsync(policies, ct).ConfigureAwait(false);
-        var idempotency = await _store.Idempotency.PurgeExpiredAsync(ct).ConfigureAwait(false);
+        var idempotency = await StepAsync("idempotency purge", () => _store.Idempotency.PurgeExpiredAsync(ct)).ConfigureAwait(false);
         var backfilled = await TryBackfillChunksAsync(ct).ConfigureAwait(false);
         LogTick(embedding.Embedded, embedding.Failed, embedding.MarkedFailed, backfilled, tombstones, runs, items, idempotency, settled);
+        return succeeded;
+
+        // Runs one step; when it throws, logs that and returns the default. The caller's cancellation passes through.
+        async Task<T?> StepAsync<T>(string step, Func<Task<T>> run)
+        {
+            try
+            {
+                return await run().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                succeeded = false;
+                LogTickFailed(step, FailureTypes.Describe(ex));
+                return default;
+            }
+        }
     }
 
     /// <summary>
@@ -322,7 +345,8 @@ public sealed partial class ReconcilerService : BackgroundService
         return messages.Count;
     }
 
-    private async Task RefreshBacklogAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> policies, CancellationToken ct)
+    /// <returns>True: the gauges were refreshed.</returns>
+    private async Task<bool> RefreshBacklogAsync(IReadOnlyDictionary<WorkTaskType, WorkBatchPolicy> policies, CancellationToken ct)
     {
         var backlog = await _store.WorkQueue.GetBacklogAsync(policies, ct).ConfigureAwait(false);
         var conclusionsPending = await _store.Embeddings.CountPendingAsync(PendingEmbeddingKind.Conclusion, ct).ConfigureAwait(false);
@@ -331,6 +355,7 @@ public sealed partial class ReconcilerService : BackgroundService
             ? TimeSpan.FromTicks(Math.Max(0, (_clock.GetUtcNow() - oldest).Ticks))
             : TimeSpan.Zero;
         _metrics.RecordBacklog(backlog.EligibleUnits, oldestAge, conclusionsPending, messagesPending);
+        return true;
     }
 
     /// <summary>
@@ -598,8 +623,8 @@ public sealed partial class ReconcilerService : BackgroundService
     [LoggerMessage(Level = LogLevel.Warning, Message = "Releasing the reconciler lease failed; another replica takes over when it expires.")]
     private partial void LogReleaseFailed(Exception exception);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "A reconciler tick failed; the next one is delayed. Failure: {Failure}")]
-    private partial void LogTickFailed(string failure);
+    [LoggerMessage(Level = LogLevel.Error, Message = "A reconciler tick failed in its {Step} step; the other steps still run, and the next tick is delayed. Failure: {Failure}")]
+    private partial void LogTickFailed(string step, string failure);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "{Failures} embedding failures this tick are not counted towards marking items failed: they would fail any input (the service is down or the generator misconfigured), or nothing was embedded.")]
     private partial void LogServiceUnavailable(int failures);

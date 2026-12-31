@@ -3,6 +3,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Time.Testing;
 using Nachos.Abstractions.Domain;
 using Nachos.Abstractions.Work;
+using Nachos.DataLayer.SqlServer.Stores;
 using Nachos.Testing;
 using Shouldly;
 using static Nachos.DataLayer.SqlServer.Tests.SchemaTestSql;
@@ -51,6 +52,48 @@ public sealed class SqlDreamHistoryLockTests(SqlServerFixture fixture)
         await transaction.RollbackAsync();
         (await RestorableCountAsync(database, "r1-%")).ShouldBe(0);
         (await RestorableCountAsync(database, "x-%")).ShouldBe(5_000);
+    }
+
+    /// <summary>
+    /// Another transaction holds the support lock of one workspace's pair, whose ended rows fill the first page of the purge.
+    /// The purge tries that pair once, purges the other workspace's row from the next page, and gets the pair's rows once the
+    /// lock is free.
+    /// </summary>
+    [Fact]
+    public async Task ThePurgeLeavesABusyPairOutAndPurgesTheOthers()
+    {
+        var database = await SqlTestDatabase.CreateAsync(fixture);
+        var clock = new FakeTimeProvider(Now);
+        var store = database.CreateStore(clock);
+        await ArrangeAsync(store, "busy");
+        await ArrangeAsync(store, "other");
+        await ExecuteAsync(
+            database.ConnectionString, Restorable("busy", "b", SqlConclusionStore.PurgeBatch) + Restorable("other", "o", 1));
+        clock.Advance(TimeSpan.FromDays(31));
+        await using var connection = new SqlConnection(database.ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        await using (var hold = new SqlCommand(
+            """
+            DECLARE @resource nvarchar(255) =
+                (SELECT CONCAT(N'nachos:support:', CollectionId) FROM dbo.Conclusions WHERE PublicId = N'b-1'), @result int;
+            EXEC @result = sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0;
+            SELECT @result;
+            """,
+            connection,
+            transaction))
+        {
+            (await hold.ExecuteScalarAsync()).ShouldBe(0);
+        }
+
+        // One wait for the lock takes ten seconds, a second one would end after this.
+        (await store.Conclusions.PurgeTombstonesAsync(TimeSpan.FromHours(24), Ct).WaitAsync(TimeSpan.FromSeconds(19))).ShouldBe(1);
+
+        (await RestorableCountAsync(database, "o-%")).ShouldBe(0);
+        (await RestorableCountAsync(database, "b-%")).ShouldBe(SqlConclusionStore.PurgeBatch);
+        await transaction.RollbackAsync();
+        (await store.Conclusions.PurgeTombstonesAsync(TimeSpan.FromHours(24), Ct)).ShouldBe(SqlConclusionStore.PurgeBatch);
+        (await RestorableCountAsync(database, "b-%")).ShouldBe(0);
     }
 
     /// <summary>
