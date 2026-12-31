@@ -366,6 +366,9 @@ public abstract class ScopeStoreContractTests : M3ContractTestBase
         (await MembersAsync(store, workspace)).ShouldBe([kept]);
         (await store.Scopes.GetAsync(workspace, "team", Ct))!.SessionCount.ShouldBe(1);
         (await store.Scopes.ListBackfillsAsync(workspace, "team", Ct)).ShouldHaveSingleItem().SessionName.ShouldBe(kept);
+        var filtered = await store.Scopes.FilterSessionsAsync(workspace, "team", null, new PageRequest(1, 10, false), Ct);
+        filtered.Items.ShouldHaveSingleItem().Name.ShouldBe(kept);
+        (await store.Scopes.ListScopeNamesAsync(workspace, [session, kept], Ct)).Keys.ShouldBe([kept]);
         await Should.ThrowAsync<ConflictException>(() => store.Scopes.AddSessionsAsync(workspace, "team", [session], Ct));
         await Should.ThrowAsync<ConflictException>(() => store.Scopes.RemoveSessionsAsync(workspace, "team", [session], Ct));
 
