@@ -399,6 +399,28 @@ public sealed class RoundTripTests
                 await s.Do("summaries of a missing session", c => c.GetSessionSummariesAsync("w", "missing"));
             }),
         new(
+            "clone",
+            [nameof(INachosClient.CloneSessionAsync)],
+            async s =>
+            {
+                await s.Do("workspace", c => c.GetOrCreateWorkspaceAsync("w"));
+                await s.Do("session", c => c.GetOrCreateSessionAsync("w", "s", Obj("""{"a":1}""")));
+                await s.Do("messages", c => c.CreateMessagesAsync("w", "s", [new MessageCreate("hello", "alice")]));
+                // The clone's name is generated, so each side records what does not depend on it.
+                string? first = null;
+                await s.Do("clone", async c =>
+                {
+                    var clone = await c.CloneSessionAsync("w", "s", idempotencyKey: "k");
+                    first = clone.Id;
+                    return new { clone.IsActive, clone.WorkspaceId, clone.Metadata, clone.Configuration, clone.CreatedAt };
+                });
+                await s.Do("the same key again", async c => (await c.CloneSessionAsync("w", "s", idempotencyKey: "k")).Id == first);
+                await s.Do("the key with another request", c => c.CloneSessionAsync("w", "s", "nope", "k"));
+                await s.Do("through a missing message", c => c.CloneSessionAsync("w", "s", "nope"));
+                await s.Do("clone a missing session", c => c.CloneSessionAsync("w", "missing"));
+                await s.Do("two sessions", async c => (await c.ListSessionsAsync("w", null, FirstPage)).Total);
+            }),
+        new(
             "deletion and jobs",
             [nameof(INachosClient.DeleteSessionAsync), nameof(INachosClient.DeleteWorkspaceAsync), nameof(INachosClient.ListJobsAsync)],
             async s =>

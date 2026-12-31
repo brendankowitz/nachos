@@ -42,6 +42,7 @@ internal static class NachosServiceFactory
             new SessionContextService(store, peerContext, representations, counter),
             new JobService(store),
             dialectic,
-            clock ?? TimeProvider.System);
+            clock ?? TimeProvider.System,
+            options);
     }
 }

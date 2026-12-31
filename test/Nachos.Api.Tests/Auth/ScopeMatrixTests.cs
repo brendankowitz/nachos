@@ -91,6 +91,8 @@ public sealed partial class ScopeMatrixTests
         new("POST", W + "/schedule_dream", """{"dream_type":"omni","observer":"p1"}""", "workspace", 204),
         // M6 scope rows. Honcho's scopes docs: "Every scopes route ... requires a workspace-level or admin key. A scope's
         // membership can exceed any single peer's own session membership, so peer- and session-scoped keys are rejected."
+        // A clone creates a session and copies another whole, so it is a workspace route.
+        new("POST", S + "/clone", null, "workspace", 201),
         new("POST", W + "/scopes", """{"id":"fresh"}""", "workspace", 201),
         new("POST", W + "/scopes/list", "{}", "workspace"),
         new("GET", Q, null, "workspace"),

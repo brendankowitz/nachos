@@ -32,7 +32,7 @@ namespace Nachos.Client;
 /// when the <see cref="HttpClient"/> pipeline contains a <see cref="RetryHandler"/>; this type never retries.
 /// </para>
 /// <para>
-/// <see cref="CreateMessagesAsync"/> always sends an <c>Idempotency-Key</c>: the caller's, or a new GUID per call.
+/// <see cref="CreateMessagesAsync"/> and <see cref="CloneSessionAsync"/> always send an <c>Idempotency-Key</c>: the caller's, or a new GUID per call.
 /// A retry handler replays the same request, so the key is stable across retries of one call.
 /// <see cref="CreateConclusionsAsync"/> sends none and is never retried: the server does not support a key there yet.
 /// </para>
@@ -76,6 +76,7 @@ public sealed class NachosHttpClient : INachosClient
     private const string ScopeSession = ScopeSessionsRoute + "/{session_id}";
     private const string ScopeStatusRoute = Q + "/status";
     private const string S = Sessions + "/{session_id}";
+    private const string SessionClone = S + "/clone";
     private const string SessionPeers = S + "/peers";
     private const string SessionPeerConfig = SessionPeers + "/{peer_id}/config";
     private const string Messages = S + "/messages";
@@ -599,6 +600,20 @@ public sealed class NachosHttpClient : INachosClient
         var json = await SendAsync(HttpMethod.Get, SessionSummariesRoute, [workspaceId, sessionId], null, null, null, ct)
             .ConfigureAwait(false);
         return ReadEntity<SessionSummaries>(json, [], SessionSummariesNulls);
+    }
+
+    public async Task<Session> CloneSessionAsync(string workspaceId, string sessionId, string? messageId = null,
+        string? idempotencyKey = null, CancellationToken ct = default)
+    {
+        if (idempotencyKey is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(idempotencyKey);
+        }
+
+        var query = messageId is null ? null : "message_id=" + Uri.EscapeDataString(messageId);
+        var json = await SendAsync(HttpMethod.Post, SessionClone, [workspaceId, sessionId], query, null,
+            idempotencyKey ?? Guid.NewGuid().ToString("D"), ct).ConfigureAwait(false);
+        return ReadEntity<Session>(json, MetadataAndConfiguration);
     }
 
     public async Task DeleteSessionAsync(string workspaceId, string sessionId, CancellationToken ct = default) =>

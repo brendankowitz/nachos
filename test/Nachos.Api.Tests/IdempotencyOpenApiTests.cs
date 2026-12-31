@@ -6,10 +6,10 @@ namespace Nachos.Api.Tests;
 public sealed class IdempotencyOpenApiTests : ApiTest
 {
     [Fact]
-    public async Task OptionalLiteralKey_IsDocumentedOnlyOnMessageCreate()
+    public async Task OptionalLiteralKey_IsDocumentedOnlyOnMessageCreateAndClone()
     {
         var document = await Send(HttpMethod.Get, "/openapi/v1.json");
-        var found = 0;
+        var found = new List<string>();
         foreach (var path in document.GetProperty("paths").EnumerateObject())
         foreach (var operation in path.Value.EnumerateObject())
         {
@@ -18,8 +18,7 @@ public sealed class IdempotencyOpenApiTests : ApiTest
             foreach (var parameter in parameters.EnumerateArray().Where(p =>
                 p.GetProperty("name").GetString() == "Idempotency-Key"))
             {
-                found++;
-                path.Name.ShouldBe("/v3/workspaces/{workspace_id}/sessions/{session_id}/messages");
+                found.Add(path.Name);
                 operation.Name.ShouldBe("post");
                 parameter.GetProperty("in").GetString().ShouldBe("header");
                 (parameter.TryGetProperty("required", out var required) && required.GetBoolean()).ShouldBeFalse();
@@ -34,6 +33,7 @@ public sealed class IdempotencyOpenApiTests : ApiTest
                     .GetProperty("application/json").GetProperty("schema").GetProperty("oneOf").GetArrayLength().ShouldBe(2);
             }
         }
-        found.ShouldBe(1);
+        const string session = "/v3/workspaces/{workspace_id}/sessions/{session_id}";
+        found.ShouldBe([session + "/clone", session + "/messages"], ignoreOrder: true);
     }
 }

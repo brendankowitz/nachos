@@ -26,3 +26,26 @@ session is accepted at once and finished by a background job; see
 [Delete sessions and workspaces](/nachos/guides/delete-data/). A peer can be asked a question
 about what its sessions contain with [dialectic chat](/nachos/concepts/dialectic-chat/), which
 reads messages only through the peer's own view of the sessions it joined.
+
+## Cloning a session
+
+`POST /v3/workspaces/{workspace_id}/sessions/{session_id}/clone` copies a session into a new one with a
+generated id and answers `201`. It needs a workspace or admin key. In process and in the .NET client it
+is `CloneSessionAsync`.
+
+- **Copied:** the messages, through `message_id` when you give one, with new ids and the same order,
+  times and metadata; their search chunks and vectors; the session's metadata and configuration; and
+  its peers with their settings and membership windows. A peer sees in the clone no copied message that
+  it could not see in the source.
+- **Not copied:** conclusions, summaries and scope membership. Nothing is queued for the copied
+  messages, so no conclusions are formed from them again.
+- **Independent:** later writes to one session do not reach the other, and deleting the source leaves
+  the clone.
+- **Retries:** send an `Idempotency-Key` to get the same clone back for 24 hours. The .NET client sends
+  one with every call.
+
+A clone copies at most `Nachos:Clone:MaxMessages` messages (10,000 by default); a longer one is a
+`422`, and naming an earlier `message_id` makes it shorter. The copy is one transaction, and appends
+and membership changes on the source session wait for it. In a test on a local SQL Server container, an
+append waited up to about 3 seconds while a session of 10,000 messages with stored vectors was cloned;
+raising the limit lengthens that wait.

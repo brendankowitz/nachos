@@ -49,7 +49,7 @@ public sealed class RequestShapeTests
             .ToArray();
 
         missing.ShouldBeEmpty();
-        typeof(INachosClient).GetMethods().Length.ShouldBe(52);
+        typeof(INachosClient).GetMethods().Length.ShouldBe(53);
     }
 
     private const string Q = W + "/scopes/{scope_id}";
@@ -807,6 +807,17 @@ public sealed class RequestShapeTests
         summaries.ShortSummary.ShouldBeNull();
         summaries.LongSummary!.SummaryType.ShouldBe("long");
         summaries.LongSummary.TokenCount.ShouldBe(40);
+    }
+
+    [Fact]
+    public async Task CloneSessionAsync_Shape()
+    {
+        const string body = """{"id":"copy","is_active":true,"workspace_id":"w1","created_at":"2026-10-08T12:00:00Z","metadata":{},"configuration":{},"uid":"u"}""";
+        var (clone, request) = await Send(
+            c => c.CloneSessionAsync("w1", "s1", "m 1", "key-1"), HttpStatusCode.Created, body);
+
+        clone.Id.ShouldBe("copy");
+        AssertRequest(request, "POST", S + "/clone", "/v3/workspaces/w1/sessions/s1/clone?message_id=m%201", null);
     }
 
     [Fact]

@@ -17,6 +17,7 @@ public sealed class NachosOptionsTests
     [InlineData("long_tokens", -1)]
     [InlineData("custom_tokens", 0)]
     [InlineData("vector_candidates", 0)]
+    [InlineData("clone_messages", 0)]
     public void Resolver_RejectsInvalidDeploymentLimits(string field, int value)
     {
         var options = new NachosOptions();
@@ -28,6 +29,7 @@ public sealed class NachosOptionsTests
             case "long_tokens": options.Summary.MaxTokensLong = value; break;
             case "custom_tokens": options.Deriver.MaxCustomInstructionsTokens = value; break;
             case "vector_candidates": options.Search.MaxVectorCandidates = value; break;
+            case "clone_messages": options.Clone.MaxMessages = value; break;
         }
 
         Should.Throw<OptionsValidationException>(() =>

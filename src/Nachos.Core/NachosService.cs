@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Options;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
 using Nachos.Abstractions.Domain;
@@ -34,6 +35,7 @@ public sealed partial class NachosService(
     JobService jobs,
     DialecticService dialectic,
     TimeProvider clock,
+    IOptions<NachosOptions> options,
     MessageChunker? chunker = null) : INachosClient
 {
     public async Task<Workspace> GetOrCreateWorkspaceAsync(string id, JsonObject? metadata = null,

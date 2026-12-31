@@ -27,6 +27,8 @@ public sealed class NachosOptions
 
     public SearchOptions Search { get; set; } = new();
 
+    public CloneOptions Clone { get; set; } = new();
+
     /// <exception cref="OptionsValidationException">A value is out of range; the message lists every one.</exception>
     internal void Validate()
     {
@@ -75,6 +77,11 @@ public sealed class NachosOptions
         else if (Search.MaxVectorCandidates < 1)
         {
             errors.Add("Search.MaxVectorCandidates must be at least 1, or empty to compare every chunk.");
+        }
+
+        if (Clone is null || Clone.MaxMessages < 1)
+        {
+            errors.Add("Clone.MaxMessages must be at least 1.");
         }
 
         if (Deriver is null)

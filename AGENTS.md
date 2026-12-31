@@ -2,7 +2,7 @@
 
 Nachos is an MIT-licensed .NET 10 memory service for stateful agents. It stores workspaces, peers, sessions and messages, and forms conclusions from them in the background. It runs in process (`INachosClient`) or as an HTTP API that follows the Honcho v3 API shape, on an in-memory or SQL Server store.
 
-It is pre-release and publishes no packages or images. Routes that are not built (workspace chat, webhooks, session clone, message upload, dream runs) answer `501`; the list is in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs). See the [README](README.md) for what works today and its limits. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) also describes work that does not exist yet.
+It is pre-release and publishes no packages or images. Routes that are not built (workspace chat, webhooks, message upload, dream runs) answer `501`; the list is in [`NotImplementedEndpoints.cs`](src/Nachos.Api/Endpoints/NotImplementedEndpoints.cs). See the [README](README.md) for what works today and its limits. The [design spec](docs/superpowers/specs/2026-10-07-nachos-design.md) also describes work that does not exist yet.
 
 ## Project map
 

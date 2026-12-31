@@ -50,6 +50,43 @@ public sealed class SqlSessionCloneContractTests(SqlServerFixture fixture) : Ses
         (await command.ExecuteScalarAsync(Ct)).ShouldBe(2L);
     }
 
+    /// <summary>
+    /// The clone's transaction is held open while an append and a delete of its source arrive: both wait for it, so the
+    /// clone is the session as it stood.
+    /// </summary>
+    [Fact]
+    public async Task Clone_HoldsOutAppendsAndTheSourcesDeletionUntilItCommits()
+    {
+        var (store, _) = await NewStoreAsync();
+        var (workspace, source) = await NewSessionAsync(store);
+        await store.Messages.AppendAsync(workspace, source, [Msg("alice", "one")], null, Ct);
+        using var copied = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var write = new SessionIdempotencyWrite("key", new string('a', 64), 201, _ =>
+        {
+            copied.Set();
+            release.Wait(TimeSpan.FromSeconds(30), Ct).ShouldBeTrue();
+            return "{}";
+        }, TimeSpan.FromHours(1));
+
+        var cloning = Task.Run(() => store.Sessions.CloneAsync(
+            workspace, new SessionClone(source, "clone", null, 100) { Idempotency = write }, Ct));
+        copied.Wait(TimeSpan.FromSeconds(30), Ct).ShouldBeTrue();
+        var appending = Task.Run(() => store.Messages.AppendAsync(workspace, source, [Msg("alice", "late")], null, Ct));
+        var deleting = Task.Run(() => store.Deletion.BeginDeleteSessionAsync(workspace, source, Ct));
+        var first = await Task.WhenAny(appending, deleting, Task.Delay(TimeSpan.FromSeconds(3), Ct));
+        var waited = first != appending && first != deleting;
+        release.Set();
+        await cloning;
+        await deleting;
+        // The append and the delete take their turns in either order, so the append may be refused.
+        await Task.WhenAny(appending);
+
+        waited.ShouldBeTrue("an append or a delete of the source finished while the clone was open");
+        (await store.Messages.ListRangeAsync(workspace, "clone", 1, long.MaxValue, Ct))
+            .Select(message => message.Content).ShouldBe(["one"]);
+    }
+
     protected override IMemoryStore CreateStore(TimeProvider clock) => Database.CreateStore(clock);
 
     protected override Task ResetQueueAsync(IMemoryStore store) => Database.ResetQueueAsync();

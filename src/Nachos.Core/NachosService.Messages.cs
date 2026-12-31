@@ -59,11 +59,7 @@ public sealed partial class NachosService
         JsonElement requestBody, string? idempotencyKey, CancellationToken ct)
     {
         Validate(ct, (workspaceId, "workspace_id"), (sessionId, "session_id"));
-        if (idempotencyKey is not null &&
-            (idempotencyKey.Length is < 1 or > 255 || idempotencyKey.Any(c => !char.IsAscii(c))))
-        {
-            throw new NachosValidationException("Idempotency-Key must contain 1 to 255 ASCII characters.");
-        }
+        ValidateIdempotencyKey(idempotencyKey);
         JsonUnicodeValidator.Validate(requestBody);
         var messages = MessageEnvelopeReader.Read(requestBody, MessageJson);
         validator.ValidateMessages(messages);
@@ -89,17 +85,10 @@ public sealed partial class NachosService
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            if (idempotencyKey is not null)
+            if (idempotencyKey is not null &&
+                await ReplayAsync(workspaceId, idempotencyKey, hash!, ct).ConfigureAwait(false) is { } replay)
             {
-                var existing = await store.Idempotency.TryGetAsync(workspaceId, idempotencyKey, ct).ConfigureAwait(false);
-                if (existing is not null)
-                {
-                    if (!string.Equals(existing.RequestHash, hash, StringComparison.Ordinal))
-                    {
-                        throw new IdempotencyKeyReusedException("Idempotency-Key was already used with a different request.");
-                    }
-                    return new(existing.ResponseStatus, existing.ResponseBody);
-                }
+                return replay;
             }
 
             pending ??= messages.Select(m => new NewMessage(m.PeerId, m.Content, tokenCounter.Count(m.Content, ct),
@@ -124,6 +113,30 @@ public sealed partial class NachosService
                 await Task.Yield();
             }
         }
+    }
+
+    private static void ValidateIdempotencyKey(string? idempotencyKey)
+    {
+        if (idempotencyKey is not null &&
+            (idempotencyKey.Length is < 1 or > 255 || idempotencyKey.Any(c => !char.IsAscii(c))))
+        {
+            throw new NachosValidationException("Idempotency-Key must contain 1 to 255 ASCII characters.");
+        }
+    }
+
+    /// <summary>The response stored under the key, or null when none is live.</summary>
+    /// <exception cref="IdempotencyKeyReusedException">The key was used with a different request.</exception>
+    private async Task<CapturedResponse?> ReplayAsync(string workspaceId, string idempotencyKey, string hash, CancellationToken ct)
+    {
+        var existing = await store.Idempotency.TryGetAsync(workspaceId, idempotencyKey, ct).ConfigureAwait(false);
+        if (existing is null)
+        {
+            return null;
+        }
+
+        return string.Equals(existing.RequestHash, hash, StringComparison.Ordinal)
+            ? new CapturedResponse(existing.ResponseStatus, existing.ResponseBody)
+            : throw new IdempotencyKeyReusedException("Idempotency-Key was already used with a different request.");
     }
 
     /// <summary>

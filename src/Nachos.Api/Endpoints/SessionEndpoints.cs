@@ -1,9 +1,12 @@
+using System.Text;
 using System.Text.Json;
 using Microsoft.OpenApi;
 using Nachos.Abstractions;
 using Nachos.Abstractions.Contracts;
+using Nachos.Api.Idempotency;
 using Nachos.Api.Json;
 using Nachos.Api.Paging;
+using Nachos.Core;
 
 namespace Nachos.Api.Endpoints;
 
@@ -43,6 +46,20 @@ internal static class SessionEndpoints
             return TypedResults.Ok(await client.UpdateSessionAsync(workspace_id, session_id, body.Object("metadata"),
                 body.Optional("configuration", NachosJsonContext.Default.SessionConfiguration, strict: true), http.RequestAborted));
         }).Accepts<SessionUpdate>("application/json").Produces<Session>();
+        group.MapPost("/{session_id}/clone", async (string workspace_id, string session_id, HttpContext http, NachosService service) =>
+        {
+            var captured = await service.CloneSessionResponseAsync(workspace_id, session_id,
+                QueryParameters.Text(http.Request, "message_id"), IdempotencyEndpointAdapter.Read(http.Request),
+                http.RequestAborted);
+            http.Response.StatusCode = captured.Status;
+            http.Response.ContentType = "application/json; charset=utf-8";
+            await http.Response.WriteAsync(captured.Body, Encoding.UTF8, http.RequestAborted);
+        }).Produces<Session>(201).Produces<ErrorResponse>(409).WithIdempotencyKey()
+            .WithQuery(new QueryParameter("message_id", JsonSchemaType.String))
+            .WithDescription("Copies the session into a new one: its messages through message_id (all of them without it) " +
+                "with new ids, its metadata, configuration and members. Conclusions, summaries and scope membership are " +
+                "not copied. More messages than Nachos:Clone:MaxMessages is a 422. 409 while the session or the workspace " +
+                "is being deleted.");
         group.MapDelete("/{session_id}", async (string workspace_id, string session_id, HttpContext http, INachosClient client) =>
         {
             await client.DeleteSessionAsync(workspace_id, session_id, http.RequestAborted);

@@ -30,6 +30,8 @@ internal sealed class RouteRequirements : IAuthorizationRequirement
             or ("GET" or "DELETE", C + "/{conclusion_id}") or ("GET", W + "/queue/status") => RouteAccess.Workspace,
         ("DELETE", W) or ("POST", W + "/search") or ("GET", W + "/jobs") or ("DELETE", S) => RouteAccess.Workspace,
         ("POST", W + "/schedule_dream") => RouteAccess.Workspace,
+        // A clone creates a session and copies another whole: workspace and admin keys only.
+        ("POST", S + "/clone") => RouteAccess.Workspace,
         // A scope's members can be more than any one peer or session may read: workspace and admin keys only.
         ("POST", W + "/scopes") or ("POST", W + "/scopes/list") or ("GET", Q) or ("GET", Q + "/status")
             or ("POST", Q + "/sessions") or ("POST", Q + "/sessions/list") or ("POST", Q + "/sessions/remove")

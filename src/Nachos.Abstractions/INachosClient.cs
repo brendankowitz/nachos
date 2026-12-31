@@ -344,6 +344,21 @@ public interface INachosClient
     Task<SessionSummaries> GetSessionSummariesAsync(string workspaceId, string sessionId, CancellationToken ct = default);
 
     /// <summary>
+    /// Copies the session into a new one (<c>POST S/clone</c>): its messages through <paramref name="messageId"/> (all
+    /// of them when null) with new ids, its metadata and configuration, and its members. Conclusions, summaries and
+    /// scope membership are not copied, and deleting the source leaves the clone.
+    /// </summary>
+    /// <param name="idempotencyKey">A repeat with the same key and request returns the first clone for 24 hours.</param>
+    /// <exception cref="NotFoundException">The workspace, the session or the message does not exist.</exception>
+    /// <exception cref="ConflictException">The session or the workspace is being deleted.</exception>
+    /// <exception cref="NachosValidationException">
+    /// The clone would copy more messages than <c>Nachos:Clone:MaxMessages</c> allows.
+    /// </exception>
+    /// <exception cref="IdempotencyKeyReusedException">The key was already used with a different request.</exception>
+    Task<Session> CloneSessionAsync(string workspaceId, string sessionId, string? messageId = null,
+        string? idempotencyKey = null, CancellationToken ct = default);
+
+    /// <summary>
     /// Accepts the session's deletion (<c>DELETE S</c>, 202 with no body): it is inactive at once, every later write
     /// under it is a 409, and a job (see <see cref="ListJobsAsync"/>) removes it with its messages, summaries and
     /// session-attributed conclusions. Repeating it while the job runs is harmless and names the same job.
