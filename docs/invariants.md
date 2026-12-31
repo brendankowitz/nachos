@@ -270,7 +270,7 @@ When the workspace is marked, the results of every dream are discarded.
 
 ### INV-11: When a deletion tombstones or removes a conclusion, it also tombstones every derived conclusion that has no live source left, at any depth.
 
-No read returns a tombstoned conclusion. Its id can stay in the `source_ids` of a live conclusion until it is purged.
+In a scope's collection, one lost source is enough (INV-29). No read returns a tombstoned conclusion. Its id can stay in the `source_ids` of a live conclusion until it is purged.
 
 - **Enforced by**
   - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/ConclusionSupportCascade.cs`: `ConclusionSupportCascade`
@@ -554,21 +554,42 @@ chat model is unreachable (503) or gives no usable answer (502), the response do
   - `test/Nachos.Cli.Tests/ConnectionStringDisclosureTests.cs`: `ConnectionStringTokens_AreRedactedFromAnyRuntimeMessage_AnyCase`, `PasswordWithUnescapedSemicolon_IsNotEchoed_RealProcess`, `UnreachableWellFormedConnection_GivesAUsefulNetworkError_WithoutTheStringsContents_RealProcess`
 - **Providers:** In-memory for the job and chat tests. None for the others.
 
-## Unsupported scopes and embedding models
+## Scopes and embedding models
 
-### INV-21: A memory read that names a scope is refused, never answered as if no scope was given.
+### INV-21: A memory read that names a scope shows only that scope's view, and is refused rather than answered without it.
 
-Scopes are not built yet. This covers representations, workspace search, session context and chat.
+This covers representations, workspace search, session context, chat and the session list. Only a workspace or admin key may
+name a scope, and a scope that does not exist is not found. A scope's view holds the messages and explicit conclusions of
+its member sessions, and what the scope's observer derived from them. A scope with no sessions shows nothing.
 
 - **Enforced by**
-  - `src/Nachos.Core/Memory/VisibilityPolicy.cs`: `Create`
+  - `src/Nachos.Core/Memory/ScopeViewResolver.cs`: `ResolveAsync`
+  - `src/Nachos.Core/Memory/VisibilityPolicy.cs`: `ForScope`, `Restrict`, `RestrictMessages`, `Allows`
+  - `src/Nachos.Api/Auth/NachosAuthorizationHandler.cs`: `NachosAuthorizationHandler`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Filtering/FilterWriter.cs`: `WriteScopeView`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Storage/ScopeEntry.cs`: `ScopeEntry`
 - **Proved by**
-  - `test/Nachos.Core.Tests/Memory/VisibilityNegativeTests.cs`: `Policy_AnyScope_FailsClosed`
-  - `test/Nachos.Core.Tests/Search/HybridSearchTests.cs`: `WorkspaceScope_422`
-  - `test/Nachos.Core.Tests/Context/SessionContextValidationTests.cs`: `Scope_422NotSupported`
-  - `test/Nachos.Core.Tests/Dialectic/DialecticRequestReaderTests.cs`: `Scope_NonNull_422NotSupported`
-  - `test/Nachos.Core.Tests/Memory/PeerContextServiceTests.cs`: `Scope_Is422_NotSupported`
-- **Providers:** In-memory.
+  - `test/Nachos.Testing/ScopeViewContractTests.cs`: `OneScope_ShowsWhatItsObserverHoldsOfItsSessions_ToEveryConclusionReader`, `OneScope_ShowsOnlyItsSessionsMessages`, `AScopeWithNoSessions_ShowsNothing`, `AScopeThatDoesNotExist_IsNotFound`
+  - `test/Nachos.Api.Tests/Auth/ScopeReadTests.cs`: `OnlyAWorkspaceOrAdminKeyMayNameAScope`, `NoOtherKeyLearnsWhetherAScopeExists`, `EachReaderShowsTheScopesSessions_AndNoOther`
+  - `test/Nachos.Core.Tests/Memory/VisibilityNegativeTests.cs`: `Policy_ForScope_AsksTheStore_AndShowsNoSessionAsAWhole`
+- **Providers:** Both for the view. In-memory for the others.
+
+### INV-29: A session removed from a scope leaves the scope's view at once, and the scope's derived conclusions that cite it are tombstoned.
+
+Until the purge is done, the view hides every derived conclusion and the peer card of the scope. The purge tombstones the
+scope's conclusions from the session and every conclusion of the scope derived from one of them, even when it has other
+sources. It queues a card refresh, as INV-13 describes. Deleting a member session counts as a removal.
+
+- **Enforced by**
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/SqlScopeStore.Jobs.cs`: `PurgeRemovedAsync`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/InMemoryScopeStore.Jobs.cs`: `PurgeRemovedAsync`
+  - `src/DataLayer/Nachos.DataLayer.SqlServer/Stores/ConclusionSupportCascade.cs`: `ConclusionSupportCascade`
+  - `src/DataLayer/Nachos.DataLayer.InMemory/Stores/ConclusionSupportCascade.cs`: `ConclusionSupportCascade`
+  - `src/Nachos.Core/Memory/PeerContextService.cs`: `GetCardAsync`
+- **Proved by**
+  - `test/Nachos.Testing/ScopeViewContractTests.cs`: `DuringARemoval_DerivedConclusionsAndTheCardAreHidden_AndTheRemovedSessionIsGone`
+  - `test/Nachos.Testing/ScopeWorkContractTests.cs`: `Removal_TakesWhatCameFromTheSession_AndEverythingDerivedFromIt`, `ARemovalStaysOutstanding_WhileAnotherIsUnfinished`, `RemovedMidBatch_EndsWithNothing`, `DeletingAMember_IsAnOutstandingRemovalUntilItsPurge`
+- **Providers:** Both.
 
 ### INV-22: A host checks at startup that its embedding model is the one the database records, and does not keep running after a mismatch.
 
